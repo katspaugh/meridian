@@ -330,8 +330,9 @@ struct Dashboard: View {
     @ObservedObject var store: Store
     @ObservedObject var notifications: AttentionNotifications
     @ObservedObject var manager: ManagerStore
-    private enum Pane { case workstream, board, meridian }
+    private enum Pane { case workstream, board, meridian, dashboard }
     @State private var expanded: Set<Inbox> = [.active]
+    @State private var collapsedProjects: Set<String> = []
     @State private var workstreamQuery = ""
     @State private var adding = false
     @State private var pane = Pane.meridian
@@ -566,14 +567,29 @@ struct Dashboard: View {
         let query = workstreamQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = query.isEmpty ? store.rows : store.rows.filter {
             $0.title.localizedStandardContains(query) || $0.id.localizedStandardContains(query)
+                || $0.projectPath.localizedStandardContains(query)
         }
         ForEach(Inbox.allCases, id: \.self) { box in
             let streams = matches.filter(box.includes)
             DisclosureGroup(isExpanded: Binding(
-                get: { expanded.contains(box) },
+                get: { expanded.contains(box) || (!query.isEmpty && !streams.isEmpty && (box == .active || box == .done)) },
                 set: { if $0 { expanded.insert(box) } else { expanded.remove(box) } }
             )) {
-                ForEach(streams) { stream in streamBranch(stream) }
+                if box == .active {
+                    ForEach(WorkstreamProject.group(streams)) { project in
+                        DisclosureGroup(isExpanded: Binding(
+                            get: { !query.isEmpty || !collapsedProjects.contains(project.id) },
+                            set: { if $0 { collapsedProjects.remove(project.id) } else { collapsedProjects.insert(project.id) } }
+                        )) {
+                            ForEach(project.streams) { stream in streamBranch(stream) }
+                        } label: {
+                            Label(project.name, systemImage: "folder").badge(project.streams.count)
+                                .help(project.id)
+                        }
+                    }
+                } else {
+                    ForEach(streams) { stream in streamBranch(stream) }
+                }
             } label: {
                 Label(box.rawValue, systemImage: box.icon).badge(streams.count)
             }
@@ -612,6 +628,12 @@ struct Dashboard: View {
                 .badge(manager.state?.asks.count ?? 0)
                 .listRowBackground(pane == .meridian ? Color.accentColor.opacity(0.16) : Color.clear)
                 .keyboardShortcut("m", modifiers: [.command, .shift])
+                Button { pane = .dashboard } label: {
+                    Label("Dashboard", systemImage: "list.bullet.rectangle")
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(switching)
+                .listRowBackground(pane == .dashboard ? Color.accentColor.opacity(0.16) : Color.clear)
                 Button { pane = .board } label: {
                     Label("Sprint board", systemImage: "rectangle.split.3x1")
                         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -633,6 +655,15 @@ struct Dashboard: View {
             }
         }
         .navigationSplitViewColumnWidth(min: 175, ideal: 215, max: 320)
+    }
+
+    private var paneTitle: String {
+        switch pane {
+        case .dashboard: "Dashboard"
+        case .meridian: "Meridian"
+        case .board: "Sprint board"
+        case .workstream: selected?.title ?? "Workstreams"
+        }
     }
 
     private var board: some View {
@@ -662,6 +693,8 @@ struct Dashboard: View {
                     if pane == .meridian {
                         ManagerView(store: manager, streams: store.rows, openStream: openFromOverview,
                                     appearance: appearance, newWorkstream: { adding = true })
+                    } else if pane == .dashboard {
+                        ActivityDashboard(streams: store.rows, openStream: openFromOverview, newStream: { adding = true })
                     } else if pane == .board {
                         board
                     } else if let stream = selected {
@@ -730,7 +763,7 @@ struct Dashboard: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
-                .navigationTitle(pane == .meridian ? "Meridian" : pane == .board ? "Sprint board" : (selected?.title ?? "Workstreams"))
+                .navigationTitle(paneTitle)
                 .toolbar {
                     Button { adding = true } label: { Label("New workstream", systemImage: "plus") }.keyboardShortcut("n")
                     Button { inspectorVisible.toggle() } label: {
@@ -777,7 +810,7 @@ struct Dashboard: View {
                 selection = id
                 agentSelection = nil
                 archivedAgent = nil
-                expanded.insert(store.rows.first { $0.id == id }?.state == "Done" ? .done : .active)
+                if let selected { revealProject(of: selected) }
                 adding = false
             }
         }
@@ -792,11 +825,15 @@ struct Dashboard: View {
         return { closeTerminal(terminal, in: stream) }
     }
 
-    /// Opening a workstream from the board also reveals it in the sidebar.
+    private func revealProject(of stream: Stream) {
+        collapsedProjects.remove(stream.projectPath)
+        expanded.insert(stream.state == "Done" ? .done : .active)
+    }
+
     private func openFromOverview(_ stream: Stream) {
         workstreamQuery = ""
         selectTerminal(stream, agent: nil)
-        expanded.insert(stream.state == "Done" ? .done : .active)
+        revealProject(of: stream)
     }
 
     private func selectNotification() {
@@ -807,7 +844,7 @@ struct Dashboard: View {
             rememberTerminal(terminalID, in: stream)
         }
         selectTerminal(stream, agent: nil)
-        expanded.insert(stream.state == "Done" ? .done : .active)
+        revealProject(of: stream)
         notifications.destination = nil
         notifications.terminalDestination = nil
     }
@@ -821,6 +858,7 @@ struct Dashboard: View {
             let args = [reopening ? "reopen" : "close", stream.id] + (keepTasksOpen && !reopening ? ["--force"] : [])
             Task {
                 if await store.perform(args) != nil, reopening {
+                    collapsedProjects.remove(stream.projectPath)
                     expanded.insert(.active)
                 }
             }

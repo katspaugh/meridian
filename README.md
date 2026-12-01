@@ -30,6 +30,9 @@ For Git repositories, creating a workstream automatically creates a fresh `merid
 
 ## Working across streams
 
+- **Browse by project.** Expand a folder under **Workstreams** to see its active workstreams. Search by folder, workstream title, or ID. **Completed** keeps finished workstreams accessible.
+- **See all activity.** Open **Dashboard** for workstream counts by status and overall task progress. Project rows show the current activity or blocked task when available. Click a status to filter the list, then click a workstream to open it.
+
 - **Switch away while your agent works.** Each session runs in its own PTY. Switch streams or quit Meridian and the agent process keeps running. After a reboot, Meridian can resume from the saved conversation.
 - **Open another terminal in a stream.** Use the **+** beside the terminal tabs to add a plain terminal, Claude, or Codex. Each terminal has its own session and status; all share the workstream’s folder, worktree, Beads tasks, and links. The app remembers your selected tab. Switching tabs keeps their output in place. After a reboot, use **Start terminal** on the tab to resume an agent or start a fresh shell.
 - **Exit an agent or close a tab.** Exiting Claude or Codex with **Ctrl+D** leaves a plain shell in the same tab and worktree. **Ctrl+D** at an empty shell prompt closes that tab. **⌘W** closes the selected terminal and its session directly; you can also choose **Close Terminal** from the tab’s context menu. Closing the last tab keeps the workstream and tasks available, with **+** to open another terminal.

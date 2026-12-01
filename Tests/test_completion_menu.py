@@ -16,7 +16,7 @@ class CompletionMenuTests(unittest.TestCase):
         self.assertIsNotNone(handler, 'Could not locate production completion handler')
         harness = r'''
 enum Inbox: CaseIterable { case active, attention, review, done }
-struct Stream { var state: String; let id = "test" }
+struct Stream { var state: String; let id = "test"; let projectPath = "/project" }
 final class Store {
     var succeeds = true
     var calls: [[String]] = []
@@ -27,6 +27,7 @@ final class Store {
 }
 final class Dashboard {
     var expanded: Set<Inbox> = []
+    var collapsedProjects: Set<String> = ["/project"]
     let store = Store()
     func complete(_ stream: Stream, keepTasksOpen: Bool) async {
 HANDLER
@@ -50,6 +51,7 @@ HANDLER
                         if state == "Done" && succeeds { expected.insert(.active) }
                         precondition(dashboard.expanded == expected,
                                      "Expansion changed unexpectedly: mask=\(mask), state=\(state), success=\(succeeds)")
+                        precondition(dashboard.collapsedProjects.contains("/project") == !(state == "Done" && succeeds))
                         let args = [state == "Done" ? "reopen" : "close", "test"]
                             + (force && state != "Done" ? ["--force"] : [])
                         precondition(dashboard.store.calls == [args])
