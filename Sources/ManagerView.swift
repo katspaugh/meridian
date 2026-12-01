@@ -16,12 +16,14 @@ struct ManagerView: View {
     let bot: SoulBot
     let streams: [Stream]
     let openStream: (Stream) -> Void
+    let openBlocker: (Stream, BeadsTask) -> Void
     let appearance: String?
     @State private var socket: String?
     @State private var terminalError: String?
     @State private var launchID = UUID()
     @AppStorage("botPanelVisible") private var panelVisible = true
     @State private var unread: Set<Int> = []
+    @State private var otherBlockersExpanded = false
 
     private var state: ManagerState? { store.state }
     private var asks: [ManagerAsk] { state?.asks.filter { $0.bot == bot.id } ?? [] }
@@ -81,10 +83,8 @@ struct ManagerView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     summary.padding(.horizontal, 4).padding(.bottom, 8)
-                    if !asks.isEmpty {
-                        SectionLabel("Needs you", count: asks.count).padding(.horizontal, 4)
-                        ForEach(asks) { askCard($0) }
-                    }
+                    ForEach(asks) { askCard($0) }
+                    if bot.id == "manager" { otherBlockers }
                     ForEach(bot.errors, id: \.self) { error in
                         Label(error, systemImage: "exclamationmark.triangle.fill")
                             .font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -143,7 +143,15 @@ struct ManagerView: View {
 
     private func askCard(_ ask: ManagerAsk) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !ask.stream.isEmpty { streamLabel(ask.stream).font(.caption).foregroundStyle(.secondary) }
+            if !ask.stream.isEmpty {
+                HStack(spacing: 8) {
+                    Text(ask.stream).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(.secondary)
+                    if let stream = stream(ask.stream) {
+                        Text(stream.title).fontWeight(.medium).lineLimit(1).truncationMode(.tail)
+                    }
+                }
+                .help(stream(ask.stream)?.title ?? ask.stream)
+            }
             ManagerAskDetails(ask: ask).font(.callout)
             HStack(spacing: 6) {
                 if let stream = stream(ask.stream) {
@@ -159,6 +167,43 @@ struct ManagerView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading).padding(12)
         .card()
+    }
+
+    /// Blocked tasks in workstreams the cards above don't cover, waiting on you rather than on a reviewer.
+    @ViewBuilder private var otherBlockers: some View {
+        let covered = Set(asks.map(\.stream))
+        let blocked = streams.filter { $0.state != "Done" && !covered.contains($0.id) }.flatMap { stream in
+            stream.tasks.filter { $0.status == "blocked" && !$0.isReviewWait }.map { (stream: stream, task: $0) }
+        }
+        if !blocked.isEmpty {
+            DisclosureGroup(isExpanded: $otherBlockersExpanded) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(blocked, id: \.task.id) { entry in
+                        Button { openBlocker(entry.stream, entry.task) } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(entry.task.id).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(.secondary)
+                                    .frame(width: 84, alignment: .leading).lineLimit(1).truncationMode(.middle)
+                                Text(entry.task.title).font(.callout).multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.vertical, 4).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(entry.stream.title + " · " + (entry.task.blockerAction ?? ""))
+                    }
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack {
+                    Text("Other items blocked on you")
+                    Spacer()
+                    Text("\(blocked.count)").monospacedDigit()
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 4).padding(.top, 4)
+        }
     }
 
     private func streamLabel(_ id: String) -> some View {

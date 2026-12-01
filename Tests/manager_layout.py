@@ -1,4 +1,4 @@
-"""Compile the production manager slot and render its five states in an offscreen window.
+"""Compile the production manager slot and render its states, scoped and overview, in an offscreen window.
 Run on macOS: python3 Tests/manager_layout.py. PNGs go to /tmp/mux-manager-layout.
 """
 from pathlib import Path
@@ -15,8 +15,9 @@ harness = r'''
 import AppKit
 import SwiftUI
 struct WorkstreamTerminal { let id = "t1"; let live = true; let state = "Review"; let provider = "claude" }
-struct Stream { let id = "w1"; let terminals = [WorkstreamTerminal()] }
-struct ManagerAsk: Identifiable { let bot = "manager"; let options = ["Stable", "Beta"]; let recommendation = "Beta"; let id = 1; let terminal = "t1"; let summary = "Which release channel should receive this build?" }
+struct Stream { let id = "w1"; let title = "Fix infinite mobile splash when offline"; let terminals = [WorkstreamTerminal()] }
+struct ManagerAsk: Identifiable { let bot = "manager"; let stream = "w1"; let options = ["Stable", "Beta"]; let recommendation = "Beta"; let id = 1; let terminal = "t1"; let summary = "Which release channel should receive this build?" }
+struct StatusDot: View { let color: Color; var size: CGFloat = 7; var body: some View { Circle().fill(color).frame(width: size, height: size) } }
 struct LinearQuestionAction: View { let stream: Stream; let ask: ManagerAsk; var body: some View { EmptyView() } }
 struct Bot { let id: String; let name: String }
 struct State { let bots = [Bot(id: "manager", name: "Manager")]; var messages = [ManagerMessage]() }
@@ -32,13 +33,14 @@ enum Probe { static var slot = CGRect.zero; static var footer = CGRect.zero }
 struct Inspector: View {
     @ObservedObject var store: ManagerStore
     let asks: [ManagerAsk]
+    var overview = false
     var body: some View {
         VStack(spacing: 0) {
             Text("Tasks").font(.headline).padding()
             Text("Implement the proactive manager").padding()
             Spacer()
             Divider()
-            ManagerSlot(stream: Stream(), asks: asks, store: store, openTerminal: { _ in })
+            ManagerSlot(stream: overview ? nil : Stream(), streams: [Stream()], asks: asks, store: store, openTerminal: { _, _ in })
             Divider()
             Text("● Working · Running tests · 3m").font(.callout).padding()
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { Probe.footer = $0 }
@@ -59,18 +61,19 @@ struct Inspector: View {
         let directory = URL(fileURLWithPath: "/tmp/mux-manager-layout")
         try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var originalFooter: CGFloat?
-        for name in ["empty", "status", "multiple", "question", "long"] {
+        for name in ["empty", "status", "multiple", "question", "long", "overview"] {
             let button = ManagerButton(label: "Merge", action: "tell", terminal: "t1", value: "Merge the PR")
             let later = ManagerButton(label: "Later", action: "later", terminal: "", value: "")
             let open = ManagerButton(label: "Open", action: "open", terminal: "t1", value: "")
-            let texts = name == "multiple" ? ["PR #123 checks passed. Merge it?", "Tests pass.", "Review is waiting."] :
+            let texts = name == "multiple" || name == "overview" ? ["PR #123 checks passed. Merge it?", "Tests pass.", "Review is waiting."] :
                 [name == "long" ? String("The new build passed all checks and is ready for your review; open the pull request to inspect changes.".prefix(100)) : "Tests pass. Nothing needed from you."]
             store.state = State(messages: name == "empty" || name == "question" ? [] : texts.enumerated().map { index, text in
                 ManagerMessage(id: index + 1, revision: 1, time: Double(index), stream: "w1", terminal: "t1",
                                kind: name == "status" ? "status" : "next", text: text, rule: "", seen: false,
                                buttons: name == "status" ? [] : [button, open, later])
             })
-            let host = NSHostingView(rootView: Inspector(store: store, asks: name == "question" ? [ManagerAsk()] : []))
+            let host = NSHostingView(rootView: Inspector(store: store, asks: name == "question" ? [ManagerAsk()] : [],
+                                                         overview: name == "overview"))
             window.contentView = host
             RunLoop.main.run(until: Date().addingTimeInterval(0.3))
             host.layoutSubtreeIfNeeded()

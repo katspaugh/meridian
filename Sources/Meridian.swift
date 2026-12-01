@@ -115,21 +115,13 @@ func stateColor(_ state: String) -> Color {
     }
 }
 
+/// The sidebar's workstream sections. What needs you or is ready for review shows in each
+/// workstream's status line and on the Dashboard, so it has no section of its own.
 enum Inbox: String, CaseIterable {
-    case active = "Workstreams", attention = "Needs you", review = "Ready for review", done = "Completed"
-    var icon: String {
-        switch self {
-        case .active: return "square.stack.3d.up"
-        case .attention: return "bell"
-        case .review: return "tray.full"
-        case .done: return "checkmark.circle"
-        }
-    }
+    case active = "Workstreams", done = "Completed"
     func includes(_ stream: Stream) -> Bool {
         switch self {
         case .active: return stream.state != "Done"
-        case .attention: return stream.needsAttention
-        case .review: return stream.state == "Review" && !stream.needsAttention
         case .done: return stream.state == "Done"
         }
     }
@@ -663,18 +655,16 @@ struct Dashboard: View {
                     .disabled(switching)
                 workstreamList
             }
-            if pane == .workstream, let stream = selected {
-                ManagerSlot(stream: stream,
-                            asks: manager.state?.asks.filter { $0.stream == stream.id } ?? [],
-                            store: manager, openTerminal: { id in
-                    if !id.isEmpty { rememberTerminal(id, in: stream) }
-                    openFromOverview(stream)
-                })
-                .clipShape(RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(0.08)))
-                .padding(.horizontal, 10).padding(.bottom, 10).padding(.top, 4)
-                .id(stream.id)
-            }
+            // Scoped to the open workstream; on the Dashboard and bot chats it covers every workstream.
+            let scope = pane == .workstream ? selected : nil
+            ManagerSlot(stream: scope, streams: store.rows,
+                        asks: manager.state?.asks.filter { scope == nil ? !$0.stream.isEmpty : $0.stream == scope?.id } ?? [],
+                        store: manager, openTerminal: { streamID, terminalID in
+                guard let stream = store.rows.first(where: { $0.id == streamID }) else { return }
+                if !terminalID.isEmpty { rememberTerminal(terminalID, in: stream) }
+                openFromOverview(stream)
+            })
+            .id(scope?.id ?? "")
         }
         .navigationSplitViewColumnWidth(min: 205, ideal: 265, max: 360)
     }
@@ -754,7 +744,7 @@ struct Dashboard: View {
                     if pane == .meridian {
                         if let selectedBot {
                             ManagerView(store: manager, bot: selectedBot, streams: store.rows, openStream: openFromOverview,
-                                        appearance: appearance)
+                                        openBlocker: openBlocker, appearance: appearance)
                                 .id(selectedBot.id)
                         } else if let error = manager.loadError {
                             ContentUnavailableView("Couldn’t load bots", systemImage: "exclamationmark.circle",
@@ -809,7 +799,7 @@ struct Dashboard: View {
                                 inspector(stream).id(stream.id).frame(minWidth: 218, idealWidth: 285, maxWidth: 410)
                             }
                         }
-                        // Pull requests are listed under Changes in the inspector.
+                        // Pull requests are listed under Pull request in the inspector.
                         let issues = stream.links.filter { $0.kind == "github-issue" }
                         if !issues.isEmpty {
                             Divider()
@@ -943,11 +933,7 @@ struct Dashboard: View {
             if let terminal { rememberTerminal(terminal.id, in: stream) }
             if agent != nil { expandedStreams.insert(stream.id) }
             selectTerminal(stream, agent: agent)
-        }, openBlocker: { stream, task in
-            workstreamQuery = ""
-            revealProject(of: stream)
-            follow(.blocked(task), in: stream)
-        }, complete: { streams in
+        }, openBlocker: openBlocker, complete: { streams in
             Task {
                 // One at a time: the store drops a command while another is running.
                 for stream in streams {
@@ -956,8 +942,21 @@ struct Dashboard: View {
                     _ = await store.perform(["close", current.id])
                 }
             }
+        }, reopen: { streams in
+            Task {
+                for stream in streams {
+                    guard store.rows.first(where: { $0.id == stream.id })?.state == "Done" else { continue }
+                    _ = await store.perform(["reopen", stream.id])
+                }
+            }
         }, newStream: { adding = true })
         .disabled(store.busy || switching)
+    }
+
+    private func openBlocker(_ stream: Stream, _ task: BeadsTask) {
+        workstreamQuery = ""
+        revealProject(of: stream)
+        follow(.blocked(task), in: stream)
     }
 
     private func openFromOverview(_ stream: Stream) {

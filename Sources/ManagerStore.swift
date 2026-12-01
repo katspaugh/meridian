@@ -142,11 +142,13 @@ struct ManagerMessageCard: View {
                 .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
             HStack(spacing: 6) {
                 ForEach(Array(message.buttons.enumerated()), id: \.offset) { index, button in
-                    Button(button.label) {
+                    let control = Button(button.label) {
                         if button.action == "save" { saving = index } else { act(index) }
                     }
                     .disabled(disabled(button))
                     .help(disabled(button) && button.action == "tell" ? "Agent is busy" : button.label)
+                    // The first button is the suggested action.
+                    if index == 0 { control.buttonStyle(.borderedProminent) } else { control }
                 }
                 if failed { Image(systemName: "exclamationmark.circle").help("Action could not run. Refresh and try again.") }
             }.controlSize(.small).frame(height: 22)
@@ -167,67 +169,97 @@ struct ManagerMessageCard: View {
     }
 }
 
+/// The "From Manager" card at the foot of the sidebar. With a workstream selected it pages through that
+/// workstream's questions and suggestions; elsewhere it pages through everything the bots have raised.
 struct ManagerSlot: View {
-    let stream: Stream
+    /// The selected workstream, or nil for every workstream.
+    let stream: Stream?
+    var streams: [Stream] = []
     let asks: [ManagerAsk]
     @ObservedObject var store: ManagerStore
-    let openTerminal: (String) -> Void
+    /// Opens a workstream's conversation: the workstream ID, then a terminal ID or "".
+    let openTerminal: (String, String) -> Void
     @State private var detailAsk: ManagerAsk?
     @State private var page = 0
     private var messages: [ManagerMessage] {
         let order = ["rule": 1, "reminder": 1, "next": 2, "status": 3]
-        return (store.state?.messages ?? []).filter { $0.stream == stream.id }.sorted {
+        return (store.state?.messages ?? []).filter { stream == nil ? !$0.stream.isEmpty : $0.stream == stream?.id }.sorted {
             (order[$0.kind] ?? 4, -$0.time) < (order[$1.kind] ?? 4, -$1.time)
         }
     }
     private var count: Int { asks.count + messages.count }
     private var index: Int { min(page, max(0, count - 1)) }
+    private func workstream(_ id: String) -> Stream? { stream?.id == id ? stream : streams.first { $0.id == id } }
+    /// Only the card for an open workstream marks what it shows as read; the overview card just previews.
     private func readAsk() {
-        guard NSApp.isActive, index < asks.count else { return }
+        guard stream != nil, NSApp.isActive, index < asks.count else { return }
         let ask = asks[index]
         Task { await store.readAsk(ask) }
     }
+    /// "From Manager" beside a workstream; elsewhere the bot and the workstream the item is about.
+    private var sender: String {
+        let bot = index < asks.count ? asks[index].bot : "manager"
+        let name = store.state?.bots.first { $0.id == bot }?.name ?? "Manager"
+        guard stream == nil else { return "From " + name }
+        let id = index < asks.count ? asks[index].stream
+            : index - asks.count < messages.count ? messages[index - asks.count].stream : ""
+        return [name, workstream(id)?.title ?? id].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Label(store.state?.bots.first { $0.id == (index < asks.count ? asks[index].bot : "manager") }?.name ?? "Manager",
-                      systemImage: "sparkle").font(.caption).foregroundStyle(.secondary)
+        // Away from a workstream an empty card is noise, so it only appears when a bot has something to say.
+        if stream != nil || count > 0 { card }
+    }
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                StatusDot(color: count > 0 ? .orange : Color.secondary.opacity(0.6))
+                Text(sender).lineLimit(1).truncationMode(.tail).help(sender)
                 Spacer()
                 if count > 1 {
                     Button { page = (index + count - 1) % count } label: { Image(systemName: "chevron.left") }
-                    Text("\(index + 1) of \(count)").font(.caption.monospacedDigit())
+                        .accessibilityLabel("Previous")
+                    Text("\(index + 1) of \(count)").monospacedDigit()
                     Button { page = (index + 1) % count } label: { Image(systemName: "chevron.right") }
+                        .accessibilityLabel("Next")
                 }
-            }.buttonStyle(.plain).frame(height: 16)
+            }
+            .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(.secondary).frame(height: 16)
             if index < asks.count {
                 let ask = asks[index]
                 VStack(alignment: .leading, spacing: 8) {
                     Text(String(ask.summary.prefix(100))).font(.callout).lineLimit(2).minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
-                    HStack {
-                        Button("Open") { Task { await store.askAction(ask, "open"); openTerminal(ask.terminal) } }
+                    HStack(spacing: 6) {
+                        Button("Open") { Task { await store.askAction(ask, "open"); openTerminal(ask.stream, ask.terminal) } }
+                            .buttonStyle(.borderedProminent)
                         Button("Details") { Task { await store.askAction(ask, "details"); detailAsk = ask } }
+                        if count > 1 { Button("Later") { page = (index + 1) % count } }
                     }.controlSize(.small).frame(height: 22)
                 }
             } else if index - asks.count < messages.count {
-                ManagerMessageCard(message: messages[index - asks.count], store: store,
-                                   terminals: stream.terminals, open: openTerminal, markWhenVisible: true)
-                    .id(messages[index - asks.count].id)
+                let message = messages[index - asks.count]
+                ManagerMessageCard(message: message, store: store,
+                                   terminals: workstream(message.stream)?.terminals ?? [],
+                                   open: { openTerminal(message.stream, $0) }, markWhenVisible: stream != nil)
+                    .id(message.id)
             } else {
                 Text("Nothing from Meridian").font(.callout).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
+        .padding(12)
         .frame(height: 120, alignment: .top).clipped().background(.bar)
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(0.08)))
+        .padding(.horizontal, 10).padding(.bottom, 10).padding(.top, 4)
         .popover(item: $detailAsk) { ask in
             VStack(alignment: .leading, spacing: 12) {
                 ManagerAskDetails(ask: ask)
-                LinearQuestionAction(stream: stream, ask: ask)
+                if let stream = workstream(ask.stream) { LinearQuestionAction(stream: stream, ask: ask) }
                 Button("Dismiss") { Task { await store.dismiss(ask); detailAsk = nil } }
             }.padding(16).frame(width: 340)
         }
-        .onChange(of: stream.id) { _, _ in page = 0; detailAsk = nil; readAsk() }
+        .onChange(of: stream?.id) { _, _ in page = 0; detailAsk = nil; readAsk() }
         .onChange(of: index) { _, _ in readAsk() }
         .onChange(of: asks.map(\.id)) { _, _ in readAsk() }
         .onAppear { readAsk() }

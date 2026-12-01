@@ -37,9 +37,10 @@ struct WorkstreamChanges: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionLabel("Changes", count: links.count)
+            SectionLabel(links.count == 1 ? "Pull request" : "Pull requests", count: links.count == 1 ? nil : links.count)
             ForEach(showingAll ? links : Array(links.prefix(limit))) { link in
                 PullRequestRow(link: link, pull: pulls[link.url.absoluteString], streamID: streamID, terminal: terminal)
+                    .padding(12).card()
             }
             if links.count > limit {
                 Button(showingAll ? "Show less" : "Show more") { showingAll.toggle() }
@@ -201,7 +202,7 @@ private struct PullRequestRow: View {
                 Image(systemName: status.icon).foregroundStyle(status.color).frame(width: 16)
                 VStack(alignment: .leading, spacing: 3) {
                     // The trailing space belongs to the actions menu laid over the row.
-                    Text(title ?? link.label).lineLimit(1).padding(.trailing, 26)
+                    Text(title ?? link.label).fontWeight(.medium).lineLimit(1).padding(.trailing, 26)
                     if title != nil {
                         HStack(spacing: 5) {
                             Text(reference).foregroundStyle(.secondary).lineLimit(1)

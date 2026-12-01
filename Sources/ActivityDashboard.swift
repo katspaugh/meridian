@@ -67,7 +67,7 @@ struct DashboardItem: Identifiable {
     }
 }
 
-private extension BeadsTask {
+extension BeadsTask {
     // Older blockers only have a title. Use the recorded next step when one exists.
     var isReviewWait: Bool {
         let instruction = (unblockAction?.nonEmpty ?? title).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -103,8 +103,11 @@ struct ActivityDashboard: View {
     let openConversation: (Stream, WorkstreamTerminal?, Subagent?) -> Void
     let openBlocker: (Stream, BeadsTask) -> Void
     let complete: ([Stream]) -> Void
+    let reopen: ([Stream]) -> Void
     let newStream: () -> Void
     @State private var expandedReview: String?
+    /// What the last Complete click finished, so it can be undone.
+    @State private var lastCompleted: [Stream] = []
     @State private var project: String?
     @State private var chosen = Set<String>()
 
@@ -130,15 +133,18 @@ struct ActivityDashboard: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 32) {
                     filters(active.filter { shown.contains($0.id) })
-                    section("Waiting on you", count: waiting.count) {
-                        if waiting.isEmpty {
-                            Text("Nothing is waiting on you.").font(.callout).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                    VStack(alignment: .leading, spacing: 10) {
+                        section("Waiting on you", count: waiting.count) {
+                            if waiting.isEmpty {
+                                Text("Nothing is waiting on you.").font(.callout).foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                            }
+                            ForEach(Array(waiting.enumerated()), id: \.element.id) { index, item in
+                                if index > 0 { Divider() }
+                                waitingRow(item)
+                            }
                         }
-                        ForEach(Array(waiting.enumerated()), id: \.element.id) { index, item in
-                            if index > 0 { Divider() }
-                            waitingRow(item)
-                        }
+                        if !lastCompleted.isEmpty { undoLine }
                     }
                     if !ready.isEmpty {
                         readySection(ready)
@@ -155,7 +161,7 @@ struct ActivityDashboard: View {
                                 }
                             }
                             if idle > 0 {
-                                Text("\(idle) idle \(idle == 1 ? "workstream" : "workstreams") not shown")
+                                Text("\(idle) idle \(idle == 1 ? "workstream" : "workstreams") hidden")
                                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4)
                             }
                         }
@@ -221,7 +227,7 @@ struct ActivityDashboard: View {
 
     private func kind(_ item: DashboardItem) -> (label: String, color: Color) {
         switch item.action {
-        case .reply: ("Needs input", .orange)
+        case .reply: ("Needs reply", .orange)
         case .unblock: ("Blocked", .red)
         case let .pull(_, reason): (reason, reason == "Checks failed" ? .red : .orange)
         case .review: ("Reply ready", .purple)
@@ -291,7 +297,7 @@ struct ActivityDashboard: View {
                         Button("Review reply") { expandedReview = item.id }.buttonStyle(.borderedProminent)
                     }
                     if stream.canCompleteFromDashboard(pulls: pulls) {
-                        Button("Mark complete") { complete([stream]) }
+                        Button("Mark complete") { finish([stream]) }
                     }
                 case .complete:
                     EmptyView()
@@ -300,6 +306,27 @@ struct ActivityDashboard: View {
             .controlSize(.small).padding(.top, 2)
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
+    }
+
+    private func finish(_ streams: [Stream]) {
+        let finishing = streams.filter { $0.canCompleteFromDashboard(pulls: pulls) }
+        guard !finishing.isEmpty else { return }
+        complete(finishing)
+        lastCompleted = finishing
+    }
+
+    private var undoLine: some View {
+        HStack(spacing: 8) {
+            Text(lastCompleted.count == 1 ? "Completed: " + lastCompleted[0].title : "Completed \(lastCompleted.count) workstreams")
+                .lineLimit(1).truncationMode(.tail)
+            Button("Undo") {
+                reopen(lastCompleted)
+                lastCompleted = []
+            }
+            .buttonStyle(.plain).foregroundStyle(.primary)
+            .help("Reopen what you just completed")
+        }
+        .font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 4)
     }
 
     private func context(_ text: String) -> some View {
@@ -315,11 +342,11 @@ struct ActivityDashboard: View {
         let picked = ready.filter { chosen.contains($0.id) }
         return section("Ready to complete", count: ready.count, trailing: {
             Button(picked.isEmpty ? "Complete all \(ready.count)" : "Complete \(picked.count)") {
-                complete(picked.isEmpty ? ready : picked)
+                finish(picked.isEmpty ? ready : picked)
                 chosen.removeAll()
             }
             .controlSize(.small)
-            .help("Mark these workstreams complete. Completed workstreams can be reopened from the inspector.")
+            .help("Mark these workstreams complete. Undo reopens them.")
         }) {
             ForEach(Array(ready.enumerated()), id: \.element.id) { index, stream in
                 if index > 0 { Divider() }

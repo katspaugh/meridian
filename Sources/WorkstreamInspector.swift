@@ -237,10 +237,16 @@ struct WorkstreamInspector: View {
                     }
                 }
             } label: {
-                Label("Related issues (\(related.count))", systemImage: "link")
+                HStack {
+                    Text("Related issues")
+                    Spacer(minLength: 8)
+                    Text("\(related.count) ›").monospacedDigit()
+                }
+                .font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity).contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+            .accessibilityLabel("Related issues, \(related.count)")
         }
         let replies = (stream.linearQuestions ?? []).filter { $0.reply != nil }
         if !replies.isEmpty {

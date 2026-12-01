@@ -15,7 +15,7 @@ class CompletionMenuTests(unittest.TestCase):
         )
         self.assertIsNotNone(handler, 'Could not locate production completion handler')
         harness = r'''
-enum Inbox: CaseIterable { case active, attention, review, done }
+enum Inbox: CaseIterable { case active, done }
 struct Stream { var state: String; let id = "test"; let projectPath = "/project" }
 final class Store {
     var succeeds = true
@@ -36,7 +36,7 @@ HANDLER
 @main struct Test {
     static func main() async {
         // Every sidebar expansion combination, including Completed open and closed.
-        for mask in 0..<16 {
+        for mask in 0..<4 {
             let initial = Set(Inbox.allCases.enumerated().compactMap {
                 mask & (1 << $0.offset) == 0 ? nil : $0.element
             })
@@ -59,7 +59,7 @@ HANDLER
                 }
             }
         }
-        print("PASS: 128 completion/reopening cases")
+        print("PASS: 32 completion/reopening cases")
     }
 }
 '''.replace('HANDLER', handler[1] + '\n' + handler[2])
