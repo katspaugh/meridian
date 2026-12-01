@@ -3,6 +3,7 @@ import json
 from unittest.mock import patch
 
 from test_manager_actions import Fixture
+import bot_profiles
 import manager
 import manager_store as store
 import soul_bots as bots
@@ -11,6 +12,36 @@ import soul_bots as bots
 class BotTests(Fixture):
     def states(self):
         return {b["id"]: b for b in manager.state(self.bridge)["bots"]}
+
+    def test_custom_profile_persists_and_has_no_background_worker(self):
+        profile = bot_profiles.save(self.bridge, dict(name="Docs helper", prompt="Review release documentation."))
+        key = profile["id"]
+        self.assertEqual(bot_profiles.get(self.root, key), profile)
+        state = self.states()[key]
+        self.assertEqual((state["name"], state["hasWorker"], state["due"]), ("Docs helper", False, False))
+        with self.assertRaises(ValueError):
+            bots.run(self.bridge, key, manual=True)
+        for payload in [dict(name="Docs helper", prompt="Duplicate"), dict(name="", prompt="Empty name"),
+                        dict(name="New bot", prompt=" ")]:
+            with self.assertRaises(ValueError):
+                bot_profiles.save(self.bridge, payload)
+        self.assertEqual(len(bot_profiles.catalog(self.root)), 4)
+
+    def test_prompt_edits_apply_to_workers_and_preserve_other_profiles(self):
+        defaults = bot_profiles.catalog(self.root)
+        for key in ["manager", "scout", "reviews"]:
+            updated = bot_profiles.save(self.bridge, dict(prompt="Instruction for " + key,
+                                        previousPrompt=defaults[key]["prompt"]), key)
+            self.assertEqual(updated["id"], key)
+        with patch.object(manager.brain, "config", return_value={"model": "fable", "effort": "high"}):
+            for trigger, key in [("sweep", "manager"), ("comment", "scout")]:
+                args = manager.brain._command("claude", self.root, trigger, False, None, False, ())
+                self.assertIn("Instruction for " + key, args[args.index("--system-prompt") + 1])
+        with self.assertRaisesRegex(ValueError, "changed"):
+            bot_profiles.save(self.bridge, dict(prompt="Stale edit", previousPrompt=defaults["reviews"]["prompt"]), "reviews")
+        self.assertEqual(bot_profiles.get(self.root, "reviews")["prompt"], "Instruction for reviews")
+        with self.assertRaisesRegex(ValueError, "Unknown bot"):
+            bot_profiles.save(self.bridge, dict(prompt="Invalid"), "../unknown")
 
     def test_scout_and_reviews_schedule_independently_of_manager(self):
         self.rows = []

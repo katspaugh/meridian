@@ -1,0 +1,86 @@
+"""Home Chat profiles and the role instructions shared with built-in workers."""
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import uuid
+
+ROLES = {
+    "manager": ("Manager", "Coordinate workstreams, prepare briefings and help agents with decisions."),
+    "scout": ("Scout", "Watch GitHub and Linear for actionable feedback and route it to the right workstream."),
+    "reviews": ("Review buddy", "Track direct PR review requests and the workstreams carrying out those reviews."),
+}
+
+MANAGER_ROLE = Path(__file__).with_name("manager_role.md")
+CUSTOM_ID = re.compile(r"custom-[0-9a-f]{32}")
+
+
+def _saved(root):
+    try:
+        return json.loads((Path(root) / "manager" / "bots.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def _profiles(saved):
+    profiles = {key: dict(id=key, name=name, prompt=description)
+                for key, (name, description) in ROLES.items()}
+    profiles["manager"]["prompt"] = MANAGER_ROLE.read_text(encoding="utf-8").strip()
+    for key, entry in saved.items():
+        if key in ROLES or CUSTOM_ID.fullmatch(key):
+            profiles[key] = dict(id=key, name=ROLES[key][0] if key in ROLES else entry["name"],
+                                 prompt=entry["prompt"])
+    return profiles
+
+
+def catalog(root):
+    return _profiles(_saved(root))
+
+
+def get(root, bot):
+    try:
+        return catalog(root)[bot]
+    except KeyError:
+        raise ValueError("Unknown bot.") from None
+
+
+def save(bridge, payload, bot=None):
+    """Update under the bridge lock. Readers see either the old catalog or the complete new one."""
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip() or "\0" in prompt:
+        raise ValueError("Enter an initial prompt.")
+    if len(prompt.encode("utf-8")) > 64000:
+        raise ValueError("The initial prompt must fit within 64 KB.")
+    with bridge.bridge_lock():
+        overrides = _saved(bridge.ROOT)
+        profiles = _profiles(overrides)
+        if bot is None:
+            name = payload.get("name")
+            if not isinstance(name, str) or not name.strip() or not name.strip().isprintable():
+                raise ValueError("Enter a bot name on one line.")
+            name = name.strip()
+            if any(p["name"].casefold() == name.casefold() for p in profiles.values()):
+                raise ValueError("A bot already uses that name.")
+            bot = "custom-" + uuid.uuid4().hex
+        else:
+            if bot not in profiles:
+                raise ValueError("Unknown bot.")
+            if payload.get("previousPrompt", profiles[bot]["prompt"]) != profiles[bot]["prompt"]:
+                raise ValueError("This prompt has changed. Reopen the editor to load the latest version.")
+            name = profiles[bot]["name"]
+        profile = dict(id=bot, name=name, prompt=prompt.strip())
+        directory = Path(bridge.ROOT) / "manager"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / "bots.json"
+        # Save only explicit edits so untouched built-in prompts can evolve on upgrade.
+        overrides[bot] = dict(name=name, prompt=profile["prompt"])
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as out:
+            temp = Path(out.name)
+            try:
+                json.dump(overrides, out, ensure_ascii=False)
+                out.flush()
+                os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
+        return profile

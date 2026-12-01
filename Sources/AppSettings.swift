@@ -62,6 +62,7 @@ struct AppSettingsView: View {
                     perform("preferences", payload: ["paused": paused, "watchComments": watchComments, "watchReviews": watchReviews])
                 }
             }
+            BotPromptSettings()
             Section("Linear") {
                 Text(linearStored ? "API key saved in macOS Keychain" : "No API key saved")
                     .foregroundStyle(.secondary)

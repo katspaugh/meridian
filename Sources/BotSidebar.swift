@@ -7,6 +7,7 @@ struct BotSidebar: View {
     let query: String
     let openChat: (String) -> Void
     @State private var expanded = true
+    @State private var addingBot = false
 
     var body: some View {
         HStack {
@@ -18,6 +19,15 @@ struct BotSidebar: View {
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
             .accessibilityLabel(expanded ? "Collapse bots" : "Expand bots")
+            Button { addingBot = true } label: { Image(systemName: "plus") }
+                .accessibilityLabel("Add bot").help("Add bot")
+                .sheet(isPresented: $addingBot) {
+                    BotPromptEditor { profile in
+                        expanded = true
+                        openChat(profile.id)
+                        Task { await store.refresh() }
+                    }
+                }
             SettingsLink { Image(systemName: "slider.horizontal.3") }
                 .help("Bot settings")
         }
@@ -38,11 +48,22 @@ struct BotSidebar: View {
 
     private func botRow(_ bot: SoulBot) -> some View {
         let working = workingStreamIDs.intersection(bot.streams).count
-        let asks = store.state?.asks.filter { $0.bot == bot.id }.count ?? 0
-        let activity = store.state?.events.first { $0.bot == bot.id }
+        let question = store.state?.asks.last { $0.bot == bot.id && !$0.summary.isEmpty }
+        let event = store.state?.events.first {
+            $0.bot == bot.id && !$0.summary.isEmpty && $0.trigger != "button" && $0.verdict != "unavailable"
+        }
+        let message = bot.id == "manager" ? store.state?.messages.first { !$0.text.isEmpty } : nil
+        let updates: [(time: Double, summary: String)?] = [
+            event.map { ($0.time, $0.summary) },
+            question.map { ($0.time, $0.summary) },
+            message.map { ($0.time, $0.text) }
+        ]
+        let recent = updates.compactMap { $0 }.max { $0.time < $1.time }
         let busy = store.running.contains(bot.id)
         let active = selectedBot == bot.id
-        let attention = asks > 0 || !bot.errors.isEmpty || store.failures[bot.id] != nil
+        let error = store.failures[bot.id] ?? bot.errors.first
+        let attention = question != nil || error != nil
+        let detail = recent?.summary ?? error ?? fallbackSubtitle(bot, busy: busy)
         return Button { openChat(bot.id) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
@@ -59,12 +80,12 @@ struct BotSidebar: View {
                             .stroke(.yellow, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
                             .rotationEffect(.degrees(-90)).frame(width: 8, height: 8)
                         Text("\(working)").foregroundStyle(.secondary)
-                    } else if let time = activity?.time ?? bot.lastRun {
+                    } else if let time = recent?.time ?? bot.lastRun {
                         Text(Date(timeIntervalSince1970: time), format: .relative(presentation: .numeric, unitsStyle: .narrow))
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
-                Text(subtitle(bot, asks: asks, working: working, activity: activity))
+                Text(detail)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .padding(.horizontal, 6).padding(.vertical, 5)
@@ -73,21 +94,17 @@ struct BotSidebar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(bot.description)
+        .help(error.map { $0 == detail ? detail : detail + "\n" + $0 } ?? detail)
     }
 
-    private func subtitle(_ bot: SoulBot, asks: Int, working: Int, activity: ManagerEvent?) -> String {
-        if asks > 0 { return "\(asks) \(asks == 1 ? "needs" : "need") you" }
-        if let error = store.failures[bot.id] ?? bot.errors.first { return error }
+    private func fallbackSubtitle(_ bot: SoulBot, busy: Bool) -> String {
+        if !bot.hasWorker { return "Home Chat" }
         if store.state?.paused == true { return "Paused" }
         if !bot.enabled { return "Watching off" }
-        if store.running.contains(bot.id) { return bot.id == "manager" ? "Preparing briefing…" : "Checking for updates…" }
-        if working > 0 { return "\(working) working" }
-        if let activity { return activity.summary }
         switch bot.id {
-        case "scout": return "GitHub and Linear"
-        case "reviews": return "Pull request reviews"
-        default: return "Workstream coordination"
+        case "scout": return busy ? "Checking GitHub and Linear…" : "GitHub and Linear feedback"
+        case "reviews": return busy ? "Checking PR review requests…" : "Pull request reviews"
+        default: return busy ? "Preparing the workstream briefing…" : "Workstream coordination"
         }
     }
 }

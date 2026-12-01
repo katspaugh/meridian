@@ -97,6 +97,8 @@ Open **Bots** in the sidebar and select a bot to enter its **Home Chat**. Each b
 - **Scout** watches GitHub and Linear, routes feedback, and follows up on conflicts.
 - **Review buddy** watches direct review requests and tracks the resulting PR workstreams. Configure repositories and checkouts under **Review requests** above.
 
+Click **+** beside the Bots settings button to create a bot with a name and initial prompt. It opens in its own Home Chat. Under **Settings → Initial prompts**, select **Edit prompt…** for any built-in or custom bot. The saved prompt applies at the next Claude launch or background run. To apply it in an open chat, exit Claude and reconnect. Custom bots run when you open their chat.
+
 Background workers run independently while the app is open. Chats start when opened and use your local Claude Code login. Switching bots or quitting the app preserves their sessions.
 
 ## How it runs

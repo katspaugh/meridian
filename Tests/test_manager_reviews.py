@@ -118,6 +118,22 @@ class ReviewTests(Fixture):
         self.poll()
         self.bridge.open_github_stream.assert_not_called()
 
+    def test_review_request_includes_edited_role_and_review_rules(self):
+        reviews.bot_profiles.save(self.bridge, dict(prompt="Pay attention to caching."), "reviews")
+        self.started()
+        with self.db() as db:
+            first = reviews.initial_prompt(db, "w9")
+        self.assertIn("Pay attention to caching.", first)
+        self.assertIn(reviews.RULES, first)
+        self.github.requested = []
+        self.poll()
+        self.github.requested = [URL]
+        self.poll()
+        with self.db() as db:
+            repeat = json.loads(db.execute("SELECT plan FROM manager_comments").fetchone()[0])["message"]
+        self.assertIn("Pay attention to caching.", repeat)
+        self.assertIn(reviews.RULES, repeat)
+
     def test_new_request_starts_one_review_workstream_with_its_prompt(self):
         self.poll()
         self.github.requested = [URL]

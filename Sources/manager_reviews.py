@@ -6,6 +6,7 @@ import json
 import re
 from urllib.parse import urlencode
 
+import bot_profiles
 import manager_brain as brain
 import manager_comments as comments
 import manager_store as store
@@ -133,13 +134,14 @@ def _start(bridge, rows, transaction, url, repo, association, folder, me, now):
                           ON CONFLICT(url) DO UPDATE SET active=1, closed=1, requested=excluded.requested''',
                        (url, repo, now))
         return
+    role_prompt = bot_profiles.get(bridge.ROOT, "reviews")["prompt"] + "\n\n"
     if mine:
         # A previous review workstream: reuse it through the comment inbox, which reopens, restarts
         # or prompts its agent. It is already isolated from the branch's project settings.
         row = mine[0]
         item = dict(id=f'{comments.REVIEW_REQUEST}{repo.casefold()}#{number}:{now}', target=url, url=url,
                     author='', body='Review requested.')
-        plan = dict(action='follow', message=repeat_prompt(url, number), stream=row['id'])
+        plan = dict(action='follow', message=role_prompt + repeat_prompt(url, number), stream=row['id'])
         with transaction(bridge) as db:
             db.execute('INSERT OR IGNORE INTO manager_comments (id,payload,plan) VALUES (?,?,?)',
                        (item['id'], json.dumps(item), json.dumps(plan)))
@@ -150,7 +152,7 @@ def _start(bridge, rows, transaction, url, repo, association, folder, me, now):
     def register(key):
         with transaction(bridge) as db:
             db.execute("""INSERT OR REPLACE INTO review_requests (url,repo,stream,requested,active,owned,closed,prompt)
-                          VALUES (?,?,?,?,1,1,0,?)""", (url, repo, key, now, first_prompt(url, me)))
+                          VALUES (?,?,?,?,1,1,0,?)""", (url, repo, key, now, role_prompt + first_prompt(url, me)))
             db.execute('INSERT OR IGNORE INTO review_streams VALUES (?)', (key,))
             store.record_event(db, key, '', 'reviews', 'create', 'Started a review workstream for ' + url)
 

@@ -97,17 +97,19 @@ struct ManagerView: View {
             Spacer()
             Button(showingOverview ? "Hide overview" : "Overview (\(asks.count))") { showingOverview.toggle() }
             Button("New workstream…", action: newWorkstream)
-            Button { Task { await store.runBot(bot.id, manual: true) } } label: {
-                if running {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "arrow.clockwise")
+            if bot.hasWorker {
+                Button { Task { await store.runBot(bot.id, manual: true) } } label: {
+                    if running {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
+                .frame(width: 22, height: 18)
+                .disabled(running || !bot.enabled || (bot.id != "manager" && state?.paused == true))
+                .accessibilityLabel("Run \(bot.name) now")
+                .help(bot.description)
             }
-            .frame(width: 22, height: 18)
-            .disabled(running || !bot.enabled || (bot.id != "manager" && state?.paused == true))
-            .accessibilityLabel("Run \(bot.name) now")
-            .help(bot.description)
         }
         .padding(.horizontal, 16).padding(.vertical, 9)
         .background(.bar)

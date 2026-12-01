@@ -1,23 +1,11 @@
 """Role identities, independent worker schedules and the sidebar's workstream associations."""
 import time
 
+import bot_profiles
 import manager
 import manager_comments as comments
 import manager_reviews as reviews
 import manager_store as store
-
-
-ROLES = {
-    "manager": ("Manager", "Coordinate workstreams, prepare briefings and help agents with decisions."),
-    "scout": ("Scout", "Watch GitHub and Linear for actionable feedback and route it to the right workstream."),
-    "reviews": ("Review buddy", "Track direct PR review requests and the workstreams carrying out those reviews."),
-}
-
-
-def role(bot):
-    if bot not in ROLES:
-        raise ValueError("Unknown bot.")
-    return ROLES[bot]
 
 
 def watching(bridge, bot):
@@ -42,21 +30,28 @@ def statuses(bridge, db, rows, state):
     related = {"manager": active, "scout": linked, "reviews": [r for r in active if r["id"] in review_ids]}
     providers = {"manager": (), "scout": ("github", "conflicts", "linear"), "reviews": ("reviews",)}
     result = []
-    for bot, (name, description) in ROLES.items():
+    for bot, profile in bot_profiles.catalog(bridge.ROOT).items():
+        name = profile["name"]
+        if bot not in bot_profiles.ROLES:
+            result.append(dict(id=bot, name=name, description="Home Chat", hasWorker=False, enabled=True,
+                               due=False, lastRun=None, errors=[], streams=[]))
+            continue
+        description = bot_profiles.ROLES[bot][1]
         enabled = bot == "manager" or watch_enabled(bridge, db, bot)
         key = "sweep_time" if bot == "manager" else bot + "_poll_time"
         last = manager._number(store.setting(db, key))
         due = state["sweepDue"] if bot == "manager" else time.time() - last >= comments.INTERVAL
         errors = ([manager.brain.consult_error(bridge.ROOT)] if bot == "manager" else
                   [store.setting(db, "comments_error_" + p) for p in providers[bot]])
-        result.append(dict(id=bot, name=name, description=description, enabled=enabled,
+        result.append(dict(id=bot, name=name, description=description, hasWorker=True, enabled=enabled,
                            due=due and enabled and not state["paused"], lastRun=last or None,
                            errors=[e for e in errors if e], streams=[r["id"] for r in related[bot]]))
     return result
 
 
 def run(bridge, bot, manual=False, exclude=None):
-    role(bot)
+    if bot not in bot_profiles.ROLES:
+        raise ValueError("This bot has no background worker.")
     with manager.try_lock(bridge, bot + ".worker") as acquired:
         if not acquired:
             return
