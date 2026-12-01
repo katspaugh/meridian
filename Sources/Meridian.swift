@@ -621,15 +621,15 @@ struct Dashboard: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             List {
-                BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.displayState == "Working" }.map(\.id)),
-                           selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot)
-                    .disabled(switching)
                 Button { pane = .dashboard } label: {
                     Label("Dashboard", systemImage: "list.bullet.rectangle")
                         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).disabled(switching)
                 .listRowBackground(pane == .dashboard ? Color.accentColor.opacity(0.16) : Color.clear)
+                BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.displayState == "Working" }.map(\.id)),
+                           selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot)
+                    .disabled(switching)
                 workstreamList
             }
             if pane == .workstream, let stream = selected {
