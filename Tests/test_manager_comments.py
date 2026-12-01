@@ -8,6 +8,7 @@ from test_manager_actions import Fixture
 import manager
 import manager_comments as comments
 import manager_store as store
+import streams
 
 
 class CommentTests(Fixture):
@@ -19,8 +20,8 @@ class CommentTests(Fixture):
         self.poll_conflicts = conflicts.start()
         self.addCleanup(conflicts.stop)
 
-    def seed(self, target='https://github.com/o/r/pull/12', plan=None):
-        item = dict(id='comment:1', target=target, url=target + '#comment-1', author='reviewer', body='Fix the empty state.')
+    def seed(self, target='https://github.com/o/r/pull/12', plan=None, key='comment:1'):
+        item = dict(id=key, target=target, url=target + '#comment-1', author='reviewer', body='Fix the empty state.')
         with self.db() as db:
             db.execute('INSERT INTO manager_comments(id,payload,plan) VALUES (?,?,?)',
                        (item['id'], json.dumps(item), json.dumps(plan) if plan else None))
@@ -106,8 +107,8 @@ class CommentTests(Fixture):
         self.assertEqual(self.done(), 1)
         self.consult.assert_called_once()
 
-    def test_unmatched_comment_asks_for_new_workstream_once(self):
-        self.seed(); self.plan()
+    def test_new_workstream_ask_resumes_saved_feedback_once(self):
+        item = self.seed(); self.plan()
         self.follow(); self.follow()
         asks = manager.state(self.bridge)['asks']
         self.assertEqual(len(asks), 1)
@@ -115,6 +116,92 @@ class CommentTests(Fixture):
         self.assertLess(len(asks[0]['summary']), 190)
         self.assertTrue(asks[0]['recommendation'].startswith('https://'))
         self.run.assert_not_called()
+        self.assertEqual(self.done(), 0)
+
+        self.linked()
+        self.rows[0]['state'] = 'Done'
+        self.bridge.bd = Mock()
+        self.follow(); self.follow()
+        self.bridge.bd.assert_called_once_with('reopen', 'w1')
+        self.assertEqual(self.query('SELECT id,status FROM manager_asks'), [(asks[0]['id'], 'resolved')])
+        self.assertEqual(self.done(), 1)
+        self.consult.assert_called_once()
+        self.assertEqual(len(self.typed()), 2)
+        self.assertIn(b'Fix the empty state.', self.typed()[0])
+        self.assertIn(item['url'].encode(), self.typed()[0])
+
+    def test_dismissing_setup_ask_drops_only_its_comment(self):
+        self.seed(plan=dict(action='follow', message='Same summary.\nDropped detail.'))
+        self.seed(key='comment:2', plan=dict(action='follow', message='Same summary.\nRetained detail.'))
+        self.follow()
+        [(ask,)] = self.query('SELECT ask FROM manager_comment_asks WHERE comment=?', ('comment:1',))
+        with patch.object(streams, 'ROOT', self.root):
+            streams.main('manager-dismiss', str(ask))
+        self.assertEqual(self.query('SELECT id,done FROM manager_comments ORDER BY id'),
+                         [('comment:1', 1), ('comment:2', 0)])
+        self.linked()
+        self.follow(); self.follow()
+        self.assertEqual(len(self.typed()), 2)
+        self.assertNotIn(b'Dropped detail.', self.typed()[0])
+        self.assertIn(b'Retained detail.', self.typed()[0])
+        self.assertEqual(manager.state(self.bridge)['asks'], [])
+
+    def test_stream_ask_changes_to_terminal_ask_then_resumes(self):
+        self.seed(); self.plan()
+        self.follow()
+        self.linked()
+        self.rows[0]['terminals'] = [self.terminal('sh', 'shell', 'Ready')]
+        self.follow(); self.follow()
+        [ask] = manager.state(self.bridge)['asks']
+        self.assertTrue(ask['summary'].startswith('Add an agent terminal to follow up: '))
+        self.assertEqual(ask['stream'], 'w1')
+        self.assertEqual(self.query('SELECT status FROM manager_asks ORDER BY id'), [('resolved',), ('open',)])
+        self.assertEqual(self.done(), 0)
+        self.run.assert_not_called()
+        self.rows[0]['terminals'].append(self.terminal('c1', 'codex', 'Working'))
+        self.follow()
+        self.assertEqual(manager.state(self.bridge)['asks'], [])
+        self.assertEqual(self.done(), 0)
+        self.set_activity('c1', 'Ready')
+        self.rows[0]['terminals'][-1]['state'] = 'Ready'
+        self.follow(); self.follow()
+        self.assertEqual(self.done(), 1)
+        self.consult.assert_called_once()
+        self.assertEqual(len(self.typed()), 2)
+        self.assertIn(b'Fix the empty state.', self.typed()[0])
+
+    def test_parked_comments_leave_both_queue_limits_available(self):
+        for n in range(20):
+            self.seed(key=f'github:comment:{n}:now', target='https://github.com/o/r/pull/99',
+                      plan=dict(action='follow', message='Parked.'))
+        self.follow()
+        self.assertEqual(len(manager.state(self.bridge)['asks']), 20)
+        self.linked()
+        self.seed(key='comment:2', plan=dict(action='follow', message='Already planned.'))
+        self.seed(); self.plan()
+        self.follow()
+        self.assertIn(b'Already planned.', self.typed()[0])
+        self.assertIn(b'Fix the empty state.', self.typed()[0])
+        self.assertEqual(self.query('SELECT count(*) FROM manager_comments WHERE done=0'), [(20,)])
+        self.assertEqual(self.query('SELECT count(*) FROM manager_asks'), [(20,)])
+
+    def test_legacy_cleanup_resolves_matching_scout_asks_without_replaying(self):
+        linear = 'https://linear.app/team/issue/VIA-2229/title'
+        github = 'https://github.com/org/repo/pull/2555'
+        self.rows[0]['links'] = [dict(url=linear), dict(url=github)]
+        self.seed(target=linear, plan=dict(action='follow', message='Old feedback.'))
+        with self.db() as db:
+            db.execute('UPDATE manager_comments SET done=1')
+            for url in (linear + '#comment-a', linear + '#comment-b', github + '#issuecomment-1'):
+                old = store.open_ask(db, '', '', 'New workstream needed: Old feedback.', [], url, bot='scout')
+            db.execute('DELETE FROM manager_ask_bots WHERE id=?', (old,))  # Predates recorded bot ownership.
+            unrelated = store.open_ask(db, '', '', 'New workstream needed: Other PR.', [], github + '0', bot='scout')
+            other_bot = store.open_ask(db, '', '', 'New workstream needed: Other bot.', [], linear, bot='manager')
+        self.follow(); self.follow()
+        self.assertEqual([ask['id'] for ask in manager.state(self.bridge)['asks']], [unrelated, other_bot])
+        self.assertEqual(self.done(), 1)
+        self.run.assert_not_called()
+        self.consult.assert_not_called()
 
     def test_multiple_matches_choose_an_agent_without_asking(self):
         self.seed(); self.plan(); self.linked()
@@ -568,7 +655,12 @@ class ConflictTests(Fixture):
         self.assertEqual(len(asks), 1)
         self.assertIn('New workstream needed', asks[0]['summary'])
         self.assertEqual(asks[0]['recommendation'], PR)
+        self.assertEqual(self.pending(), ['github:conflict:o/r#12:' + SHA])
+        self.poll(page(node('MERGEABLE')))
+        self.follow()
         self.assertEqual(self.pending(), [])
+        self.assertEqual(manager.state(self.bridge)['asks'], [])
+        self.assertEqual(self.typed(), [])
 
     def test_failed_creation_stays_pending_for_retry(self):
         self.checkout()

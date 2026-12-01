@@ -193,6 +193,16 @@ def open_question(db, ask_id):
                          WHERE id=? AND status='open'""", (int(ask_id),)).fetchone()
 
 
+def dismiss_ask(db, ask_id):
+    row = open_question(db, ask_id)
+    if row:
+        record_event(db, row[0], row[1], 'button', 'dismiss', row[2], {'bot': ask_bot(row[2], row[3])})
+        db.execute('UPDATE manager_comments SET done=1 WHERE id=(SELECT comment FROM manager_comment_asks WHERE ask=?)',
+                   (ask_id,))
+        db.execute('DELETE FROM manager_comment_asks WHERE ask=?', (ask_id,))
+        resolve_asks(db, ask_id=ask_id)
+
+
 def state(db, limit=200):
     # The app decodes every string field as non-optional, so None and stray JSON types become "" or [].
     asks = [dict(id=i, bot=ask_bot(text(summary), bot), time=t, stream=text(s), terminal=text(term), summary=text(summary),

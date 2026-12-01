@@ -1080,11 +1080,7 @@ def main(action, *args):
                 manager_store.set_setting(db, "paused", value)
             elif action == "manager-dismiss":
                 ask, = args
-                row = manager_store.open_question(db, ask)
-                if row:
-                    manager_store.record_event(db, row[0], row[1], 'button', 'dismiss', row[2],
-                                               {'bot': manager_store.ask_bot(row[2], row[3])})
-                manager_store.resolve_asks(db, ask_id=int(ask))
+                manager_store.dismiss_ask(db, int(ask))
             elif args:
                 db.executemany("UPDATE manager_events SET seen=1 WHERE id=?", [(int(i),) for i in args])
             else:

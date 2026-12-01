@@ -52,6 +52,7 @@ def github_error(exc):
 
 
 REVIEW_REQUEST = 'github:review-request:'
+NEW_STREAM = 'New workstream needed: '
 LINEAR_DRAFT = ('Linear syncs to Slack: draft any Linear reply for the owner to approve '
                 'instead of posting it yourself.')
 LINEAR = re.compile(r'https://linear\.app/(?:[\w-]+/)?issue/([a-z][a-z0-9]*-\d+)', re.I)
@@ -73,6 +74,8 @@ def matching(rows, url):
 def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS manager_comments
         (id TEXT PRIMARY KEY, payload TEXT NOT NULL, plan TEXT, done INTEGER NOT NULL DEFAULT 0)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS manager_comment_asks
+        (comment TEXT PRIMARY KEY NOT NULL, ask INTEGER NOT NULL UNIQUE)''')
 
 
 def stamp():
@@ -445,11 +448,15 @@ def open_stream(bridge, rows, transaction, item):
         return bridge.streams()
 
 
+def agent_terminals(row):
+    return [t for t in row.get('terminals') or [] if t.get('provider') in ('claude', 'codex')]
+
+
 def choose_stream(matches, plan):
     # Keep retries on the chosen stream. No owner decision is needed when several links match.
     previous = next((row for row in matches if row['id'] == plan.get('stream')), None)
     return previous or min(matches, key=lambda row: (
-        not any(t.get('provider') in ('claude', 'codex') for t in row.get('terminals') or []),
+        not agent_terminals(row),
         row.get('state') == 'Done', row['id']))
 
 
@@ -477,6 +484,43 @@ def delivery_paused(db, review_only):
     return store.paused(db) or watching == '0'
 
 
+def clean_legacy_stream_asks(db, rows):
+    if store.setting(db, 'cleaned_legacy_stream_asks'):
+        return
+    asks = db.execute("""SELECT id,summary,recommendation,bot FROM manager_asks LEFT JOIN manager_ask_bots USING (id)
+                         WHERE status='open' AND stream='' AND summary GLOB ?
+                         AND id NOT IN (SELECT ask FROM manager_comment_asks)""", (NEW_STREAM + '*',)).fetchall()
+    for ask, summary, url, bot in asks:
+        if store.ask_bot(summary, bot) == 'scout' and matching(rows, url):
+            store.resolve_asks(db, ask_id=ask)
+    store.set_setting(db, 'cleaned_legacy_stream_asks', '1')
+
+
+def ask_for_setup(db, key, stream, summary, recommendation, bot):
+    ask = store.open_ask(db, stream, '', summary, [], recommendation, bot=bot)
+    if bot == 'scout':
+        db.execute('INSERT INTO manager_comment_asks (comment,ask) VALUES (?,?)', (key, ask))
+    else:
+        # Review requests keep their existing handoff to the owner.
+        db.execute('UPDATE manager_comments SET done=1 WHERE id=?', (key,))
+
+
+def revisit_setup_asks(db, rows):
+    waits = db.execute("""SELECT c.id,c.payload,c.done,a.id,a.stream,a.status FROM manager_comment_asks w
+                          JOIN manager_comments c ON c.id=w.comment JOIN manager_asks a ON a.id=w.ask""").fetchall()
+    for key, payload, done, ask, stream, status in waits:
+        if status != 'open':
+            db.execute('UPDATE manager_comments SET done=1 WHERE id=?', (key,))
+        elif not done:
+            matches = matching(rows, json.loads(payload)['target'])
+            if not stream and not matches:
+                continue
+            if any(row['id'] == stream and not agent_terminals(row) for row in matches):
+                continue
+        db.execute('DELETE FROM manager_comment_asks WHERE ask=?', (ask,))
+        store.resolve_asks(db, ask_id=ask)
+
+
 def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None, classify=True, review_only=False):
     trigger = "reviews" if review_only else "comments"
     bot = "reviews" if review_only else "scout"
@@ -485,6 +529,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
             return
         if not review_only:
             recover_ambiguous(db)
+            clean_legacy_stream_asks(db, rows)
         coalesce_pending(db, review_only)
         # Review workstreams take only their review requests: other discussion on the PR must not
         # reopen them or have their agent answer on the user's behalf.
@@ -497,8 +542,11 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
             if found and all(row['id'] in reviews for row in found):
                 db.execute('UPDATE manager_comments SET done=1 WHERE id=?', (key,))
         # Classifiable and preplanned work have separate limits within each bot's queue.
-        queue = "SELECT id,payload,plan FROM manager_comments WHERE done=0 AND (id LIKE ?)=? "
         scope = (REVIEW_REQUEST + '%', int(review_only))
+        if not review_only:
+            revisit_setup_asks(db, rows)
+        queue = """SELECT id,payload,plan FROM manager_comments WHERE done=0 AND (id LIKE ?)=?
+                   AND id NOT IN (SELECT comment FROM manager_comment_asks) """
         pending = (db.execute(queue + "AND plan IS NOT NULL ORDER BY rowid LIMIT 20", scope).fetchall()
                    + db.execute(queue + "AND plan IS NULL ORDER BY rowid LIMIT 20", scope).fetchall())
     unplanned = [json.loads(payload) for _, payload, plan in pending if not plan]
@@ -550,8 +598,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
                 matches = matching(rows, item['target'])
         if not matches:
             with transaction(bridge) as db:
-                store.open_ask(db, '', '', 'New workstream needed: ' + concise(plan['message']), [], item['url'], bot=bot)
-                db.execute('UPDATE manager_comments SET done=1 WHERE id=?', (key,))
+                ask_for_setup(db, key, '', NEW_STREAM + concise(plan['message']), item['url'], bot)
             continue
         row = choose_stream(matches, plan)
         if plan.get('stream') != row['id']:
@@ -571,12 +618,11 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
                 with transaction(bridge) as db:
                     store.record_event(db, row['id'], '', trigger, 'reopen', 'Reopened for new feedback.', {'message': message})
             row = current
-        terminals = [t for t in row.get('terminals') or [] if t.get('provider') in ('claude', 'codex')]
+        terminals = agent_terminals(row)
         if not terminals:
             with transaction(bridge) as db:
-                store.open_ask(db, row['id'], '', 'Add an agent terminal to follow up: ' + message, [],
-                               'Open this workstream and add a Claude or Codex terminal.', bot=bot)
-                db.execute('UPDATE manager_comments SET done=1 WHERE id=?', (key,))
+                ask_for_setup(db, key, row['id'], 'Add an agent terminal to follow up: ' + message,
+                              'Open this workstream and add a Claude or Codex terminal.', bot)
             continue
         # An idle agent in the same stream can accept feedback even when its sibling is working.
         terminal = min(terminals, key=lambda t: (
