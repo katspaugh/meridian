@@ -72,6 +72,7 @@ NUDGE_CAP = ("Meridian nudged this agent three times and it is waiting again. "
 # Only an idle agent: a dialog can be on screen while the state still says Working, and Enter would accept it.
 TELLABLE = ("Review", "Ready")
 SWEEP_INTERVAL = 120
+ROUTINE_SWEEP_INTERVAL = 3600
 # What follows an approved block, so the log shows whether the hook's approval got the action through.
 AFTER_APPROVAL = {"retry-allowed": "Let the approved retry of {tool} through before auto mode's check.",
                   "prompt-allowed": "Answered the permission prompt for the approved {tool} action.",
@@ -447,7 +448,7 @@ def state(bridge):
     elapsed = time.time() - _number(sweep_time)
     active = any(r.get('state') != 'Done' for r in rows)
     result["sweepDue"] = bool(not result["paused"] and active and elapsed >= SWEEP_INTERVAL
-                              and ((due and due != swept) or elapsed >= 3600))
+                              and ((due and due != swept) or elapsed >= ROUTINE_SWEEP_INTERVAL))
     import soul_bots
     with transaction(bridge) as db:
         result["bots"] = soul_bots.statuses(bridge, db, rows, result)

@@ -7,7 +7,7 @@ struct ManagerChatMessage: Decodable, Identifiable { let id: Int; let time: Doub
 struct SoulBot: Decodable, Identifiable {
     let id, name, description: String
     let enabled, due, hasWorker: Bool
-    let lastRun: Double?
+    let lastActivity: Double?
     let errors, streams: [String]
 }
 

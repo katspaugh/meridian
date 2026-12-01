@@ -5,6 +5,7 @@ import OSLog
 
 @MainActor
 final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, ObservableObject {
+    static let linearReplyInterval = Duration.seconds(45)
     @Published var destination: String?
     var terminalDestination: String?
     let store = Store()
@@ -78,7 +79,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                         catch { log.error("Linear thread refresh failed: \(error.localizedDescription)") }
                     }
                 }
-                try? await Task.sleep(for: .seconds(45))
+                try? await Task.sleep(for: Self.linearReplyInterval)
             }
         }
         Task {

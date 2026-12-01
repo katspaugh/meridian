@@ -811,11 +811,9 @@ def manager_terminal(bot="manager"):
     # Older versions may still have Codex running on the original Soul socket.
     key = "meridian-soul-claude" if bot == "manager" else f"meridian-bot-{bot}"
     path = TERMINALS / key
-    folder = ROOT / "manager" / ("terminal" if bot == "manager" else bot)
-    # A stable ID keeps Soul separate from workstream sessions and headless manager chats.
-    sid = str(uuid.uuid5(uuid.NAMESPACE_URL, folder.as_uri()))
-    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    transcript = next((p for p in (config / "projects").glob(f"*/{sid}.jsonl") if p.is_file()), None)
+    folder = bot_profiles.chat_folder(ROOT, bot)
+    sid = bot_profiles.chat_session_id(folder)
+    transcript = bot_profiles.chat_transcript(folder, sid)
     if key in terminals():
         # Soul has no hooks, so only a finished, quiet transcript shows it is idle.
         processes = session_processes(path) if transcript and transcript_idle(transcript) else None
@@ -1029,7 +1027,7 @@ def main(action, *args):
                 manager_store.set_setting(db, 'inactive_since', '')
         return
     if action == "bot-profiles":
-        print(json.dumps(list(bot_profiles.catalog(ROOT).values())))
+        print(json.dumps(soul_bots.settings_profiles(ROOT)))
         return
     if action in ("bot-create", "bot-prompt"):
         bot = None

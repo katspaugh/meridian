@@ -85,15 +85,16 @@ struct ManagerView: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            Toggle("Pause all bots", isOn: Binding(get: { pendingPause ?? state?.paused ?? false }, set: { paused in
-                pendingPause = paused
-                Task {
-                    await store.setPaused(paused)
-                    pendingPause = nil
+            VStack(alignment: .leading, spacing: 3) {
+                pauseToggle
+                if let time = bot.lastActivity {
+                    let date = Date(timeIntervalSince1970: time)
+                    Text("Last activity \(date.formatted(date: .abbreviated, time: .shortened))")
+                } else {
+                    Text("No activity recorded yet")
                 }
-            }))
-            .toggleStyle(.switch).controlSize(.small).disabled(state == nil)
-            .help("Pauses automatic reviews and follow-ups. Direct requests in this chat still work.")
+            }
+            .font(.caption).foregroundStyle(.secondary)
             Spacer()
             Button(showingOverview ? "Hide overview" : "Overview (\(asks.count))") { showingOverview.toggle() }
             Button("New workstream…", action: newWorkstream)
@@ -113,6 +114,18 @@ struct ManagerView: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 9)
         .background(.bar)
+    }
+
+    private var pauseToggle: some View {
+        Toggle("Pause all bots", isOn: Binding(get: { pendingPause ?? state?.paused ?? false }, set: { paused in
+            pendingPause = paused
+            Task {
+                await store.setPaused(paused)
+                pendingPause = nil
+            }
+        }))
+        .toggleStyle(.switch).controlSize(.small).disabled(state == nil)
+        .help("Pauses automatic reviews and follow-ups. Direct requests in this chat still work.")
     }
 
     private func sectionTitle(_ title: String) -> some View {

@@ -8,6 +8,15 @@ import manager_reviews as reviews
 import manager_store as store
 
 
+def settings_profiles(root):
+    profiles = bot_profiles.catalog(root)
+    profiles["manager"].update(intervalSeconds=manager.SWEEP_INTERVAL,
+                               routineIntervalSeconds=manager.ROUTINE_SWEEP_INTERVAL)
+    for bot in ("scout", "reviews"):
+        profiles[bot]["intervalSeconds"] = comments.INTERVAL
+    return list(profiles.values())
+
+
 def watching(bridge, bot):
     with manager.transaction(bridge) as db:
         return watch_enabled(bridge, db, bot)
@@ -19,6 +28,37 @@ def watch_enabled(bridge, db, bot):
         if value is not None:
             return value == "1"
     return manager.comments_enabled(bridge, db)
+
+
+def last_activity(root, db, bot, last_run, state):
+    times = [last_run or 0]
+    for items in (state["events"], state["asks"]):
+        times.extend(item["time"] for item in items if item["bot"] == bot)
+    if bot == "manager":
+        times.append(state["briefingTime"] or 0)
+        for items in (state["messages"], state["chat"]):
+            times.extend(item["time"] for item in items)
+    folder = bot_profiles.chat_folder(root, bot)
+    try:
+        if folder.is_dir():
+            transcript = bot_profiles.chat_transcript(folder, bot_profiles.chat_session_id(folder))
+            if transcript:
+                times.append(transcript.stat().st_mtime)
+    except OSError:
+        pass  # The transcript may have moved or become inaccessible during refresh.
+
+    # A dismissed question or an event leaving the recent history is still activity.
+    key = bot + "_last_activity"
+    previous = manager._number(store.setting(db, key))
+    latest = max(times)
+    if latest <= previous:
+        return previous or None
+    # Another refresh may have observed newer activity since the read above.
+    db.execute("""INSERT INTO manager_settings (key, value) VALUES (?, ?)
+                  ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                  WHERE CAST(manager_settings.value AS REAL) < CAST(excluded.value AS REAL)""",
+               (key, str(latest)))
+    return manager._number(store.setting(db, key))
 
 
 def statuses(bridge, db, rows, state):
@@ -46,6 +86,8 @@ def statuses(bridge, db, rows, state):
         result.append(dict(id=bot, name=name, description=description, hasWorker=True, enabled=enabled,
                            due=due and enabled and not state["paused"], lastRun=last or None,
                            errors=[e for e in errors if e], streams=[r["id"] for r in related[bot]]))
+    for status in result:
+        status["lastActivity"] = last_activity(bridge.ROOT, db, status["id"], status["lastRun"], state)
     return result
 
 

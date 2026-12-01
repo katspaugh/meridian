@@ -56,7 +56,7 @@ struct AppSettingsView: View {
                 Toggle("Pause all bots", isOn: $paused)
                 Toggle("Scout watches GitHub and Linear", isOn: $watchComments)
                 Toggle("Review buddy watches PR review requests", isOn: $watchReviews)
-                Text("While Meridian is open, enabled bots check for new feedback and review requests about every five minutes.")
+                Text("Enabled automations run while Meridian is open.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("Save preferences") {
                     perform("preferences", payload: ["paused": paused, "watchComments": watchComments, "watchReviews": watchReviews])

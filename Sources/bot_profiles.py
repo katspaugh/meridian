@@ -16,6 +16,25 @@ MANAGER_ROLE = Path(__file__).with_name("manager_role.md")
 CUSTOM_ID = re.compile(r"custom-[0-9a-f]{32}")
 
 
+def chat_folder(root, bot):
+    return Path(root) / "manager" / ("terminal" if bot == "manager" else bot)
+
+
+def chat_session_id(folder):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, folder.as_uri()))
+
+
+def chat_transcript(folder, session):
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    projects = config / "projects"
+    filename = session + ".jsonl"
+    # The usual project path takes a single lookup during the app's status refresh.
+    path = projects / re.sub(r"[^a-zA-Z0-9]", "-", str(folder)) / filename
+    if path.is_file():
+        return path
+    return next((p for p in projects.glob(f"*/{filename}") if p.is_file()), None)
+
+
 def _saved(root):
     try:
         return json.loads((Path(root) / "manager" / "bots.json").read_text(encoding="utf-8"))

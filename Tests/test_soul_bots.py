@@ -1,5 +1,6 @@
 """Worker isolation, scheduling and ownership across upgrades."""
 import json
+import os
 from unittest.mock import patch
 
 from test_manager_actions import Fixture
@@ -26,6 +27,53 @@ class BotTests(Fixture):
             with self.assertRaises(ValueError):
                 bot_profiles.save(self.bridge, payload)
         self.assertEqual(len(bot_profiles.catalog(self.root)), 4)
+
+    def test_settings_pair_saved_prompts_with_worker_intervals(self):
+        custom = bot_profiles.save(self.bridge, dict(name="Docs", prompt="Check docs."))
+        bot_profiles.save(self.bridge, dict(prompt="Check release PRs."), "reviews")
+        profiles = {p["id"]: p for p in bots.settings_profiles(self.root)}
+        self.assertEqual(profiles["manager"]["intervalSeconds"], manager.SWEEP_INTERVAL)
+        self.assertEqual(profiles["manager"]["routineIntervalSeconds"], manager.ROUTINE_SWEEP_INTERVAL)
+        for bot in ("scout", "reviews"):
+            self.assertEqual(profiles[bot]["intervalSeconds"], bots.comments.INTERVAL)
+        self.assertEqual(profiles["reviews"]["prompt"], "Check release PRs.")
+        self.assertEqual(profiles[custom["id"]], custom)
+
+    def test_last_activity_tracks_quiet_runs_and_bot_owned_updates(self):
+        self.assertTrue(all(b["lastActivity"] is None for b in self.states().values()))
+        with self.db() as db:
+            store.set_setting(db, "scout_poll_time", "200")
+            store.record_event(db, "", "", "comments", "follow", "Previous feedback", now=100)
+            store.record_event(db, "", "", "reviews", "follow", "Review PR", now=300)
+            ask = store.open_ask(db, "", "", "Which branch?", [], "", now=400, bot="reviews")
+            store.add_chat(db, "assistant", "Briefing", now=500)
+        state = self.states()
+        self.assertEqual(state["manager"]["lastActivity"], 500)
+        self.assertEqual(state["scout"]["lastActivity"], 200)
+        self.assertEqual(state["reviews"]["lastActivity"], 400)
+        with self.db() as db:
+            store.resolve_asks(db, ask_id=ask)
+            store.record_event(db, "", "", "linear", "reply", "New reply", now=600)
+        state = self.states()
+        self.assertEqual(state["scout"]["lastActivity"], 600)
+        self.assertEqual(state["reviews"]["lastActivity"], 400)
+
+    def test_home_chat_activity_is_scoped_to_its_saved_session(self):
+        custom = bot_profiles.save(self.bridge, dict(name="Docs", prompt="Check docs."))["id"]
+        folder = bot_profiles.chat_folder(self.root, custom)
+        folder.mkdir(parents=True)
+        config = self.root / "claude"
+        project = config / "projects" / "docs"
+        project.mkdir(parents=True)
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(config)):
+            (project / "unrelated.jsonl").touch()
+            self.assertIsNone(self.states()[custom]["lastActivity"])
+            transcript = project / (bot_profiles.chat_session_id(folder) + ".jsonl")
+            transcript.touch()
+            os.utime(transcript, (700, 700))
+            state = self.states()
+            self.assertEqual(state[custom]["lastActivity"], 700)
+            self.assertIsNone(state["manager"]["lastActivity"])
 
     def test_prompt_edits_apply_to_workers_and_preserve_other_profiles(self):
         defaults = bot_profiles.catalog(self.root)

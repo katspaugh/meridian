@@ -80,7 +80,7 @@ struct BotSidebar: View {
                             .stroke(.yellow, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
                             .rotationEffect(.degrees(-90)).frame(width: 8, height: 8)
                         Text("\(working)").foregroundStyle(.secondary)
-                    } else if let time = recent?.time ?? bot.lastRun {
+                    } else if let time = bot.lastActivity {
                         Text(Date(timeIntervalSince1970: time), format: .relative(presentation: .numeric, unitsStyle: .narrow))
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }

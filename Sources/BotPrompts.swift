@@ -2,6 +2,22 @@ import SwiftUI
 
 struct BotProfile: Decodable, Identifiable {
     let id, name, prompt: String
+    let intervalSeconds, routineIntervalSeconds: Int?
+
+    @MainActor var schedule: String {
+        let units = Duration.UnitsFormatStyle.units(width: .wide)
+        guard let intervalSeconds else { return "On demand in Home Chat" }
+        let interval = Duration.seconds(intervalSeconds).formatted(units)
+        if let routineIntervalSeconds {
+            let routine = Duration.seconds(routineIntervalSeconds).formatted(units)
+            return "Checks active workstreams every \(routine), or as often as every \(interval) when work needs attention."
+        }
+        if id == "scout" {
+            let replies = AttentionNotifications.linearReplyInterval.formatted(units)
+            return "Checks for feedback about every \(interval) and pending Linear replies about every \(replies)."
+        }
+        return "Checks for review requests about every \(interval)."
+    }
 }
 
 private extension Notification.Name {
@@ -76,12 +92,19 @@ struct BotPromptSettings: View {
     @State private var reload = 0
 
     var body: some View {
-        Section("Initial prompts") {
+        Section("Bot schedules and prompts") {
             if profiles.isEmpty && error == nil { ProgressView("Loading prompts…").controlSize(.small) }
             ForEach(profiles) { profile in
-                LabeledContent(profile.name) {
-                    Button("Edit prompt…") { editing = profile }
-                        .accessibilityLabel("Edit \(profile.name) prompt")
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(profile.name).fontWeight(.semibold)
+                        Spacer()
+                        Button("Edit prompt…") { editing = profile }
+                            .accessibilityLabel("Edit \(profile.name) prompt")
+                    }
+                    Text(profile.schedule)
+                    Text("Initial prompt: \(profile.prompt)")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
             }
             if let error {
