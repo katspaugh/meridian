@@ -45,10 +45,17 @@ struct WorkstreamInspector: View {
 
     private var content: some View {
         VStack(spacing: 0) {
-            if stream.pipeline != nil || !stream.documents.isEmpty || stream.primary != nil || stream.links.contains(where: { $0.kind == "linear" }) {
-                // With a Pipeline section the whole content scrolls, the Tasks header included.
+            if !changes.isEmpty || stream.pipeline != nil || !stream.documents.isEmpty || stream.primary != nil || stream.links.contains(where: { $0.kind == "linear" }) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
+                        if !changes.isEmpty {
+                            WorkstreamChanges(links: changes, pulls: pulls, streamID: stream.id,
+                                              terminal: stream.state != "Done" && viewingParent ? terminal : nil)
+                            if stream.primary != nil {
+                                Button("Share for review…") { sharing = true }
+                            }
+                            Divider()
+                        }
                         issueSection
                         if stream.pipeline != nil || !stream.documents.isEmpty {
                             PipelineSection(pipeline: stream.pipeline, documents: stream.documents, clear: clearPipeline,
@@ -64,7 +71,7 @@ struct WorkstreamInspector: View {
                     .padding(16)
                 }.frame(maxHeight: .infinity)
             } else {
-                // Without one the Tasks header stays pinned above the scrolling list.
+                // In a task-only layout, keep the Tasks header above the scrolling list.
                 tasksHeader.padding(16)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
@@ -259,14 +266,6 @@ struct WorkstreamInspector: View {
             if stream.tasks.isEmpty { Text("No tasks yet").foregroundStyle(.secondary) }
             ForEach(groups, id: \.self) { status in
                 taskGroup(status).id(status)
-            }
-            if !changes.isEmpty {
-                Divider()
-                WorkstreamChanges(links: changes, pulls: pulls, streamID: stream.id,
-                                  terminal: stream.state != "Done" && viewingParent ? terminal : nil)
-                if stream.primary != nil {
-                    Button("Share for review…") { sharing = true }
-                }
             }
             if let terminal, terminal.state != "Review", !terminal.detail.isEmpty,
                terminal.detail != "Claude is continuing.", terminal.detail != "Claude is working on your request." {
