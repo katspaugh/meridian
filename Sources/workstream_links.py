@@ -121,25 +121,41 @@ def pull_details(urls):
     urls = [url for url in dict.fromkeys(urls) if PR.fullmatch(url)]
 
     def fetch(url):
-        fields = 'title,state,isDraft,additions,deletions,statusCheckRollup,headRefOid,reviewRequests,reviewDecision,mergeable'
+        fields = 'title,state,isDraft,author,additions,deletions,statusCheckRollup,headRefOid,reviewRequests,reviewDecision,mergeable'
         try:
             pull = json.loads(command_output(['gh', 'pr', 'view', url, '--json', fields], '/', timeout=15))
-            row = summarize(pull)
-            reviewers = [r['login'].casefold() for r in pull.get('reviewRequests', []) if r.get('login')]
-            return row, reviewers if pull.get('state') == 'OPEN' else []
+            return pull, summarize(pull)
         except (ValueError, AttributeError, TypeError):
             return None
 
     if not urls:
         return {}
     with ThreadPoolExecutor(max_workers=8) as pool:
-        found = {url: value for url, value in zip(urls, pool.map(fetch, urls)) if value}
-    if any(reviewers for _, reviewers in found.values()):
+        found = {url: pull for url, pull in zip(urls, pool.map(fetch, urls)) if pull}
+    needs_viewer = any(p.get('state') == 'OPEN' and (p.get('reviewRequests') or p.get('author')) for p, _ in found.values())
+    viewer = ''
+    if needs_viewer:
         viewer = command_output(['gh', 'api', '--hostname', 'github.com', 'user', '--jq', '.login'], '/', timeout=10).casefold()
-        for row, reviewers in found.values():
-            if viewer in reviewers:
-                row.setdefault('attention', []).insert(0, 'Review requested from you')
-    return {url: row for url, (row, _) in found.items()}
+    result = {}
+    for url, (pull, row) in found.items():
+        result[url] = row
+        if pull.get('state') != 'OPEN':
+            continue
+        requests = pull.get('reviewRequests') or []
+        reviewers = {r['login'].casefold() for r in requests if r.get('login')}
+        if viewer and viewer in reviewers:
+            row.setdefault('attention', []).insert(0, 'Review requested from you')
+        author = (pull.get('author') or {}).get('login', '').casefold()
+        authored = bool(viewer and author == viewer)
+        if viewer and author:
+            row['viewerIsAuthor'] = authored
+        decision = pull.get('reviewDecision')
+        waiting_on_review = requests or decision == 'REVIEW_REQUIRED' or authored
+        can_fix = row.get('viewerIsAuthor') is not False and (row.get('attention') or row['failed'])
+        if (row['state'] == 'OPEN' and waiting_on_review and decision != 'APPROVED'
+                and viewer not in reviewers and (not reviewers or viewer) and not can_fix):
+            row['waitingForReview'] = True
+    return result
 
 
 def review_threads(url):

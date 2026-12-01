@@ -330,7 +330,7 @@ struct Dashboard: View {
     @ObservedObject var store: Store
     @ObservedObject var notifications: AttentionNotifications
     @ObservedObject var manager: ManagerStore
-    private enum Pane { case workstream, board, meridian, dashboard }
+    private enum Pane { case workstream, meridian, dashboard }
     @State private var expanded: Set<Inbox> = [.active]
     @State private var collapsedProjects: Set<String> = []
     @State private var workstreamQuery = ""
@@ -630,13 +630,6 @@ struct Dashboard: View {
                 }
                 .buttonStyle(.plain).disabled(switching)
                 .listRowBackground(pane == .dashboard ? Color.accentColor.opacity(0.16) : Color.clear)
-                Button { pane = .board } label: {
-                    Label("Sprint board", systemImage: "rectangle.split.3x1")
-                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).disabled(switching)
-                .listRowBackground(pane == .board ? Color.accentColor.opacity(0.16) : Color.clear)
-                .keyboardShortcut("b", modifiers: [.command, .shift])
                 workstreamList
             }
             if pane == .workstream, let stream = selected {
@@ -657,25 +650,7 @@ struct Dashboard: View {
         switch pane {
         case .dashboard: "Dashboard"
         case .meridian: selectedBot?.name ?? "Bots"
-        case .board: "Sprint board"
         case .workstream: selected?.title ?? "Workstreams"
-        }
-    }
-
-    private var board: some View {
-        let urls = Set(store.rows.flatMap { $0.links.filter { $0.kind == "pr" }.map(\.url) })
-            .sorted { $0.absoluteString < $1.absoluteString }
-        return SprintBoard(streams: store.rows, openStream: openFromOverview, newStream: { adding = true },
-                           pullAttention: { stream in
-            stream.links.flatMap { link in
-                (store.pulls[link.url.absoluteString]?.attention ?? []).map { link.label + " · " + $0 }
-            }
-        })
-        .task(id: urls) {
-            while !Task.isCancelled {
-                await store.refreshPulls(urls)
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
-            }
         }
     }
 
@@ -699,8 +674,6 @@ struct Dashboard: View {
                         }
                     } else if pane == .dashboard {
                         activityDashboard
-                    } else if pane == .board {
-                        board
                     } else if let stream = selected {
                         let terminal = selectedTerminal(stream)
                         HSplitView {
@@ -845,7 +818,10 @@ struct Dashboard: View {
     }
 
     private var activityDashboard: some View {
-        ActivityDashboard(streams: store.rows, openConversation: { stream, terminal, agent in
+        let urls = Set(store.rows.filter { $0.state != "Done" }.flatMap { stream in
+            stream.links.filter { $0.kind == "pr" }.map(\.url)
+        }).sorted { $0.absoluteString < $1.absoluteString }
+        return ActivityDashboard(streams: store.rows, pulls: store.pulls, openConversation: { stream, terminal, agent in
             workstreamQuery = ""
             revealProject(of: stream)
             if let terminal { rememberTerminal(terminal.id, in: stream) }
@@ -858,14 +834,20 @@ struct Dashboard: View {
         }, complete: { stream in
             Task {
                 guard let current = store.rows.first(where: { $0.id == stream.id }),
-                      current.canCompleteFromDashboard else { return }
+                      current.canCompleteFromDashboard(pulls: store.pulls) else { return }
                 _ = await store.perform(["close", current.id])
             }
         }, newStream: { adding = true })
         .disabled(store.busy || switching)
+        .task(id: urls) {
+            guard !urls.isEmpty else { return }
+            while !Task.isCancelled {
+                await store.refreshPulls(urls)
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
     }
 
-    /// Opening a workstream from the board also reveals it in the sidebar.
     private func openFromOverview(_ stream: Stream) {
         workstreamQuery = ""
         selectTerminal(stream, agent: nil)

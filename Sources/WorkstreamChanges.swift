@@ -7,6 +7,7 @@ struct PullRequest: Decodable {
     let title, state, head: String?
     let failures: [FailedCheck]?
     let attention: [String]?
+    let waitingForReview, viewerIsAuthor: Bool?
     let additions, deletions, checks, finished, failed: Int?
 }
 

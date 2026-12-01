@@ -323,8 +323,7 @@ struct WorkstreamInspector: View {
     }
 }
 
-/// Keep the explanation and next action identical in the inspector and board.
-struct TaskBlockerDetails: View {
+private struct TaskBlockerDetails: View {
     let task: BeadsTask
 
     var body: some View {

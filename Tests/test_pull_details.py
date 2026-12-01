@@ -87,8 +87,34 @@ class GitHubFollowUpTests(unittest.TestCase):
         with patch.object(links, 'command_output', side_effect=gh):
             rows = links.pull_details(pulls)
         self.assertEqual(rows[URL]['attention'], ['Review requested from you', 'Changes requested', 'Merge conflict'])
+        self.assertNotIn('waitingForReview', rows[URL])
+        self.assertTrue(rows[URL + '0']['waitingForReview'])
         self.assertNotIn('attention', rows[URL + '0'])
         self.assertNotIn('attention', rows[URL + '1'])
+
+    def test_review_wait_only_when_there_is_no_action(self):
+        for fields, waiting in [
+            ({'author': {'login': 'sam'}}, True),
+            ({'reviewRequests': [{'slug': 'mobile-team'}]}, True),
+            ({'author': {'login': 'other'}, 'reviewRequests': [{'login': 'alice'}],
+              'statusCheckRollup': [run('COMPLETED', 'FAILURE')]}, True),
+            ({'reviewDecision': 'REVIEW_REQUIRED'}, True),
+            ({'reviewDecision': 'APPROVED'}, False),
+            ({'reviewDecision': 'CHANGES_REQUESTED'}, False),
+            ({'mergeable': 'CONFLICTING'}, False),
+            ({'statusCheckRollup': [run('COMPLETED', 'FAILURE')]}, False),
+            ({'isDraft': True}, False),
+            ({'state': 'MERGED'}, False),
+        ]:
+            with self.subTest(fields=fields):
+                data = reply(**({'author': {'login': 'sam'}} | fields))
+                with patch.object(links, 'command_output', side_effect=lambda args, *a, **kw: 'sam' if args[1] == 'api' else data):
+                    row = links.pull_details([URL])[URL]
+                self.assertEqual(row.get('waitingForReview', False), waiting)
+
+    def test_unknown_viewer_does_not_hide_a_potential_personal_request(self):
+        with patch.object(links, 'command_output', side_effect=[reply(reviewRequests=[{'login': 'sam'}]), '']):
+            self.assertNotIn('waitingForReview', links.pull_details([URL])[URL])
 
     def test_failed_check_keeps_its_own_job_and_log(self):
         job = 'https://github.com/example/project/actions/runs/123/job/456'
