@@ -26,7 +26,7 @@ struct DashboardItem: Identifiable {
     init?(_ stream: Stream, pulls: [String: PullRequest]) {
         guard stream.state != "Done" else { return nil }
         self.stream = stream
-        let cue = stream.nextCue
+        let cue = stream.nextCue(pulls: pulls)
         if case let .input(terminal, agent) = cue {
             action = .reply(terminal, agent)
             return
@@ -82,6 +82,7 @@ extension Stream {
         case .complete: return true
         case .review:
             return tasks.allSatisfy { $0.status == "closed" } && !agents.contains { $0.state == "Working" }
+                && allPullsResolved(in: pulls)
         default: return false
         }
     }

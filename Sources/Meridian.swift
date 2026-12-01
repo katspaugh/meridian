@@ -189,8 +189,9 @@ enum Bridge {
     /// Merged pull requests no longer change, so only the others are looked up again.
     func refreshPulls(_ urls: [URL]) async {
         let pending = urls.map(\.absoluteString).filter { pulls[$0]?.state != "MERGED" }
-        guard !pending.isEmpty, let data = try? await Bridge.run(["pulls"] + pending),
-              let found = try? JSONDecoder().decode([String: PullRequest].self, from: data) else { return }
+        guard !pending.isEmpty else { return }
+        let data = try? await Bridge.run(["pulls"] + pending)
+        let found = data.flatMap { try? JSONDecoder().decode([String: PullRequest].self, from: $0) } ?? [:]
         guard !Task.isCancelled else { return }
         for url in pending where found[url] == nil { pulls.removeValue(forKey: url) }
         pulls.merge(found) { _, new in new }
@@ -421,7 +422,7 @@ struct Dashboard: View {
             .buttonStyle(.plain).disabled(switching)
             .accessibilityLabel(summary)
             .help(summary)
-            if let cue = stream.nextCue {
+            if let cue = stream.nextCue(pulls: store.pulls) {
                 Button { follow(cue, in: stream) } label: {
                     Label {
                         Text(cue.title).lineLimit(1)
@@ -655,6 +656,11 @@ struct Dashboard: View {
     }
 
     var body: some View {
+        let streams = store.rows.filter {
+            $0.state != "Done" || (pane == .workstream && $0.id == selection)
+        }
+        let urls = Set(streams.flatMap(\.pullRequestURLs))
+            .sorted { $0.absoluteString < $1.absoluteString }
         VStack(spacing: 0) {
             NavigationSplitView {
                 sidebar
@@ -755,6 +761,13 @@ struct Dashboard: View {
             UsageBar()
         }
         .frame(minWidth: 720, minHeight: 440)
+        .task(id: urls) {
+            guard !urls.isEmpty else { return }
+            while !Task.isCancelled {
+                await store.refreshPulls(urls)
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
         .focusedSceneValue(\.closeWorkstreamTerminal, closeTerminalAction)
         .focusedSceneValue(\.openManagerChat, { openBot("manager") })
         .task {
@@ -818,10 +831,7 @@ struct Dashboard: View {
     }
 
     private var activityDashboard: some View {
-        let urls = Set(store.rows.filter { $0.state != "Done" }.flatMap { stream in
-            stream.links.filter { $0.kind == "pr" }.map(\.url)
-        }).sorted { $0.absoluteString < $1.absoluteString }
-        return ActivityDashboard(streams: store.rows, pulls: store.pulls, openConversation: { stream, terminal, agent in
+        ActivityDashboard(streams: store.rows, pulls: store.pulls, openConversation: { stream, terminal, agent in
             workstreamQuery = ""
             revealProject(of: stream)
             if let terminal { rememberTerminal(terminal.id, in: stream) }
@@ -839,13 +849,6 @@ struct Dashboard: View {
             }
         }, newStream: { adding = true })
         .disabled(store.busy || switching)
-        .task(id: urls) {
-            guard !urls.isEmpty else { return }
-            while !Task.isCancelled {
-                await store.refreshPulls(urls)
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
-            }
-        }
     }
 
     private func openFromOverview(_ stream: Stream) {
@@ -871,7 +874,7 @@ struct Dashboard: View {
         WorkstreamInspector(stream: stream,
                             terminal: selectedTerminal(stream), busy: store.busy, blockerDestination: $blockerDestination,
                             clearPipeline: { Task { _ = await store.perform(["pipeline-reset", stream.id]) } },
-                            pulls: store.pulls, viewingParent: agentSelection == nil && !switching, refreshPulls: { await store.refreshPulls($0) }) { keepTasksOpen in
+                            pulls: store.pulls, viewingParent: agentSelection == nil && !switching) { keepTasksOpen in
             let reopening = stream.state == "Done"
             let args = [reopening ? "reopen" : "close", stream.id] + (keepTasksOpen && !reopening ? ["--force"] : [])
             Task {

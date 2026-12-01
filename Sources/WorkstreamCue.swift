@@ -41,7 +41,22 @@ enum WorkstreamCue {
 }
 
 extension Stream {
-    var nextCue: WorkstreamCue? {
+    var pullRequestURLs: Set<URL> {
+        var urls = Set(links.filter { $0.kind == "pr" }.map(\.url))
+        if let url = pipeline?.phases.first(where: { $0.id == "pr" })?.url {
+            urls.insert(url)
+        }
+        return urls
+    }
+
+    func allPullsResolved(in pulls: [String: PullRequest]) -> Bool {
+        pullRequestURLs.allSatisfy { url in
+            let state = pulls[url.absoluteString]?.state
+            return state == "MERGED" || state == "CLOSED"
+        }
+    }
+
+    func nextCue(pulls: [String: PullRequest]) -> WorkstreamCue? {
         guard state != "Done" else { return nil }
         for terminal in terminals where terminal.live {
             if terminal.state == "Needs you" { return .input(terminal, nil) }
@@ -52,7 +67,8 @@ extension Stream {
         if let task = tasks.first(where: { $0.status == "blocked" }) { return .blocked(task) }
         guard state != "Working", state != "Needs you",
               !agents.contains(where: { $0.state == "Working" }),
-              !tasks.isEmpty, tasks.allSatisfy({ $0.status == "closed" }) else { return nil }
+              !tasks.isEmpty, tasks.allSatisfy({ $0.status == "closed" }),
+              allPullsResolved(in: pulls) else { return nil }
         return .complete
     }
 }

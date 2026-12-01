@@ -9,7 +9,6 @@ struct WorkstreamInspector: View {
     let clearPipeline: () -> Void
     let pulls: [String: PullRequest]
     let viewingParent: Bool
-    let refreshPulls: ([URL]) async -> Void
     let toggleCompletion: (_ keepTasksOpen: Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -121,16 +120,10 @@ struct WorkstreamInspector: View {
                 await refreshIssue()
             }
         }
-        .task(id: changes.map(\.url)) {
-            while !Task.isCancelled {
-                await refreshPulls(changes.map(\.url))
-                do { try await Task.sleep(for: .seconds(60)) } catch { break }
-            }
-        }
     }
 
     @ViewBuilder private var completionButton: some View {
-        if case .complete = stream.nextCue {
+        if case .complete = stream.nextCue(pulls: pulls) {
             Button { toggleCompletion(false) } label: {
                 Label {
                     Text("Mark complete")
