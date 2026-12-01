@@ -1,0 +1,55 @@
+# Using bots
+
+[Back to the Meridian quickstart](../README.md)
+
+Open **Bots** in the sidebar and select a bot. Its **Home Chat** uses your local Claude Code login and keeps its conversation between visits. Read **Briefing** beside Manager’s chat or **Overview** beside Scout and Review buddy for questions and recent activity. The window title shows the bot’s last activity. Press **⌥⌘I** to show or hide the panel. Workstream agents can still be either Claude Code or Codex.
+
+| Bot | When to open it |
+| --- | --- |
+| **Manager** | Get a briefing on active workstreams or respond to a decision. **⇧⌘M** opens Manager Home Chat from a workstream. |
+| **Scout** | See where new GitHub or Linear feedback went, or pick a checkout for feedback Scout couldn’t route. |
+| **Review buddy** | See incoming direct PR review requests and the workstreams reviewing them. |
+
+In Manager’s briefing, expand **Other items blocked on you** and select a task to open its blocker. The **From Manager** card at the foot of the sidebar shows questions and suggested actions for the selected workstream, or for all workstreams when you open the Dashboard or a bot chat. Use **Refresh** in the briefing or **Run now** in a watcher’s overview for a manual check.
+
+To enable the watchers, open **Meridian → Settings…** (**⌘,**), turn off **Pause all bots**, select the watchers you want, and click **Save preferences**. Leave Meridian open for background checks. The first check establishes a baseline. To try the workflow, use feedback or a review request that arrives after that check. Saved checkpoints and queued feedback survive restarts.
+
+## Follow up on a comment with Scout
+
+Enable **Scout watches GitHub and Linear** and connect the service you use. [GitHub and Linear setup](integrations.md)
+
+1. Open a workstream linked to a PR or Linear issue. When actionable feedback arrives, Scout matches the source link to a workstream on its next poll, about every five minutes. It can reopen a completed stream and restart an offline agent.
+2. Switch away from the workstream to let Scout deliver the feedback once the agent is idle. If several streams share a link, Scout prefers an active one with an agent. Acknowledgements and resolved Linear threads are skipped.
+3. For feedback without a match, open **Bots → Scout → Overview**. On the question card, click **View source** to read the original feedback. Connection errors also appear in the overview. Press **⌘N** and paste the issue or PR link to start a follow-up yourself.
+
+Scout watches discussions, inline comments and review summaries on linked PRs, plus issues and PRs in your GitHub notifications. Access to notifications requires the `repo` or `notifications` scope. Polling leaves their read status intact. For Linear, Scout checks linked issues, issues you created or are assigned to, and comments mentioning your user ID, within the key’s read access.
+
+Scout also checks open PRs you authored for merge conflicts. When GitHub confirms a conflict, the agent receives instructions to merge the base into the PR branch, resolve the conflict, run tests, and push. Each conflicting head commit is sent once. A conflict that clears before delivery is dropped. If GitHub is still computing mergeability, the decision carries over to another poll.
+
+For an unlinked conflict, Scout can start a PR workstream using a checkout and agent already known for that repository. If it needs a checkout, look for the PR in Scout’s overview.
+
+## Route direct review requests to Review buddy
+
+1. Connect the GitHub CLI account that receives the requests. In Settings, enable **Review buddy watches PR review requests**, clear **Pause all bots**, and click **Save preferences**.
+2. In `~/Library/Application Support/Meridian/manager/config.json`, add the repository and the absolute path to its existing local checkout under `review_requests`. If you already have settings in this file, keep them and add the keys you need. Replace the example repository and path below with yours.
+
+   ```json
+   {
+     "github_repositories": ["owner/repo"],
+     "review_requests": {"owner/repo": "/Users/you/src/repo"}
+   }
+   ```
+
+3. After the baseline check, a new review request addressed directly to you can open a Claude workstream at the PR head. Automatic reviews require a same-repository branch from an owner, member, or collaborator. Other direct requests appear as questions in Review buddy’s overview. Requests to a team are skipped.
+
+The optional `github_repositories` list limits GitHub monitoring to the named repositories. Omit it to watch all repositories, or use an empty list to watch none. A repository mapped in `review_requests` must also be in scope.
+
+The review agent loads your user Claude settings and skips project settings and hooks from the PR branch. Its prompt calls for a single **comment** review with inline feedback and excludes approving, requesting changes, merging, and pushing. The review posts with your GitHub CLI account. Read the permission prompt if Claude asks before posting.
+
+If you already opened a workstream for the PR, Review buddy asks before starting a review there. It keeps general comment follow-ups out of its own review stream. Once the review is posted or the PR closes and the agent finishes its turn, Meridian closes the review stream. A repeat request can reopen it for the latest head.
+
+## Customize a bot
+
+Click **+** beside **Bots**, give the bot a name and initial prompt, and open its Home Chat. Custom bots run when you open their chat. In **Settings → Bot schedules and prompts**, you can see each bot’s schedule and use **Edit prompt…** to change its instructions. Changes take effect at the next launch or background run. To apply a prompt to an open chat, exit Claude and reconnect.
+
+Manager’s background assessments run through `claude -p` on your local login, with file reading and search, web access, and read-only GitHub CLI and Beads commands. In `manager/config.json`, `model` selects the assessment model (default `fable`) and `fallback_model` selects the retry model (default `opus`) if the first hits a usage limit. Look in the overview for monitoring errors. Previously queued follow-ups can still be delivered while new comments await classification.
