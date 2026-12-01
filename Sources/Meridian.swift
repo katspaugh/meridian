@@ -336,7 +336,6 @@ struct Dashboard: View {
     @State private var workstreamQuery = ""
     @State private var adding = false
     @State private var botID = "manager"
-    @State private var expandedBot: String? = "manager"
     @State private var pane = Pane.meridian
     @State private var selection: String?
     @State private var agentSelection: String?
@@ -622,9 +621,8 @@ struct Dashboard: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             List {
-                BotSidebar(store: manager, streams: store.rows, selectedBot: pane == .meridian ? botID : nil,
-                           selectedStream: pane == .workstream ? selection : nil, expandedBot: $expandedBot,
-                           query: workstreamQuery, openChat: openBot, openStream: openFromOverview)
+                BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.displayState == "Working" }.map(\.id)),
+                           selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot)
                     .disabled(switching)
                 Button { pane = .dashboard } label: {
                     Label("Dashboard", systemImage: "list.bullet.rectangle")
@@ -842,7 +840,6 @@ struct Dashboard: View {
     private func openBot(_ id: String) {
         guard !switching else { return }
         workstreamQuery = ""
-        expandedBot = id
         botID = id
         pane = .meridian
     }
