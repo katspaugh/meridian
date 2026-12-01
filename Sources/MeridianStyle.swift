@@ -118,3 +118,40 @@ extension Stream {
 
     var projectName: String { URL(fileURLWithPath: projectPath).lastPathComponent }
 }
+
+/// The window header's buttons: a hairline outline, or a light filled button for the main action.
+struct HeaderButtonStyle: ButtonStyle {
+    var prominent = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        HeaderButton(configuration: configuration, prominent: prominent)
+    }
+
+    private struct HeaderButton: View {
+        let configuration: ButtonStyleConfiguration
+        let prominent: Bool
+        @Environment(\.isEnabled) private var isEnabled
+        @State private var hovering = false
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 6)
+            configuration.label
+                .font(.system(size: 12, weight: prominent ? .medium : .regular))
+                .lineLimit(1)
+                .padding(.horizontal, prominent ? 12 : 10)
+                .frame(height: 28)
+                .foregroundStyle(prominent ? Color(nsColor: .windowBackgroundColor) : Color.primary.opacity(0.85))
+                .background {
+                    if prominent {
+                        shape.fill(Color.primary.opacity(configuration.isPressed ? 0.75 : hovering ? 1 : 0.9))
+                    } else {
+                        shape.fill(Color.primary.opacity(configuration.isPressed ? 0.1 : hovering ? 0.05 : 0))
+                    }
+                }
+                .overlay { if !prominent { shape.strokeBorder(Color.primary.opacity(0.12)) } }
+                .contentShape(shape)
+                .opacity(isEnabled ? 1 : 0.45)
+                .onHover { hovering = $0 }
+        }
+    }
+}

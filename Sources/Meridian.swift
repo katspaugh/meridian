@@ -703,10 +703,9 @@ struct Dashboard: View {
 
     private var pauseToggle: some View {
         HStack(spacing: 8) {
-            Text("Pause all bots").font(.callout).foregroundStyle(.secondary)
+            Text("Pause all bots").font(.system(size: 12)).foregroundStyle(.secondary)
             pauseSwitch.labelsHidden()
         }
-        .padding(.horizontal, 6)
     }
 
     private var pauseSwitch: some View {
@@ -719,6 +718,38 @@ struct Dashboard: View {
         }))
         .toggleStyle(.switch).controlSize(.mini).disabled(manager.state == nil)
         .help("Pauses automatic reviews and follow-ups. Direct requests in this chat still work.")
+    }
+
+    /// The header's trailing controls: run and pause for bots, the panel toggle, then New workstream.
+    private var windowActions: some View {
+        HStack(spacing: 12) {
+            if pane == .meridian, let bot = selectedBot {
+                if !botPanelVisible && bot.hasWorker {
+                    Button(bot.id == "manager" ? "Refresh briefing" : "Run now") {
+                        Task { await manager.runBot(bot.id, manual: true) }
+                    }
+                    .buttonStyle(HeaderButtonStyle())
+                    .disabled(manager.running.contains(bot.id) || !bot.enabled
+                              || (bot.id != "manager" && manager.state?.paused == true))
+                    .help("Run \(bot.name) now")
+                }
+                pauseToggle
+                Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1, height: 18)
+            }
+            if pane != .dashboard {
+                Button(panelToggleTitle) {
+                    if pane == .meridian { botPanelVisible.toggle() } else { inspectorVisible.toggle() }
+                }
+                .buttonStyle(HeaderButtonStyle())
+                .help(panelToggleTitle)
+                .keyboardShortcut("i", modifiers: [.command, .option])
+            }
+            Button("New workstream") { adding = true }
+                .buttonStyle(HeaderButtonStyle(prominent: true))
+                .keyboardShortcut("n")
+                .help("New workstream (⌘N)")
+        }
+        .padding(.horizontal, 4)
     }
 
     private var paneTitle: String {
@@ -823,33 +854,11 @@ struct Dashboard: View {
                 .navigationTitle(paneTitle)
                 .navigationSubtitle(paneSubtitle)
                 .toolbar {
-                    if pane == .meridian, let bot = selectedBot {
-                        if !botPanelVisible && bot.hasWorker {
-                            ToolbarItem {
-                                Button { Task { await manager.runBot(bot.id, manual: true) } } label: {
-                                    Label(bot.id == "manager" ? "Refresh briefing" : "Run now", systemImage: "arrow.clockwise")
-                                }
-                                .disabled(manager.running.contains(bot.id) || !bot.enabled
-                                          || (bot.id != "manager" && manager.state?.paused == true))
-                                .help("Run \(bot.name) now")
-                            }
-                        }
-                        ToolbarItem { pauseToggle }
-                    }
-                    if pane != .dashboard {
-                        ToolbarItem {
-                            Button(panelToggleTitle) {
-                                if pane == .meridian { botPanelVisible.toggle() } else { inspectorVisible.toggle() }
-                            }
-                            .help(panelToggleTitle)
-                            .keyboardShortcut("i", modifiers: [.command, .option])
-                        }
-                    }
-                    ToolbarItem {
-                        Button("New workstream") { adding = true }
-                            .buttonStyle(.borderedProminent)
-                            .keyboardShortcut("n")
-                            .help("New workstream (⌘N)")
+                    // One item, so the toolbar draws no shared glass capsule around the buttons.
+                    if #available(macOS 26, *) {
+                        ToolbarItem(placement: .primaryAction) { windowActions }.sharedBackgroundVisibility(.hidden)
+                    } else {
+                        ToolbarItem(placement: .primaryAction) { windowActions }
                     }
                 }
             }
