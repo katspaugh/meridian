@@ -20,9 +20,7 @@ struct ManagerView: View {
     @State private var socket: String?
     @State private var terminalError: String?
     @State private var launchID = UUID()
-    let newWorkstream: () -> Void
-    @State private var showingOverview = true
-    @State private var pendingPause: Bool?
+    @AppStorage("botPanelVisible") private var panelVisible = true
     @State private var unread: Set<Int> = []
 
     private var state: ManagerState? { store.state }
@@ -34,36 +32,20 @@ struct ManagerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
-            if showingOverview {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 26) {
-                        if bot.id == "manager" { briefing }
-                        if !asks.isEmpty { needsYou(asks) }
-                        ForEach(bot.errors, id: \.self) { Text($0).foregroundStyle(.red) }
-                        if bot.id == "manager", let history = state?.chat, !history.isEmpty {
-                            DisclosureGroup("Previous chat") {
-                                ForEach(history) { message in
-                                    VStack(alignment: .leading) {
-                                        Text(message.role == "user" ? "You" : "Meridian").font(.caption.bold())
-                                        Text(message.text).textSelection(.enabled)
-                                    }.frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                        }
-                        activity
-                    }
-                    .frame(maxWidth: 760, alignment: .leading).padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 280)
-                Divider()
-            }
             if let error = store.failures[bot.id] {
-                Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled).padding(6)
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Color.red.opacity(0.08))
             }
-            terminal
-
+            // The terminal keeps its place whether or not the panel is shown, so toggling never reconnects it.
+            HSplitView {
+                terminal.frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
+                if panelVisible {
+                    panel.frame(minWidth: 260, idealWidth: 340, maxWidth: 420, maxHeight: .infinity)
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
@@ -74,76 +56,61 @@ struct ManagerView: View {
             else { return }
             await store.runBot(bot.id, manual: true)
         }
-        .task(id: "\(showingOverview)-\(events.map(\.id).max() ?? 0)") {
-            guard showingOverview else { return }
-            unread.formUnion(events.filter { !$0.seen }.map(\.id))
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled, (state?.unseen ?? 0) > 0 else { return }
-            await store.markSeen(bot.id, events: events)
-        }
     }
 
-    private var header: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                pauseToggle
-                if let time = bot.lastActivity {
-                    let date = Date(timeIntervalSince1970: time)
-                    Text("Last activity \(date.formatted(date: .abbreviated, time: .shortened))")
-                } else {
-                    Text("No activity recorded yet")
-                }
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            Spacer()
-            Button(showingOverview ? "Hide overview" : "Overview (\(asks.count))") { showingOverview.toggle() }
-            Button("New workstream…", action: newWorkstream)
-            if bot.hasWorker {
-                Button { Task { await store.runBot(bot.id, manual: true) } } label: {
-                    if running {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-                .frame(width: 22, height: 18)
-                .disabled(running || !bot.enabled || (bot.id != "manager" && state?.paused == true))
-                .accessibilityLabel("Run \(bot.name) now")
-                .help(bot.description)
-            }
-        }
-        .padding(.horizontal, 16).padding(.vertical, 9)
-        .background(.bar)
-    }
-
-    private var pauseToggle: some View {
-        Toggle("Pause all bots", isOn: Binding(get: { pendingPause ?? state?.paused ?? false }, set: { paused in
-            pendingPause = paused
-            Task {
-                await store.setPaused(paused)
-                pendingPause = nil
-            }
-        }))
-        .toggleStyle(.switch).controlSize(.small).disabled(state == nil)
-        .help("Pauses automatic reviews and follow-ups. Direct requests in this chat still work.")
-    }
-
-    private func sectionTitle(_ title: String) -> some View {
-        Text(title).font(.title3.bold())
-    }
-
-    private var briefing: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                sectionTitle("Briefing")
+    private var panel: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                SectionLabel(bot.id == "manager" ? "Briefing" : "Overview")
                 Spacer(minLength: 8)
-                if let time = state?.briefingTime, !(state?.briefing.isEmpty ?? true) {
-                    Text("Updated \(managerAge(time))").font(.caption).foregroundStyle(.secondary)
-                    if state?.briefingStale == true {
-                        Text("Out of date").font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                if bot.id == "manager", let time = state?.briefingTime, !(state?.briefing.isEmpty ?? true) {
+                    Group {
+                        if state?.briefingStale == true {
+                            Text("Out of date · \(managerAge(time))").foregroundStyle(.orange)
+                        } else {
+                            Text("Updated \(managerAge(time))").foregroundStyle(.secondary)
+                        }
                     }
+                    .lineLimit(1).truncationMode(.middle)
                 }
+                if bot.hasWorker { runButton }
             }
+            .font(.caption)
+            .padding(.horizontal, 16).frame(height: 44)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    summary.padding(.horizontal, 4).padding(.bottom, 8)
+                    if !asks.isEmpty {
+                        SectionLabel("Needs you", count: asks.count).padding(.horizontal, 4)
+                        ForEach(asks) { askCard($0) }
+                    }
+                    ForEach(bot.errors, id: \.self) { error in
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                            .padding(.horizontal, 4)
+                    }
+                    if bot.id == "manager", let history = state?.chat, !history.isEmpty {
+                        DisclosureGroup("Previous chat") {
+                            ForEach(history) { message in
+                                VStack(alignment: .leading) {
+                                    Text(message.role == "user" ? "You" : "Meridian").font(.caption.bold())
+                                    Text(message.text).textSelection(.enabled)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .font(.callout).padding(.horizontal, 4)
+                    }
+                    activity.padding(.horizontal, 4).padding(.top, 10)
+                }
+                .padding(.horizontal, 12).padding(.top, 14).padding(.bottom, 20)
+            }
+        }
+        .background(Color.primary.opacity(0.02))
+    }
+
+    @ViewBuilder private var summary: some View {
+        if bot.id == "manager" {
             if let text = state?.briefing, !text.isEmpty {
                 Markdown(text)
                     .markdownTextStyle { FontSize(13) }
@@ -152,9 +119,46 @@ struct ManagerView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Text("No briefing yet. Refresh to get one.").foregroundStyle(.secondary)
+                Text("No briefing yet. Refresh to get one.").font(.callout).foregroundStyle(.secondary)
+            }
+        } else {
+            Text(bot.description).font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var runButton: some View {
+        Button { Task { await store.runBot(bot.id, manual: true) } } label: {
+            if running {
+                ProgressView().controlSize(.mini).frame(width: 44)
+            } else {
+                Text(bot.id == "manager" ? "Refresh" : "Run now")
             }
         }
+        .controlSize(.small)
+        .disabled(running || !bot.enabled || (bot.id != "manager" && state?.paused == true))
+        .accessibilityLabel("Run \(bot.name) now")
+        .help(bot.description)
+    }
+
+    private func askCard(_ ask: ManagerAsk) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !ask.stream.isEmpty { streamLabel(ask.stream).font(.caption).foregroundStyle(.secondary) }
+            ManagerAskDetails(ask: ask).font(.callout)
+            HStack(spacing: 6) {
+                if let stream = stream(ask.stream) {
+                    Button("Open workstream") { openStream(stream) }.buttonStyle(.borderedProminent)
+                    LinearQuestionAction(stream: stream, ask: ask)
+                }
+                if ask.stream.isEmpty, let url = URL(string: ask.recommendation), url.scheme == "https" {
+                    Link("View source", destination: url)
+                }
+                Button("Dismiss") { Task { await store.dismiss(ask) } }
+            }
+            .controlSize(.small).padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+        .card()
     }
 
     private func streamLabel(_ id: String) -> some View {
@@ -165,41 +169,23 @@ struct ManagerView: View {
         }
     }
 
-    private func needsYou(_ asks: [ManagerAsk]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Needs you")
-            ForEach(asks) { ask in
-                VStack(alignment: .leading, spacing: 10) {
-                    if !ask.stream.isEmpty { streamLabel(ask.stream).font(.caption).foregroundStyle(.secondary) }
-                    ManagerAskDetails(ask: ask).font(.callout)
-                    HStack(spacing: 8) {
-                        if let stream = stream(ask.stream) {
-                            LinearQuestionAction(stream: stream, ask: ask)
-                            Button("Open workstream") { openStream(stream) }
-                        }
-                        if ask.stream.isEmpty, let url = URL(string: ask.recommendation), url.scheme == "https" {
-                            Link("View source", destination: url)
-                        }
-                        Button("Dismiss") { Task { await store.dismiss(ask) } }
-                    }.controlSize(.small)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                .background(Color.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.22)))
-            }
-        }
-    }
-
     private var activity: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionTitle("Decisions and activity")
-            let events = self.events.sorted { ($0.time, $0.id) > ($1.time, $1.id) }
-            if events.isEmpty {
-                Text("No activity yet.").foregroundStyle(.secondary)
+        let sorted = events.sorted { ($0.time, $0.id) > ($1.time, $1.id) }
+        return VStack(alignment: .leading, spacing: 12) {
+            SectionLabel("Decisions and activity")
+                // Events count as read once this section has been on screen for two seconds.
+                .task(id: events.map(\.id).max() ?? 0) {
+                    unread.formUnion(events.filter { !$0.seen }.map(\.id))
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, (state?.unseen ?? 0) > 0 else { return }
+                    await store.markSeen(bot.id, events: events)
+                }
+            if sorted.isEmpty {
+                Text("No activity yet.").font(.callout).foregroundStyle(.secondary)
             }
             LazyVStack(alignment: .leading, spacing: 12) {
-                ForEach(events) { event in
-                    if event.id != events.first?.id { Divider() }
+                ForEach(sorted) { event in
+                    if event.id != sorted.first?.id { Divider() }
                     eventRow(event)
                 }
             }
@@ -212,7 +198,7 @@ struct ManagerView: View {
             Circle().fill(isUnread ? Color.accentColor : Color.clear).frame(width: 7, height: 7)
                 .accessibilityLabel("Unread").accessibilityHidden(!isUnread)
             VStack(alignment: .leading, spacing: 6) {
-                Text(event.summary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                Text(event.summary).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 HStack(spacing: 5) {
                     if !event.stream.isEmpty {
                         streamLabel(event.stream)

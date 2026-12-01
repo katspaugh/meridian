@@ -24,6 +24,7 @@ struct WorkstreamInspector: View {
     private var changes: [WorkstreamLink] { stream.links.filter { $0.kind == "pr" }.reversed() }
 
     @AppStorage("workstreamDetailExpanded") private var detailExpanded = true
+    @AppStorage("completedTasksExpanded") private var completedExpanded = true
 
     private let statusOrder = ["blocked", "in_progress", "open", "deferred", "closed"]
     private var groups: [String] {
@@ -82,25 +83,41 @@ struct WorkstreamInspector: View {
             }
 
             Divider()
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    Circle().fill(stateColor(stream.displayState)).frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    StatusDot(color: stateColor(stream.displayState))
                     TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(nowLine(context.date)).font(.callout.weight(.semibold)).lineLimit(2)
+                        Text(nowLine(context.date)).font(.callout.weight(.medium)).lineLimit(2)
+                    }
+                    Spacer(minLength: 4)
+                    Text(stream.agentNames).font(.caption).foregroundStyle(.secondary)
+                }
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 2) {
+                    GridRow {
+                        Text("Repo").foregroundStyle(.secondary)
+                        Text(URL(fileURLWithPath: stream.sourceFolder ?? stream.folder).lastPathComponent)
+                            .font(.system(size: 11.5, design: .monospaced)).lineLimit(1)
+                            .help(stream.folder).accessibilityLabel(stream.folder)
+                    }
+                    if let branch = stream.worktreeBranch {
+                        GridRow {
+                            Text("Worktree").foregroundStyle(.secondary)
+                            Text(branch).font(.system(size: 11.5, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    if stream.terminals.count > 1 {
+                        GridRow {
+                            Text("Terminals").foregroundStyle(.secondary)
+                            Text("\(stream.terminals.count) · shared task list")
+                        }
                     }
                 }
-                Label(URL(fileURLWithPath: stream.sourceFolder ?? stream.folder).lastPathComponent, systemImage: "folder")
-                    .font(.callout).foregroundStyle(.secondary).help(stream.folder)
-                    .accessibilityLabel(stream.folder)
-                if let branch = stream.worktreeBranch {
-                    Label(branch, systemImage: "arrow.triangle.branch")
-                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-                if stream.terminals.count > 1 {
-                    Text("\(stream.terminals.count) terminals · shared task list").font(.caption).foregroundStyle(.secondary)
-                }
+                .font(.caption)
                 if stream.primary == nil && !stream.reference.isEmpty { Text(stream.reference).font(.callout).textSelection(.enabled) }
                 completionButton
+                    .controlSize(.large)
+                    .padding(.top, 4)
                     .disabled(busy)
                     .alert("Mark this workstream complete?", isPresented: $confirmingCompletion) {
                         Button("Cancel", role: .cancel) { }
@@ -131,17 +148,20 @@ struct WorkstreamInspector: View {
                     Image(systemName: WorkstreamCue.complete.symbol)
                         .symbolEffect(.breathe, isActive: !reduceMotion && !busy && controlActiveState == .key)
                 }
+                .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .help("All tasks are done. Mark this workstream complete.")
             .accessibilityHint("All tasks are done.")
         } else {
-            Button(stream.state == "Done" ? "Reopen" : "Mark complete") {
+            Button {
                 if stream.state != "Done" && !unfinishedTasks.isEmpty {
                     confirmingCompletion = true
                 } else {
                     toggleCompletion(false)
                 }
+            } label: {
+                Text(stream.state == "Done" ? "Reopen" : "Mark complete").frame(maxWidth: .infinity)
             }
         }
     }
@@ -236,29 +256,49 @@ struct WorkstreamInspector: View {
     }
 
     private var tasksHeader: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let done = stream.tasks.filter { $0.status == "closed" }.count
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Tasks").font(.title3.bold())
+                SectionLabel("Tasks")
                 Spacer()
                 if !stream.tasks.isEmpty {
-                    let done = stream.tasks.filter { $0.status == "closed" }.count
                     Text("\(done) of \(stream.tasks.count) done")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
             if !stream.tasks.isEmpty {
-                ProgressView(value: Double(stream.tasks.filter { $0.status == "closed" }.count),
-                             total: Double(stream.tasks.count))
-                    .progressViewStyle(.linear).tint(.accentColor).accessibilityLabel("Tasks complete")
+                ThinMeter(fraction: Double(done) / Double(stream.tasks.count))
+                    .accessibilityElement().accessibilityLabel("Tasks complete")
+                    .accessibilityValue("\(done) of \(stream.tasks.count)")
             }
         }
     }
 
     private var taskList: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: 14) {
             if stream.tasks.isEmpty { Text("No tasks yet").foregroundStyle(.secondary) }
-            ForEach(groups, id: \.self) { status in
-                taskGroup(status).id(status)
+            ForEach(groups.filter { $0 != "closed" }, id: \.self) { status in
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(stream.tasks.filter { $0.status == status }) { taskRow($0) }
+                }
+                .id(status)
+            }
+            let closed = stream.tasks.filter { $0.status == "closed" }
+            if !closed.isEmpty {
+                DisclosureGroup(isExpanded: $completedExpanded) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(closed) { taskRow($0) }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    HStack {
+                        Text("Completed")
+                        Spacer()
+                        Text("\(closed.count)").monospacedDigit()
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                }
+                .id("closed")
             }
             if let terminal, terminal.state != "Review", !terminal.detail.isEmpty,
                terminal.detail != "Claude is continuing.", terminal.detail != "Claude is working on your request." {
@@ -272,7 +312,7 @@ struct WorkstreamInspector: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 6)
                 } label: {
-                    Text("Activity").font(.headline)
+                    SectionLabel("Activity")
                 }
             }
         }
@@ -285,26 +325,25 @@ struct WorkstreamInspector: View {
         return "\(stream.displayState) · \(text) · " + (seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m")
     }
 
-    private func taskGroup(_ status: String) -> some View {
+    private func taskRow(_ task: BeadsTask) -> some View {
         let style: (name: String, icon: String, color: Color)
-        switch status {
+        switch task.status {
         case "blocked": style = ("Blocked", "exclamationmark.octagon.fill", .orange)
         case "in_progress": style = ("In progress", "circle.lefthalf.filled", .blue)
         case "open": style = ("Open", "circle", .secondary)
         case "closed": style = ("Completed", "checkmark.circle.fill", .green)
-        default: style = (status.replacingOccurrences(of: "_", with: " ").capitalized, "clock", .secondary)
+        default: style = (task.status.replacingOccurrences(of: "_", with: " ").capitalized, "clock", .secondary)
         }
-        let tasks = stream.tasks.filter { $0.status == status }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: style.icon).foregroundStyle(style.color)
-                Text(style.name).fontWeight(.semibold)
-            }.font(.callout)
-            ForEach(tasks) { task in
-                if task.id != tasks.first?.id { Divider() }
+        let closed = task.status == "closed"
+        return HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: style.icon).foregroundStyle(style.color)
+                .font(.system(size: closed ? 11 : 13))
+                .frame(width: 14)
+                .accessibilityLabel(style.name)
+            VStack(alignment: .leading, spacing: 8) {
                 Text(task.title)
-                    .font(.body).lineSpacing(2)
-                    .foregroundStyle(status == "closed" ? Color.secondary : Color.primary)
+                    .font(closed ? .callout : .body.weight(.medium)).lineSpacing(2)
+                    .foregroundStyle(closed ? Color.secondary : Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 TaskBlockerDetails(task: task)
@@ -312,6 +351,7 @@ struct WorkstreamInspector: View {
                     .textSelection(.enabled)
             }
         }
+        .accessibilityElement(children: .combine)
     }
 }
 

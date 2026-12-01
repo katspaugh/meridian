@@ -29,10 +29,10 @@ struct UsageBar: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
-            HStack(spacing: 14) {
+            HStack(spacing: 20) {
                 group("Claude", id: "claude", now: timeline.date)
-                Divider().frame(height: 12)
                 group("Codex", id: "codex", now: timeline.date)
+                Spacer(minLength: 0)
                 Button {
                     Task { await refresh() }
                 } label: {
@@ -42,12 +42,11 @@ struct UsageBar: View {
                 .disabled(loading)
                 .accessibilityLabel("Refresh account usage")
                 .help("Refresh account usage")
-                Spacer(minLength: 0)
             }
-            .font(.caption)
+            .font(.system(size: 11.5))
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .frame(height: 28)
+            .padding(.horizontal, 16)
+            .frame(height: 30)
             .background(.bar)
         }
         .task {
@@ -71,20 +70,15 @@ struct UsageBar: View {
             summary += "\nLast reading at " + time
         }
         let hint = failed ? "Couldn’t refresh account usage." : reading?.hint ?? "Waiting for usage data."
-        return HStack(spacing: 6) {
-            AgentIcon(provider: id)
-            Text(name).fontWeight(.medium)
+        return HStack(spacing: 8) {
+            Text(name).foregroundStyle(.primary)
             if let primary = windows.first {
-                let fraction = min(1, max(0, primary.percent / 100))
-                Capsule().fill(.quaternary).frame(width: 35, height: 5)
-                    .overlay(alignment: .leading) {
-                        Capsule().fill(fraction >= 0.9 ? Color.orange : Color.secondary)
-                            .frame(width: 35 * fraction, height: 5)
-                    }
+                let fraction = primary.percent / 100
+                ThinMeter(fraction: fraction, color: fraction >= 0.9 ? .red : Self.tint(id), width: 56)
                 ForEach(windows.indices, id: \.self) { index in
-                    if index != 0 { Text("·") }
-                    Text("\(Int(windows[index].percent.rounded()))%").foregroundStyle(.primary)
-                    if let left = windows[index].countdown(at: now) { Text(left) }
+                    if index != 0 { Text("·").foregroundStyle(.tertiary) }
+                    Text("\(Int(windows[index].percent.rounded()))%")
+                    if let left = windows[index].countdown(at: now) { Text("resets " + left).foregroundStyle(.tertiary) }
                 }
             } else {
                 Text(failed ? "Unavailable" : reading?.status ?? (loading ? "Loading…" : "—"))
@@ -94,6 +88,11 @@ struct UsageBar: View {
         .help(summary.isEmpty ? hint : summary)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(name + " usage. " + (summary.isEmpty ? hint : summary))
+    }
+
+    /// Claude's warm orange and Codex's neutral grey, as in the window design.
+    private static func tint(_ provider: String) -> Color {
+        provider == "claude" ? Color(red: 0.85, green: 0.52, blue: 0.34) : Color.secondary
     }
 
     @MainActor private func refresh() async {

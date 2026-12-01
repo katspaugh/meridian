@@ -95,7 +95,7 @@ struct PipelineSection: View {
 
     private func header(now: Date) -> some View {
         HStack(alignment: .firstTextBaseline) {
-            Text("Pipeline").font(.title3.bold())
+            SectionLabel("Pipeline")
             Spacer()
             if let pipeline, pipeline.finished == nil, !pipeline.frozen {
                 Text("\(PipelineText.duration(now.timeIntervalSince1970 - pipeline.startedAt)) in")

@@ -334,6 +334,7 @@ struct Dashboard: View {
     private enum Pane { case workstream, meridian, dashboard }
     @State private var expanded: Set<Inbox> = [.active]
     @State private var collapsedProjects: Set<String> = []
+    @State private var showingIdle: Set<String> = []
     @State private var workstreamQuery = ""
     @State private var adding = false
     @State private var botID = "manager"
@@ -348,6 +349,8 @@ struct Dashboard: View {
     @State private var blockerDestination: String?
     @State private var appearance: String?
     @AppStorage("inspectorVisible") private var inspectorVisible = true
+    @AppStorage("botPanelVisible") private var botPanelVisible = true
+    @State private var pendingPause: Bool?
     @AppStorage("lastWorkstreamFolder") private var lastFolder = ""
     @AppStorage("recentWorkstreamFolders") private var recentFoldersJSON = "[]"
 
@@ -379,19 +382,13 @@ struct Dashboard: View {
 
     private func sidebarRow(_ stream: Stream) -> some View {
         let providers = stream.sidebarProviders
-        let agentName = providers.map { provider in
-            switch provider {
-            case "codex": return "Codex"
-            case "claude": return "Claude"
-            default: return "Terminal"
-            }
-        }.joined(separator: " + ")
-        let summary = "\(stream.title) · \(agentName) · \(stream.displayState)"
-        return VStack(alignment: .leading, spacing: 2) {
+        let cue = stream.nextCue(pulls: store.pulls)
+        let summary = "\(stream.title) · \(stream.agentNames) · \(cue?.label ?? stream.stateLabel)"
+        return VStack(alignment: .leading, spacing: 3) {
             Button {
                 selectTerminal(stream, agent: nil)
             } label: {
-                HStack {
+                HStack(spacing: 8) {
                     ZStack(alignment: .leading) {
                         ForEach(Array(providers.enumerated()), id: \.element) { index, provider in
                             AgentIcon(provider: provider)
@@ -413,31 +410,43 @@ struct Dashboard: View {
                         }
                     }
                     .frame(width: 16, height: 16, alignment: .leading)
-                    Text(stream.title).lineLimit(2)
+                    Text(stream.title).lineLimit(1)
                     Spacer(minLength: 0)
-                    Circle().fill(stateColor(stream.displayState)).frame(width: 7, height: 7)
                 }
-                .padding(.vertical, 3).contentShape(Rectangle())
+                .padding(.top, 3).contentShape(Rectangle())
             }
             .buttonStyle(.plain).disabled(switching)
             .accessibilityLabel(summary)
-            .help(summary)
-            if let cue = stream.nextCue(pulls: store.pulls) {
-                Button { follow(cue, in: stream) } label: {
-                    Label {
-                        Text(cue.title).lineLimit(1)
-                    } icon: {
-                        Image(systemName: cue.symbol).foregroundStyle(cue.color)
-                    }
-                    .font(.caption.weight(.medium))
+            .help(stream.title)
+            Group {
+                if let cue {
+                    Button { follow(cue, in: stream) } label: { statusLine(cue.label, color: cue.statusColor) }
+                        .buttonStyle(.plain).disabled(switching)
+                        .help(cue.help)
+                        .accessibilityLabel(stream.title + ", " + cue.title)
+                        .accessibilityHint(cue.help)
+                } else {
+                    statusLine(stream.stateLabel, color: stateColor(stream.displayState))
+                        .accessibilityHidden(true)
                 }
-                .buttonStyle(.plain).disabled(switching)
-                .help(cue.help)
-                .accessibilityLabel(stream.title + ", " + cue.title)
-                .accessibilityHint(cue.help)
             }
+            .padding(.leading, 24).padding(.bottom, 3)
         }
-        .listRowBackground(pane == .workstream && selection == stream.id && agentSelection == nil ? Color.accentColor.opacity(0.16) : Color.clear)
+        .listRowBackground(selectionFill(pane == .workstream && selection == stream.id && agentSelection == nil))
+    }
+
+    private func statusLine(_ text: String, color: Color) -> some View {
+        HStack(spacing: 6) {
+            StatusDot(color: color, size: 6)
+            Text(text).lineLimit(1)
+        }
+        .font(.system(size: 11.5)).foregroundStyle(color)
+    }
+
+    /// The neutral highlight a selected sidebar row sits on.
+    private func selectionFill(_ selected: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 8).fill(selected ? Color.primary.opacity(0.08) : .clear)
+            .padding(.horizontal, 8)
     }
 
     private func follow(_ cue: WorkstreamCue, in stream: Stream) {
@@ -473,7 +482,7 @@ struct Dashboard: View {
                     }
                     .buttonStyle(.plain).disabled(switching)
                     .help(agent.title + " · " + agent.state)
-                    .listRowBackground(pane == .workstream && selection == stream.id && agentSelection == agent.id ? Color.accentColor.opacity(0.16) : Color.clear)
+                    .listRowBackground(selectionFill(pane == .workstream && selection == stream.id && agentSelection == agent.id))
                 }
             } label: { sidebarRow(stream) }
         }
@@ -583,17 +592,31 @@ struct Dashboard: View {
                             get: { !query.isEmpty || !collapsedProjects.contains(project.id) },
                             set: { if $0 { collapsedProjects.remove(project.id) } else { collapsedProjects.insert(project.id) } }
                         )) {
-                            ForEach(project.streams) { stream in streamBranch(stream) }
+                            let showIdle = !query.isEmpty || showingIdle.contains(project.id)
+                            let idle = Set(project.streams.filter { $0.isIdle(pulls: store.pulls) && $0.id != selection }.map(\.id))
+                            ForEach(project.streams.filter { showIdle || !idle.contains($0.id) }) { stream in streamBranch(stream) }
+                            if !idle.isEmpty && query.isEmpty {
+                                Button(showIdle ? "Hide idle" : "Show \(idle.count) idle") {
+                                    if showIdle { showingIdle.remove(project.id) } else { showingIdle.insert(project.id) }
+                                }
+                                .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                                .padding(.leading, 24)
+                                .help(showIdle ? "Hide workstreams with nothing running or waiting" : "Show workstreams with nothing running or waiting")
+                            }
                         } label: {
-                            Label(project.name, systemImage: "folder").badge(project.streams.count)
-                                .help(project.id)
+                            HStack {
+                                Text(project.name).font(.system(size: 12, design: .monospaced)).lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text("\(project.streams.count)").font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                            }
+                            .help(project.id)
                         }
                     }
                 } else {
                     ForEach(streams) { stream in streamBranch(stream) }
                 }
             } label: {
-                Label(box.rawValue, systemImage: box.icon).badge(streams.count)
+                SectionLabel(box.rawValue, count: streams.count)
             }
         }
         if !query.isEmpty && matches.isEmpty {
@@ -623,28 +646,89 @@ struct Dashboard: View {
             .padding(.vertical, 6)
             List {
                 Button { pane = .dashboard } label: {
-                    Label("Dashboard", systemImage: "list.bullet.rectangle")
-                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    HStack {
+                        Label("Dashboard", systemImage: "list.bullet.rectangle").fontWeight(.medium)
+                        Spacer(minLength: 4)
+                        if waitingCount > 0 {
+                            Text("\(waitingCount)").font(.system(size: 11)).monospacedDigit().foregroundStyle(.orange)
+                                .accessibilityLabel("\(waitingCount) waiting on you")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).disabled(switching)
-                .listRowBackground(pane == .dashboard ? Color.accentColor.opacity(0.16) : Color.clear)
+                .listRowBackground(selectionFill(pane == .dashboard))
                 BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.displayState == "Working" }.map(\.id)),
                            selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot)
                     .disabled(switching)
                 workstreamList
             }
             if pane == .workstream, let stream = selected {
-                Divider()
                 ManagerSlot(stream: stream,
                             asks: manager.state?.asks.filter { $0.stream == stream.id } ?? [],
                             store: manager, openTerminal: { id in
                     if !id.isEmpty { rememberTerminal(id, in: stream) }
                     openFromOverview(stream)
                 })
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(0.08)))
+                .padding(.horizontal, 10).padding(.bottom, 10).padding(.top, 4)
                 .id(stream.id)
             }
         }
         .navigationSplitViewColumnWidth(min: 205, ideal: 265, max: 360)
+    }
+
+    private var waitingCount: Int {
+        store.rows.compactMap { DashboardItem($0, pulls: store.pulls) }.filter(\.waitsOnYou).count
+    }
+
+    private var paneSubtitle: String {
+        switch pane {
+        case .dashboard:
+            let items = store.rows.compactMap { DashboardItem($0, pulls: store.pulls) }
+            let waiting = items.filter(\.waitsOnYou).count
+            let ready = items.count - waiting
+            let running = store.rows.filter { $0.state != "Done" && $0.displayState == "Working" }.count
+            return "\(waiting) waiting on you · \(ready) ready · \(running) in progress"
+        case .meridian:
+            guard let time = selectedBot?.lastActivity else { return selectedBot == nil ? "" : "No activity recorded yet" }
+            let date = Date(timeIntervalSince1970: time)
+            let stamp = Calendar.current.isDateInToday(date)
+                ? date.formatted(date: .omitted, time: .shortened) : date.formatted(date: .abbreviated, time: .shortened)
+            return "Last activity " + stamp
+        case .workstream:
+            guard let stream = selected else { return "" }
+            return [stream.projectName, stream.worktreeBranch ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+    }
+
+    private var panelToggleTitle: String {
+        guard pane == .meridian else { return inspectorVisible ? "Hide details" : "Show details" }
+        let name = selectedBot?.id == "manager" ? "briefing" : "overview"
+        if botPanelVisible { return "Hide " + name }
+        let asks = manager.state?.asks.filter { $0.bot == botID }.count ?? 0
+        return "Show " + name + (asks > 0 ? " (\(asks))" : "")
+    }
+
+    private var pauseToggle: some View {
+        HStack(spacing: 8) {
+            Text("Pause all bots").font(.callout).foregroundStyle(.secondary)
+            pauseSwitch.labelsHidden()
+        }
+        .padding(.horizontal, 6)
+    }
+
+    private var pauseSwitch: some View {
+        Toggle("Pause all bots", isOn: Binding(get: { pendingPause ?? manager.state?.paused ?? false }, set: { paused in
+            pendingPause = paused
+            Task {
+                await manager.setPaused(paused)
+                pendingPause = nil
+            }
+        }))
+        .toggleStyle(.switch).controlSize(.mini).disabled(manager.state == nil)
+        .help("Pauses automatic reviews and follow-ups. Direct requests in this chat still work.")
     }
 
     private var paneTitle: String {
@@ -670,7 +754,7 @@ struct Dashboard: View {
                     if pane == .meridian {
                         if let selectedBot {
                             ManagerView(store: manager, bot: selectedBot, streams: store.rows, openStream: openFromOverview,
-                                        appearance: appearance, newWorkstream: { adding = true })
+                                        appearance: appearance)
                                 .id(selectedBot.id)
                         } else if let error = manager.loadError {
                             ContentUnavailableView("Couldn’t load bots", systemImage: "exclamationmark.circle",
@@ -747,14 +831,36 @@ struct Dashboard: View {
                     }
                 }
                 .navigationTitle(paneTitle)
+                .navigationSubtitle(paneSubtitle)
                 .toolbar {
-                    Button { adding = true } label: { Label("New workstream", systemImage: "plus") }.keyboardShortcut("n")
-                    Button { inspectorVisible.toggle() } label: {
-                        Label(inspectorVisible ? "Hide inspector" : "Show inspector", systemImage: "sidebar.right")
+                    if pane == .meridian, let bot = selectedBot {
+                        if !botPanelVisible && bot.hasWorker {
+                            ToolbarItem {
+                                Button { Task { await manager.runBot(bot.id, manual: true) } } label: {
+                                    Label(bot.id == "manager" ? "Refresh briefing" : "Run now", systemImage: "arrow.clockwise")
+                                }
+                                .disabled(manager.running.contains(bot.id) || !bot.enabled
+                                          || (bot.id != "manager" && manager.state?.paused == true))
+                                .help("Run \(bot.name) now")
+                            }
+                        }
+                        ToolbarItem { pauseToggle }
                     }
-                    .disabled(pane != .workstream)
-                    .help(inspectorVisible ? "Hide inspector" : "Show inspector")
-                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    if pane != .dashboard {
+                        ToolbarItem {
+                            Button(panelToggleTitle) {
+                                if pane == .meridian { botPanelVisible.toggle() } else { inspectorVisible.toggle() }
+                            }
+                            .help(panelToggleTitle)
+                            .keyboardShortcut("i", modifiers: [.command, .option])
+                        }
+                    }
+                    ToolbarItem {
+                        Button("New workstream") { adding = true }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut("n")
+                            .help("New workstream (⌘N)")
+                    }
                 }
             }
             Divider()
@@ -841,11 +947,14 @@ struct Dashboard: View {
             workstreamQuery = ""
             revealProject(of: stream)
             follow(.blocked(task), in: stream)
-        }, complete: { stream in
+        }, complete: { streams in
             Task {
-                guard let current = store.rows.first(where: { $0.id == stream.id }),
-                      current.canCompleteFromDashboard(pulls: store.pulls) else { return }
-                _ = await store.perform(["close", current.id])
+                // One at a time: the store drops a command while another is running.
+                for stream in streams {
+                    guard let current = store.rows.first(where: { $0.id == stream.id }),
+                          current.canCompleteFromDashboard(pulls: store.pulls) else { continue }
+                    _ = await store.perform(["close", current.id])
+                }
             }
         }, newStream: { adding = true })
         .disabled(store.busy || switching)

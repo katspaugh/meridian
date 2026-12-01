@@ -37,7 +37,7 @@ struct WorkstreamChanges: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Changes").font(.headline)
+            SectionLabel("Changes", count: links.count)
             ForEach(showingAll ? links : Array(links.prefix(limit))) { link in
                 PullRequestRow(link: link, pull: pulls[link.url.absoluteString], streamID: streamID, terminal: terminal)
             }

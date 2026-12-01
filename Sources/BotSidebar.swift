@@ -13,8 +13,9 @@ struct BotSidebar: View {
         HStack {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2.weight(.semibold))
-                    Text("Bots").font(.headline)
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8, weight: .semibold)).frame(width: 10)
+                    SectionLabel("Bots")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
@@ -62,35 +63,32 @@ struct BotSidebar: View {
         let busy = store.running.contains(bot.id)
         let active = selectedBot == bot.id
         let error = store.failures[bot.id] ?? bot.errors.first
-        let attention = question != nil || error != nil
         let detail = recent?.summary ?? error ?? fallbackSubtitle(bot, busy: busy)
+        let status: (color: Color, label: String) = error != nil ? (.red, "Error")
+            : question != nil ? (.orange, "Needs attention")
+            : busy || working > 0 ? (.blue, "Running") : (Color.secondary.opacity(0.6), "Idle")
         return Button { openChat(bot.id) } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 4) {
-                    Text(bot.name).fontWeight(active || attention ? .semibold : .regular).lineLimit(1)
-                    if attention {
-                        Circle().fill(.orange).frame(width: 6, height: 6)
-                            .accessibilityLabel("Needs attention")
-                    }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    StatusDot(color: status.color).accessibilityLabel(status.label).accessibilityHidden(false)
+                    Text(bot.name).fontWeight(.medium).lineLimit(1)
                     Spacer(minLength: 2)
                     if busy {
                         ProgressView().controlSize(.mini)
                     } else if working > 0 {
-                        Circle().trim(from: 0.1, to: 0.89)
-                            .stroke(.yellow, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-                            .rotationEffect(.degrees(-90)).frame(width: 8, height: 8)
-                        Text("\(working)").foregroundStyle(.secondary)
+                        Text("\(working) working").font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                            .help("\(working) of this bot’s workstreams are running")
                     } else if let time = bot.lastActivity {
                         Text(Date(timeIntervalSince1970: time), format: .relative(presentation: .numeric, unitsStyle: .narrow))
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 Text(detail)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .padding(.leading, 15)
             }
             .padding(.horizontal, 6).padding(.vertical, 5)
-            .background(active ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(active ? Color.primary.opacity(0.18) : .clear))
+            .background(active ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
