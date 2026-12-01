@@ -1,160 +1,153 @@
 import SwiftUI
 
-private enum ActivityStatus: String, CaseIterable {
-    case attention = "Needs you", working = "Working", review = "Review", idle = "Idle", done = "Done"
+struct DashboardItem: Identifiable {
+    enum Action {
+        case reply(WorkstreamTerminal?, Subagent?)
+        case unblock(BeadsTask)
+        case review(WorkstreamTerminal?)
+        case complete
 
-    init(_ stream: Stream) {
-        self = Self(rawValue: stream.displayState) ?? .idle
+        var priority: Int {
+            switch self {
+            case .reply: 0
+            case .unblock: 1
+            case .review: 2
+            case .complete: 3
+            }
+        }
     }
 
-    var symbol: String {
-        switch self {
-        case .attention: "bell.fill"
-        case .working: "waveform.path.ecg"
-        case .review: "tray.full.fill"
-        case .idle: "pause.circle"
-        case .done: "checkmark.circle.fill"
+    let stream: Stream
+    let action: Action
+    var id: String { stream.id }
+
+    init?(_ stream: Stream) {
+        guard stream.state != "Done" else { return nil }
+        self.stream = stream
+        let cue = stream.nextCue
+        switch cue {
+        case let .input(terminal, agent): action = .reply(terminal, agent)
+        case let .blocked(task): action = .unblock(task)
+        default:
+            if stream.needsAttention {
+                action = .reply(nil, nil)
+            } else if stream.state == "Review" {
+                action = .review(stream.terminals.first { $0.state == "Review" })
+            } else if case .complete = cue {
+                action = .complete
+            } else {
+                return nil
+            }
+        }
+    }
+}
+
+extension Stream {
+    var canCompleteFromDashboard: Bool {
+        switch DashboardItem(self)?.action {
+        case .complete: return true
+        case .review:
+            return tasks.allSatisfy { $0.status == "closed" } && !agents.contains { $0.state == "Working" }
+        default: return false
         }
     }
 }
 
 struct ActivityDashboard: View {
     let streams: [Stream]
-    let openStream: (Stream) -> Void
+    let openConversation: (Stream, WorkstreamTerminal?, Subagent?) -> Void
+    let openBlocker: (Stream, BeadsTask) -> Void
+    let complete: (Stream) -> Void
     let newStream: () -> Void
-    @State private var filter: ActivityStatus?
-    @State private var collapsedProjects = Set<String>()
+    @State private var expandedReview: String?
 
     var body: some View {
+        let items = streams.compactMap(DashboardItem.init).sorted { $0.action.priority < $1.action.priority }
         if streams.isEmpty {
             ContentUnavailableView {
                 Label("No workstreams yet", systemImage: "list.bullet")
-            } description: {
-                Text("Create a workstream to see project activity here.")
             } actions: {
                 Button("New workstream…", action: newStream)
             }
+        } else if items.isEmpty {
+            let working = streams.filter { $0.state == "Working" }.count
+            ContentUnavailableView {
+                Label("No workstreams need your attention", systemImage: "checkmark.circle")
+            } description: {
+                if working > 0 {
+                    Text("\(working) \(working == 1 ? "workstream is" : "workstreams are") running.")
+                }
+            }
         } else {
-            let projects = WorkstreamProject.group(streams)
-            let counts = Dictionary(grouping: streams, by: ActivityStatus.init).mapValues(\.count)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    overview(projectCount: projects.count)
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: ActivityStatus.allCases.count), spacing: 8) {
-                        ForEach(ActivityStatus.allCases, id: \.self) { status in
-                            statusButton(status, count: counts[status, default: 0])
-                        }
-                    }
-                    HStack {
-                        Text(filter?.rawValue ?? "Projects").font(.title3.bold())
-                        Spacer()
-                        if filter != nil {
-                            Button("Show all") { filter = nil }.controlSize(.small)
-                        }
-                    }
-                    if let filter, counts[filter, default: 0] == 0 {
-                        Text("No workstreams with this status.").foregroundStyle(.secondary)
-                    }
-                    ForEach(projects) { project in
-                        let members = project.streams.filter { filter == nil || ActivityStatus($0) == filter }
-                        if !members.isEmpty { projectSection(project, members: members) }
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    Text("Needs your attention").font(.title2.bold()).padding(.bottom, 12)
+                    ForEach(items) { item in
+                        Divider()
+                        actionRow(item).padding(.vertical, 12)
                     }
                 }
                 .padding(20)
-                .frame(maxWidth: 1200, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: 880)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .background(Color(nsColor: .windowBackgroundColor))
         }
     }
 
-    private func overview(projectCount: Int) -> some View {
-        let tasks = streams.flatMap(\.tasks)
-        let finished = tasks.filter { $0.status == "closed" }.count
-        return VStack(alignment: .leading, spacing: 4) {
-            Text("\(streams.count) \(streams.count == 1 ? "workstream" : "workstreams") across \(projectCount) \(projectCount == 1 ? "project" : "projects")")
-                .font(.title3.bold())
-            if !tasks.isEmpty {
-                Text("\(finished) of \(tasks.count) tasks complete").foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func activityDetail(_ stream: Stream) -> String? {
-        switch ActivityStatus(stream) {
-        case .attention:
-            if let blocker = stream.tasks.first(where: { $0.status == "blocked" }) {
-                return "Blocked · " + blocker.title
-            }
-            return stream.detail.isEmpty ? nil : stream.detail
-        case .working:
-            let terminal = stream.terminals.first { $0.state == "Working" && !($0.nowText ?? "").isEmpty }
-            return terminal?.nowText ?? stream.tasks.first { $0.status == "in_progress" }?.title
-        case .review, .idle, .done:
-            return nil
-        }
-    }
-
-    private func statusButton(_ status: ActivityStatus, count: Int) -> some View {
-        Button {
-            filter = filter == status ? nil : status
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Image(systemName: status.symbol).foregroundStyle(stateColor(status.rawValue))
-                    Spacer(minLength: 4)
-                    Text("\(count)").monospacedDigit().font(.title3.weight(.semibold))
-                }
-                Text(status.rawValue).font(.callout)
-            }
-            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
-            .overlay {
-                if filter == status {
-                    RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 2)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(status.rawValue), \(count) workstreams")
-        .accessibilityAddTraits(filter == status ? .isSelected : [])
-        .help("Filter by \(status.rawValue)")
-    }
-
-    private func projectSection(_ project: WorkstreamProject, members: [Stream]) -> some View {
-        DisclosureGroup(isExpanded: Binding(
-            get: { !collapsedProjects.contains(project.id) },
-            set: { if $0 { collapsedProjects.remove(project.id) } else { collapsedProjects.insert(project.id) } }
-        )) {
-            ForEach(members) { stream in
-                Divider()
-                Button { openStream(stream) } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(stream.title).lineLimit(2)
-                            if let detail = activityDetail(stream) {
-                                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 8)
-                        Label(stream.displayState, systemImage: ActivityStatus(stream).symbol)
-                            .font(.caption).foregroundStyle(stateColor(stream.displayState))
-                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+    @ViewBuilder private func actionRow(_ item: DashboardItem) -> some View {
+        let stream = item.stream
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(stream.title).font(.headline)
+                switch item.action {
+                case let .reply(terminal, agent):
+                    Text(agent.map { "\($0.title) needs input." } ?? terminal?.detail.nonEmpty ?? stream.detail.nonEmpty ?? "Waiting for your input.")
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                case let .unblock(task):
+                    Text(task.title).font(.callout)
+                    if let nextStep = task.blockerAction {
+                        Text(nextStep).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     }
-                    .padding(.vertical, 5).contentShape(Rectangle())
+                case let .review(terminal):
+                    if expandedReview != item.id {
+                        Text(terminal?.detail.nonEmpty ?? stream.detail.nonEmpty ?? "A reply is ready to review.")
+                            .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                case .complete:
+                    Text("All tasks are complete.").font(.callout).foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
             }
-        } label: {
-            HStack {
-                Label(project.name, systemImage: "folder").font(.headline)
-                Spacer()
-                Text("\(members.count)").monospacedDigit().foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            switch item.action {
+            case let .reply(terminal, agent):
+                Button("Reply") { openConversation(stream, terminal, agent) }
+            case let .unblock(task):
+                Button("Open blocker") { openBlocker(stream, task) }
+            case .review:
+                Button(expandedReview == item.id ? "Hide reply" : "Review reply") {
+                    expandedReview = expandedReview == item.id ? nil : item.id
+                }
+            case .complete:
+                Button("Mark complete") { complete(stream) }
             }
-            .help(project.id)
         }
-        .padding(12)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 9))
+        if case let .review(terminal) = item.action, expandedReview == item.id {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(terminal?.detail.nonEmpty ?? stream.detail.nonEmpty ?? "Open the conversation to read the reply.")
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Open conversation") { openConversation(stream, terminal, nil) }
+                    if stream.canCompleteFromDashboard {
+                        Button("Mark complete") { complete(stream) }
+                    }
+                }
+            }
+            .padding(.bottom, 8)
+        }
     }
+}
+
+private extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
 }

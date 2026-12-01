@@ -698,7 +698,7 @@ struct Dashboard: View {
                             ProgressView("Loading bots…").frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     } else if pane == .dashboard {
-                        ActivityDashboard(streams: store.rows, openStream: openFromOverview, newStream: { adding = true })
+                        activityDashboard
                     } else if pane == .board {
                         board
                     } else if let stream = selected {
@@ -842,6 +842,27 @@ struct Dashboard: View {
         workstreamQuery = ""
         botID = id
         pane = .meridian
+    }
+
+    private var activityDashboard: some View {
+        ActivityDashboard(streams: store.rows, openConversation: { stream, terminal, agent in
+            workstreamQuery = ""
+            revealProject(of: stream)
+            if let terminal { rememberTerminal(terminal.id, in: stream) }
+            if agent != nil { expandedStreams.insert(stream.id) }
+            selectTerminal(stream, agent: agent)
+        }, openBlocker: { stream, task in
+            workstreamQuery = ""
+            revealProject(of: stream)
+            follow(.blocked(task), in: stream)
+        }, complete: { stream in
+            Task {
+                guard let current = store.rows.first(where: { $0.id == stream.id }),
+                      current.canCompleteFromDashboard else { return }
+                _ = await store.perform(["close", current.id])
+            }
+        }, newStream: { adding = true })
+        .disabled(store.busy || switching)
     }
 
     /// Opening a workstream from the board also reveals it in the sidebar.
