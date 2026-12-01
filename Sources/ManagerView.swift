@@ -21,7 +21,7 @@ struct ManagerView: View {
     @State private var terminalError: String?
     @State private var launchID = UUID()
     let newWorkstream: () -> Void
-    @State private var showingOverview = false
+    @State private var showingOverview = true
     @State private var pendingPause: Bool?
     @State private var unread: Set<Int> = []
 
