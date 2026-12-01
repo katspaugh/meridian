@@ -31,6 +31,7 @@ def initialize(db):
         seen INTEGER DEFAULT 0, body TEXT, UNIQUE(stream,kind))""")
     db.execute("""CREATE TABLE IF NOT EXISTS manager_prompts (id INTEGER PRIMARY KEY AUTOINCREMENT,
         project TEXT, terminal TEXT, time REAL, text TEXT)""")
+    db.execute("CREATE TABLE IF NOT EXISTS manager_ask_bots (id INTEGER PRIMARY KEY, bot TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS manager_ask_reads (id INTEGER PRIMARY KEY)")
     db.execute("""CREATE TABLE IF NOT EXISTS manager_tools
         (terminal TEXT PRIMARY KEY, session TEXT, phrase TEXT, started REAL)""")
@@ -61,12 +62,14 @@ def record_event(db, stream, terminal, trigger, verdict, summary, detail=None, n
                                      json.dumps(detail or {}))).lastrowid
 
 
-def open_ask(db, stream, terminal, summary, options, recommendation, now=None):
+def open_ask(db, stream, terminal, summary, options, recommendation, now=None, *, bot="manager"):
     if terminal:
         resolve_asks(db, terminal=terminal)
-    return db.execute("""INSERT INTO manager_asks (time,stream,terminal,summary,options,recommendation)
+    ask_id = db.execute("""INSERT INTO manager_asks (time,stream,terminal,summary,options,recommendation)
         VALUES (?,?,?,?,?,?)""", (clock(now), stream, terminal, summary, json.dumps(list(options or [])),
                                  recommendation)).lastrowid
+    db.execute("INSERT INTO manager_ask_bots VALUES (?,?)", (ask_id, bot))
+    return ask_id
 
 
 def resolve_asks(db, terminal=None, ask_id=None):
@@ -172,13 +175,31 @@ def text(value):
     return "" if value is None else str(value)
 
 
+def ask_bot(summary, saved):
+    # Older questions predate explicit ownership. These prefixes were written by the watchers.
+    if saved:
+        return saved
+    if summary.startswith(("Review requested on a pull request from a fork",
+                           "Your review was requested on a pull request that already has ")):
+        return "reviews"
+    if summary.startswith(("New workstream needed: ", "Add an agent terminal to follow up: ",
+                           "Choose the workstream for this comment; ")):
+        return "scout"
+    return "manager"
+
+
+def open_question(db, ask_id):
+    return db.execute("""SELECT stream,terminal,summary,bot FROM manager_asks LEFT JOIN manager_ask_bots USING (id)
+                         WHERE id=? AND status='open'""", (int(ask_id),)).fetchone()
+
+
 def state(db, limit=200):
     # The app decodes every string field as non-optional, so None and stray JSON types become "" or [].
-    asks = [dict(id=i, time=t, stream=text(s), terminal=text(term), summary=text(summary),
+    asks = [dict(id=i, bot=ask_bot(text(summary), bot), time=t, stream=text(s), terminal=text(term), summary=text(summary),
                  options=[text(o) for o in loads(options, [])], recommendation=text(recommendation))
-            for i, t, s, term, summary, options, recommendation in db.execute(
-                """SELECT id,time,stream,terminal,summary,options,recommendation FROM manager_asks
-                   WHERE status='open' ORDER BY time, id""")]
+            for i, t, s, term, summary, options, recommendation, bot in db.execute(
+                """SELECT id,time,stream,terminal,summary,options,recommendation,bot FROM manager_asks
+                   LEFT JOIN manager_ask_bots USING (id) WHERE status='open' ORDER BY time, id""")]
     events = []
     for i, t, s, term, trigger, verdict, summary, detail, seen in db.execute(
             """SELECT id,time,stream,terminal,trigger,verdict,summary,detail,seen FROM manager_events
@@ -187,7 +208,8 @@ def state(db, limit=200):
         decisions = detail.get("decisions")
         decisions = [dict(decision=text(d.get("decision")), why=text(d.get("why")), undo=text(d.get("undo")))
                      for d in (decisions if isinstance(decisions, list) else []) if isinstance(d, dict)]
-        events.append(dict(id=i, time=t, stream=text(s), terminal=text(term), trigger=text(trigger),
+        bot = detail.get("bot") or {"comments": "scout", "linear": "scout", "reviews": "reviews"}.get(trigger, "manager")
+        events.append(dict(id=i, bot=bot, time=t, stream=text(s), terminal=text(term), trigger=text(trigger),
                            verdict=text(verdict), summary=text(summary), seen=bool(seen),
                            message=text(detail.get("message")), decisions=decisions))
     chat = [dict(id=i, time=t, role=text(role), text=text(body)) for i, t, role, body in db.execute(

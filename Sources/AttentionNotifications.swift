@@ -89,9 +89,11 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                     pollPipelines()
                 }
                 // A sweep can take minutes, so it runs beside the loop rather than inside it.
-                if await manager.refresh(), manager.state?.sweepDue == true, !manager.sweeping {
+                if await manager.refresh() {
                     let exclude = NSApp.isActive ? focusedTerminal : nil
-                    Task { await manager.sweep(excluding: exclude) }
+                    for bot in manager.state?.bots ?? [] where bot.due && !manager.running.contains(bot.id) {
+                        Task { await manager.runBot(bot.id, excluding: exclude) }
+                    }
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }

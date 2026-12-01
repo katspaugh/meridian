@@ -1,13 +1,14 @@
 import SwiftUI
 
 private struct AppPreferences: Decodable {
-    let paused, watchComments, linearStored, linearEnvironment: Bool
+    let paused, watchComments, watchReviews, linearStored, linearEnvironment: Bool
 }
 private struct SettingsResult: Decodable { let ok: Bool; let message: String }
 
 struct AppSettingsView: View {
     @State private var paused = true
     @State private var watchComments = true
+    @State private var watchReviews = true
     @State private var linearStored = false
     @State private var linearEnvironment = false
     @State private var key = ""
@@ -23,6 +24,7 @@ struct AppSettingsView: View {
         if updatePreferences {
             paused = state.paused
             watchComments = state.watchComments
+            watchReviews = state.watchReviews
         }
         linearStored = state.linearStored
         linearEnvironment = state.linearEnvironment
@@ -50,13 +52,14 @@ struct AppSettingsView: View {
 
     var body: some View {
         Form {
-            Section("Meridian") {
-                Toggle("Pause the soul", isOn: $paused)
-                Toggle("Watch Linear and GitHub comments", isOn: $watchComments)
-                Text("While Meridian is open, check about every five minutes. Pausing the soul pauses comment watching and agent follow-ups.")
+            Section("Bots") {
+                Toggle("Pause all bots", isOn: $paused)
+                Toggle("Scout watches GitHub and Linear", isOn: $watchComments)
+                Toggle("Review buddy watches PR review requests", isOn: $watchReviews)
+                Text("While Meridian is open, enabled bots check for new feedback and review requests about every five minutes.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("Save preferences") {
-                    perform("preferences", payload: ["paused": paused, "watchComments": watchComments])
+                    perform("preferences", payload: ["paused": paused, "watchComments": watchComments, "watchReviews": watchReviews])
                 }
             }
             Section("Linear") {

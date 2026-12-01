@@ -1,37 +1,57 @@
 import SwiftUI
 
-struct ManagerAsk: Decodable, Identifiable { let id: Int; let time: Double; let stream, terminal, summary, recommendation: String; let options: [String] }
+struct ManagerAsk: Decodable, Identifiable { let id: Int; let time: Double; let bot, stream, terminal, summary, recommendation: String; let options: [String] }
 struct ManagerDecision: Decodable { let decision, why, undo: String }
-struct ManagerEvent: Decodable, Identifiable { let id: Int; let time: Double; let stream, terminal, trigger, verdict, summary, message: String; let seen: Bool; let decisions: [ManagerDecision] }
+struct ManagerEvent: Decodable, Identifiable { let id: Int; let time: Double; let bot, stream, terminal, trigger, verdict, summary, message: String; let seen: Bool; let decisions: [ManagerDecision] }
 struct ManagerChatMessage: Decodable, Identifiable { let id: Int; let time: Double; let role, text: String }
-struct ManagerState: Decodable { let paused, briefingStale, sweepDue: Bool; let briefing: String; let briefingTime: Double?; let asks: [ManagerAsk]; let events: [ManagerEvent]; let chat: [ManagerChatMessage]; let unseen: Int; let messages: [ManagerMessage]; let unread: Int; let commentErrors: [String]? }
+struct SoulBot: Decodable, Identifiable {
+    let id, name, description: String
+    let enabled, due: Bool
+    let lastRun: Double?
+    let errors, streams: [String]
+}
+
+struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale, sweepDue: Bool; let briefing: String; let briefingTime: Double?; let asks: [ManagerAsk]; let events: [ManagerEvent]; let chat: [ManagerChatMessage]; let unseen: Int; let messages: [ManagerMessage]; let unread: Int; let commentErrors: [String]? }
 
 @MainActor final class ManagerStore: ObservableObject {
     @Published var state: ManagerState?
-    @Published var sweeping = false
+    @Published private(set) var loadError: String?
+    @Published private(set) var running: Set<String> = []
+    @Published private(set) var failures: [String: String] = [:]
     private var refreshID = 0
 
     /// Returns whether a fresh state was loaded; on failure the previous state stays.
     @discardableResult func refresh() async -> Bool {
         refreshID += 1
         let id = refreshID
-        guard let data = try? await Bridge.run(["manager-state"]),
-              let loaded = try? JSONDecoder().decode(ManagerState.self, from: data),
-              id == refreshID else { return false }
-        state = loaded
-        return true
+        do {
+            let data = try await Bridge.run(["manager-state"])
+            let loaded = try JSONDecoder().decode(ManagerState.self, from: data)
+            guard id == refreshID else { return false }
+            loadError = nil
+            state = loaded
+            return true
+        } catch {
+            if id == refreshID { loadError = error.localizedDescription }
+            return false
+        }
     }
 
-    func sweep(excluding terminal: String?) async {
-        guard !sweeping else { return }
-        sweeping = true
-        defer { sweeping = false }
-        _ = try? await Bridge.run(["manager-sweep"] + (terminal.map { [$0] } ?? []))
+    func runBot(_ bot: String, excluding terminal: String? = nil, manual: Bool = false) async {
+        guard running.insert(bot).inserted else { return }
+        failures[bot] = nil
+        defer { running.remove(bot) }
+        do {
+            _ = try await Bridge.run(["bot-run", bot, manual ? "manual" : "scheduled"] + (terminal.map { [$0] } ?? []))
+        } catch { failures[bot] = error.localizedDescription }
         await refresh()
     }
 
     func setPaused(_ paused: Bool) async { await run(["manager-pause", paused ? "1" : "0"]) }
-    func markSeen() async { await run(["manager-seen"]) }
+    func markSeen(_ bot: String, events: [ManagerEvent]) async {
+        let ids = events.filter { $0.bot == bot && !$0.seen }.map { String($0.id) }
+        if !ids.isEmpty { await run(["manager-seen"] + ids) }
+    }
 
     func dismiss(_ ask: ManagerAsk) async { await run(["manager-dismiss", String(ask.id)]) }
 
@@ -170,7 +190,8 @@ struct ManagerSlot: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Label("Meridian", systemImage: "sparkle").font(.caption).foregroundStyle(.secondary)
+                Label(store.state?.bots.first { $0.id == (index < asks.count ? asks[index].bot : "manager") }?.name ?? "Manager",
+                      systemImage: "sparkle").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if count > 1 {
                     Button { page = (index + count - 1) % count } label: { Image(systemName: "chevron.left") }

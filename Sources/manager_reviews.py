@@ -113,7 +113,7 @@ def _start(bridge, rows, transaction, url, repo, association, folder, me, now):
     if not _trusted(url, repo, association):
         with transaction(bridge) as db:
             store.open_ask(db, '', '', 'Review requested on a pull request from a fork or an outside author. '
-                           'Meridian did not start an agent on it. Open a workstream yourself if you trust it.', [], url)
+                           'Meridian did not start an agent on it. Open a workstream yourself if you trust it.', [], url, bot='reviews')
             # Keep an earlier review workstream's row: only stop watching this request.
             db.execute('''INSERT INTO review_requests (url,repo,requested,active,closed) VALUES (?,?,?,1,1)
                           ON CONFLICT(url) DO UPDATE SET active=1, closed=1, requested=excluded.requested''',
@@ -128,7 +128,7 @@ def _start(bridge, rows, transaction, url, repo, association, folder, me, now):
         # unattended. Leave the decision to the user.
         with transaction(bridge) as db:
             store.open_ask(db, matches[0]['id'], '', 'Your review was requested on a pull request that already has '
-                           'a workstream. Ask its agent to review it if you want to.', [], url)
+                           'a workstream. Ask its agent to review it if you want to.', [], url, bot='reviews')
             db.execute('''INSERT INTO review_requests (url,repo,requested,active,closed) VALUES (?,?,?,1,1)
                           ON CONFLICT(url) DO UPDATE SET active=1, closed=1, requested=excluded.requested''',
                        (url, repo, now))
@@ -147,16 +147,17 @@ def _start(bridge, rows, transaction, url, repo, association, folder, me, now):
                           VALUES (?,?,?,?,1,1,0,NULL)''', (url, repo, row['id'], now))
             store.record_event(db, row['id'], '', 'reviews', 'request', 'Review requested again: ' + url)
         return
-    key = bridge.open_github_stream(url, folder, 'claude', brief=REVIEW_BRIEF, new_only=True)
+    def register(key):
+        with transaction(bridge) as db:
+            db.execute("""INSERT OR REPLACE INTO review_requests (url,repo,stream,requested,active,owned,closed,prompt)
+                          VALUES (?,?,?,?,1,1,0,?)""", (url, repo, key, now, first_prompt(url, me)))
+            db.execute('INSERT OR IGNORE INTO review_streams VALUES (?)', (key,))
+            store.record_event(db, key, '', 'reviews', 'create', 'Started a review workstream for ' + url)
+
+    key = bridge.open_github_stream(url, folder, 'claude', brief=REVIEW_BRIEF, new_only=True, on_create=register)
     if key is None:
-        # A workstream for this PR appeared since the snapshot. The next poll sees it and decides.
+        # Another bot or the user opened it after our snapshot. Recheck it on the next poll.
         return
-    with transaction(bridge) as db:
-        # Save the prompt before launch reads it as the new session's first message.
-        db.execute('''INSERT OR REPLACE INTO review_requests (url,repo,stream,requested,active,owned,closed,prompt)
-                      VALUES (?,?,?,?,1,1,0,?)''', (url, repo, key, now, first_prompt(url, me)))
-        db.execute('INSERT OR IGNORE INTO review_streams VALUES (?)', (key,))
-        store.record_event(db, key, '', 'reviews', 'create', 'Started a review workstream for ' + url)
     try:
         with bridge.bridge_lock():
             bridge.launch(key)
@@ -200,6 +201,9 @@ def _finish(bridge, rows, transaction, me, now):
         if not reason:
             continue
         try:
+            with transaction(bridge) as db:
+                if comments.delivery_paused(db, True):
+                    return
             with bridge.bridge_lock():
                 # Like Close with tasks kept open: the review's own leftover tasks must not block it.
                 bridge.bd('close', stream, '--force', '--reason', reason)
@@ -237,6 +241,9 @@ def poll(bridge, rows, transaction):
             store.set_setting(db, 'reviews_baseline', now)
     failed = False
     for url, (repo, association) in found.items():
+        with transaction(bridge) as db:
+            if comments.delivery_paused(db, True):
+                return
         if baseline or url in active:
             continue
         try:

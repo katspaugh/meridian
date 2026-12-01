@@ -13,6 +13,7 @@ func managerAge(_ time: Double) -> String {
 
 struct ManagerView: View {
     @ObservedObject var store: ManagerStore
+    let bot: SoulBot
     let streams: [Stream]
     let openStream: (Stream) -> Void
     let appearance: String?
@@ -25,6 +26,10 @@ struct ManagerView: View {
     @State private var unread: Set<Int> = []
 
     private var state: ManagerState? { store.state }
+    private var asks: [ManagerAsk] { state?.asks.filter { $0.bot == bot.id } ?? [] }
+    private var events: [ManagerEvent] { state?.events.filter { $0.bot == bot.id } ?? [] }
+    private var running: Bool { store.running.contains(bot.id) }
+
     private func stream(_ id: String) -> Stream? { streams.first { $0.id == id } }
 
     var body: some View {
@@ -34,10 +39,10 @@ struct ManagerView: View {
             if showingOverview {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 26) {
-                        briefing
-                        if let asks = state?.asks, !asks.isEmpty { needsYou(asks) }
-                        ForEach(state?.commentErrors ?? [], id: \.self) { Text($0).foregroundStyle(.red) }
-                        if let history = state?.chat, !history.isEmpty {
+                        if bot.id == "manager" { briefing }
+                        if !asks.isEmpty { needsYou(asks) }
+                        ForEach(bot.errors, id: \.self) { Text($0).foregroundStyle(.red) }
+                        if bot.id == "manager", let history = state?.chat, !history.isEmpty {
                             DisclosureGroup("Previous chat") {
                                 ForEach(history) { message in
                                     VStack(alignment: .leading) {
@@ -54,6 +59,9 @@ struct ManagerView: View {
                 }.frame(maxHeight: 280)
                 Divider()
             }
+            if let error = store.failures[bot.id] {
+                Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled).padding(6)
+            }
             terminal
 
         }
@@ -61,23 +69,23 @@ struct ManagerView: View {
         .task {
             if state == nil { await store.refresh() }
             // Opening the view is not a request for a consult; an out-of-date briefing waits ten minutes.
-            guard let state, !state.paused, state.briefing.isEmpty
+            guard bot.id == "manager", let state, !state.paused, state.briefing.isEmpty
                     || (state.briefingStale && Date().timeIntervalSince1970 - (state.briefingTime ?? 0) > 600)
             else { return }
-            await store.sweep(excluding: nil)
+            await store.runBot(bot.id, manual: true)
         }
-        .task(id: "\(showingOverview)-\(state?.events.map(\.id).max() ?? 0)") {
+        .task(id: "\(showingOverview)-\(events.map(\.id).max() ?? 0)") {
             guard showingOverview else { return }
-            unread.formUnion(state?.events.filter { !$0.seen }.map(\.id) ?? [])
+            unread.formUnion(events.filter { !$0.seen }.map(\.id))
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, (state?.unseen ?? 0) > 0 else { return }
-            await store.markSeen()
+            await store.markSeen(bot.id, events: events)
         }
     }
 
     private var header: some View {
         HStack(spacing: 12) {
-            Toggle("Paused", isOn: Binding(get: { pendingPause ?? state?.paused ?? false }, set: { paused in
+            Toggle("Pause all bots", isOn: Binding(get: { pendingPause ?? state?.paused ?? false }, set: { paused in
                 pendingPause = paused
                 Task {
                     await store.setPaused(paused)
@@ -87,19 +95,19 @@ struct ManagerView: View {
             .toggleStyle(.switch).controlSize(.small).disabled(state == nil)
             .help("Pauses automatic reviews and follow-ups. Direct requests in this chat still work.")
             Spacer()
-            Button(showingOverview ? "Hide overview" : "Overview (\(state?.asks.count ?? 0))") { showingOverview.toggle() }
+            Button(showingOverview ? "Hide overview" : "Overview (\(asks.count))") { showingOverview.toggle() }
             Button("New workstream…", action: newWorkstream)
-            Button { Task { await store.sweep(excluding: nil) } } label: {
-                if store.sweeping {
+            Button { Task { await store.runBot(bot.id, manual: true) } } label: {
+                if running {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: "arrow.clockwise")
                 }
             }
             .frame(width: 22, height: 18)
-            .disabled(store.sweeping)
-            .accessibilityLabel(store.sweeping ? "Refreshing the briefing" : "Refresh the briefing")
-            .help("Ask Meridian to review every workstream and refresh the briefing")
+            .disabled(running || !bot.enabled || (bot.id != "manager" && state?.paused == true))
+            .accessibilityLabel("Run \(bot.name) now")
+            .help(bot.description)
         }
         .padding(.horizontal, 16).padding(.vertical, 9)
         .background(.bar)
@@ -147,12 +155,15 @@ struct ManagerView: View {
             sectionTitle("Needs you")
             ForEach(asks) { ask in
                 VStack(alignment: .leading, spacing: 10) {
-                    streamLabel(ask.stream).font(.caption).foregroundStyle(.secondary)
+                    if !ask.stream.isEmpty { streamLabel(ask.stream).font(.caption).foregroundStyle(.secondary) }
                     ManagerAskDetails(ask: ask).font(.callout)
                     HStack(spacing: 8) {
                         if let stream = stream(ask.stream) {
                             LinearQuestionAction(stream: stream, ask: ask)
                             Button("Open workstream") { openStream(stream) }
+                        }
+                        if ask.stream.isEmpty, let url = URL(string: ask.recommendation), url.scheme == "https" {
+                            Link("View source", destination: url)
                         }
                         Button("Dismiss") { Task { await store.dismiss(ask) } }
                     }.controlSize(.small)
@@ -167,9 +178,9 @@ struct ManagerView: View {
     private var activity: some View {
         VStack(alignment: .leading, spacing: 12) {
             sectionTitle("Decisions and activity")
-            let events = (state?.events ?? []).sorted { ($0.time, $0.id) > ($1.time, $1.id) }
+            let events = self.events.sorted { ($0.time, $0.id) > ($1.time, $1.id) }
             if events.isEmpty {
-                Text("Nothing yet. Meridian records its actions here.").foregroundStyle(.secondary)
+                Text("No activity yet.").foregroundStyle(.secondary)
             }
             LazyVStack(alignment: .leading, spacing: 12) {
                 ForEach(events) { event in
@@ -216,9 +227,9 @@ struct ManagerView: View {
     private var terminal: some View {
         Group {
             if let socket, let appearance {
-                StreamTerminal(streamID: "meridian-soul", appearance: appearance, socket: socket, onDisconnect: {
+                StreamTerminal(streamID: "meridian-bot-\(bot.id)", appearance: appearance, socket: socket, onDisconnect: {
                     self.socket = nil
-                    terminalError = "The Meridian terminal disconnected."
+                    terminalError = "\(bot.name) disconnected."
                 })
             } else if let terminalError {
                 VStack(spacing: 8) {
@@ -233,7 +244,7 @@ struct ManagerView: View {
         .task(id: launchID) {
             terminalError = nil
             do {
-                let data = try await Bridge.run(["manager-terminal"])
+                let data = try await Bridge.run(["bot-terminal", bot.id])
                 guard !Task.isCancelled else { return }
                 socket = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             } catch {

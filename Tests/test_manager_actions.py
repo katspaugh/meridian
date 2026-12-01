@@ -728,7 +728,7 @@ class BridgeActionTests(unittest.TestCase):
             self.assertEqual(store.setting(db, "focus"), "")
 
     def test_state_has_every_key_the_app_decodes(self):
-        self.assertEqual(set(self.state()), {"paused", "briefing", "briefingTime", "briefingStale", "sweepDue", "commentErrors",
+        self.assertEqual(set(self.state()), {"bots", "paused", "briefing", "briefingTime", "briefingStale", "sweepDue", "commentErrors",
                                              "asks", "events", "chat", "unseen", "messages", "unread"})
 
     def test_dismiss_resolves_one_ask_and_seen_marks_events(self):

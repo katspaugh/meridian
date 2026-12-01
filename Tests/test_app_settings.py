@@ -24,7 +24,7 @@ class SettingsTests(Fixture):
     def test_state_reports_presence_only(self):
         with patch.object(app_settings, 'keychain', return_value=Mock(returncode=0)), patch.dict(app_settings.os.environ, {}, clear=True):
             result = app_settings.state(self.bridge)
-        self.assertEqual(set(result), {'paused', 'watchComments', 'linearStored', 'linearEnvironment'})
+        self.assertEqual(set(result), {'paused', 'watchComments', 'watchReviews', 'linearStored', 'linearEnvironment'})
         self.assertTrue(result['linearStored'])
         self.assertFalse(result['linearEnvironment'])
 

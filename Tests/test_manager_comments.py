@@ -255,9 +255,10 @@ class CommentTests(Fixture):
 
     def test_quiet_workstreams_still_trigger_comment_polling(self):
         with patch.object(manager.brain, 'config', return_value={}):
-            self.assertTrue(manager.state(self.bridge)['sweepDue'])
-            manager.mark_swept(self.bridge, '')
-            self.assertFalse(manager.state(self.bridge)['sweepDue'])
+            self.rows = []
+            state = manager.state(self.bridge)
+            self.assertFalse(state['sweepDue'])
+            self.assertTrue(next(b for b in state['bots'] if b['id'] == 'scout')['due'])
 
     def test_linear_follow_up_asks_for_a_draft_reply(self):
         url = 'https://linear.app/acme/issue/ABC-1'

@@ -1,6 +1,6 @@
 """Review-request watching and repository scoping use a fake gh and bridge; nothing reaches GitHub."""
 import json
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 import unittest
 
 from test_manager_actions import Fixture
@@ -78,7 +78,10 @@ class ReviewTests(Fixture):
         config = patch.object(manager.brain, 'config', return_value=CONFIG)
         config.start()
         self.addCleanup(config.stop)
-        self.bridge.open_github_stream = Mock(return_value='w9')
+        def create(url, folder, provider, *, brief, new_only, on_create):
+            on_create('w9')
+            return 'w9'
+        self.bridge.open_github_stream = Mock(side_effect=create)
         self.bridge.bd = Mock(return_value='')
 
     def poll(self):
@@ -121,7 +124,7 @@ class ReviewTests(Fixture):
         self.poll()
         self.poll()
         self.bridge.open_github_stream.assert_called_once_with(URL, '/checkouts/via-monorepo', 'claude',
-                                                               brief=reviews.REVIEW_BRIEF, new_only=True)
+                                                               brief=reviews.REVIEW_BRIEF, new_only=True, on_create=ANY)
         self.assertEqual(self.bridge.launched, ['w9'])
         self.assertEqual(self.request()[:4], ('w9', 1, 1, 0))
         with self.db() as db:
@@ -173,9 +176,11 @@ class ReviewTests(Fixture):
     def test_failed_start_is_retried(self):
         self.poll()
         self.github.requested = [URL]
-        self.bridge.open_github_stream.side_effect = [ValueError('no checkout'), 'w9']
+        create = self.bridge.open_github_stream.side_effect
+        self.bridge.open_github_stream.side_effect = ValueError('no checkout')
         self.poll()
         self.assertIn('could not be started', self.setting('comments_error_reviews'))
+        self.bridge.open_github_stream.side_effect = create
         self.poll()
         self.assertEqual(self.bridge.open_github_stream.call_count, 2)
         self.assertEqual(self.setting('comments_error_reviews'), '')
@@ -251,6 +256,7 @@ class ReviewTests(Fixture):
     def test_a_workstream_that_appears_during_opening_is_not_adopted(self):
         self.poll()
         self.github.requested = [URL]
+        self.bridge.open_github_stream.side_effect = None
         self.bridge.open_github_stream.return_value = None
         self.poll()
         self.assertIsNone(self.request())

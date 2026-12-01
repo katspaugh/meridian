@@ -335,6 +335,8 @@ struct Dashboard: View {
     @State private var collapsedProjects: Set<String> = []
     @State private var workstreamQuery = ""
     @State private var adding = false
+    @State private var botID = "manager"
+    @State private var expandedBot: String? = "manager"
     @State private var pane = Pane.meridian
     @State private var selection: String?
     @State private var agentSelection: String?
@@ -604,7 +606,7 @@ struct Dashboard: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                TextField("Search workstreams", text: $workstreamQuery)
+                TextField("Search bots and workstreams", text: $workstreamQuery)
                     .textFieldStyle(.plain)
                     .onExitCommand { workstreamQuery = "" }
                 if !workstreamQuery.isEmpty {
@@ -620,14 +622,10 @@ struct Dashboard: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             List {
-                Button { pane = .meridian } label: {
-                    Label("Meridian", systemImage: "sparkle")
-                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).disabled(switching)
-                .badge(manager.state?.asks.count ?? 0)
-                .listRowBackground(pane == .meridian ? Color.accentColor.opacity(0.16) : Color.clear)
-                .keyboardShortcut("m", modifiers: [.command, .shift])
+                BotSidebar(store: manager, streams: store.rows, selectedBot: pane == .meridian ? botID : nil,
+                           selectedStream: pane == .workstream ? selection : nil, expandedBot: $expandedBot,
+                           query: workstreamQuery, openChat: openBot, openStream: openFromOverview)
+                    .disabled(switching)
                 Button { pane = .dashboard } label: {
                     Label("Dashboard", systemImage: "list.bullet.rectangle")
                         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -654,13 +652,13 @@ struct Dashboard: View {
                 .id(stream.id)
             }
         }
-        .navigationSplitViewColumnWidth(min: 175, ideal: 215, max: 320)
+        .navigationSplitViewColumnWidth(min: 205, ideal: 265, max: 360)
     }
 
     private var paneTitle: String {
         switch pane {
         case .dashboard: "Dashboard"
-        case .meridian: "Meridian"
+        case .meridian: selectedBot?.name ?? "Bots"
         case .board: "Sprint board"
         case .workstream: selected?.title ?? "Workstreams"
         }
@@ -691,8 +689,16 @@ struct Dashboard: View {
                 VStack(spacing: 0) {
                     if !store.loadError.isEmpty { Text(store.loadError).foregroundStyle(.red).padding(8) }
                     if pane == .meridian {
-                        ManagerView(store: manager, streams: store.rows, openStream: openFromOverview,
-                                    appearance: appearance, newWorkstream: { adding = true })
+                        if let selectedBot {
+                            ManagerView(store: manager, bot: selectedBot, streams: store.rows, openStream: openFromOverview,
+                                        appearance: appearance, newWorkstream: { adding = true })
+                                .id(selectedBot.id)
+                        } else if let error = manager.loadError {
+                            ContentUnavailableView("Couldn’t load bots", systemImage: "exclamationmark.circle",
+                                                   description: Text(error))
+                        } else {
+                            ProgressView("Loading bots…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
                     } else if pane == .dashboard {
                         ActivityDashboard(streams: store.rows, openStream: openFromOverview, newStream: { adding = true })
                     } else if pane == .board {
@@ -779,6 +785,7 @@ struct Dashboard: View {
         }
         .frame(minWidth: 720, minHeight: 440)
         .focusedSceneValue(\.closeWorkstreamTerminal, closeTerminalAction)
+        .focusedSceneValue(\.openManagerChat, { openBot("manager") })
         .task {
             WorkstreamLog.record("terminal appearance load begin")
             appearance = await GhosttyAppearance.load()
@@ -830,6 +837,17 @@ struct Dashboard: View {
         expanded.insert(stream.state == "Done" ? .done : .active)
     }
 
+    private var selectedBot: SoulBot? { manager.state?.bots.first { $0.id == botID } }
+
+    private func openBot(_ id: String) {
+        guard !switching else { return }
+        workstreamQuery = ""
+        expandedBot = id
+        botID = id
+        pane = .meridian
+    }
+
+    /// Opening a workstream from the board also reveals it in the sidebar.
     private func openFromOverview(_ stream: Stream) {
         workstreamQuery = ""
         selectTerminal(stream, agent: nil)
@@ -870,11 +888,20 @@ private struct CloseWorkstreamTerminalKey: FocusedValueKey {
     typealias Value = () -> Void
 }
 
+private struct OpenManagerChatKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 private struct CloseCommandTitleKey: FocusedValueKey {
     typealias Value = String
 }
 
 extension FocusedValues {
+    var openManagerChat: (() -> Void)? {
+        get { self[OpenManagerChatKey.self] }
+        set { self[OpenManagerChatKey.self] = newValue }
+    }
+
     var closeWorkstreamTerminal: (() -> Void)? {
         get { self[CloseWorkstreamTerminalKey.self] }
         set { self[CloseWorkstreamTerminalKey.self] = newValue }
@@ -889,6 +916,7 @@ extension FocusedValues {
 
 struct TerminalCommands: Commands {
     @FocusedValue(\.closeWorkstreamTerminal) private var closeTerminal
+    @FocusedValue(\.openManagerChat) private var openManagerChat
     @FocusedValue(\.closeCommandTitle) private var closeTitle
 
     var body: some Commands {
@@ -897,6 +925,9 @@ struct TerminalCommands: Commands {
                 .keyboardShortcut("q", modifiers: .command)
         }
         CommandGroup(after: .newItem) {
+            Button("Manager Home Chat") { openManagerChat?() }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(openManagerChat == nil)
             Button(closeTitle ?? "Close Terminal") { closeTerminal?() }
                 .keyboardShortcut("w", modifiers: .command)
                 .disabled(closeTerminal == nil)

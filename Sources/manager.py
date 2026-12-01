@@ -1,6 +1,7 @@
 """The workstream manager: reviews what Claude agents stop on and turns its verdicts into hook output."""
 import collections
 import contextlib
+import fcntl
 import hashlib
 import json
 import re
@@ -11,7 +12,6 @@ import uuid
 
 import manager_brain as brain
 import manager_store as store
-import manager_comments as comments
 import workstream_log
 
 Outcome = collections.namedtuple("Outcome", "output state detail")
@@ -421,7 +421,11 @@ def _number(value):
 
 def watch_comments(bridge):
     with transaction(bridge) as db:
-        value = store.setting(db, "watch_comments")
+        return comments_enabled(bridge, db)
+
+
+def comments_enabled(bridge, db):
+    value = store.setting(db, "watch_comments")
     return value == "1" if value is not None else brain.config(bridge.ROOT).get("watch_comments", True)
 
 
@@ -442,12 +446,12 @@ def state(bridge):
     result['unread'] -= sum(1 for m in excluded if not m['seen'] and m['kind'] != 'status')
     elapsed = time.time() - _number(sweep_time)
     active = any(r.get('state') != 'Done' for r in rows)
-    comment_due = watch_comments(bridge) and elapsed >= comments.INTERVAL
-    result["sweepDue"] = bool(not result["paused"] and (comment_due or (active and elapsed >= SWEEP_INTERVAL
-                              and ((due and due != swept) or elapsed >= 3600))))
+    result["sweepDue"] = bool(not result["paused"] and active and elapsed >= SWEEP_INTERVAL
+                              and ((due and due != swept) or elapsed >= 3600))
+    import soul_bots
     with transaction(bridge) as db:
-        errors = [store.setting(db, "comments_error_" + name) for name in ("github", "conflicts", "linear", "reviews")]
-    result["commentErrors"] = list(dict.fromkeys(value for value in [brain.consult_error(bridge.ROOT), *errors] if value))
+        result["bots"] = soul_bots.statuses(bridge, db, rows, result)
+    result["commentErrors"] = list(dict.fromkeys(error for bot in result["bots"] for error in bot["errors"]))
     result["briefingStale"] = briefed != overall_signature(rows)
     return result
 
@@ -457,7 +461,29 @@ def clean(text):
     return "".join(c for c in text if c in "\n\t" or unicodedata.category(c) != "Cc")
 
 
+@contextlib.contextmanager
+def try_lock(bridge, name):
+    folder = bridge.ROOT / "manager"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / (name + ".lock")).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
 def tell(bridge, terminal, text, *, user_initiated=False):
+    # The paste and its Enter must stay together when two bots target the same PTY.
+    digest = hashlib.sha256(terminal.encode()).hexdigest()
+    with try_lock(bridge, "tell-" + digest) as acquired:
+        if not acquired:
+            return False
+        return _tell(bridge, terminal, text, user_initiated=user_initiated)
+
+
+def _tell(bridge, terminal, text, *, user_initiated):
     text = clean(str(text))
     if not text.strip():
         return False  # Enter alone would submit whatever is already in the prompt.
@@ -535,7 +561,11 @@ def _act_one(bridge, item, stream, trigger, summary, exclude):
     """Carries out one action; returns why it was not carried out, or None."""
     terminal, action, message = item["terminal"], item["action"], str(item.get("message") or "")
     # Sweep actions count towards the loop guard; what the boss asked for in chat does not.
-    guarded = trigger in ("sweep", "comments")
+    guarded = trigger in ("sweep", "comments", "reviews")
+    if trigger == "reviews":
+        import soul_bots
+        if not soul_bots.watching(bridge, "reviews"):
+            return "review monitoring is disabled"
     if trigger == "comments" and not watch_comments(bridge):
         return "comment monitoring is disabled"
     if guarded:
@@ -558,7 +588,7 @@ def _act_one(bridge, item, stream, trigger, summary, exclude):
     with transaction(bridge) as db:
         if trigger == "sweep":
             store.add_nudge(db, terminal)
-        elif trigger == "comments" and action == "tell":
+        elif trigger in ("comments", "reviews") and action == "tell":
             # External feedback is new work, not another attempt to push the same stalled turn.
             store.terminal_row(db, terminal)
             db.execute("UPDATE manager_terminals SET nudges=0 WHERE terminal=?", (terminal,))
@@ -581,9 +611,6 @@ def sweep(bridge, exclude=None):
     mark_swept(bridge, due)  # Before the consult too, so no second sweep starts while this one runs.
     with transaction(bridge) as db:
         paused = store.paused(db)
-    if not paused and watch_comments(bridge):
-        comments.watch(bridge, rows, transaction, brain, untrusted, _act_one, exclude)
-        rows, known, folders = _snapshot(bridge)
     try:
         reply = brain.consult(bridge.ROOT, "sweep", SWEEP + ("\n" + SWEEP_PAUSED if paused else "") + "\n\n"
                               + overview(bridge, rows) + project_context(bridge, rows), investigate=True, timeout=270, folders=folders)

@@ -459,10 +459,11 @@ def concise(text, limit=160):
     return text if len(text) <= limit else text[:limit - 1].rsplit(' ', 1)[0] + '…'
 
 
-def coalesce_pending(db):
+def coalesce_pending(db, review_only=False):
     # Edits replace old versions; never send an obsolete bot review before its newest revision.
     seen = set()
-    for key, done in db.execute('SELECT id,done FROM manager_comments ORDER BY rowid DESC').fetchall():
+    for key, done in db.execute("SELECT id,done FROM manager_comments WHERE (id LIKE ?)=? ORDER BY rowid DESC",
+                                (REVIEW_REQUEST + '%', int(review_only))).fetchall():
         parts = key.split(':')
         identity = ':'.join(parts[:3] if parts[0] == 'github' else parts[:2])
         if identity in seen and not done:
@@ -470,26 +471,36 @@ def coalesce_pending(db):
         seen.add(identity)
 
 
-def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None, classify=True):
+def delivery_paused(db, review_only):
+    comments = store.setting(db, 'watch_comments')
+    watching = store.setting(db, 'watch_reviews', comments) if review_only else comments
+    return store.paused(db) or watching == '0'
+
+
+def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None, classify=True, review_only=False):
+    trigger = "reviews" if review_only else "comments"
+    bot = "reviews" if review_only else "scout"
     with transaction(bridge) as db:
-        if store.paused(db) or store.setting(db, 'watch_comments') == '0':
+        if delivery_paused(db, review_only):
             return
-        recover_ambiguous(db)
-        coalesce_pending(db)
+        if not review_only:
+            recover_ambiguous(db)
+        coalesce_pending(db, review_only)
         # Review workstreams take only their review requests: other discussion on the PR must not
         # reopen them or have their agent answer on the user's behalf.
         import manager_reviews
         reviews = {stream for (stream,) in db.execute(manager_reviews.STREAMS)}
-        for key, payload in db.execute('SELECT id,payload FROM manager_comments WHERE done=0').fetchall():
+        ordinary = [] if review_only else db.execute('SELECT id,payload FROM manager_comments WHERE done=0 AND id NOT LIKE ?',
+                                                     (REVIEW_REQUEST + '%',)).fetchall()
+        for key, payload in ordinary:
             found = matching(rows, json.loads(payload)['target'])
-            if (not key.startswith(REVIEW_REQUEST) and found
-                    and all(row['id'] in reviews for row in found)):
+            if found and all(row['id'] in reviews for row in found):
                 db.execute('UPDATE manager_comments SET done=1 WHERE id=?', (key,))
-        # Planned items need no model, so an unclassifiable backlog never holds them back.
-        pending = (db.execute('SELECT id,payload,plan FROM manager_comments WHERE done=0 AND plan IS NOT NULL '
-                              'ORDER BY rowid LIMIT 20').fetchall()
-                   + db.execute('SELECT id,payload,plan FROM manager_comments WHERE done=0 AND plan IS NULL '
-                                'ORDER BY rowid LIMIT 20').fetchall())
+        # Classifiable and preplanned work have separate limits within each bot's queue.
+        queue = "SELECT id,payload,plan FROM manager_comments WHERE done=0 AND (id LIKE ?)=? "
+        scope = (REVIEW_REQUEST + '%', int(review_only))
+        pending = (db.execute(queue + "AND plan IS NOT NULL ORDER BY rowid LIMIT 20", scope).fetchall()
+                   + db.execute(queue + "AND plan IS NULL ORDER BY rowid LIMIT 20", scope).fetchall())
     unplanned = [json.loads(payload) for _, payload, plan in pending if not plan]
     plans = {}
     if unplanned and classify:
@@ -511,7 +522,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
     for key, payload, saved_plan in pending:
         item = json.loads(payload)
         matches = matching(rows, item['target'])
-        if not key.startswith(REVIEW_REQUEST):
+        if not review_only:
             matches = [row for row in matches if row['id'] not in reviews]
         plan = json.loads(saved_plan) if saved_plan else plans.get(key)
         if plan is None:
@@ -520,7 +531,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
             with transaction(bridge) as db:
                 db.execute('UPDATE manager_comments SET plan=? WHERE id=?', (json.dumps(plan), key))
         with transaction(bridge) as db:
-            if store.paused(db) or store.setting(db, 'watch_comments') == '0':
+            if delivery_paused(db, review_only):
                 return
         if plan['action'] == 'ignore':
             with transaction(bridge) as db:
@@ -539,7 +550,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
                 matches = matching(rows, item['target'])
         if not matches:
             with transaction(bridge) as db:
-                store.open_ask(db, '', '', 'New workstream needed: ' + concise(plan['message']), [], item['url'])
+                store.open_ask(db, '', '', 'New workstream needed: ' + concise(plan['message']), [], item['url'], bot=bot)
                 db.execute('UPDATE manager_comments SET done=1 WHERE id=?', (key,))
             continue
         row = choose_stream(matches, plan)
@@ -558,13 +569,13 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
                 except Exception:
                     continue
                 with transaction(bridge) as db:
-                    store.record_event(db, row['id'], '', 'comments', 'reopen', 'Reopened for new feedback.', {'message': message})
+                    store.record_event(db, row['id'], '', trigger, 'reopen', 'Reopened for new feedback.', {'message': message})
             row = current
         terminals = [t for t in row.get('terminals') or [] if t.get('provider') in ('claude', 'codex')]
         if not terminals:
             with transaction(bridge) as db:
                 store.open_ask(db, row['id'], '', 'Add an agent terminal to follow up: ' + message, [],
-                               'Open this workstream and add a Claude or Codex terminal.')
+                               'Open this workstream and add a Claude or Codex terminal.', bot=bot)
                 db.execute('UPDATE manager_comments SET done=1 WHERE id=?', (key,))
             continue
         # An idle agent in the same stream can accept feedback even when its sibling is working.
@@ -579,7 +590,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
             continue
         try:
             reason = act_one(bridge, dict(terminal=terminal['id'], action='restart', message=''),
-                             row['id'], 'comments', 'Restart for new comment feedback.', exclude)
+                             row['id'], trigger, 'Restart for new comment feedback.', exclude)
             if reason is None:
                 restarted.add(terminal['id'])
         except Exception:
@@ -588,7 +599,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
         message = (batch[0][1] if len(batch) == 1 else 'Follow up on these comments together:\n\n'
                    + '\n\n'.join(f'{index}. {body}' for index, (_, body) in enumerate(batch, 1)))
         try:
-            reason = act_one(bridge, dict(terminal=terminal, action='tell', message=message), stream, 'comments',
+            reason = act_one(bridge, dict(terminal=terminal, action='tell', message=message), stream, trigger,
                              f'Follow up on {len(batch)} comment(s).', exclude)
         except Exception:
             continue
@@ -609,6 +620,4 @@ def watch(bridge, rows, transaction, brain, untrusted, act_one, exclude=None):
         # Deliver already classified feedback before slow network requests or model calls.
         follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude, classify=False)
         poll(bridge, rows, transaction)
-        import manager_reviews  # Imports this module; a top-level import would be circular.
-        manager_reviews.poll(bridge, rows, transaction)
         follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude)

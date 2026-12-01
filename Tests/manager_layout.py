@@ -16,9 +16,10 @@ import AppKit
 import SwiftUI
 struct WorkstreamTerminal { let id = "t1"; let live = true; let state = "Review"; let provider = "claude" }
 struct Stream { let id = "w1"; let terminals = [WorkstreamTerminal()] }
-struct ManagerAsk: Identifiable { let options = ["Stable", "Beta"]; let recommendation = "Beta"; let id = 1; let terminal = "t1"; let summary = "Which release channel should receive this build?" }
+struct ManagerAsk: Identifiable { let bot = "manager"; let options = ["Stable", "Beta"]; let recommendation = "Beta"; let id = 1; let terminal = "t1"; let summary = "Which release channel should receive this build?" }
 struct LinearQuestionAction: View { let stream: Stream; let ask: ManagerAsk; var body: some View { EmptyView() } }
-struct State { var messages = [ManagerMessage]() }
+struct Bot { let id: String; let name: String }
+struct State { let bots = [Bot(id: "manager", name: "Manager")]; var messages = [ManagerMessage]() }
 @MainActor final class ManagerStore: ObservableObject {
     @Published var state: State? = State()
     @Published var focusedAsk: Int?

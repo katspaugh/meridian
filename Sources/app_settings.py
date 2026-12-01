@@ -6,6 +6,7 @@ import subprocess
 import manager
 import manager_comments as comments
 import manager_store as store
+import soul_bots
 
 SERVICE = 'local.meridian.linear'
 ACCOUNT = 'comments'
@@ -23,6 +24,7 @@ def state(bridge):
     with manager.transaction(bridge) as db:
         paused = store.paused(db)
     return dict(paused=paused, watchComments=manager.watch_comments(bridge), linearStored=stored,
+                watchReviews=soul_bots.watching(bridge, "reviews"),
                 linearEnvironment=bool(os.environ.get('LINEAR_API_KEY')))
 
 
@@ -31,10 +33,14 @@ def perform(bridge, action, payload=None):
     if action == 'state':
         return state(bridge)
     if action == 'preferences':
+        if 'watchReviews' in payload and type(payload['watchReviews']) is not bool:
+            raise ValueError('Settings must be true or false.')
         if type(payload.get('paused')) is not bool or type(payload.get('watchComments')) is not bool:
             raise ValueError('Settings must be true or false.')
         with manager.transaction(bridge) as db:
             store.set_setting(db, 'paused', '1' if payload['paused'] else '0')
+            if 'watchReviews' in payload:
+                store.set_setting(db, 'watch_reviews', '1' if payload['watchReviews'] else '0')
             store.set_setting(db, 'watch_comments', '1' if payload['watchComments'] else '0')
         return dict(ok=True, message='Settings saved.')
     if action == 'save-linear':

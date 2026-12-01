@@ -155,6 +155,33 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertEqual(streams.manager_terminal(), path)
             run.assert_called_once()
 
+    def test_bot_chats_have_independent_sockets_roles_and_resume_ids(self):
+        config = self.root / "claude-config"
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(config)), \
+             patch.object(streams.shutil, "which", side_effect=lambda tool: tool), patch.object(streams, "run") as run:
+            sessions = {}
+            for bot in ("manager", "scout", "reviews"):
+                path = streams.manager_terminal(bot)
+                args = run.call_args.args[0]
+                sid = args[args.index("--session-id") + 1]
+                sessions[bot] = (path, sid, run.call_args.kwargs["cwd"])
+                if bot != "manager":
+                    self.assertIn("bot-context " + bot, args[-1])
+                self.live.add(path.name)
+            self.assertTrue(all(len(set(values)) == 3 for values in zip(*sessions.values())))
+            for bot, (path, _, _) in sessions.items():
+                self.assertEqual(streams.manager_terminal(bot), path)
+            self.assertEqual(run.call_count, 3)
+            self.live.remove(sessions["scout"][0].name)
+            project = config / "projects" / "scout"
+            project.mkdir(parents=True)
+            (project / (sessions["scout"][1] + ".jsonl")).touch()
+            streams.manager_terminal("scout")
+            self.assertIn("--resume", run.call_args.args[0])
+            self.assertIn(sessions["scout"][1], run.call_args.args[0])
+            with self.assertRaises(ValueError):
+                streams.manager_terminal("../unknown")
+
     def test_soul_resumes_its_saved_claude_conversation(self):
         config = self.root / "claude-config"
         project = config / "projects" / "manager-terminal"
