@@ -249,7 +249,7 @@ def deliver(bridge, db, stream, ask):
     if session != expected or (prompted and prompted > received):
         db.execute("UPDATE linear_questions SET pending=0 WHERE ask=?", (ask,))
         return
-    if state not in bridge.manager.TELLABLE or manager_store.paused(db) or terminal == manager_store.setting(db, "focus"):
+    if state not in bridge.manager.TELLABLE or manager_store.paused(db, "scout") or terminal == manager_store.setting(db, "focus"):
         return
     if not db.execute("UPDATE linear_questions SET pending=0 WHERE ask=? AND pending=1", (ask,)).rowcount:
         return

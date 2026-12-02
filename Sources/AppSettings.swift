@@ -1,14 +1,12 @@
 import SwiftUI
 
 private struct AppPreferences: Decodable {
-    let paused, watchComments, watchReviews, linearStored, linearEnvironment: Bool
+    let linearStored, linearEnvironment: Bool
 }
 private struct SettingsResult: Decodable { let ok: Bool; let message: String }
 
 struct AppSettingsView: View {
-    @State private var paused = true
-    @State private var watchComments = true
-    @State private var watchReviews = true
+    @ObservedObject var manager: ManagerStore
     @State private var linearStored = false
     @State private var linearEnvironment = false
     @State private var key = ""
@@ -18,14 +16,9 @@ struct AppSettingsView: View {
     @State private var failed = false
     @State private var removing = false
 
-    private func load(updatePreferences: Bool = true) async throws {
+    private func load() async throws {
         let data = try await Bridge.run(["settings", "state"])
         let state = try JSONDecoder().decode(AppPreferences.self, from: data)
-        if updatePreferences {
-            paused = state.paused
-            watchComments = state.watchComments
-            watchReviews = state.watchReviews
-        }
         linearStored = state.linearStored
         linearEnvironment = state.linearEnvironment
         loaded = true
@@ -42,7 +35,7 @@ struct AppSettingsView: View {
                 let result = try JSONDecoder().decode(SettingsResult.self, from: data)
                 message = result.message
                 if action == "save-linear" { key = "" }
-                try await load(updatePreferences: action == "preferences")
+                try await load()
             } catch {
                 failed = true
                 message = error.localizedDescription
@@ -53,14 +46,11 @@ struct AppSettingsView: View {
     var body: some View {
         Form {
             Section("Bots") {
-                Toggle("Pause all bots", isOn: $paused)
-                Toggle("Scout watches GitHub and Linear", isOn: $watchComments)
-                Toggle("Review buddy watches PR review requests", isOn: $watchReviews)
+                ForEach(manager.state?.bots.filter(\.hasWorker) ?? []) { bot in
+                    BotEnabledToggle(store: manager, bot: bot)
+                }
                 Text("Enabled automations run while Meridian is open.")
                     .font(.caption).foregroundStyle(.secondary)
-                Button("Save preferences") {
-                    perform("preferences", payload: ["paused": paused, "watchComments": watchComments, "watchReviews": watchReviews])
-                }
             }
             BotPromptSettings()
             Section("Linear") {

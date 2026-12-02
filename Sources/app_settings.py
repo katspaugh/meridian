@@ -38,7 +38,7 @@ def perform(bridge, action, payload=None):
         if type(payload.get('paused')) is not bool or type(payload.get('watchComments')) is not bool:
             raise ValueError('Settings must be true or false.')
         with manager.transaction(bridge) as db:
-            store.set_setting(db, 'paused', '1' if payload['paused'] else '0')
+            store.set_legacy_pause(db, '1' if payload['paused'] else '0')
             if 'watchReviews' in payload:
                 store.set_setting(db, 'watch_reviews', '1' if payload['watchReviews'] else '0')
             store.set_setting(db, 'watch_comments', '1' if payload['watchComments'] else '0')

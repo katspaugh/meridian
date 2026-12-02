@@ -8,6 +8,8 @@ struct BotSidebar: View {
     let openChat: (String) -> Void
     @State private var expanded = true
     @State private var addingBot = false
+    @State private var editing: BotProfile?
+    @State private var editError: String?
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
@@ -39,6 +41,12 @@ struct BotSidebar: View {
                 Task { await store.refresh() }
             }
         }
+        .sheet(item: $editing) { profile in
+            BotPromptEditor(profile: profile) { _ in Task { await store.refresh() } }
+        }
+        .alert("Couldn’t open bot editor", isPresented: Binding(
+            get: { editError != nil }, set: { if !$0 { editError = nil } }
+        )) { Button("OK") {} } message: { Text(editError ?? "") }
         .onChange(of: selectedBot) { _, selected in
             if selected != nil { expanded = true }
         }
@@ -64,42 +72,82 @@ struct BotSidebar: View {
         let status: (color: Color, label: String) = error != nil ? (.red, "Error")
             : question != nil ? (.orange, "Needs attention")
             : busy || working > 0 ? (.blue, "Running") : (Color.secondary.opacity(0.6), "Idle")
-        return Button { openChat(bot.id) } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    StatusDot(color: status.color).accessibilityLabel(status.label).accessibilityHidden(false)
-                    Text(bot.name).fontWeight(.medium).lineLimit(1)
-                    Spacer(minLength: 2)
+        return HStack(spacing: 6) {
+            Button { openChat(bot.id) } label: {
+                HStack(spacing: 6) {
+                    if bot.hasWorker {
+                        Image(systemName: "calendar.badge.clock")
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Scheduled")
+                            .overlay(alignment: .topTrailing) {
+                                StatusDot(color: status.color, size: 5).offset(x: 2, y: -2)
+                            }
+                    } else {
+                        StatusDot(color: status.color)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(bot.name).fontWeight(.medium).lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(bot.enabled ? detail : "Paused").lineLimit(1)
+                            if let time = bot.lastActivity {
+                                Text(Date(timeIntervalSince1970: time), format: .relative(presentation: .numeric, unitsStyle: .narrow))
+                                    .monospacedDigit().lineLimit(1)
+                            }
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
                     if busy {
                         ProgressView().controlSize(.mini)
                     } else if working > 0 {
-                        Text("\(working) working").font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
-                            .help("\(working) of this bot’s workstreams are running")
-                    } else if let time = bot.lastActivity {
-                        Text(Date(timeIntervalSince1970: time), format: .relative(presentation: .numeric, unitsStyle: .narrow))
-                            .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                        Text("\(working)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            .accessibilityLabel("\(working) working")
                     }
                 }
-                Text(detail)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    .padding(.leading, 15)
+                .contentShape(Rectangle())
             }
-            .padding(.trailing, 6).padding(.vertical, 5)
-            .background(active ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(Rectangle())
+            .accessibilityValue(status.label)
+            .help(error.map { $0 == detail ? detail : detail + "\n" + $0 } ?? detail)
+            Button {
+                Task {
+                    do {
+                        let data = try await Bridge.run(["bot-profile", bot.id])
+                        editing = try JSONDecoder().decode(BotProfile.self, from: data)
+                    } catch { editError = error.localizedDescription }
+                }
+            } label: {
+                Image(systemName: "pencil").frame(width: 20, height: 22)
+            }
+            .accessibilityLabel("Edit \(bot.name)").help("Edit \(bot.name)")
+            BotEnabledToggle(store: store, bot: bot)
+                .labelsHidden().toggleStyle(.switch).controlSize(.mini)
         }
         .buttonStyle(.plain)
-        .help(error.map { $0 == detail ? detail : detail + "\n" + $0 } ?? detail)
+        .padding(.trailing, 4).padding(.vertical, 4)
+        .background(active ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func fallbackSubtitle(_ bot: SoulBot, busy: Bool) -> String {
         if !bot.hasWorker { return "Home Chat" }
-        if store.state?.paused == true { return "Paused" }
-        if !bot.enabled { return "Watching off" }
         switch bot.id {
         case "scout": return busy ? "Checking GitHub and Linear…" : "GitHub and Linear feedback"
         case "reviews": return busy ? "Checking PR review requests…" : "Pull request reviews"
-        default: return busy ? "Preparing the workstream briefing…" : "Workstream coordination"
+        case "manager": return busy ? "Preparing the workstream briefing…" : "Workstream coordination"
+        default: return bot.description
         }
+    }
+}
+
+struct BotEnabledToggle: View {
+    @ObservedObject var store: ManagerStore
+    let bot: SoulBot
+
+    var body: some View {
+        Toggle(bot.name, isOn: Binding(
+            get: { store.pendingEnabled[bot.id] ?? bot.enabled },
+            set: { enabled in Task { await store.setEnabled(enabled, for: bot.id) } }
+        ))
+        .disabled(store.pendingEnabled[bot.id] != nil)
+        .accessibilityLabel("\(bot.name) enabled")
+        .help(bot.enabled ? "Pause \(bot.name)" : "Resume \(bot.name)")
     }
 }

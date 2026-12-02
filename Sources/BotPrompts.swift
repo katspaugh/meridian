@@ -68,7 +68,7 @@ struct BotPromptEditor: View {
                     ForEach(BotFrequency.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 Text(frequency == .onDemand ? "Runs when you ask in Home Chat." :
-                        "Runs the prompt while Meridian is open and bots are unpaused.")
+                        "Runs the prompt while Meridian is open and this bot is enabled.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Text("Initial prompt")

@@ -50,6 +50,15 @@ class BotTests(Fixture):
                 bots.run(self.bridge, bot)
                 worker.assert_called_once()
                 self.assertFalse(self.states()[bot]["due"])
+                with self.db() as db:
+                    store.set_setting(db, "bot_paused:" + bot, "0")
+                self.assertTrue(self.states()[bot]["due"])
+                bots.run(self.bridge, bot)
+                self.assertEqual(worker.call_count, 2)
+                with self.db() as db:
+                    store.set_setting(db, "bot_paused:" + bot, "1")
+                bots.run(self.bridge, bot, manual=True)
+                self.assertEqual(worker.call_count, 2)
             with self.db() as db:
                 event = store.state(db)["events"][0]
                 self.assertEqual((event["bot"], event["summary"]), (bot, "Usage checked."))

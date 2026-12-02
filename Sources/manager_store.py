@@ -51,9 +51,37 @@ def set_setting(db, key, value):
     db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)", (key, value))
 
 
-def paused(db):
-    # A fresh manager does nothing until the boss switches it on once.
-    return setting(db, "paused") != "0"
+def paused(db, bot="manager", root=None, *, on_demand=False):
+    value = setting(db, "bot_paused:" + bot)
+    if value is not None:
+        return value == "1"
+    if on_demand:
+        return False  # On-demand chats were always available.
+    # Until this bot has its own switch setting, honor its previous effective state.
+    if setting(db, "paused") != "0":
+        return True
+    return bot in ("scout", "reviews") and not watch_preference(db, bot, root)
+
+
+def watch_preference(db, bot, root=None):
+    if bot == "reviews":
+        value = setting(db, "watch_reviews")
+        if value is not None:
+            return value == "1"
+    value = setting(db, "watch_comments")
+    if value is not None:
+        return value == "1"
+    if root is None:
+        return True
+    import manager_brain
+    return manager_brain.config(root).get("watch_comments", True)
+
+
+def set_legacy_pause(db, value):
+    # Older clients send one preference for all three background workers.
+    db.executemany("DELETE FROM manager_settings WHERE key=?",
+                   [("bot_paused:" + bot,) for bot in ("manager", "scout", "reviews")])
+    set_setting(db, "paused", value)
 
 
 def record_event(db, stream, terminal, trigger, verdict, summary, detail=None, now=None):

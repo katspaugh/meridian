@@ -715,6 +715,45 @@ class BridgeActionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.main("manager-pause", "yes")
 
+    def test_resuming_one_watcher_from_global_pause_only_runs_that_watcher(self):
+        self.main("manager-pause", "1")
+        self.main("bot-pause", "scout", "0")
+        bots = {b["id"]: b for b in self.state()["bots"]}
+        self.assertEqual([bot for bot in bots if bots[bot]["enabled"]], ["scout"])
+        self.assertTrue(bots["scout"]["due"])
+        with patch.object(streams.soul_bots.comments, "watch") as scout:
+            self.main("bot-run", "scout", "scheduled")
+            self.main("bot-pause", "scout", "1")
+            self.main("bot-run", "scout", "scheduled")
+            scout.assert_called_once()
+
+    def test_switch_preserves_other_bots_legacy_watcher_preferences(self):
+        self.main("manager-pause", "0")
+        with streams.database() as db:
+            store.set_setting(db, "watch_comments", "0")
+            store.set_setting(db, "watch_reviews", "1")
+        self.main("bot-pause", "manager", "1")
+        bots = {b["id"]: b for b in self.state()["bots"]}
+        self.assertEqual([bot for bot in bots if bots[bot]["enabled"]], ["reviews"])
+        self.assertTrue(bots["reviews"]["due"])
+        self.main("bot-pause", "scout", "0")
+        with streams.database() as db:
+            self.assertFalse(streams.soul_bots.comments.delivery_paused(db, False))
+            self.assertFalse(streams.soul_bots.comments.delivery_paused(db, True))
+            self.assertTrue(store.paused(db))
+
+    def test_paused_custom_chat_keeps_its_profile_and_never_becomes_scheduled(self):
+        profile = streams.bot_profiles.save(streams, dict(name="Docs", prompt="Review docs."))
+        bot = profile["id"]
+        self.main("bot-pause", bot, "1")
+        self.assertEqual(json.loads(self.main("bot-profile", bot)), profile)
+        with self.assertRaisesRegex(ValueError, "Resume this bot"):
+            self.main("bot-terminal", bot)
+        self.main("bot-pause", bot, "0")
+        state = json.loads(self.main("bot-context", bot))
+        self.assertTrue(state["enabled"])
+        self.assertFalse(state["hasWorker"] or state["due"] or state["paused"])
+
     def test_focus_is_set_and_cleared(self):
         self.main("manager-focus", "term-1")
         with streams.database() as db:

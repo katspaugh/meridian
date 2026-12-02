@@ -842,6 +842,10 @@ def run_custom_bot(profile):
 def manager_terminal(bot="manager"):
     """Each bot owns a persistent PTY and Claude conversation."""
     profile = bot_profiles.get(ROOT, bot)
+    if profile.get("frequency") == "onDemand":
+        with database() as db:
+            if manager_store.paused(db, bot, on_demand=True):
+                raise ValueError("Resume this bot to open Home Chat.")
     # Older versions may still have Codex running on the original Soul socket.
     key = "meridian-soul-claude" if bot == "manager" else f"meridian-bot-{bot}"
     path = TERMINALS / key
@@ -1005,10 +1009,8 @@ def main(action, *args):
     if action.startswith("linear-"):
         if action in ("linear-poll", "linear-deliver"):
             with database() as db:
-                if manager_store.paused(db):
+                if manager_store.paused(db, "scout", ROOT):
                     return
-            if not manager.watch_comments(sys.modules[__name__]):
-                return
         api = None
         if action not in ("linear-context", "linear-seen", "linear-deliver"):
             import manager_comments
@@ -1057,6 +1059,18 @@ def main(action, *args):
                     manager_store.set_setting(db, 'sweep_time', '0')
                 manager_store.set_setting(db, 'inactive_since', '')
         return
+    if action == "bot-pause":
+        bot, value = args
+        bot_profiles.get(ROOT, bot)
+        if value not in ("0", "1"):
+            raise ValueError("Use bot-pause BOT 0 or 1.")
+        with database() as db:
+            manager_store.set_setting(db, "bot_paused:" + bot, value)
+        return
+    if action == "bot-profile":
+        bot, = args
+        print(json.dumps(bot_profiles.get(ROOT, bot)))
+        return
     if action == "bot-profiles":
         print(json.dumps(soul_bots.settings_profiles(ROOT)))
         return
@@ -1077,7 +1091,7 @@ def main(action, *args):
         result = next((b for b in state["bots"] if b["id"] == bot), None)
         if result is None:
             raise ValueError("Unknown bot.")
-        print(json.dumps(dict(result, paused=state["paused"], asks=[a for a in state["asks"] if a["bot"] == bot],
+        print(json.dumps(dict(result, paused=not result["enabled"], asks=[a for a in state["asks"] if a["bot"] == bot],
                               events=[e for e in state["events"] if e["bot"] == bot])))
         return
     if action == "manager-state":
@@ -1106,7 +1120,7 @@ def main(action, *args):
                 value, = args
                 if value not in ("0", "1"):
                     raise ValueError("Use manager-pause 0 or 1.")
-                manager_store.set_setting(db, "paused", value)
+                manager_store.set_legacy_pause(db, value)
             elif action == "manager-dismiss":
                 ask, = args
                 manager_store.dismiss_ask(db, int(ask))

@@ -351,7 +351,6 @@ struct MainWindowView: View {
     @State private var appearance: String?
     @AppStorage("inspectorVisible") private var inspectorVisible = true
     @AppStorage("botPanelVisible") private var botPanelVisible = true
-    @State private var pendingPause: Bool?
     @AppStorage("lastWorkstreamFolder") private var lastFolder = ""
     @AppStorage("recentWorkstreamFolders") private var recentFoldersJSON = "[]"
 
@@ -687,39 +686,15 @@ struct MainWindowView: View {
         return "Show " + name + (asks > 0 ? " (\(asks))" : "")
     }
 
-    private var pauseToggle: some View {
-        HStack(spacing: 8) {
-            Text("Pause all bots").font(.system(size: 12)).foregroundStyle(.secondary)
-            pauseSwitch.labelsHidden()
-        }
-    }
-
-    private var pauseSwitch: some View {
-        Toggle("Pause all bots", isOn: Binding(get: { pendingPause ?? manager.state?.paused ?? false }, set: { paused in
-            pendingPause = paused
-            Task {
-                await manager.setPaused(paused)
-                pendingPause = nil
-            }
-        }))
-        .toggleStyle(.switch).controlSize(.mini).disabled(manager.state == nil)
-        .help("Pauses automatic reviews and follow-ups. Direct requests in this chat still work.")
-    }
-
-    /// The header's trailing controls: run and pause for bots, the panel toggle, then New workstream.
     private var windowActions: some View {
         HStack(spacing: 12) {
-            if pane == .meridian, let bot = selectedBot {
-                if !botPanelVisible && bot.hasWorker {
-                    Button(bot.id == "manager" ? "Refresh briefing" : "Run now") {
-                        Task { await manager.runBot(bot.id, manual: true) }
-                    }
-                    .buttonStyle(HeaderButtonStyle())
-                    .disabled(manager.running.contains(bot.id) || !bot.enabled
-                              || (bot.id != "manager" && manager.state?.paused == true))
-                    .help("Run \(bot.name) now")
+            if pane == .meridian, let bot = selectedBot, !botPanelVisible && bot.hasWorker {
+                Button(bot.id == "manager" ? "Refresh briefing" : "Run now") {
+                    Task { await manager.runBot(bot.id, manual: true) }
                 }
-                pauseToggle
+                .buttonStyle(HeaderButtonStyle())
+                .disabled(manager.running.contains(bot.id) || (bot.id != "manager" && !bot.enabled))
+                .help("Run \(bot.name) now")
                 Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1, height: 18)
             }
             Button(panelToggleTitle) {
@@ -1180,7 +1155,7 @@ struct NewStream: View {
         .onChange(of: notifications.destination) { _, id in
             if id != nil { openWindow(id: "dashboard") }
         }
-        Settings { AppSettingsView() }
+        Settings { AppSettingsView(manager: notifications.manager) }
         WindowGroup("Document", id: "document", for: URL.self) { $url in
             if let url { DocumentWindow(url: url) }
         }.defaultSize(width: 760, height: 820)

@@ -19,15 +19,7 @@ def settings_profiles(root):
 
 def watching(bridge, bot):
     with manager.transaction(bridge) as db:
-        return watch_enabled(bridge, db, bot)
-
-
-def watch_enabled(bridge, db, bot):
-    if bot == "reviews":
-        value = store.setting(db, "watch_reviews")
-        if value is not None:
-            return value == "1"
-    return manager.comments_enabled(bridge, db)
+        return store.watch_preference(db, bot, bridge.ROOT)
 
 
 def last_activity(root, db, bot, last_run, state):
@@ -72,23 +64,23 @@ def statuses(bridge, db, rows, state):
     result = []
     for bot, profile in bot_profiles.catalog(bridge.ROOT).items():
         name = profile["name"]
+        enabled = not store.paused(db, bot, bridge.ROOT, on_demand=profile.get("frequency") == "onDemand")
         if bot not in bot_profiles.ROLES:
             interval = bot_profiles.FREQUENCIES[profile["frequency"]]
             last = manager._number(store.setting(db, bot + "_poll_time"))
             error = store.setting(db, bot + "_error") if interval else None
-            result.append(dict(id=bot, name=name, description=profile["prompt"], hasWorker=bool(interval), enabled=True,
-                               due=bool(interval) and not state["paused"] and time.time() - last >= interval,
+            result.append(dict(id=bot, name=name, description=profile["prompt"], hasWorker=bool(interval), enabled=enabled,
+                               due=bool(interval) and enabled and time.time() - last >= interval,
                                lastRun=last or None, errors=[error] if error else [], streams=[]))
             continue
         description = bot_profiles.ROLES[bot][1]
-        enabled = bot == "manager" or watch_enabled(bridge, db, bot)
         key = "sweep_time" if bot == "manager" else bot + "_poll_time"
         last = manager._number(store.setting(db, key))
         due = state["sweepDue"] if bot == "manager" else time.time() - last >= comments.INTERVAL
         errors = ([manager.brain.consult_error(bridge.ROOT)] if bot == "manager" else
                   [store.setting(db, "comments_error_" + p) for p in providers[bot]])
         result.append(dict(id=bot, name=name, description=description, hasWorker=True, enabled=enabled,
-                           due=due and enabled and not state["paused"], lastRun=last or None,
+                           due=due and enabled, lastRun=last or None,
                            errors=[e for e in errors if e], streams=[r["id"] for r in related[bot]]))
     for status in result:
         status["lastActivity"] = last_activity(bridge.ROOT, db, status["id"], status["lastRun"], state)
@@ -109,7 +101,7 @@ def run(bridge, bot, manual=False, exclude=None):
             with manager.transaction(bridge) as db:
                 key = bot + "_poll_time"
                 now = time.time()
-                if store.paused(db) or (not manual and now - manager._number(store.setting(db, key)) < interval):
+                if store.paused(db, bot) or (not manual and now - manager._number(store.setting(db, key)) < interval):
                     return
                 store.set_setting(db, key, str(now))
             try:
@@ -128,11 +120,11 @@ def run(bridge, bot, manual=False, exclude=None):
                     return
             return manager.sweep(bridge, exclude)
         with manager.transaction(bridge) as db:
-            if not watch_enabled(bridge, db, bot):
+            if store.paused(db, bot, bridge.ROOT):
                 return
             key = bot + "_poll_time"
             last = manager._number(store.setting(db, key))
-            if store.paused(db) or (not manual and time.time() - last < comments.INTERVAL):
+            if not manual and time.time() - last < comments.INTERVAL:
                 return
             store.set_setting(db, key, str(time.time()))
         with bridge.bridge_lock():
