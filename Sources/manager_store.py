@@ -166,14 +166,22 @@ def note_tell(db, terminal, text, now=None):
                (text.strip(), clock(now), terminal))
 
 
-def note_user_prompt(db, terminal, prompt, now=None):
+def record_user_prompt_time(db, terminal, prompt, now=None):
     now = clock(now)
     row = db.execute("SELECT tell_text, tell_time FROM manager_terminals WHERE terminal=?", (terminal,)).fetchone()
     if row and row[0] is not None and row[1] is not None and (prompt or "").strip() == row[0] \
             and now - row[1] < TELL_WINDOW:
         return False
     terminal_row(db, terminal)
-    db.execute("UPDATE manager_terminals SET user_prompt_time=?, nudges=0 WHERE terminal=?", (now, terminal))
+    db.execute("UPDATE manager_terminals SET user_prompt_time=? WHERE terminal=? AND (user_prompt_time IS NULL OR user_prompt_time<?)",
+               (now, terminal, now))
+    return True
+
+
+def note_user_prompt(db, terminal, prompt, now=None):
+    if not record_user_prompt_time(db, terminal, prompt, now):
+        return False
+    db.execute("UPDATE manager_terminals SET nudges=0 WHERE terminal=?", (terminal,))
     resolve_asks(db, terminal=terminal)
     return True
 

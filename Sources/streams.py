@@ -554,6 +554,9 @@ def streams():
             register_original(db, issue)
         registry = list(db.execute("SELECT id,stream,provider,title FROM workstream_terminals ORDER BY rowid"))
         closed = {row[0] for row in db.execute("SELECT id FROM closed_terminals")}
+        last_messages = dict(db.execute("""SELECT t.stream, MAX(m.user_prompt_time)
+            FROM workstream_terminals t JOIN manager_terminals m ON m.terminal=t.id
+            GROUP BY t.stream"""))
         owners = {key: parent for key, parent, _, _ in registry}
         providers = {key: provider for key, _, provider, _ in registry}
         folders = {key: parents[parent]['metadata']['folder'] for key, parent, _, _ in registry if parent in parents}
@@ -625,7 +628,7 @@ def streams():
             state = "Done"
         rows.append(dict(id=key, terminalSocket=str(TERMINALS / key) if key in attached else None, provider=providers[key], title=issue["title"], created=issue.get("created_at", ""), folder=(issue.get("metadata") or {}).get("folder", ""),
                          repository=issue["metadata"].get("repository"), sourceFolder=issue["metadata"].get("sourceFolder"), worktreeBranch=issue["metadata"].get("worktreeBranch"),
-                         primary=primary.get(key), linearQuestions=questions.get(key, []),
+                         primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
                          reference=issue.get("external_ref") or "", state=state, detail=detail, live=any(t['live'] for t in entries), tasks=children.get(key, []), links=artifacts.get(key, []),
                          agents=stream_agents, terminals=entries, pipeline=pipeline_view, documents=documents,
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir())))

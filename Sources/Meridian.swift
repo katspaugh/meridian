@@ -67,6 +67,7 @@ struct Stream: Decodable, Identifiable {
     let linearQuestions: [LinearQuestion]?
     let live, nativeView: Bool
     let id, title, folder, reference, state, detail, created: String
+    var lastUserMessage: Double? = nil
 
     var sidebarProviders: [String] {
         let providers = Set(terminals.filter { $0.live && $0.provider != "shell" }.map(\.provider))
@@ -81,7 +82,7 @@ struct Stream: Decodable, Identifiable {
 
 extension Stream {
     private enum CodingKeys: String, CodingKey {
-        case primary, linearQuestions
+        case primary, linearQuestions, lastUserMessage
         case terminals, agents, tasks, links, pipeline, documents, provider, session, terminalSocket
         case sourceFolder, worktreeBranch, live, nativeView, id, title, folder, reference, state, detail, created
     }
@@ -111,6 +112,7 @@ extension Stream {
         state = try container.decode(String.self, forKey: .state)
         detail = try container.decode(String.self, forKey: .detail)
         created = try container.decode(String.self, forKey: .created)
+        lastUserMessage = try container.decodeIfPresent(Double.self, forKey: .lastUserMessage)
     }
 }
 
@@ -332,6 +334,7 @@ struct MainWindowView: View {
     @ObservedObject var store: Store
     @ObservedObject var notifications: AttentionNotifications
     @ObservedObject var manager: ManagerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private enum Pane { case workstream, meridian }
     @State private var expanded: Set<Inbox> = [.active]
     @State private var collapsedProjects: Set<String> = []
@@ -652,6 +655,8 @@ struct MainWindowView: View {
                     .disabled(switching)
                 workstreamList
             }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25),
+                       value: store.rows.filter(Inbox.active.includes).compactMap(\.lastUserMessage).max())
             // Scoped to the open workstream; in bot chats it covers every workstream.
             let scope = pane == .workstream ? selected : nil
             ManagerSlot(stream: scope, streams: store.rows,
