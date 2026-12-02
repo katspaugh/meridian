@@ -819,9 +819,10 @@ def bot_environment():
 def run_custom_bot(profile):
     folder = bot_profiles.chat_folder(ROOT, profile["id"])
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    bridge = shlex.join([sys.executable, str(Path(__file__).resolve())])
+    bridge = shlex.join(["env", f"MERIDIAN_HOME={ROOT}", f"BEADS_DIR={ROOT / '.beads'}",
+                         sys.executable, str(Path(__file__).resolve())])
     guide = (f"You are {profile['name']}, running a scheduled Meridian task. "
-             f"Read your prior results with {bridge} bot-context {profile['id']}. "
+             f"If needed, read your prior results with {bridge} bot-context {profile['id']}. "
              f"To dispatch work requested in the prompt, use {bridge} list to find the source folder, "
              f"{bridge} create TITLE EXISTING_SOURCE_FOLDER REFERENCE and {bridge} open ID. "
              "Keep the user's permissions in effect. Summarize the result and any missing access.")
