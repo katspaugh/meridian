@@ -187,6 +187,15 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertEqual(streams.manager_terminal(), path)
             run.assert_called_once()
 
+    def test_custom_bot_worker_uses_auto_mode_for_unattended_tool_calls(self):
+        profile = dict(id="custom-" + "0" * 32, name="Review", prompt="List pull requests.")
+        with patch.object(streams, "run", return_value='{"result":"Checked."}') as run:
+            self.assertEqual(streams.run_custom_bot(profile), "Checked.")
+        args = run.call_args.args[0]
+        self.assertIn("-p", args)
+        self.assertEqual(args[args.index("--permission-mode") + 1], "auto")
+        self.assertEqual(run.call_args.kwargs["input"], profile["prompt"])
+
     def test_bot_chats_have_independent_sockets_roles_and_resume_ids(self):
         config = self.root / "claude-config"
         with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(config)), \

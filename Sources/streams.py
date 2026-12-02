@@ -827,7 +827,7 @@ def run_custom_bot(profile):
              "Keep the user's permissions in effect. Summarize the result and any missing access.")
     try:
         output = run(["claude", "-p", "--no-session-persistence", "--output-format", "json",
-                      "--permission-mode", "default", "--append-system-prompt", guide],
+                      "--permission-mode", "auto", "--append-system-prompt", guide],
                      input=profile["prompt"], cwd=folder, env=bot_environment(), timeout=900)
     except subprocess.TimeoutExpired:
         raise TimeoutError("The scheduled check timed out after 15 minutes.") from None
