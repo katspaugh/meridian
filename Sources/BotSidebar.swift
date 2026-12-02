@@ -10,40 +10,37 @@ struct BotSidebar: View {
     @State private var addingBot = false
 
     var body: some View {
-        HStack {
-            Button { expanded.toggle() } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 8, weight: .semibold)).frame(width: 10)
-                    SectionLabel("Bots")
-                }
-                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }
-            .accessibilityLabel(expanded ? "Collapse bots" : "Expand bots")
-            Button { addingBot = true } label: { Image(systemName: "plus") }
-                .accessibilityLabel("Add bot").help("Add bot")
-                .sheet(isPresented: $addingBot) {
-                    BotPromptEditor { profile in
-                        expanded = true
-                        openChat(profile.id)
-                        Task { await store.refresh() }
-                    }
-                }
-            SettingsLink { Image(systemName: "slider.horizontal.3") }
-                .help("Bot settings")
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .onChange(of: selectedBot) { _, selected in
-            if selected != nil { expanded = true }
-        }
-        if expanded {
+        DisclosureGroup(isExpanded: $expanded) {
             ForEach(store.state?.bots ?? []) { bot in
                 if query.isEmpty || bot.name.localizedStandardContains(query) ||
                     bot.description.localizedStandardContains(query) {
                     botRow(bot)
                 }
             }
+        } label: {
+            HStack {
+                Button { expanded.toggle() } label: {
+                    SectionLabel("Bots")
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }
+                .accessibilityLabel(expanded ? "Collapse bots" : "Expand bots")
+                Button { addingBot = true } label: { Image(systemName: "plus") }
+                    .accessibilityLabel("Add bot").help("Add bot")
+                    .sheet(isPresented: $addingBot) {
+                        BotPromptEditor { profile in
+                            expanded = true
+                            openChat(profile.id)
+                            Task { await store.refresh() }
+                        }
+                    }
+                SettingsLink { Image(systemName: "slider.horizontal.3") }
+                    .help("Bot settings")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+        }
+        .onChange(of: selectedBot) { _, selected in
+            if selected != nil { expanded = true }
         }
     }
 
@@ -87,7 +84,7 @@ struct BotSidebar: View {
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     .padding(.leading, 15)
             }
-            .padding(.horizontal, 6).padding(.vertical, 5)
+            .padding(.trailing, 6).padding(.vertical, 5)
             .background(active ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
