@@ -20,7 +20,14 @@ struct WorkstreamProject: Identifiable {
             let name = URL(fileURLWithPath: path).lastPathComponent
             let label = counts[name.lowercased(), default: []].count > 1
                 ? (path as NSString).abbreviatingWithTildeInPath : name
-            return Self(id: path, name: label, streams: rows)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            let ordered = rows.sorted { ($0.lastUserMessage ?? 0) > ($1.lastUserMessage ?? 0) }
+            return Self(id: path, name: label, streams: ordered)
+        }.sorted {
+            let lhs = $0.streams.first?.lastUserMessage ?? 0
+            let rhs = $1.streams.first?.lastUserMessage ?? 0
+            if lhs != rhs { return lhs > rhs }
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
     }
 }

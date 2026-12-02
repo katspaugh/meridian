@@ -25,6 +25,7 @@ def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS manager_terminals (terminal TEXT PRIMARY KEY, nudges INTEGER DEFAULT 0,
                user_prompt_time REAL, tell_text TEXT, tell_time REAL)""")
     db.execute("CREATE TABLE IF NOT EXISTS manager_chat (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL, role TEXT, text TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS deleted_bots (id TEXT PRIMARY KEY)")
     db.execute("CREATE TABLE IF NOT EXISTS manager_settings (key TEXT PRIMARY KEY, value TEXT)")
     db.execute("""CREATE TABLE IF NOT EXISTS manager_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,
         stream TEXT, kind TEXT, time REAL, revision INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0,
@@ -51,9 +52,47 @@ def set_setting(db, key, value):
     db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)", (key, value))
 
 
-def paused(db):
-    # A fresh manager does nothing until the boss switches it on once.
-    return setting(db, "paused") != "0"
+def deleted_bots(db):
+    return {bot for bot, in db.execute("SELECT id FROM deleted_bots")}
+
+
+def is_deleted(db, bot):
+    return db.execute("SELECT 1 FROM deleted_bots WHERE id=?", (bot,)).fetchone() is not None
+
+
+def paused(db, bot="manager", root=None, *, on_demand=False):
+    if is_deleted(db, bot):
+        return True
+    value = setting(db, "bot_paused:" + bot)
+    if value is not None:
+        return value == "1"
+    if on_demand:
+        return False  # On-demand chats were always available.
+    # Until this bot has its own switch setting, honor its previous effective state.
+    if setting(db, "paused") != "0":
+        return True
+    return bot in ("scout", "reviews") and not watch_preference(db, bot, root)
+
+
+def watch_preference(db, bot, root=None):
+    if bot == "reviews":
+        value = setting(db, "watch_reviews")
+        if value is not None:
+            return value == "1"
+    value = setting(db, "watch_comments")
+    if value is not None:
+        return value == "1"
+    if root is None:
+        return True
+    import manager_brain
+    return manager_brain.config(root).get("watch_comments", True)
+
+
+def set_legacy_pause(db, value):
+    # Older clients send one preference for all three background workers.
+    db.executemany("DELETE FROM manager_settings WHERE key=?",
+                   [("bot_paused:" + bot,) for bot in ("manager", "scout", "reviews")])
+    set_setting(db, "paused", value)
 
 
 def record_event(db, stream, terminal, trigger, verdict, summary, detail=None, now=None):
@@ -127,14 +166,22 @@ def note_tell(db, terminal, text, now=None):
                (text.strip(), clock(now), terminal))
 
 
-def note_user_prompt(db, terminal, prompt, now=None):
+def record_user_prompt_time(db, terminal, prompt, now=None):
     now = clock(now)
     row = db.execute("SELECT tell_text, tell_time FROM manager_terminals WHERE terminal=?", (terminal,)).fetchone()
     if row and row[0] is not None and row[1] is not None and (prompt or "").strip() == row[0] \
             and now - row[1] < TELL_WINDOW:
         return False
     terminal_row(db, terminal)
-    db.execute("UPDATE manager_terminals SET user_prompt_time=?, nudges=0 WHERE terminal=?", (now, terminal))
+    db.execute("UPDATE manager_terminals SET user_prompt_time=? WHERE terminal=? AND (user_prompt_time IS NULL OR user_prompt_time<?)",
+               (now, terminal, now))
+    return True
+
+
+def note_user_prompt(db, terminal, prompt, now=None):
+    if not record_user_prompt_time(db, terminal, prompt, now):
+        return False
+    db.execute("UPDATE manager_terminals SET nudges=0 WHERE terminal=?", (terminal,))
     resolve_asks(db, terminal=terminal)
     return True
 

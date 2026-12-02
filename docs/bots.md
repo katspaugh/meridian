@@ -10,13 +10,13 @@ Open **Bots** in the sidebar and select a bot. Its **Home Chat** uses your local
 | **Scout** | See where new GitHub or Linear feedback went, or pick a checkout for feedback Scout couldn’t route. |
 | **Review buddy** | See incoming direct PR review requests and the workstreams reviewing them. |
 
-In Manager’s briefing, expand **Other items blocked on you** and select a task to open its blocker. The **From Manager** card at the foot of the sidebar shows questions and suggested actions for the selected workstream, or for all workstreams when you open the Dashboard or a bot chat. Use **Refresh** in the briefing or **Run now** in a watcher’s overview for a manual check.
+In Manager’s briefing, expand **Other items blocked on you** and select a task to open its blocker. The **From Manager** card at the foot of the sidebar shows questions and suggested actions for the selected workstream, or for all workstreams when you open a bot chat. Use **Refresh** in the briefing or **Run now** in a watcher’s overview for a manual check.
 
-To enable the watchers, open **Meridian → Settings…** (**⌘,**), turn off **Pause all bots**, select the watchers you want, and click **Save preferences**. Leave Meridian open for background checks. The first check establishes a baseline. To try the workflow, use feedback or a review request that arrives after that check. Saved checkpoints and queued feedback survive restarts.
+In the **Bots** sidebar, a calendar icon marks each bot that runs on a schedule. Use the switch beside a bot to resume or pause it. Leave Meridian open for background checks. The first check establishes a baseline. To try the workflow, use feedback or a review request that arrives after that check. Saved checkpoints and queued feedback survive restarts.
 
 ## Follow up on a comment with Scout
 
-Enable **Scout watches GitHub and Linear** and connect the service you use. [GitHub and Linear setup](integrations.md)
+Turn on **Scout** in the sidebar and connect the service you use. [GitHub and Linear setup](integrations.md)
 
 1. Open a workstream linked to a PR or Linear issue. When actionable feedback arrives, Scout matches the source link to a workstream on its next poll, about every five minutes. It can reopen a completed stream and restart an offline agent.
 2. Switch away from the workstream to let Scout deliver the feedback once the agent is idle. If several streams share a link, Scout prefers an active one with an agent. Acknowledgements and resolved Linear threads are skipped.
@@ -30,7 +30,7 @@ For an unlinked conflict, Scout can start a PR workstream using a checkout and a
 
 ## Route direct review requests to Review buddy
 
-1. Connect the GitHub CLI account that receives the requests. In Settings, enable **Review buddy watches PR review requests**, clear **Pause all bots**, and click **Save preferences**.
+1. Connect the GitHub CLI account that receives the requests. Turn on **Review buddy** in the sidebar.
 2. In `~/Library/Application Support/Meridian/manager/config.json`, add the repository and the absolute path to its existing local checkout under `review_requests`. If you already have settings in this file, keep them and add the keys you need. Replace the example repository and path below with yours.
 
    ```json
@@ -50,7 +50,11 @@ If you already opened a workstream for the PR, Review buddy asks before starting
 
 ## Customize a bot
 
-Click **+** beside **Bots**, give the bot a name and initial prompt, and open its Home Chat. Custom bots run when you open their chat. In **Settings → Bot schedules and prompts**, you can see each bot’s schedule and use **Edit prompt…** to change its instructions. Changes take effect at the next launch or background run. To apply a prompt to an open chat, exit Hermes and reconnect.
+Click **+** beside **Bots**, enter a name and initial prompt, and choose **On demand**, **Hourly**, **Daily**, or **Weekly**. The Schedule field controls when Meridian runs the prompt. With Meridian open and the bot enabled, a new scheduled bot runs on the next check, then at the selected interval from its last run. After time away, it runs once if due. Results appear in the bot’s **Overview → Decisions and activity**. For scheduled bots, Home Chat stays available while the schedule is paused. For on-demand bots, the switch pauses and resumes access to Home Chat.
+
+Scheduled custom bots use Hermes for both background checks and **Run now**. Hermes runs the saved prompt with the configured provider and tool permissions. Actions that still require your confirmation can be completed in Home Chat.
+
+Click the pencil beside a bot in **Settings → Bots** to edit its prompt. For custom bots, the editor also lets you change the schedule. In Settings, each bot has a switch and a trash button. Confirming deletion removes the bot and stops future runs. Existing chat files and workstreams are kept. Changes apply to the next background run. To apply a prompt to an open Home Chat, exit Hermes and reconnect.
 
 Install [Hermes Agent](https://hermes-agent.nousresearch.com/docs/) and run `hermes model` to configure the provider. Meridian uses the local Hermes CLI for Manager, Scout, Review buddy, and custom Home Chats. Each chat has a named session. When upgrading from Claude Home Chats, Hermes starts a new conversation and can consult the prior Claude transcript. Existing workstream terminals and the review agent use their selected coding CLI.
 

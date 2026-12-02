@@ -1,14 +1,12 @@
 import SwiftUI
 
 private struct AppPreferences: Decodable {
-    let paused, watchComments, watchReviews, linearStored, linearEnvironment: Bool
+    let linearStored, linearEnvironment: Bool
 }
 private struct SettingsResult: Decodable { let ok: Bool; let message: String }
 
 struct AppSettingsView: View {
-    @State private var paused = true
-    @State private var watchComments = true
-    @State private var watchReviews = true
+    @ObservedObject var manager: ManagerStore
     @State private var linearStored = false
     @State private var linearEnvironment = false
     @State private var key = ""
@@ -17,15 +15,15 @@ struct AppSettingsView: View {
     @State private var message = ""
     @State private var failed = false
     @State private var removing = false
+    @State private var profiles: [BotProfile]?
+    @State private var editing: BotProfile?
+    @State private var deleting: BotProfile?
+    @State private var profileRevision = 0
+    @State private var profileError: String?
 
-    private func load(updatePreferences: Bool = true) async throws {
+    private func load() async throws {
         let data = try await Bridge.run(["settings", "state"])
         let state = try JSONDecoder().decode(AppPreferences.self, from: data)
-        if updatePreferences {
-            paused = state.paused
-            watchComments = state.watchComments
-            watchReviews = state.watchReviews
-        }
         linearStored = state.linearStored
         linearEnvironment = state.linearEnvironment
         loaded = true
@@ -42,7 +40,7 @@ struct AppSettingsView: View {
                 let result = try JSONDecoder().decode(SettingsResult.self, from: data)
                 message = result.message
                 if action == "save-linear" { key = "" }
-                try await load(updatePreferences: action == "preferences")
+                try await load()
             } catch {
                 failed = true
                 message = error.localizedDescription
@@ -50,19 +48,54 @@ struct AppSettingsView: View {
         }
     }
 
-    var body: some View {
-        Form {
-            Section("Bots") {
-                Toggle("Pause all bots", isOn: $paused)
-                Toggle("Scout watches GitHub and Linear", isOn: $watchComments)
-                Toggle("Review buddy watches PR review requests", isOn: $watchReviews)
-                Text("Enabled automations run while Meridian is open.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button("Save preferences") {
-                    perform("preferences", payload: ["paused": paused, "watchComments": watchComments, "watchReviews": watchReviews])
+    private var botSettings: some View {
+        Section("Bots") {
+            if profiles == nil && profileError == nil {
+                ProgressView("Loading bots…").controlSize(.small)
+            }
+            if profiles?.isEmpty == true { Text("No bots").foregroundStyle(.secondary) }
+            ForEach(profiles ?? []) { profile in
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 10) {
+                        Text(profile.name).fontWeight(.semibold)
+                        Spacer()
+                        Button { editing = profile } label: { Image(systemName: "pencil") }
+                            .accessibilityLabel("Edit \(profile.name)").help("Edit \(profile.name)")
+                        Button { deleting = profile } label: { Image(systemName: "trash") }
+                            .accessibilityLabel("Delete \(profile.name)").help("Delete \(profile.name)")
+                        if let bot = manager.state?.bots.first(where: { $0.id == profile.id }) {
+                            BotEnabledToggle(store: manager, bot: bot)
+                                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                        }
+                    }.buttonStyle(.borderless)
+                    Text(profile.schedule)
+                    Text("Initial prompt: \(profile.prompt)")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
             }
-            BotPromptSettings()
+            if let profileError {
+                Text(profileError).foregroundStyle(.red)
+                Button("Retry") { profileRevision += 1 }
+            }
+        }
+    }
+
+    private func deleteBot(_ profile: BotProfile) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await Bridge.run(["bot-delete", profile.id])
+                profiles?.removeAll { $0.id == profile.id }
+                NotificationCenter.default.post(name: .botProfilesChanged, object: nil)
+                await manager.refresh()
+            } catch { profileError = error.localizedDescription }
+        }
+    }
+
+    var body: some View {
+        Form {
+            botSettings
             Section("Linear") {
                 Text(linearStored ? "API key saved in macOS Keychain" : "No API key saved")
                     .foregroundStyle(.secondary)
@@ -105,6 +138,26 @@ struct AppSettingsView: View {
             defer { busy = false }
             do { try await load() }
             catch { failed = true; message = error.localizedDescription }
+        }
+        .task(id: profileRevision) {
+            do {
+                let data = try await Bridge.run(["bot-profiles"])
+                guard !Task.isCancelled else { return }
+                profiles = try JSONDecoder().decode([BotProfile].self, from: data)
+                profileError = nil
+            } catch { if !Task.isCancelled { profileError = error.localizedDescription } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .botProfilesChanged)) { _ in profileRevision += 1 }
+        .sheet(item: $editing) { profile in
+            BotPromptEditor(profile: profile, close: { editing = nil })
+        }
+        .alert("Delete \(deleting?.name ?? "bot")?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { profile in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) { deleteBot(profile) }
+        } message: { _ in
+            Text("This removes the bot from Meridian and stops future scheduled runs.")
         }
         .onDisappear { key = "" }
         .confirmationDialog("Remove the saved Linear key?", isPresented: $removing) {

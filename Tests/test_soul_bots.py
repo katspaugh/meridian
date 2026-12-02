@@ -29,6 +29,62 @@ class BotTests(Fixture):
                 bot_profiles.save(self.bridge, payload)
         self.assertEqual(len(bot_profiles.catalog(self.root)), 4)
 
+    def test_daily_schedule_persists_and_runs_once_when_due(self):
+        profile = bot_profiles.save(self.bridge, dict(name="Mobile", prompt="Check mobile usage.", frequency="daily"))
+        bot = profile["id"]
+        self.assertIn(profile, bots.settings_profiles(self.root))
+        with patch.object(self.bridge, "run_custom_bot", create=True, return_value="Usage checked.") as worker:
+            with patch.object(bots.time, "time", return_value=200000):
+                self.assertTrue(self.states()[bot]["due"])
+                with manager.try_lock(self.bridge, bot + ".worker"):
+                    bots.run(self.bridge, bot)
+                worker.assert_not_called()
+                bots.run(self.bridge, bot)
+                bots.run(self.bridge, bot)
+                worker.assert_called_once_with(profile)
+            with patch.object(bots.time, "time", return_value=286399):
+                self.assertFalse(self.states()[bot]["due"])
+            with patch.object(bots.time, "time", return_value=286400):
+                self.assertTrue(self.states()[bot]["due"])
+                with self.db() as db:
+                    store.set_setting(db, "paused", "1")
+                bots.run(self.bridge, bot)
+                worker.assert_called_once()
+                self.assertFalse(self.states()[bot]["due"])
+                with self.db() as db:
+                    store.set_setting(db, "bot_paused:" + bot, "0")
+                self.assertTrue(self.states()[bot]["due"])
+                bots.run(self.bridge, bot)
+                self.assertEqual(worker.call_count, 2)
+                with self.db() as db:
+                    store.set_setting(db, "bot_paused:" + bot, "1")
+                bots.run(self.bridge, bot, manual=True)
+                self.assertEqual(worker.call_count, 2)
+            with self.db() as db:
+                event = store.state(db)["events"][0]
+                self.assertEqual((event["bot"], event["summary"]), (bot, "Usage checked."))
+
+    def test_edit_legacy_bot_schedule_and_preserve_it_on_prompt_only_edit(self):
+        bot = "custom-" + "0" * 32
+        path = self.root / "manager" / "bots.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({bot: dict(name="Mobile", prompt="Check daily.")}))
+        self.assertEqual(bot_profiles.get(self.root, bot)["frequency"], "onDemand")
+        def update(**fields):
+            return bot_profiles.save(self.bridge, dict(prompt="Check daily.", **fields), bot)
+        update(previousFrequency="onDemand", frequency="daily")
+        self.assertEqual(update()["frequency"], "daily")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            update(previousFrequency="onDemand", frequency="weekly")
+        with self.assertRaisesRegex(ValueError, "schedule"):
+            update(frequency="sometimes")
+        with patch.object(self.bridge, "run_custom_bot", create=True, side_effect=ValueError("Login needed.")):
+            bots.run(self.bridge, bot)
+        self.assertEqual(self.states()[bot]["errors"], ["Login needed."])
+        self.assertFalse(self.states()[bot]["due"])
+        update(frequency="onDemand")
+        self.assertFalse(self.states()[bot]["hasWorker"])
+
     def test_settings_pair_saved_prompts_with_worker_intervals(self):
         custom = bot_profiles.save(self.bridge, dict(name="Docs", prompt="Check docs."))
         bot_profiles.save(self.bridge, dict(prompt="Check release PRs."), "reviews")

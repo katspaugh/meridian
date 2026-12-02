@@ -10,6 +10,7 @@ import struct
 import subprocess
 import time
 
+import manager_store
 import pipeline_tracker as tracker
 import workstream_log as trace
 import workstream_links as links
@@ -108,6 +109,44 @@ def status(thread, turn):
     return "Review", reply or "Codex finished its turn."
 
 
+def observe_prompts(db, key, path, cache):
+    """Consume complete user-message records, including follow-ups during an active turn."""
+    if not path:
+        return
+    try:
+        with open(path, "rb") as rollout:
+            offset = cache.get(("offset", path), 0)
+            if offset <= os.fstat(rollout.fileno()).st_size:
+                rollout.seek(offset)
+            offset = rollout.tell()
+            for line in rollout:
+                if not line.endswith(b"\n"):
+                    break
+                offset = rollout.tell()
+                if b'"UserMessage"' not in line and b'"user_message"' not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "event_msg":
+                    continue
+                stamp = tracker.timestamp(record.get("timestamp"))
+                if stamp < cache["started"]:
+                    continue
+                event = record.get("payload") or {}
+                if event.get("type") == "user_message":
+                    prompt = event.get("message", "")
+                elif event.get("type") == "item_completed" and (event.get("item") or {}).get("type") == "UserMessage":
+                    prompt = "".join(part["text"] for part in event["item"]["content"] if part["type"] == "text")
+                else:
+                    continue
+                manager_store.record_user_prompt_time(db, key, prompt, now=stamp)
+            cache[("offset", path)] = offset
+    except OSError:
+        return
+
+
 def observe(client, db, key, previous, cache):
     ids = []
     cursor = None
@@ -126,6 +165,8 @@ def observe(client, db, key, previous, cache):
             continue
         latest = None
         new_turn = False
+        if not parent:
+            observe_prompts(db, key, thread.get("path"), cache)
         if thread["status"]["type"] == "active":
             cache.pop(identity, None)
         else:
@@ -179,6 +220,7 @@ def observe(client, db, key, previous, cache):
 
 def run(key, db, directory, beads, guide):
     path = endpoint(directory,key)
+    started = time.time()
     path.unlink(missing_ok=True)
     previous = db.execute("SELECT session FROM activity WHERE id=?", (key,)).fetchone()[0]
     def shutdown(signum, frame):
@@ -213,7 +255,7 @@ def run(key, db, directory, beads, guide):
         tui = subprocess.Popen(args)
         trace.record(f"Codex TUI started pid={tui.pid}")
         try:
-            cache = {}
+            cache = {"started": started}
             while tui.poll() is None and server.poll() is None:
                 try:
                     with contextlib.closing(Client(path)) as client:

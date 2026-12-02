@@ -236,7 +236,7 @@ class UsageLimit(Exception):
     """The provider reported a limit that another configured model might avoid."""
 
 
-def _attempt(args, context, timeout, cwd, env):
+def hermes_reply(args, context, timeout, cwd, env):
     p = subprocess.run(args, input=context, capture_output=True, text=True, encoding="utf-8",
                        timeout=timeout, cwd=cwd, env=env)
     # Stream fragments and tool output can look like verdicts. Only the terminal
@@ -249,7 +249,10 @@ def _attempt(args, context, timeout, cwd, env):
         if LIMIT.search(str(result.get("error") or result.get("text") or "")):
             raise UsageLimit()
         raise ValueError("failed run")
-    return json.loads(result["text"])
+    reply = result.get("text")
+    if not isinstance(reply, str) or not reply.strip():
+        raise ValueError("empty result")
+    return reply
 
 
 def consult(root, trigger, context, investigate=False, timeout=150, folders=()):
@@ -285,7 +288,7 @@ def consult(root, trigger, context, investigate=False, timeout=150, folders=()):
                 if remaining <= 0:
                     raise TimeoutError()
                 try:
-                    output = _attempt(args, query, remaining, cwd, env)
+                    output = json.loads(hermes_reply(args, query, remaining, cwd, env))
                     break
                 except UsageLimit:
                     if not fallback or fallback == model:

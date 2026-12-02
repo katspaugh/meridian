@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A small uppercase label that heads a sidebar, panel or dashboard section.
+/// A small uppercase label that heads a sidebar or panel section.
 struct SectionLabel: View {
     let title: String
     var count: Int? = nil

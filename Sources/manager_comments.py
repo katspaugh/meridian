@@ -479,9 +479,7 @@ def coalesce_pending(db, review_only=False):
 
 
 def delivery_paused(db, review_only):
-    comments = store.setting(db, 'watch_comments')
-    watching = store.setting(db, 'watch_reviews', comments) if review_only else comments
-    return store.paused(db) or watching == '0'
+    return store.paused(db, "reviews" if review_only else "scout")
 
 
 def clean_legacy_stream_asks(db, rows):

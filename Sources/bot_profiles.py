@@ -1,5 +1,5 @@
 """Home Chat profiles and the role instructions shared with built-in workers."""
-import contextlib
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -8,11 +8,15 @@ import sqlite3
 import tempfile
 import uuid
 
+import manager_store
+
 ROLES = {
     "manager": ("Manager", "Coordinate workstreams, prepare briefings and help agents with decisions."),
     "scout": ("Scout", "Watch GitHub and Linear for actionable feedback and route it to the right workstream."),
     "reviews": ("Review buddy", "Track direct PR review requests and the workstreams carrying out those reviews."),
 }
+
+FREQUENCIES = {"onDemand": 0, "hourly": 3600, "daily": 86400, "weekly": 604800}
 
 MANAGER_ROLE = Path(__file__).with_name("manager_role.md")
 CUSTOM_ID = re.compile(r"custom-[0-9a-f]{32}")
@@ -61,7 +65,7 @@ def hermes_chat(folder):
     if not database.is_file():
         return None
     try:
-        with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
             return db.execute("""SELECT id, COALESCE(last_activity_at, started_at) FROM sessions
                                  WHERE title=? ORDER BY started_at DESC LIMIT 1""",
                               (hermes_title(folder),)).fetchone()
@@ -76,7 +80,7 @@ def _saved(root):
         return {}
 
 
-def _profiles(saved):
+def _profiles(saved, deleted=()):
     profiles = {key: dict(id=key, name=name, prompt=description)
                 for key, (name, description) in ROLES.items()}
     profiles["manager"]["prompt"] = MANAGER_ROLE.read_text(encoding="utf-8").strip()
@@ -84,16 +88,20 @@ def _profiles(saved):
         if key in ROLES or CUSTOM_ID.fullmatch(key):
             profiles[key] = dict(id=key, name=ROLES[key][0] if key in ROLES else entry["name"],
                                  prompt=entry["prompt"])
+            if key not in ROLES:
+                profiles[key]["frequency"] = entry.get("frequency", "onDemand")
+    for bot in deleted:
+        profiles.pop(bot, None)
     return profiles
 
 
-def catalog(root):
-    return _profiles(_saved(root))
+def catalog(root, deleted=()):
+    return _profiles(_saved(root), deleted)
 
 
-def get(root, bot):
+def get(root, bot, deleted=()):
     try:
-        return catalog(root)[bot]
+        return catalog(root, deleted)[bot]
     except KeyError:
         raise ValueError("Unknown bot.") from None
 
@@ -107,7 +115,8 @@ def save(bridge, payload, bot=None):
         raise ValueError("The initial prompt must fit within 64 KB.")
     with bridge.bridge_lock():
         overrides = _saved(bridge.ROOT)
-        profiles = _profiles(overrides)
+        with closing(bridge.database()) as db:
+            profiles = _profiles(overrides, manager_store.deleted_bots(db))
         if bot is None:
             name = payload.get("name")
             if not isinstance(name, str) or not name.strip() or not name.strip().isprintable():
@@ -123,11 +132,21 @@ def save(bridge, payload, bot=None):
                 raise ValueError("This prompt has changed. Reopen the editor to load the latest version.")
             name = profiles[bot]["name"]
         profile = dict(id=bot, name=name, prompt=prompt.strip())
+        if bot not in ROLES:
+            previous = profiles.get(bot, {}).get("frequency", "onDemand")
+            if payload.get("previousFrequency", previous) != previous:
+                raise ValueError("This schedule has changed. Reopen the editor to load it.")
+            frequency = payload.get("frequency", previous)
+            if not isinstance(frequency, str) or frequency not in FREQUENCIES:
+                raise ValueError("Choose a supported bot schedule.")
+            profile["frequency"] = frequency
+        elif "frequency" in payload:
+            raise ValueError("This bot uses a built-in schedule.")
         directory = Path(bridge.ROOT) / "manager"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = directory / "bots.json"
         # Save only explicit edits so untouched built-in prompts can evolve on upgrade.
-        overrides[bot] = dict(name=name, prompt=profile["prompt"])
+        overrides[bot] = {key: value for key, value in profile.items() if key != "id"}
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as out:
             temp = Path(out.name)
             try:

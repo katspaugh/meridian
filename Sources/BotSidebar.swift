@@ -6,44 +6,34 @@ struct BotSidebar: View {
     let selectedBot: String?
     let query: String
     let openChat: (String) -> Void
+    let addBot: () -> Void
     @State private var expanded = true
-    @State private var addingBot = false
 
     var body: some View {
-        HStack {
-            Button { expanded.toggle() } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 8, weight: .semibold)).frame(width: 10)
-                    SectionLabel("Bots")
-                }
-                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }
-            .accessibilityLabel(expanded ? "Collapse bots" : "Expand bots")
-            Button { addingBot = true } label: { Image(systemName: "plus") }
-                .accessibilityLabel("Add bot").help("Add bot")
-                .sheet(isPresented: $addingBot) {
-                    BotPromptEditor { profile in
-                        expanded = true
-                        openChat(profile.id)
-                        Task { await store.refresh() }
-                    }
-                }
-            SettingsLink { Image(systemName: "slider.horizontal.3") }
-                .help("Bot settings")
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .onChange(of: selectedBot) { _, selected in
-            if selected != nil { expanded = true }
-        }
-        if expanded {
+        DisclosureGroup(isExpanded: $expanded) {
             ForEach(store.state?.bots ?? []) { bot in
                 if query.isEmpty || bot.name.localizedStandardContains(query) ||
                     bot.description.localizedStandardContains(query) {
                     botRow(bot)
                 }
             }
+        } label: {
+            HStack {
+                Button { expanded.toggle() } label: {
+                    SectionLabel("Bots")
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }
+                .accessibilityLabel(expanded ? "Collapse bots" : "Expand bots")
+                Button(action: addBot) { Image(systemName: "plus") }
+                    .accessibilityLabel("Add bot").help("Add bot")
+                SettingsLink { Image(systemName: "slider.horizontal.3") }
+                    .help("Bot settings")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+        }
+        .onChange(of: selectedBot) { _, selected in
+            if selected != nil { expanded = true }
         }
     }
 
@@ -67,42 +57,71 @@ struct BotSidebar: View {
         let status: (color: Color, label: String) = error != nil ? (.red, "Error")
             : question != nil ? (.orange, "Needs attention")
             : busy || working > 0 ? (.blue, "Running") : (Color.secondary.opacity(0.6), "Idle")
-        return Button { openChat(bot.id) } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    StatusDot(color: status.color).accessibilityLabel(status.label).accessibilityHidden(false)
-                    Text(bot.name).fontWeight(.medium).lineLimit(1)
-                    Spacer(minLength: 2)
+        return HStack(spacing: 6) {
+            Button { openChat(bot.id) } label: {
+                HStack(spacing: 6) {
+                    if bot.hasWorker {
+                        Image(systemName: "calendar.badge.clock")
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Scheduled")
+                            .overlay(alignment: .topTrailing) {
+                                StatusDot(color: status.color, size: 5).offset(x: 2, y: -2)
+                            }
+                    } else {
+                        StatusDot(color: status.color)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(bot.name).fontWeight(.medium).lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(bot.enabled ? detail : "Paused").lineLimit(1)
+                            if let time = bot.lastActivity {
+                                Text(Date(timeIntervalSince1970: time), format: .relative(presentation: .numeric, unitsStyle: .narrow))
+                                    .monospacedDigit().lineLimit(1)
+                            }
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
                     if busy {
                         ProgressView().controlSize(.mini)
                     } else if working > 0 {
-                        Text("\(working) working").font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
-                            .help("\(working) of this bot’s workstreams are running")
-                    } else if let time = bot.lastActivity {
-                        Text(Date(timeIntervalSince1970: time), format: .relative(presentation: .numeric, unitsStyle: .narrow))
-                            .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                        Text("\(working)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            .accessibilityLabel("\(working) working")
                     }
                 }
-                Text(detail)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    .padding(.leading, 15)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 6).padding(.vertical, 5)
-            .background(active ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(Rectangle())
+            .accessibilityValue(status.label)
+            .help(error.map { $0 == detail ? detail : detail + "\n" + $0 } ?? detail)
+            BotEnabledToggle(store: store, bot: bot)
+                .labelsHidden().toggleStyle(.switch).controlSize(.mini)
         }
         .buttonStyle(.plain)
-        .help(error.map { $0 == detail ? detail : detail + "\n" + $0 } ?? detail)
+        .padding(.trailing, 4).padding(.vertical, 4)
+        .background(active ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func fallbackSubtitle(_ bot: SoulBot, busy: Bool) -> String {
         if !bot.hasWorker { return "Home Chat" }
-        if store.state?.paused == true { return "Paused" }
-        if !bot.enabled { return "Watching off" }
         switch bot.id {
         case "scout": return busy ? "Checking GitHub and Linear…" : "GitHub and Linear feedback"
         case "reviews": return busy ? "Checking PR review requests…" : "Pull request reviews"
-        default: return busy ? "Preparing the workstream briefing…" : "Workstream coordination"
+        case "manager": return busy ? "Preparing the workstream briefing…" : "Workstream coordination"
+        default: return bot.description
         }
+    }
+}
+
+struct BotEnabledToggle: View {
+    @ObservedObject var store: ManagerStore
+    let bot: SoulBot
+
+    var body: some View {
+        Toggle(bot.name, isOn: Binding(
+            get: { store.pendingEnabled[bot.id] ?? bot.enabled },
+            set: { enabled in Task { await store.setEnabled(enabled, for: bot.id) } }
+        ))
+        .disabled(store.pendingEnabled[bot.id] != nil)
+        .accessibilityLabel("\(bot.name) enabled")
+        .help(bot.enabled ? "Pause \(bot.name)" : "Resume \(bot.name)")
     }
 }

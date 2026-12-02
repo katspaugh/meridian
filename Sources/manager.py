@@ -421,12 +421,7 @@ def _number(value):
 
 def watch_comments(bridge):
     with transaction(bridge) as db:
-        return comments_enabled(bridge, db)
-
-
-def comments_enabled(bridge, db):
-    value = store.setting(db, "watch_comments")
-    return value == "1" if value is not None else brain.config(bridge.ROOT).get("watch_comments", True)
+        return store.watch_preference(db, "scout", bridge.ROOT)
 
 
 def state(bridge):
@@ -562,14 +557,11 @@ def _act_one(bridge, item, stream, trigger, summary, exclude):
     terminal, action, message = item["terminal"], item["action"], str(item.get("message") or "")
     # Sweep actions count towards the loop guard; what the boss asked for in chat does not.
     guarded = trigger in ("sweep", "comments", "reviews")
-    if trigger == "reviews":
-        import soul_bots
-        if not soul_bots.watching(bridge, "reviews"):
-            return "review monitoring is disabled"
-    if trigger == "comments" and not watch_comments(bridge):
-        return "comment monitoring is disabled"
     if guarded:
         with transaction(bridge) as db:
+            bot = {"comments": "scout", "reviews": "reviews"}.get(trigger, "manager")
+            if store.paused(db, bot, bridge.ROOT):
+                return bot + " is paused"
             if trigger == "sweep" and store.nudges(db, terminal) >= store.MAX_NUDGES:
                 if not db.execute("SELECT 1 FROM manager_asks WHERE terminal=? AND status='open'",
                                   (terminal,)).fetchone():
@@ -578,9 +570,6 @@ def _act_one(bridge, item, stream, trigger, summary, exclude):
             # Read now, not before the consult: the boss may have switched terminals while it ran.
             if action == "tell" and terminal in (exclude, store.setting(db, "focus")):
                 return "terminal is on screen"
-    with transaction(bridge) as db:
-        if guarded and store.paused(db):
-            return "manager is paused"
     if action == "tell" and not tell(bridge, terminal, message):
         return "terminal is busy or showing a dialog"
     if action == "restart" and not restart(bridge, terminal):
@@ -652,6 +641,8 @@ def mark_swept(bridge, due):
 
 def chat(bridge, text):
     with transaction(bridge) as db:
+        if store.is_deleted(db, "manager"):
+            raise ValueError("Manager has been deleted.")
         store.add_chat(db, "user", text)
         history = db.execute("""SELECT role,text FROM manager_chat WHERE role IN ('user','manager')
                                 ORDER BY id DESC LIMIT 20""").fetchall()

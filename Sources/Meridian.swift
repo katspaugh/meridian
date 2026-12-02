@@ -35,6 +35,15 @@ struct BeadsTask: Decodable, Identifiable {
         guard status == "blocked" else { return nil }
         return nonempty(unblockAction) ?? "Ask the agent in this workstream what is missing and what you need to do to continue."
     }
+
+    // Older blockers only have a title. Use the recorded next step when one exists.
+    var isReviewWait: Bool {
+        let action = unblockAction ?? ""
+        let instruction = (action.isEmpty ? title : action).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let passive = ["wait for ", "waiting for ", "await ", "awaiting ", "no action "].contains { instruction.hasPrefix($0) }
+        let context = (title + " " + (blockedReason ?? "") + " " + instruction).lowercased()
+        return passive && (context.contains("review") || context.contains("approval"))
+    }
 }
 
 struct WorkstreamLink: Decodable, Identifiable {
@@ -58,6 +67,7 @@ struct Stream: Decodable, Identifiable {
     let linearQuestions: [LinearQuestion]?
     let live, nativeView: Bool
     let id, title, folder, reference, state, detail, created: String
+    var lastUserMessage: Double? = nil
 
     var sidebarProviders: [String] {
         let providers = Set(terminals.filter { $0.live && $0.provider != "shell" }.map(\.provider))
@@ -72,7 +82,7 @@ struct Stream: Decodable, Identifiable {
 
 extension Stream {
     private enum CodingKeys: String, CodingKey {
-        case primary, linearQuestions
+        case primary, linearQuestions, lastUserMessage
         case terminals, agents, tasks, links, pipeline, documents, provider, session, terminalSocket
         case sourceFolder, worktreeBranch, live, nativeView, id, title, folder, reference, state, detail, created
     }
@@ -102,6 +112,7 @@ extension Stream {
         state = try container.decode(String.self, forKey: .state)
         detail = try container.decode(String.self, forKey: .detail)
         created = try container.decode(String.self, forKey: .created)
+        lastUserMessage = try container.decodeIfPresent(Double.self, forKey: .lastUserMessage)
     }
 }
 
@@ -116,7 +127,7 @@ func stateColor(_ state: String) -> Color {
 }
 
 /// The sidebar's workstream sections. What needs you or is ready for review shows in each
-/// workstream's status line and on the Dashboard, so it has no section of its own.
+/// workstream's status line.
 enum Inbox: String, CaseIterable {
     case active = "Workstreams", done = "Completed"
     func includes(_ stream: Stream) -> Bool {
@@ -319,17 +330,19 @@ private struct ConnectedTerminal: View {
     }
 }
 
-struct Dashboard: View {
+struct MainWindowView: View {
     @ObservedObject var store: Store
     @ObservedObject var notifications: AttentionNotifications
     @ObservedObject var manager: ManagerStore
-    private enum Pane { case workstream, meridian, dashboard }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private enum Pane { case workstream, meridian }
     @State private var expanded: Set<Inbox> = [.active]
     @State private var collapsedProjects: Set<String> = []
     @State private var showingIdle: Set<String> = []
     @State private var workstreamQuery = ""
     @State private var adding = false
     @State private var botID = "manager"
+    @State private var addingBot = false
     @State private var pane = Pane.meridian
     @State private var selection: String?
     @State private var agentSelection: String?
@@ -342,7 +355,6 @@ struct Dashboard: View {
     @State private var appearance: String?
     @AppStorage("inspectorVisible") private var inspectorVisible = true
     @AppStorage("botPanelVisible") private var botPanelVisible = true
-    @State private var pendingPause: Bool?
     @AppStorage("lastWorkstreamFolder") private var lastFolder = ""
     @AppStorage("recentWorkstreamFolders") private var recentFoldersJSON = "[]"
 
@@ -637,25 +649,15 @@ struct Dashboard: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             List {
-                Button { pane = .dashboard } label: {
-                    HStack {
-                        Label("Dashboard", systemImage: "list.bullet.rectangle").fontWeight(.medium)
-                        Spacer(minLength: 4)
-                        if waitingCount > 0 {
-                            Text("\(waitingCount)").font(.system(size: 11)).monospacedDigit().foregroundStyle(.orange)
-                                .accessibilityLabel("\(waitingCount) waiting on you")
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).disabled(switching)
-                .listRowBackground(selectionFill(pane == .dashboard))
                 BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.displayState == "Working" }.map(\.id)),
-                           selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot)
+                           selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot,
+                           addBot: { addingBot = true })
                     .disabled(switching)
                 workstreamList
             }
-            // Scoped to the open workstream; on the Dashboard and bot chats it covers every workstream.
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25),
+                       value: store.rows.filter(Inbox.active.includes).compactMap(\.lastUserMessage).max())
+            // Scoped to the open workstream; in bot chats it covers every workstream.
             let scope = pane == .workstream ? selected : nil
             ManagerSlot(stream: scope, streams: store.rows,
                         asks: manager.state?.asks.filter { scope == nil ? !$0.stream.isEmpty : $0.stream == scope?.id } ?? [],
@@ -669,18 +671,8 @@ struct Dashboard: View {
         .navigationSplitViewColumnWidth(min: 205, ideal: 265, max: 360)
     }
 
-    private var waitingCount: Int {
-        store.rows.compactMap { DashboardItem($0, pulls: store.pulls) }.filter(\.waitsOnYou).count
-    }
-
     private var paneSubtitle: String {
         switch pane {
-        case .dashboard:
-            let items = store.rows.compactMap { DashboardItem($0, pulls: store.pulls) }
-            let waiting = items.filter(\.waitsOnYou).count
-            let ready = items.count - waiting
-            let running = store.rows.filter { $0.state != "Done" && $0.displayState == "Working" }.count
-            return "\(waiting) waiting on you · \(ready) ready · \(running) in progress"
         case .meridian:
             guard let time = selectedBot?.lastActivity else { return selectedBot == nil ? "" : "No activity recorded yet" }
             let date = Date(timeIntervalSince1970: time)
@@ -701,42 +693,18 @@ struct Dashboard: View {
         return "Show " + name + (asks > 0 ? " (\(asks))" : "")
     }
 
-    private var pauseToggle: some View {
-        HStack(spacing: 8) {
-            Text("Pause all bots").font(.system(size: 12)).foregroundStyle(.secondary)
-            pauseSwitch.labelsHidden()
-        }
-    }
-
-    private var pauseSwitch: some View {
-        Toggle("Pause all bots", isOn: Binding(get: { pendingPause ?? manager.state?.paused ?? false }, set: { paused in
-            pendingPause = paused
-            Task {
-                await manager.setPaused(paused)
-                pendingPause = nil
-            }
-        }))
-        .toggleStyle(.switch).controlSize(.mini).disabled(manager.state == nil)
-        .help("Pauses automatic reviews and follow-ups. Direct requests in this chat still work.")
-    }
-
-    /// The header's trailing controls: run and pause for bots, the panel toggle, then New workstream.
     private var windowActions: some View {
         HStack(spacing: 12) {
-            if pane == .meridian, let bot = selectedBot {
-                if !botPanelVisible && bot.hasWorker {
-                    Button(bot.id == "manager" ? "Refresh briefing" : "Run now") {
-                        Task { await manager.runBot(bot.id, manual: true) }
-                    }
-                    .buttonStyle(HeaderButtonStyle())
-                    .disabled(manager.running.contains(bot.id) || !bot.enabled
-                              || (bot.id != "manager" && manager.state?.paused == true))
-                    .help("Run \(bot.name) now")
+            if pane == .meridian, let bot = selectedBot, !botPanelVisible && bot.hasWorker {
+                Button(bot.id == "manager" ? "Refresh briefing" : "Run now") {
+                    Task { await manager.runBot(bot.id, manual: true) }
                 }
-                pauseToggle
+                .buttonStyle(HeaderButtonStyle())
+                .disabled(manager.running.contains(bot.id) || (bot.id != "manager" && !bot.enabled))
+                .help("Run \(bot.name) now")
                 Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1, height: 18)
             }
-            if pane != .dashboard {
+            if pane == .workstream || selectedBot != nil {
                 Button(panelToggleTitle) {
                     if pane == .meridian { botPanelVisible.toggle() } else { inspectorVisible.toggle() }
                 }
@@ -754,7 +722,6 @@ struct Dashboard: View {
 
     private var paneTitle: String {
         switch pane {
-        case .dashboard: "Dashboard"
         case .meridian: selectedBot?.name ?? "Bots"
         case .workstream: selected?.title ?? "Workstreams"
         }
@@ -780,11 +747,15 @@ struct Dashboard: View {
                         } else if let error = manager.loadError {
                             ContentUnavailableView("Couldn’t load bots", systemImage: "exclamationmark.circle",
                                                    description: Text(error))
+                        } else if manager.state?.bots.isEmpty == true {
+                            ContentUnavailableView {
+                                Label("No bots", systemImage: "bubble.left")
+                            } actions: {
+                                Button("Add bot") { addingBot = true }
+                            }
                         } else {
                             ProgressView("Loading bots…").frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                    } else if pane == .dashboard {
-                        activityDashboard
                     } else if let stream = selected {
                         let terminal = selectedTerminal(stream)
                         HSplitView {
@@ -874,7 +845,7 @@ struct Dashboard: View {
             }
         }
         .focusedSceneValue(\.closeWorkstreamTerminal, closeTerminalAction)
-        .focusedSceneValue(\.openManagerChat, { openBot("manager") })
+        .focusedSceneValue(\.openManagerChat, manager.state?.bots.contains { $0.id == "manager" } == true ? { openBot("manager") } : nil)
         .task {
             WorkstreamLog.record("terminal appearance load begin")
             appearance = await GhosttyAppearance.load()
@@ -890,6 +861,15 @@ struct Dashboard: View {
             if !ids.contains(selection ?? "") {
                 selection = store.rows.first(where: Inbox.active.includes)?.id ?? ids.first
                 if selected?.state == "Done" { expanded.insert(.done) }
+            }
+        }
+        .onChange(of: manager.state?.bots.map(\.id), initial: true) { _, ids in
+            if let ids, !ids.contains(botID) { botID = ids.first ?? "" }
+        }
+        .sheet(isPresented: $addingBot) {
+            BotPromptEditor(profile: nil, close: { addingBot = false }) { saved in
+                openBot(saved.id)
+                Task { await manager.refresh() }
             }
         }
         .sheet(isPresented: $adding) {
@@ -933,33 +913,6 @@ struct Dashboard: View {
         workstreamQuery = ""
         botID = id
         pane = .meridian
-    }
-
-    private var activityDashboard: some View {
-        ActivityDashboard(streams: store.rows, pulls: store.pulls, openConversation: { stream, terminal, agent in
-            workstreamQuery = ""
-            revealProject(of: stream)
-            if let terminal { rememberTerminal(terminal.id, in: stream) }
-            if agent != nil { expandedStreams.insert(stream.id) }
-            selectTerminal(stream, agent: agent)
-        }, openBlocker: openBlocker, complete: { streams in
-            Task {
-                // One at a time: the store drops a command while another is running.
-                for stream in streams {
-                    guard let current = store.rows.first(where: { $0.id == stream.id }),
-                          current.canCompleteFromDashboard(pulls: store.pulls) else { continue }
-                    _ = await store.perform(["close", current.id])
-                }
-            }
-        }, reopen: { streams in
-            Task {
-                for stream in streams {
-                    guard store.rows.first(where: { $0.id == stream.id })?.state == "Done" else { continue }
-                    _ = await store.perform(["reopen", stream.id])
-                }
-            }
-        }, newStream: { adding = true })
-        .disabled(store.busy || switching)
     }
 
     private func openBlocker(_ stream: Stream, _ task: BeadsTask) {
@@ -1220,13 +1173,13 @@ struct NewStream: View {
     @Environment(\.openWindow) private var openWindow
     var body: some Scene {
         Window("Meridian", id: "dashboard") {
-            Dashboard(store: notifications.store, notifications: notifications, manager: notifications.manager)
+            MainWindowView(store: notifications.store, notifications: notifications, manager: notifications.manager)
         }.defaultSize(width: 1080, height: 760)
         .commands { TerminalCommands() }
         .onChange(of: notifications.destination) { _, id in
             if id != nil { openWindow(id: "dashboard") }
         }
-        Settings { AppSettingsView() }
+        Settings { AppSettingsView(manager: notifications.manager) }
         WindowGroup("Document", id: "document", for: URL.self) { $url in
             if let url { DocumentWindow(url: url) }
         }.defaultSize(width: 760, height: 820)

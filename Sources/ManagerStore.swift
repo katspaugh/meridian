@@ -18,6 +18,7 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
     @Published private(set) var loadError: String?
     @Published private(set) var running: Set<String> = []
     @Published private(set) var failures: [String: String] = [:]
+    @Published private(set) var pendingEnabled: [String: Bool] = [:]
     private var refreshID = 0
 
     /// Returns whether a fresh state was loaded; on failure the previous state stays.
@@ -47,7 +48,16 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
         await refresh()
     }
 
-    func setPaused(_ paused: Bool) async { await run(["manager-pause", paused ? "1" : "0"]) }
+    func setEnabled(_ enabled: Bool, for bot: String) async {
+        guard pendingEnabled[bot] == nil else { return }
+        pendingEnabled[bot] = enabled
+        defer { pendingEnabled[bot] = nil }
+        do {
+            _ = try await Bridge.run(["bot-pause", bot, enabled ? "0" : "1"])
+            failures[bot] = nil
+        } catch { failures[bot] = error.localizedDescription }
+        await refresh()
+    }
     func markSeen(_ bot: String, events: [ManagerEvent]) async {
         let ids = events.filter { $0.bot == bot && !$0.seen }.map { String($0.id) }
         if !ids.isEmpty { await run(["manager-seen"] + ids) }
@@ -277,8 +287,8 @@ struct CommentInbox: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Comment follow-ups").font(.headline)
-                if store.state?.paused == true {
-                    Text("Meridian is paused. Comment monitoring is paused too.").foregroundStyle(.secondary)
+                if store.state?.bots.first(where: { $0.id == "scout" })?.enabled == false {
+                    Text("Scout is paused.").foregroundStyle(.secondary)
                 }
                 ForEach(store.state?.commentErrors ?? [], id: \.self) { Text($0).font(.callout).textSelection(.enabled) }
                 if asks.isEmpty { Text("No comments need a new workstream.").foregroundStyle(.secondary) }

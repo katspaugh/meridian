@@ -66,6 +66,38 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,NULL)", (key, sid, state, detail))
         return key
 
+    def test_sidebar_recency_tracks_owner_messages_across_terminals(self):
+        codex = self.register()
+        claude = self.parent['id']
+        self.assertIsNone(streams.streams()[0]['lastUserMessage'])
+        rollout = self.root / 'rollout.jsonl'
+        cache = {'started': 100}
+
+        def line(seconds, payload):
+            return json.dumps(dict(type='event_msg', timestamp='1970-01-01T00:02:%02dZ' % seconds,
+                                   payload=payload))
+
+        followup = line(4, dict(type='item_completed', item=dict(type='UserMessage',
+                            content=[dict(type='text', text='A follow-up')])))
+        rollout.write_text(line(1, dict(type='user_message', message='From the owner')) + '\n' +
+                           line(2, dict(type='user_message', message='Automated nudge')) + '\n' +
+                           line(3, dict(type='item_completed', item=dict(type='AgentMessage'))) + '\n' + followup)
+        with streams.database() as db:
+            streams.manager_store.note_user_prompt(db, claude, 'From Claude', now=120)
+            streams.manager_store.note_tell(db, codex, 'Automated nudge', now=122)
+            streams.codex_session.observe_prompts(db, codex, rollout, cache)
+        self.assertEqual(streams.streams()[0]['lastUserMessage'], 121)
+        with rollout.open('a') as f:
+            f.write('\n')
+        with streams.database() as db:
+            streams.codex_session.observe_prompts(db, codex, rollout, cache)
+        streams.mark_terminal_closed(codex)
+        self.assertEqual(streams.streams()[0]['lastUserMessage'], 124)
+        with streams.database() as db:
+            streams.manager_store.note_user_prompt(db, claude, 'Latest', now=125)
+            streams.codex_session.observe_prompts(db, codex, rollout, {'started': 130})
+        self.assertEqual(streams.streams()[0]['lastUserMessage'], 125)
+
     def test_existing_activity_migrates_without_changing_session_or_socket(self):
         with streams.database() as db:
             db.execute("INSERT INTO activity VALUES (?,?,?,?,NULL)", (self.parent['id'], "original-session", "Working", "Original"))
@@ -154,6 +186,41 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.live.add(path.name)
             self.assertEqual(streams.manager_terminal(), path)
             run.assert_called_once()
+
+    def test_custom_bot_sends_scheduled_prompt_to_hermes(self):
+        profile = dict(id="custom-" + "0" * 32, name="Review", prompt="List pull requests.")
+        with patch.object(streams.manager.brain, "hermes_reply", return_value="Checked.") as run:
+            self.assertEqual(streams.run_custom_bot(profile), "Checked.")
+        args, prompt, timeout, folder, env = run.call_args.args
+        self.assertEqual(args[:3], ["hermes", "--cli", "chat"])
+        self.assertIn("--oneshot", args)
+        self.assertEqual(prompt, profile["prompt"])
+        self.assertIn(profile["id"], env["HERMES_EPHEMERAL_SYSTEM_PROMPT"])
+        self.assertNotIn("HERMES_YOLO_MODE", env)
+
+    def test_bot_chats_have_independent_sockets_roles_and_resume_ids(self):
+        config = self.root / "claude-config"
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(config)), \
+             patch.object(streams.shutil, "which", side_effect=lambda tool: tool), patch.object(streams, "run") as run:
+            sessions = {}
+            for bot in ("manager", "scout", "reviews"):
+                path = streams.manager_terminal(bot)
+                args = run.call_args.args[0]
+                sid = args[args.index("--continue") + 1]
+                sessions[bot] = (path, sid, run.call_args.kwargs["cwd"])
+                if bot != "manager":
+                    self.assertIn("bot-context " + bot, (run.call_args.kwargs["cwd"] / "AGENTS.md").read_text())
+                self.live.add(path.name)
+            self.assertTrue(all(len(set(values)) == 3 for values in zip(*sessions.values())))
+            for bot, (path, _, _) in sessions.items():
+                self.assertEqual(streams.manager_terminal(bot), path)
+            self.assertEqual(run.call_count, 3)
+            self.live.remove(sessions["scout"][0].name)
+            streams.manager_terminal("scout")
+            self.assertIn("--continue", run.call_args.args[0])
+            self.assertIn(sessions["scout"][1], run.call_args.args[0])
+            with self.assertRaises(ValueError):
+                streams.manager_terminal("../unknown")
 
     def test_saved_claude_transcript_is_available_to_the_same_bot_on_upgrade(self):
         config = self.root / "claude-config"
