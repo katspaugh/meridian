@@ -26,18 +26,18 @@ struct BotSidebar: View {
                 .accessibilityLabel(expanded ? "Collapse bots" : "Expand bots")
                 Button { addingBot = true } label: { Image(systemName: "plus") }
                     .accessibilityLabel("Add bot").help("Add bot")
-                    .sheet(isPresented: $addingBot) {
-                        BotPromptEditor { profile in
-                            expanded = true
-                            openChat(profile.id)
-                            Task { await store.refresh() }
-                        }
-                    }
                 SettingsLink { Image(systemName: "slider.horizontal.3") }
                     .help("Bot settings")
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+        }
+        .sheet(isPresented: $addingBot) {
+            BotPromptEditor { profile in
+                expanded = true
+                openChat(profile.id)
+                Task { await store.refresh() }
+            }
         }
         .onChange(of: selectedBot) { _, selected in
             if selected != nil { expanded = true }

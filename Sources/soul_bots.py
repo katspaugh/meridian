@@ -73,8 +73,12 @@ def statuses(bridge, db, rows, state):
     for bot, profile in bot_profiles.catalog(bridge.ROOT).items():
         name = profile["name"]
         if bot not in bot_profiles.ROLES:
-            result.append(dict(id=bot, name=name, description="Home Chat", hasWorker=False, enabled=True,
-                               due=False, lastRun=None, errors=[], streams=[]))
+            interval = bot_profiles.FREQUENCIES[profile["frequency"]]
+            last = manager._number(store.setting(db, bot + "_poll_time"))
+            error = store.setting(db, bot + "_error") if interval else None
+            result.append(dict(id=bot, name=name, description=profile["prompt"], hasWorker=bool(interval), enabled=True,
+                               due=bool(interval) and not state["paused"] and time.time() - last >= interval,
+                               lastRun=last or None, errors=[error] if error else [], streams=[]))
             continue
         description = bot_profiles.ROLES[bot][1]
         enabled = bot == "manager" or watch_enabled(bridge, db, bot)
@@ -92,10 +96,31 @@ def statuses(bridge, db, rows, state):
 
 
 def run(bridge, bot, manual=False, exclude=None):
-    if bot not in bot_profiles.ROLES:
-        raise ValueError("This bot has no background worker.")
+    if bot not in bot_profiles.ROLES and not bot_profiles.CUSTOM_ID.fullmatch(bot):
+        raise ValueError("Unknown bot.")
     with manager.try_lock(bridge, bot + ".worker") as acquired:
         if not acquired:
+            return
+        if bot not in bot_profiles.ROLES:
+            profile = bot_profiles.get(bridge.ROOT, bot)
+            interval = bot_profiles.FREQUENCIES[profile["frequency"]]
+            if not interval:
+                raise ValueError("This bot has no background worker.")
+            with manager.transaction(bridge) as db:
+                key = bot + "_poll_time"
+                now = time.time()
+                if store.paused(db) or (not manual and now - manager._number(store.setting(db, key)) < interval):
+                    return
+                store.set_setting(db, key, str(now))
+            try:
+                summary = bridge.run_custom_bot(profile)
+                error = ""
+            except (OSError, ValueError, TimeoutError) as exc:
+                error = str(exc)
+                summary = error
+            with manager.transaction(bridge) as db:
+                store.set_setting(db, bot + "_error", error)
+                store.record_event(db, "", "", "custom", "unavailable" if error else "completed", summary, {"bot": bot})
             return
         if bot == "manager":
             with manager.transaction(bridge) as db:

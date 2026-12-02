@@ -50,6 +50,8 @@ If you already opened a workstream for the PR, Review buddy asks before starting
 
 ## Customize a bot
 
-Click **+** beside **Bots**, give the bot a name and initial prompt, and open its Home Chat. Custom bots run when you open their chat. In **Settings → Bot schedules and prompts**, you can see each bot’s schedule and use **Edit prompt…** to change its instructions. Changes take effect at the next launch or background run. To apply a prompt to an open chat, exit Claude and reconnect.
+Click **+** beside **Bots**, enter a name and initial prompt, and choose **On demand**, **Hourly**, **Daily**, or **Weekly**. The Schedule field controls when Meridian runs the prompt. With Meridian open and bots unpaused, a new scheduled bot runs on the next check, then at the selected interval from its last run. After time away, it runs once if due. Results appear in the bot’s **Overview → Decisions and activity**. Home Chat stays available separately.
+
+In **Settings → Bot schedules and prompts**, choose **Edit bot…** to change a custom bot’s schedule or prompt. Existing custom bots start on demand. Built-in bots have an **Edit prompt…** button. Changes apply to the next background run. To apply a prompt to an open Home Chat, exit Claude and reconnect.
 
 Manager’s background assessments run through `claude -p` on your local login, with file reading and search, web access, and read-only GitHub CLI and Beads commands. In `manager/config.json`, `model` selects the assessment model (default `fable`) and `fallback_model` selects the retry model (default `opus`) if the first hits a usage limit. Look in the overview for monitoring errors. Previously queued follow-ups can still be delivered while new comments await classification.

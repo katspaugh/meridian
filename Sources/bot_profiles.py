@@ -12,6 +12,8 @@ ROLES = {
     "reviews": ("Review buddy", "Track direct PR review requests and the workstreams carrying out those reviews."),
 }
 
+FREQUENCIES = {"onDemand": 0, "hourly": 3600, "daily": 86400, "weekly": 604800}
+
 MANAGER_ROLE = Path(__file__).with_name("manager_role.md")
 CUSTOM_ID = re.compile(r"custom-[0-9a-f]{32}")
 
@@ -50,6 +52,8 @@ def _profiles(saved):
         if key in ROLES or CUSTOM_ID.fullmatch(key):
             profiles[key] = dict(id=key, name=ROLES[key][0] if key in ROLES else entry["name"],
                                  prompt=entry["prompt"])
+            if key not in ROLES:
+                profiles[key]["frequency"] = entry.get("frequency", "onDemand")
     return profiles
 
 
@@ -89,11 +93,21 @@ def save(bridge, payload, bot=None):
                 raise ValueError("This prompt has changed. Reopen the editor to load the latest version.")
             name = profiles[bot]["name"]
         profile = dict(id=bot, name=name, prompt=prompt.strip())
+        if bot not in ROLES:
+            previous = profiles.get(bot, {}).get("frequency", "onDemand")
+            if payload.get("previousFrequency", previous) != previous:
+                raise ValueError("This schedule has changed. Reopen the editor to load it.")
+            frequency = payload.get("frequency", previous)
+            if not isinstance(frequency, str) or frequency not in FREQUENCIES:
+                raise ValueError("Choose a supported bot schedule.")
+            profile["frequency"] = frequency
+        elif "frequency" in payload:
+            raise ValueError("This bot uses a built-in schedule.")
         directory = Path(bridge.ROOT) / "manager"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = directory / "bots.json"
         # Save only explicit edits so untouched built-in prompts can evolve on upgrade.
-        overrides[bot] = dict(name=name, prompt=profile["prompt"])
+        overrides[bot] = {key: value for key, value in profile.items() if key != "id"}
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as out:
             temp = Path(out.name)
             try:
