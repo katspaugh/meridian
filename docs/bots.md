@@ -10,7 +10,7 @@ Open **Bots** in the sidebar and select a bot. Its **Home Chat** uses your local
 | **Scout** | See where new GitHub or Linear feedback went, or pick a checkout for feedback Scout couldn’t route. |
 | **Review buddy** | See incoming direct PR review requests and the workstreams reviewing them. |
 
-In Manager’s briefing, expand **Other items blocked on you** and select a task to open its blocker. The **From Manager** card at the foot of the sidebar shows questions and suggested actions for the selected workstream, or for all workstreams when you open the Dashboard or a bot chat. Use **Refresh** in the briefing or **Run now** in a watcher’s overview for a manual check.
+In Manager’s briefing, expand **Other items blocked on you** and select a task to open its blocker. The **From Manager** card at the foot of the sidebar shows questions and suggested actions for the selected workstream, or for all workstreams when you open a bot chat. Use **Refresh** in the briefing or **Run now** in a watcher’s overview for a manual check.
 
 To enable the watchers, open **Meridian → Settings…** (**⌘,**), turn off **Pause all bots**, select the watchers you want, and click **Save preferences**. Leave Meridian open for background checks. The first check establishes a baseline. To try the workflow, use feedback or a review request that arrives after that check. Saved checkpoints and queued feedback survive restarts.
 

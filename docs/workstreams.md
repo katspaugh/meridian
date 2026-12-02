@@ -14,16 +14,14 @@
 
 ## Find the next thing that needs you
 
-Open **Dashboard** when several agents are running. Use the project filters at the top to narrow the list. **Waiting on you** lists requests for input first. **In progress** shows what is running. PRs awaiting someone else’s review drop out of the queue.
-
 | What you see | What to do |
 | --- | --- |
-| **Needs input** | Choose **Reply** on the Dashboard to open the conversation waiting for an answer or permission. If you enabled macOS notifications, clicking an alert takes you to the relevant terminal while Meridian is open. |
-| **Open blocker** | Read **Why it’s blocked** and **To unblock** in the inspector. Follow the recorded action and tell the agent when it can continue. For an older task with only notes, ask the agent what it needs. |
-| **Ready for review** | On the Dashboard, click **Review reply** to read the agent’s answer. Choose **Open conversation** to ask for a revision. In the workstream you can use a plain terminal to inspect the diff or run tests. |
+| **Needs input** | Click **Needs input** under the workstream title to open the conversation waiting for an answer or permission. If you enabled macOS notifications, clicking an alert takes you to the relevant terminal while Meridian is open. |
+| **Blocked** | Read **Why it’s blocked** and **To unblock** in the inspector. Follow the recorded action and tell the agent when it can continue. For an older task with only notes, ask the agent what it needs. |
+| **Ready for review** | Open the workstream and select the terminal marked for review to read the agent’s answer or ask for a revision. In the workstream you can use a plain terminal to inspect the diff or run tests. |
 | Finished work | Choose **Mark complete** in the inspector. If tasks are still open, Meridian lists them before you confirm. Those tasks stay open. To continue, select the stream under **Completed** and click **Reopen** in the inspector. |
 
-On the Dashboard, **Ready to complete** lets you select finished streams and complete them together. A stream with a linked PR becomes eligible once Meridian confirms that every linked PR is merged or closed. Use **Undo** to reopen streams you just completed from the Dashboard.
+Click **Ready to complete** in the sidebar to open the inspector. For workstreams with linked PRs, this status appears once every PR is merged or closed and the work is finished.
 
 Click **Hide details** or press **⌥⌘I** to toggle the inspector. Its **Tasks** list is shared across the workstream. Each terminal tab has its own status, so you can switch to the one requesting input. A plain shell can stay open while a finished agent awaits review.
 

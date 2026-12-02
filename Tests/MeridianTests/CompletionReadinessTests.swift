@@ -34,7 +34,6 @@ func completionRequiresFinishedWorkAndResolvedPRs(workState: String) throws {
         let cue = work.nextCue(pulls: pulls)
         let hasCue = if case .complete = cue { true } else { false }
         #expect(hasCue == expected, sourceLocation: sourceLocation)
-        #expect(work.canCompleteFromDashboard(pulls: pulls) == expected, sourceLocation: sourceLocation)
     }
 
     try check([:], linkedPR: false, ready: true)
