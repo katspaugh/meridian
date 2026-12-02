@@ -1,6 +1,7 @@
 """Worker isolation, scheduling and ownership across upgrades."""
 import json
 import os
+import sqlite3
 from unittest.mock import patch
 
 from test_manager_actions import Fixture
@@ -75,16 +76,29 @@ class BotTests(Fixture):
             self.assertEqual(state[custom]["lastActivity"], 700)
             self.assertIsNone(state["manager"]["lastActivity"])
 
+    def test_home_chat_activity_follows_the_selected_hermes_profile(self):
+        folder = bot_profiles.chat_folder(self.root, "scout")
+        folder.mkdir(parents=True)
+        home = self.root / "hermes"
+        profile = home / "profiles" / "work"
+        profile.mkdir(parents=True)
+        (home / "active_profile").write_text("work")
+        with sqlite3.connect(profile / "state.db") as db:
+            db.execute("CREATE TABLE sessions (id, title, started_at, last_activity_at)")
+            db.executemany("INSERT INTO sessions VALUES (?,?,?,?)", [
+                ("s1", bot_profiles.hermes_title(folder), 600, 700), ("unrelated", "personal", 800, 900)])
+        with patch.dict(os.environ, HERMES_HOME=str(home)):
+            self.assertEqual(self.states()["scout"]["lastActivity"], 700)
+            self.assertIsNone(self.states()["manager"]["lastActivity"])
+
     def test_prompt_edits_apply_to_workers_and_preserve_other_profiles(self):
         defaults = bot_profiles.catalog(self.root)
         for key in ["manager", "scout", "reviews"]:
             updated = bot_profiles.save(self.bridge, dict(prompt="Instruction for " + key,
                                         previousPrompt=defaults[key]["prompt"]), key)
             self.assertEqual(updated["id"], key)
-        with patch.object(manager.brain, "config", return_value={"model": "fable", "effort": "high"}):
-            for trigger, key in [("sweep", "manager"), ("comment", "scout")]:
-                args = manager.brain._command("claude", self.root, trigger, False, None, False, ())
-                self.assertIn("Instruction for " + key, args[args.index("--system-prompt") + 1])
+        for trigger, key in [("sweep", "manager"), ("comment", "scout")]:
+            self.assertIn("Instruction for " + key, manager.brain._prompt(self.root, trigger, [], False))
         with self.assertRaisesRegex(ValueError, "changed"):
             bot_profiles.save(self.bridge, dict(prompt="Stale edit", previousPrompt=defaults["reviews"]["prompt"]), "reviews")
         self.assertEqual(bot_profiles.get(self.root, "reviews")["prompt"], "Instruction for reviews")

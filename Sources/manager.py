@@ -8,7 +8,6 @@ import re
 import subprocess
 import time
 import unicodedata
-import uuid
 
 import manager_brain as brain
 import manager_store as store
@@ -66,7 +65,7 @@ CHAT = ("# Trigger: chat\nThe boss is writing to you. Answer in `reply`, conclus
         " Add any preference or standing instruction the boss states to `remember`. You cannot create workstreams through chat yet. When asked to create one, explain that the boss can use New workstream in the chat header; never claim to have created it.")
 SWEEP_PAUSED = "You are paused: return no actions."
 CHAT_ACTION = "The boss asked for this in chat."
-UNREACHABLE = "Meridian could not be reached. Check that Claude Code is signed in, then try again."
+UNREACHABLE = "Meridian could not be reached. Check that Hermes has a configured provider, then try again."
 NUDGE_CAP = ("Meridian nudged this agent three times and it is waiting again. "
              "Have a look at where it is stuck.")
 # Only an idle agent: a dialog can be on screen while the state still says Working, and Enter would accept it.
@@ -654,20 +653,15 @@ def mark_swept(bridge, due):
 def chat(bridge, text):
     with transaction(bridge) as db:
         store.add_chat(db, "user", text)
-        session = store.setting(db, "chat_session")
+        history = db.execute("""SELECT role,text FROM manager_chat WHERE role IN ('user','manager')
+                                ORDER BY id DESC LIMIT 20""").fetchall()
     answer = None
     try:
         rows, known, folders = _snapshot(bridge)
-        context = CHAT + "\n\n" + overview(bridge, rows) + "\n# The boss says\n" + text + "\n"
-
-        def ask(session, resume):
-            return brain.consult(bridge.ROOT, "chat", context, investigate=True, timeout=270, session=session,
-                                 resume=resume, folders=folders)
-        reply = ask(session, True) if session else None
-        if reply is None:
-            # A session that cannot be resumed is replaced; a fresh one that fails is not retried.
-            session = str(uuid.uuid4())
-            reply = ask(session, False)
+        context = (CHAT + "\n\n" + overview(bridge, rows) + "\n# Recent chat\n"
+                   + json.dumps(list(reversed(history[1:])), ensure_ascii=False)
+                   + "\n# The boss says\n" + text + "\n")
+        reply = brain.consult(bridge.ROOT, "chat", context, investigate=True, timeout=270, folders=folders)
         if isinstance(reply, dict) and isinstance(reply.get("reply"), str) and reply["reply"].strip():
             answer = reply["reply"]
     except Exception:
@@ -676,7 +670,6 @@ def chat(bridge, text):
         if answer is None:
             store.add_chat(db, "error", UNREACHABLE)
             return
-        store.set_setting(db, "chat_session", session)
         message = store.add_chat(db, "manager", answer)
     missed = _act(bridge, reply, known, "chat", CHAT_ACTION)
     if missed:

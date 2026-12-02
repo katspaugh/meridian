@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 
-ERROR = "Meridian could not be reached. Check that Claude Code is signed in, then try again."
+ERROR = "Meridian could not be reached. Check that Hermes has a configured provider, then try again."
 NUDGE_CAP = ("Meridian nudged this agent three times and it is waiting again. "
              "Have a look at where it is stuck.")
 
@@ -595,26 +595,15 @@ class ChatTests(Fixture):
             self.assertEqual(self.chat()[-1]["text"], ERROR)
         self.assertEqual([m["role"] for m in self.chat()], ["user", "error"] * 3)
 
-    def test_chat_resumes_its_session_and_starts_a_new_one_when_resume_fails(self):
-        self.consult.return_value = {"reply": "Two streams left.", "actions": []}
+    def test_chat_uses_existing_meridian_history_across_requests(self):
+        self.consult.return_value = {"reply":"Two streams left.", "actions":[]}
         manager.chat(self.bridge, "What is left?")
-        first = self.consult.call_args.kwargs
-        self.assertIs(first["resume"], False)
-        self.assertRegex(first["session"], r"^[0-9a-f-]{36}$")
-        self.assertEqual(self.setting("chat_session"), first["session"])
         manager.chat(self.bridge, "And blocked?")
-        self.assertEqual((self.consult.call_args.kwargs["session"], self.consult.call_args.kwargs["resume"]),
-                         (first["session"], True))
-        self.consult.reset_mock()
-        self.consult.side_effect = [None, {"reply": "Started over.", "actions": []}]
-        manager.chat(self.bridge, "Still there?")
-        calls = [(c.kwargs["session"], c.kwargs["resume"]) for c in self.consult.call_args_list]
-        self.assertEqual(calls[0], (first["session"], True))
-        self.assertIs(calls[1][1], False)
-        self.assertNotEqual(calls[1][0], first["session"])
-        self.assertEqual(self.setting("chat_session"), calls[1][0])
-        self.assertEqual([m["role"] for m in self.chat()], ["user", "manager"] * 3)
-        self.assertEqual(self.chat()[-1]["text"], "Started over.")
+        context = self.consult.call_args.args[2]
+        self.assertIn("Two streams left.", context)
+        self.assertIn("What is left?", context)
+        self.assertIn("And blocked?", context)
+        self.assertEqual(self.consult.call_count, 2)
 
     def test_a_new_session_that_fails_is_not_retried(self):
         manager.chat(self.bridge, "Hello?")

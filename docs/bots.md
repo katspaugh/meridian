@@ -2,7 +2,7 @@
 
 [Back to the Meridian quickstart](../README.md)
 
-Open **Bots** in the sidebar and select a bot. Its **Home Chat** uses your local Claude Code login and keeps its conversation between visits. Read **Briefing** beside Manager’s chat or **Overview** beside Scout and Review buddy for questions and recent activity. The window title shows the bot’s last activity. Press **⌥⌘I** to show or hide the panel. Workstream agents can still be either Claude Code or Codex.
+Open **Bots** in the sidebar and select a bot. Its **Home Chat** uses your local Hermes Agent profile and keeps its conversation between visits. Read **Briefing** beside Manager’s chat or **Overview** beside Scout and Review buddy for questions and recent activity. The window title shows the bot’s last activity. Press **⌥⌘I** to show or hide the panel. Workstream agents can still be either Claude Code or Codex.
 
 | Bot | When to open it |
 | --- | --- |
@@ -50,6 +50,8 @@ If you already opened a workstream for the PR, Review buddy asks before starting
 
 ## Customize a bot
 
-Click **+** beside **Bots**, give the bot a name and initial prompt, and open its Home Chat. Custom bots run when you open their chat. In **Settings → Bot schedules and prompts**, you can see each bot’s schedule and use **Edit prompt…** to change its instructions. Changes take effect at the next launch or background run. To apply a prompt to an open chat, exit Claude and reconnect.
+Click **+** beside **Bots**, give the bot a name and initial prompt, and open its Home Chat. Custom bots run when you open their chat. In **Settings → Bot schedules and prompts**, you can see each bot’s schedule and use **Edit prompt…** to change its instructions. Changes take effect at the next launch or background run. To apply a prompt to an open chat, exit Hermes and reconnect.
 
-Manager’s background assessments run through `claude -p` on your local login, with file reading and search, web access, and read-only GitHub CLI and Beads commands. In `manager/config.json`, `model` selects the assessment model (default `fable`) and `fallback_model` selects the retry model (default `opus`) if the first hits a usage limit. Look in the overview for monitoring errors. Previously queued follow-ups can still be delivered while new comments await classification.
+Install [Hermes Agent](https://hermes-agent.nousresearch.com/docs/) and run `hermes model` to configure the provider. Meridian uses the local Hermes CLI for Manager, Scout, Review buddy, and custom Home Chats. Each chat has a named session. When upgrading from Claude Home Chats, Hermes starts a new conversation and can consult the prior Claude transcript. Existing workstream terminals and the review agent use their selected coding CLI.
+
+Manager and Scout run their assessments in Hermes safe mode. Meridian provides the workstream snapshot, validates structured replies, and handles read-only project, GitHub, and Beads lookups. Investigations can also use Hermes’s web tools. When asked to get a linked PR ready for review, Manager can look up the head commit and its CI checks together. Hermes stores background assessments as one-shot sessions in its local profile. The default model and provider come from Hermes. In `manager/config.json`, use `hermes_model` to override the assessment model and `hermes_fallback_model` for one retry on a provider usage limit. Look in the bot overview for monitoring errors.

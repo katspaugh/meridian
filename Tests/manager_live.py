@@ -1,6 +1,6 @@
-"""Manual check of the manager against the real Claude Code: python3 Tests/manager_live.py
+"""Manual check of the manager against the real Hermes Agent: python3 Tests/manager_live.py
 
-Not a unit test, and not run by `unittest discover`: it calls the real `claude` once per trigger, on your own
+Not a unit test, and not run by `unittest discover`: it calls the real `hermes` once per trigger, on your own
 login, in a temporary MERIDIAN_HOME. Every event is read-only in nature; nothing asks for anything to be
 deleted, moved, installed or sent. Approvals and answers are only printed: no agent runs.
 """

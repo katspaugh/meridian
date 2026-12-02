@@ -280,10 +280,10 @@ struct ManagerView: View {
             } else if let terminalError {
                 VStack(spacing: 8) {
                     Text(terminalError).textSelection(.enabled)
-                    Button("Reconnect to Claude Code") { launchID = UUID() }
+                    Button("Reconnect to Hermes") { launchID = UUID() }
                 }
             } else {
-                ProgressView("Opening Claude Code…")
+                ProgressView("Opening Hermes…")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

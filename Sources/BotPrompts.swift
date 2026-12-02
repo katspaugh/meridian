@@ -51,7 +51,7 @@ struct BotPromptEditor: View {
                 .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
                 .accessibilityLabel("Initial prompt")
             if profile != nil {
-                Text("Future runs use this prompt. To use it in an open Home Chat, exit Claude and reconnect.")
+                Text("Future runs use this prompt. To use it in an open Home Chat, exit Hermes and reconnect.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let error { Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled) }

@@ -42,6 +42,9 @@ def last_activity(root, db, bot, last_run, state):
     try:
         if folder.is_dir():
             transcript = bot_profiles.chat_transcript(folder, bot_profiles.chat_session_id(folder))
+            chat = bot_profiles.hermes_chat(folder)
+            if chat and chat[1]:
+                times.append(chat[1])
             if transcript:
                 times.append(transcript.stat().st_mtime)
     except OSError:
