@@ -116,15 +116,19 @@ struct ManagerView: View {
         .background(Color.primary.opacity(0.02))
     }
 
+    private func botMarkdown(_ text: String) -> some View {
+        Markdown(text)
+            .markdownTextStyle { FontSize(13) }
+            .markdownImageProvider(.asset)
+            .markdownInlineImageProvider(.asset)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     @ViewBuilder private var summary: some View {
         if bot.id == "manager" {
             if let text = state?.briefing, !text.isEmpty {
-                Markdown(text)
-                    .markdownTextStyle { FontSize(13) }
-                    .markdownImageProvider(.asset)
-                    .markdownInlineImageProvider(.asset)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                botMarkdown(text)
             } else {
                 Text("No briefing yet. Refresh to get one.").font(.callout).foregroundStyle(.secondary)
             }
@@ -250,7 +254,7 @@ struct ManagerView: View {
             Circle().fill(isUnread ? Color.accentColor : Color.clear).frame(width: 7, height: 7)
                 .accessibilityLabel("Unread").accessibilityHidden(!isUnread)
             VStack(alignment: .leading, spacing: 6) {
-                Text(event.summary).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                botMarkdown(event.summary)
                 HStack(spacing: 5) {
                     if !event.stream.isEmpty {
                         streamLabel(event.stream)
