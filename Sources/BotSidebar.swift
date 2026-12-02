@@ -6,10 +6,8 @@ struct BotSidebar: View {
     let selectedBot: String?
     let query: String
     let openChat: (String) -> Void
+    let addBot: () -> Void
     @State private var expanded = true
-    @State private var addingBot = false
-    @State private var editing: BotProfile?
-    @State private var editError: String?
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
@@ -26,7 +24,7 @@ struct BotSidebar: View {
                         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
                 .accessibilityLabel(expanded ? "Collapse bots" : "Expand bots")
-                Button { addingBot = true } label: { Image(systemName: "plus") }
+                Button(action: addBot) { Image(systemName: "plus") }
                     .accessibilityLabel("Add bot").help("Add bot")
                 SettingsLink { Image(systemName: "slider.horizontal.3") }
                     .help("Bot settings")
@@ -34,19 +32,6 @@ struct BotSidebar: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
         }
-        .sheet(isPresented: $addingBot) {
-            BotPromptEditor { profile in
-                expanded = true
-                openChat(profile.id)
-                Task { await store.refresh() }
-            }
-        }
-        .sheet(item: $editing) { profile in
-            BotPromptEditor(profile: profile) { _ in Task { await store.refresh() } }
-        }
-        .alert("Couldn’t open bot editor", isPresented: Binding(
-            get: { editError != nil }, set: { if !$0 { editError = nil } }
-        )) { Button("OK") {} } message: { Text(editError ?? "") }
         .onChange(of: selectedBot) { _, selected in
             if selected != nil { expanded = true }
         }
@@ -107,17 +92,6 @@ struct BotSidebar: View {
             }
             .accessibilityValue(status.label)
             .help(error.map { $0 == detail ? detail : detail + "\n" + $0 } ?? detail)
-            Button {
-                Task {
-                    do {
-                        let data = try await Bridge.run(["bot-profile", bot.id])
-                        editing = try JSONDecoder().decode(BotProfile.self, from: data)
-                    } catch { editError = error.localizedDescription }
-                }
-            } label: {
-                Image(systemName: "pencil").frame(width: 20, height: 22)
-            }
-            .accessibilityLabel("Edit \(bot.name)").help("Edit \(bot.name)")
             BotEnabledToggle(store: store, bot: bot)
                 .labelsHidden().toggleStyle(.switch).controlSize(.mini)
         }

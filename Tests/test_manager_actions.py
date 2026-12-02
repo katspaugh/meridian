@@ -754,6 +754,32 @@ class BridgeActionTests(unittest.TestCase):
         self.assertTrue(state["enabled"])
         self.assertFalse(state["hasWorker"] or state["due"] or state["paused"])
 
+    def test_deleted_bots_stay_out_of_settings_and_cannot_run_or_be_reopened(self):
+        custom = streams.bot_profiles.save(streams, dict(name="Daily", prompt="Check docs.", frequency="daily"))
+        self.main("manager-pause", "0")
+        for bot in ("manager", "scout", "reviews", custom["id"]):
+            self.main("bot-delete", bot)
+            self.main("bot-delete", bot)  # A retry is harmless.
+            self.main("manager-pause", "0")
+            self.assertNotIn(bot, [b["id"] for b in self.state()["bots"]])
+            self.assertNotIn(bot, [b["id"] for b in json.loads(self.main("bot-profiles"))])
+            for action in (("bot-profile", bot), ("bot-terminal", bot), ("bot-pause", bot, "0")):
+                with self.assertRaisesRegex(ValueError, "Unknown bot"):
+                    self.main(*action)
+            with self.assertRaisesRegex(ValueError, "Unknown bot"):
+                streams.bot_profiles.save(streams, dict(prompt="Stale edit"), bot)
+            with streams.database() as db:
+                self.assertTrue(store.paused(db, bot))
+        with patch.object(manager, "sweep") as sweep, patch.object(streams, "run_custom_bot") as worker:
+            self.main("manager-sweep")
+            self.main("bot-run", custom["id"], "scheduled")
+            sweep.assert_not_called()
+            worker.assert_not_called()
+        self.assertEqual(self.state()["bots"], [])
+        replacement = streams.bot_profiles.save(streams, dict(name="Daily", prompt="New task"))
+        self.assertNotEqual(replacement["id"], custom["id"])
+        self.assertEqual([b["id"] for b in self.state()["bots"]], [replacement["id"]])
+
     def test_focus_is_set_and_cleared(self):
         self.main("manager-focus", "term-1")
         with streams.database() as db:

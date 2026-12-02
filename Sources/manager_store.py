@@ -25,6 +25,7 @@ def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS manager_terminals (terminal TEXT PRIMARY KEY, nudges INTEGER DEFAULT 0,
                user_prompt_time REAL, tell_text TEXT, tell_time REAL)""")
     db.execute("CREATE TABLE IF NOT EXISTS manager_chat (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL, role TEXT, text TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS deleted_bots (id TEXT PRIMARY KEY)")
     db.execute("CREATE TABLE IF NOT EXISTS manager_settings (key TEXT PRIMARY KEY, value TEXT)")
     db.execute("""CREATE TABLE IF NOT EXISTS manager_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,
         stream TEXT, kind TEXT, time REAL, revision INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0,
@@ -51,7 +52,17 @@ def set_setting(db, key, value):
     db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)", (key, value))
 
 
+def deleted_bots(db):
+    return {bot for bot, in db.execute("SELECT id FROM deleted_bots")}
+
+
+def is_deleted(db, bot):
+    return db.execute("SELECT 1 FROM deleted_bots WHERE id=?", (bot,)).fetchone() is not None
+
+
 def paused(db, bot="manager", root=None, *, on_demand=False):
+    if is_deleted(db, bot):
+        return True
     value = setting(db, "bot_paused:" + bot)
     if value is not None:
         return value == "1"

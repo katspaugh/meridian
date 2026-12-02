@@ -37,22 +37,23 @@ struct BotProfile: Decodable, Identifiable {
     }
 }
 
-private extension Notification.Name {
+extension Notification.Name {
     static let botProfilesChanged = Notification.Name("MeridianBotProfilesChanged")
 }
 
 struct BotPromptEditor: View {
     let profile: BotProfile?
     let onSave: (BotProfile) -> Void
-    @Environment(\.dismiss) private var dismiss
+    let close: () -> Void
     @State private var name: String
     @State private var prompt: String
     @State private var frequency: BotFrequency
     @State private var saving = false
     @State private var error: String?
 
-    init(profile: BotProfile? = nil, onSave: @escaping (BotProfile) -> Void = { _ in }) {
+    init(profile: BotProfile?, close: @escaping () -> Void, onSave: @escaping (BotProfile) -> Void = { _ in }) {
         self.profile = profile
+        self.close = close
         self.onSave = onSave
         _frequency = State(initialValue: profile?.frequency ?? .onDemand)
         _name = State(initialValue: profile?.name ?? "")
@@ -84,7 +85,7 @@ struct BotPromptEditor: View {
             if let error { Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel", action: close).keyboardShortcut(.cancelAction)
                 Button(profile == nil ? "Create bot" : "Save") { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
@@ -109,51 +110,9 @@ struct BotPromptEditor: View {
             let data = try await Bridge.run(profile.map { ["bot-prompt", $0.id] } ?? ["bot-create"],
                                             input: try JSONEncoder().encode(fields))
             let saved = try JSONDecoder().decode(BotProfile.self, from: data)
+            close()
             NotificationCenter.default.post(name: .botProfilesChanged, object: nil)
             onSave(saved)
-            dismiss()
         } catch { self.error = error.localizedDescription }
-    }
-}
-
-struct BotPromptSettings: View {
-    @State private var profiles: [BotProfile] = []
-    @State private var editing: BotProfile?
-    @State private var error: String?
-    @State private var reload = 0
-
-    var body: some View {
-        Section("Bot schedules and prompts") {
-            if profiles.isEmpty && error == nil { ProgressView("Loading prompts…").controlSize(.small) }
-            ForEach(profiles) { profile in
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text(profile.name).fontWeight(.semibold)
-                        Spacer()
-                        Button(profile.frequency == nil ? "Edit prompt…" : "Edit bot…") { editing = profile }
-                            .accessibilityLabel("Edit \(profile.name)")
-                    }
-                    Text(profile.schedule)
-                    Text("Initial prompt: \(profile.prompt)")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                }
-            }
-            if let error {
-                Text(error).foregroundStyle(.red)
-                Button("Retry") { reload += 1 }
-            }
-        }
-        .task(id: reload) {
-            do {
-                let data = try await Bridge.run(["bot-profiles"])
-                guard !Task.isCancelled else { return }
-                profiles = try JSONDecoder().decode([BotProfile].self, from: data)
-                error = nil
-            } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .botProfilesChanged)) { _ in reload += 1 }
-        .sheet(item: $editing) { BotPromptEditor(profile: $0) }
     }
 }

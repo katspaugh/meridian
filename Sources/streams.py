@@ -841,11 +841,10 @@ def run_custom_bot(profile):
 
 def manager_terminal(bot="manager"):
     """Each bot owns a persistent PTY and Claude conversation."""
-    profile = bot_profiles.get(ROOT, bot)
-    if profile.get("frequency") == "onDemand":
-        with database() as db:
-            if manager_store.paused(db, bot, on_demand=True):
-                raise ValueError("Resume this bot to open Home Chat.")
+    with database() as db:
+        profile = bot_profiles.get(ROOT, bot, manager_store.deleted_bots(db))
+        if profile.get("frequency") == "onDemand" and manager_store.paused(db, bot, on_demand=True):
+            raise ValueError("Resume this bot to open Home Chat.")
     # Older versions may still have Codex running on the original Soul socket.
     key = "meridian-soul-claude" if bot == "manager" else f"meridian-bot-{bot}"
     path = TERMINALS / key
@@ -1059,20 +1058,28 @@ def main(action, *args):
                     manager_store.set_setting(db, 'sweep_time', '0')
                 manager_store.set_setting(db, 'inactive_since', '')
         return
+    if action == "bot-delete":
+        bot, = args
+        with bridge_lock(), database() as db:
+            bot_profiles.get(ROOT, bot)
+            db.execute("INSERT OR IGNORE INTO deleted_bots VALUES (?)", (bot,))
+        return
     if action == "bot-pause":
         bot, value = args
-        bot_profiles.get(ROOT, bot)
         if value not in ("0", "1"):
             raise ValueError("Use bot-pause BOT 0 or 1.")
         with database() as db:
+            bot_profiles.get(ROOT, bot, manager_store.deleted_bots(db))
             manager_store.set_setting(db, "bot_paused:" + bot, value)
         return
     if action == "bot-profile":
         bot, = args
-        print(json.dumps(bot_profiles.get(ROOT, bot)))
+        with database() as db:
+            print(json.dumps(bot_profiles.get(ROOT, bot, manager_store.deleted_bots(db))))
         return
     if action == "bot-profiles":
-        print(json.dumps(soul_bots.settings_profiles(ROOT)))
+        with database() as db:
+            print(json.dumps(soul_bots.settings_profiles(ROOT, manager_store.deleted_bots(db))))
         return
     if action in ("bot-create", "bot-prompt"):
         bot = None

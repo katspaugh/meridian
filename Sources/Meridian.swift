@@ -339,6 +339,7 @@ struct MainWindowView: View {
     @State private var workstreamQuery = ""
     @State private var adding = false
     @State private var botID = "manager"
+    @State private var addingBot = false
     @State private var pane = Pane.meridian
     @State private var selection: String?
     @State private var agentSelection: String?
@@ -646,7 +647,8 @@ struct MainWindowView: View {
             .padding(.vertical, 6)
             List {
                 BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.displayState == "Working" }.map(\.id)),
-                           selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot)
+                           selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot,
+                           addBot: { addingBot = true })
                     .disabled(switching)
                 workstreamList
             }
@@ -697,12 +699,14 @@ struct MainWindowView: View {
                 .help("Run \(bot.name) now")
                 Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1, height: 18)
             }
-            Button(panelToggleTitle) {
-                if pane == .meridian { botPanelVisible.toggle() } else { inspectorVisible.toggle() }
+            if pane == .workstream || selectedBot != nil {
+                Button(panelToggleTitle) {
+                    if pane == .meridian { botPanelVisible.toggle() } else { inspectorVisible.toggle() }
+                }
+                .buttonStyle(HeaderButtonStyle())
+                .help(panelToggleTitle)
+                .keyboardShortcut("i", modifiers: [.command, .option])
             }
-            .buttonStyle(HeaderButtonStyle())
-            .help(panelToggleTitle)
-            .keyboardShortcut("i", modifiers: [.command, .option])
             Button("New workstream") { adding = true }
                 .buttonStyle(HeaderButtonStyle(prominent: true))
                 .keyboardShortcut("n")
@@ -738,6 +742,12 @@ struct MainWindowView: View {
                         } else if let error = manager.loadError {
                             ContentUnavailableView("Couldn’t load bots", systemImage: "exclamationmark.circle",
                                                    description: Text(error))
+                        } else if manager.state?.bots.isEmpty == true {
+                            ContentUnavailableView {
+                                Label("No bots", systemImage: "bubble.left")
+                            } actions: {
+                                Button("Add bot") { addingBot = true }
+                            }
                         } else {
                             ProgressView("Loading bots…").frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
@@ -830,7 +840,7 @@ struct MainWindowView: View {
             }
         }
         .focusedSceneValue(\.closeWorkstreamTerminal, closeTerminalAction)
-        .focusedSceneValue(\.openManagerChat, { openBot("manager") })
+        .focusedSceneValue(\.openManagerChat, manager.state?.bots.contains { $0.id == "manager" } == true ? { openBot("manager") } : nil)
         .task {
             WorkstreamLog.record("terminal appearance load begin")
             appearance = await GhosttyAppearance.load()
@@ -846,6 +856,15 @@ struct MainWindowView: View {
             if !ids.contains(selection ?? "") {
                 selection = store.rows.first(where: Inbox.active.includes)?.id ?? ids.first
                 if selected?.state == "Done" { expanded.insert(.done) }
+            }
+        }
+        .onChange(of: manager.state?.bots.map(\.id), initial: true) { _, ids in
+            if let ids, !ids.contains(botID) { botID = ids.first ?? "" }
+        }
+        .sheet(isPresented: $addingBot) {
+            BotPromptEditor(profile: nil, close: { addingBot = false }) { saved in
+                openBot(saved.id)
+                Task { await manager.refresh() }
             }
         }
         .sheet(isPresented: $adding) {

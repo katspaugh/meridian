@@ -1,10 +1,13 @@
 """Home Chat profiles and the role instructions shared with built-in workers."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
 import uuid
+
+import manager_store
 
 ROLES = {
     "manager": ("Manager", "Coordinate workstreams, prepare briefings and help agents with decisions."),
@@ -44,7 +47,7 @@ def _saved(root):
         return {}
 
 
-def _profiles(saved):
+def _profiles(saved, deleted=()):
     profiles = {key: dict(id=key, name=name, prompt=description)
                 for key, (name, description) in ROLES.items()}
     profiles["manager"]["prompt"] = MANAGER_ROLE.read_text(encoding="utf-8").strip()
@@ -54,16 +57,18 @@ def _profiles(saved):
                                  prompt=entry["prompt"])
             if key not in ROLES:
                 profiles[key]["frequency"] = entry.get("frequency", "onDemand")
+    for bot in deleted:
+        profiles.pop(bot, None)
     return profiles
 
 
-def catalog(root):
-    return _profiles(_saved(root))
+def catalog(root, deleted=()):
+    return _profiles(_saved(root), deleted)
 
 
-def get(root, bot):
+def get(root, bot, deleted=()):
     try:
-        return catalog(root)[bot]
+        return catalog(root, deleted)[bot]
     except KeyError:
         raise ValueError("Unknown bot.") from None
 
@@ -77,7 +82,8 @@ def save(bridge, payload, bot=None):
         raise ValueError("The initial prompt must fit within 64 KB.")
     with bridge.bridge_lock():
         overrides = _saved(bridge.ROOT)
-        profiles = _profiles(overrides)
+        with closing(bridge.database()) as db:
+            profiles = _profiles(overrides, manager_store.deleted_bots(db))
         if bot is None:
             name = payload.get("name")
             if not isinstance(name, str) or not name.strip() or not name.strip().isprintable():

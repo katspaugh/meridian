@@ -8,13 +8,13 @@ import manager_reviews as reviews
 import manager_store as store
 
 
-def settings_profiles(root):
+def settings_profiles(root, deleted=()):
     profiles = bot_profiles.catalog(root)
     profiles["manager"].update(intervalSeconds=manager.SWEEP_INTERVAL,
                                routineIntervalSeconds=manager.ROUTINE_SWEEP_INTERVAL)
     for bot in ("scout", "reviews"):
         profiles[bot]["intervalSeconds"] = comments.INTERVAL
-    return list(profiles.values())
+    return [profile for bot, profile in profiles.items() if bot not in deleted]
 
 
 def watching(bridge, bot):
@@ -62,7 +62,7 @@ def statuses(bridge, db, rows, state):
     related = {"manager": active, "scout": linked, "reviews": [r for r in active if r["id"] in review_ids]}
     providers = {"manager": (), "scout": ("github", "conflicts", "linear"), "reviews": ("reviews",)}
     result = []
-    for bot, profile in bot_profiles.catalog(bridge.ROOT).items():
+    for bot, profile in bot_profiles.catalog(bridge.ROOT, store.deleted_bots(db)).items():
         name = profile["name"]
         enabled = not store.paused(db, bot, bridge.ROOT, on_demand=profile.get("frequency") == "onDemand")
         if bot not in bot_profiles.ROLES:
@@ -116,7 +116,7 @@ def run(bridge, bot, manual=False, exclude=None):
             return
         if bot == "manager":
             with manager.transaction(bridge) as db:
-                if not manual and store.paused(db):
+                if store.is_deleted(db, bot) or (not manual and store.paused(db)):
                     return
             return manager.sweep(bridge, exclude)
         with manager.transaction(bridge) as db:

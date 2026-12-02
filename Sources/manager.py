@@ -642,6 +642,8 @@ def mark_swept(bridge, due):
 
 def chat(bridge, text):
     with transaction(bridge) as db:
+        if store.is_deleted(db, "manager"):
+            raise ValueError("Manager has been deleted.")
         store.add_chat(db, "user", text)
         session = store.setting(db, "chat_session")
     answer = None
