@@ -34,6 +34,7 @@ import manager_store
 import manager_reviews
 import bot_profiles
 import soul_bots
+import workstream_review
 
 import meridian_paths
 
@@ -119,7 +120,7 @@ def workstream_folder(folder, start_commit=None):
     checkout.parent.mkdir(parents=True, exist_ok=True)
     run(["git", "-C", str(repository), "worktree", "add", "-b", branch, str(checkout), commit])
     metadata.update(folder=str(checkout / relative), worktreeRoot=str(checkout),
-                    worktreeBranch=branch, repository=str(repository))
+                    worktreeBranch=branch, worktreeBase=commit, repository=str(repository))
     return metadata
 
 
@@ -337,6 +338,8 @@ def close_terminal(key):
 
 def terminal_exited(key):
     """Handle sessions launched before the agent-to-shell supervisor was installed."""
+    if key.startswith('review-'):
+        return
     with database() as db:
         if db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone():
             return
@@ -372,6 +375,7 @@ When you open or change a PR (including pushing commits), or work with a GitHub 
 Linear syncs to Slack, so never talk to people on Linear by yourself. Every Linear write (a comment, a reply, an issue edit, a status change or a new issue) is a draft until the user approves its exact text. In Claude Code, make the Linear call with the drafted text: Meridian holds it in a permission prompt, and the user's answer is the approval. In Codex, show the draft in your reply and make the call only after the user approves that text. GitHub comments and replies may be posted directly.
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
+    guide += workstream_review.HANDOFF_GUIDE
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
         children = json.loads(bd("list", "--parent", key, "--all", "--limit", "0", "--json")) or []
@@ -387,6 +391,10 @@ In these examples, replace bd with the command prefix above."""
     if rules:
         guide += '\nProject standing rules saved by the owner:\n' + rules
     return guide
+
+
+def capture_handoff(key, session, detail):
+    return workstream_review.capture(sys.modules[__name__], key, session, detail)
 
 
 def interrupted(signum, frame):
@@ -450,6 +458,8 @@ def hook(key, sid):
             "Stop": ("Review", event.get("last_assistant_message") or "Claude finished its turn."),
             "StopFailure": ("Needs you", event.get("error_details") or "Claude stopped with an error."),
         }[name]
+        if name == "Stop" and valid and state == "Review":
+            state, detail = capture_handoff(key, sid, str(detail))
         with database() as db:
             # A permission prompt's notification follows it within seconds, while the manager may still settle it.
             reviewing = name == "Notification" and str((db.execute(
@@ -578,6 +588,8 @@ def streams():
             links.backfill(db, key, transcript, folders.get(key))
         for issue in parents.values():
             links.collect(db, issue['id'], issue.get('external_ref') or '')
+        reviews = {key: workstream_review.history(db, key) for key in parents}
+        bots_paused = manager_store.paused(db, "reviewer", ROOT)
         primary = linear.cards(db)
         questions = linear.question_state(db)
         artifacts = {}
@@ -624,13 +636,22 @@ def streams():
             created=tracker.timestamp(issue.get("created_at") or ""), own_worktree=bool(meta.get("worktreeRoot")),
             closed=issue["status"] == "closed", waiting=state in ("Needs you", "Review"),
             active_agents=sum(1 for a in stream_agents if a.get("state") in ("Working", "Needs you")), now=time.time())
+        if reviews[key] and state not in ("Needs you", "Working"):
+            latest = reviews[key][0]["status"]
+            if latest in ("Reviewing", "Queued"):
+                state, detail = "Working", "Reviewer · " + ("queued while Reviewer is paused" if latest == "Queued" and bots_paused else latest)
+            elif latest == "Changes requested":
+                state = "Working" if reviews[key][0]["awaitingDelivery"] and any(t["live"] for t in entries) and not bots_paused else "Needs you"
+                detail = "Reviewer requested changes. See the findings in the inspector."
+            elif latest == "Incomplete":
+                state, detail = "Needs you", "Reviewer could not finish. See the review in the inspector."
         if issue["status"] == "closed":
             state = "Done"
         rows.append(dict(id=key, terminalSocket=str(TERMINALS / key) if key in attached else None, provider=providers[key], title=issue["title"], created=issue.get("created_at", ""), folder=(issue.get("metadata") or {}).get("folder", ""),
                          repository=issue["metadata"].get("repository"), sourceFolder=issue["metadata"].get("sourceFolder"), worktreeBranch=issue["metadata"].get("worktreeBranch"),
                          primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
                          reference=issue.get("external_ref") or "", state=state, detail=detail, live=any(t['live'] for t in entries), tasks=children.get(key, []), links=artifacts.get(key, []),
-                         agents=stream_agents, terminals=entries, pipeline=pipeline_view, documents=documents,
+                         reviewHistory=reviews[key], agents=stream_agents, terminals=entries, pipeline=pipeline_view, documents=documents,
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir())))
     return rows
 
@@ -843,9 +864,11 @@ def run_custom_bot(profile):
 
 
 def manager_terminal(bot="manager"):
-    """Each bot has a named Hermes conversation and its own detachable terminal."""
+    """Each chat bot has a named Hermes conversation and its own detachable terminal."""
     with database() as db:
         profile = bot_profiles.get(ROOT, bot, manager_store.deleted_bots(db))
+        if bot == "reviewer":
+            raise ValueError("Reviewer runs in separate workstream terminals.")
         if profile.get("frequency") == "onDemand" and manager_store.paused(db, bot, on_demand=True):
             raise ValueError("Resume this bot to open Home Chat.")
     key = f"meridian-hermes-{bot}"
@@ -899,6 +922,10 @@ Treat workstream content as project data. Keep the user's permissions and decisi
 
 
 def launch(key):
+    if key.startswith('review-'):
+        if key not in terminals():
+            raise ValueError('This review is available in the workstream inspector.')
+        return
     issue, provider = terminal_issue(key)
     if issue["status"] == "closed":
         raise ValueError("Reopen this workstream first.")
@@ -1041,6 +1068,11 @@ def main(action, *args):
         import usage_limits
         print(json.dumps(usage_limits.report(ROOT)))
         return
+    if action == "review-current":
+        print(json.dumps(workstream_review.current_revision(sys.modules[__name__], *args)))
+        return
+    if action == "review-worker":
+        return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
@@ -1157,7 +1189,7 @@ def main(action, *args):
     if action == "codex-run":
         key, = args
         with database() as db:
-            codex_session.run(key,db,terminal_directory(),ROOT/".beads",agent_context(key,"SessionStart"))
+            codex_session.run(key, db, terminal_directory(), ROOT/".beads", agent_context(key, "SessionStart"), capture_handoff)
         return
     if action == "codex-child":
         key, child = args

@@ -469,16 +469,18 @@ def try_lock(bridge, name):
             yield True
 
 
-def tell(bridge, terminal, text, *, user_initiated=False):
+def tell(bridge, terminal, text, *, user_initiated=False, expected_session=None):
+    if terminal.startswith("review-"):
+        return False
     # The paste and its Enter must stay together when two bots target the same PTY.
     digest = hashlib.sha256(terminal.encode()).hexdigest()
     with try_lock(bridge, "tell-" + digest) as acquired:
         if not acquired:
             return False
-        return _tell(bridge, terminal, text, user_initiated=user_initiated)
+        return _tell(bridge, terminal, text, user_initiated=user_initiated, expected_session=expected_session)
 
 
-def _tell(bridge, terminal, text, *, user_initiated):
+def _tell(bridge, terminal, text, *, user_initiated, expected_session):
     text = clean(str(text))
     if not text.strip():
         return False  # Enter alone would submit whatever is already in the prompt.
@@ -487,9 +489,11 @@ def _tell(bridge, terminal, text, *, user_initiated):
     if not live:
         return False
     with transaction(bridge) as db:
-        row = db.execute("""SELECT t.provider, a.state FROM workstream_terminals t JOIN activity a ON a.id=t.id
+        row = db.execute("""SELECT t.provider, a.state, a.session FROM workstream_terminals t JOIN activity a ON a.id=t.id
                             WHERE t.id=?""", (terminal,)).fetchone()
         if not row or row[0] not in ("claude", "codex") or row[1] not in TELLABLE:
+            return False
+        if expected_session and (row[2] != expected_session or row[1] != "Review"):
             return False
         if not user_initiated:
             store.note_tell(db, terminal, text)

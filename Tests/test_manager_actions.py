@@ -723,7 +723,8 @@ class BridgeActionTests(unittest.TestCase):
             store.set_setting(db, "watch_reviews", "1")
         self.main("bot-pause", "manager", "1")
         bots = {b["id"]: b for b in self.state()["bots"]}
-        self.assertEqual([bot for bot in bots if bots[bot]["enabled"]], ["reviews"])
+        self.assertEqual({bot for bot in bots if bots[bot]["enabled"]}, {"reviews", "reviewer"})
+        self.assertFalse(bots["reviewer"]["due"])
         self.assertTrue(bots["reviews"]["due"])
         self.main("bot-pause", "scout", "0")
         with streams.database() as db:
@@ -746,7 +747,7 @@ class BridgeActionTests(unittest.TestCase):
     def test_deleted_bots_stay_out_of_settings_and_cannot_run_or_be_reopened(self):
         custom = streams.bot_profiles.save(streams, dict(name="Daily", prompt="Check docs.", frequency="daily"))
         self.main("manager-pause", "0")
-        for bot in ("manager", "scout", "reviews", custom["id"]):
+        for bot in (*streams.bot_profiles.ROLES, custom["id"]):
             self.main("bot-delete", bot)
             self.main("bot-delete", bot)  # A retry is harmless.
             self.main("manager-pause", "0")

@@ -104,6 +104,7 @@ struct BotSidebar: View {
         if !bot.hasWorker { return "Home Chat" }
         switch bot.id {
         case "scout": return busy ? "Checking GitHub and Linear…" : "GitHub and Linear feedback"
+        case "reviewer": return "Fable and Codex workstream reviews"
         case "reviews": return busy ? "Checking PR review requests…" : "Pull request reviews"
         case "manager": return busy ? "Preparing the workstream briefing…" : "Workstream coordination"
         default: return bot.description

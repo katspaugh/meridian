@@ -41,6 +41,14 @@ Expand a workstream in the sidebar and select a subagent. For Codex this selects
 
 The live Claude view requires Claude Code 2.1.300 or later and a terminal launched with Meridian’s agent-view plugin. Older sessions and unloaded agents open as transcript snapshots. If you already have a Claude keybindings file, add the Chat binding `ctrl+x ctrl+y` → `command:meridian-view`, or run `/meridian-view` after selecting the agent. Meridian creates the shortcut when there is no keybindings file.
 
+## Review a finished change
+
+When an implementation is ready, its agent submits the request, change, and verification evidence to **Reviewer**. With bots running, Meridian opens **Fable reviewer** and **Codex reviewer** terminals in that workstream. Both use high effort and receive the same captured change and instructions in fresh sessions. Uncommitted files are included. A question or an unfinished implementation does not start a review.
+
+Open **Review** in the inspector to read the evidence, open screenshots, inspect the captured change, and expand each verdict. Reviewer returns actionable findings to the originating agent when it is idle. After a fix, a fresh pair reviews the new handoff. Earlier reviews remain in the inspector when their terminals finish. An interrupted or unavailable reviewer leaves a visible incomplete result. Reviewers receive the captured diff, verification summary, and attached screenshots. Recordings and log files attached under **For owner review** stay on your Mac and are excluded from the review inputs. The current limit is 2 MB of diff text and four screenshots per handoff.
+
+Open **Bots → Reviewer** for reviewed workstreams. Edit the shared instructions in **Settings → Bots → Reviewer**. The switch beside Reviewer holds queued reviews until the bot resumes.
+
 ## Follow a Superpowers plan
 
 If you use the [Superpowers plugin](https://github.com/obra/superpowers), open the inspector’s **Pipeline** to see the current step, elapsed times, and what needs your input. Click a spec or plan below the timeline to read it in its own window or open it in your editor. Claude reports steps as they happen. Codex updates the timeline from project files and commands at the end of each turn. Meridian checks PR status through `gh` about once a minute.

@@ -147,7 +147,7 @@ def observe_prompts(db, key, path, cache):
         return
 
 
-def observe(client, db, key, previous, cache):
+def observe(client, db, key, previous, cache, capture_handoff=None):
     ids = []
     cursor = None
     while True:
@@ -169,6 +169,7 @@ def observe(client, db, key, previous, cache):
             observe_prompts(db, key, thread.get("path"), cache)
         if thread["status"]["type"] == "active":
             cache.pop(identity, None)
+            cache.pop(("handoff", identity), None)
         else:
             params = {"threadId": identity, "limit": 1}
             try:
@@ -191,6 +192,16 @@ def observe(client, db, key, previous, cache):
                 new_turn = True
             latest = cache[identity][1]
         state, detail = status(thread, latest)
+        if not parent and state == "Review" and capture_handoff and latest:
+            receipt = cache.get(("handoff", identity))
+            if new_turn and identity in seen:
+                # The provider thread ID also identifies the implementation session in the handoff.
+                db.execute("UPDATE activity SET session=? WHERE id=?", (identity, key))
+                db.commit()
+                receipt = (latest["id"], capture_handoff(key, identity, detail))
+                cache[("handoff", identity)] = receipt
+            if receipt and receipt[0] == latest["id"]:
+                state, detail = receipt[1]
         if parent:
             title = thread.get("agentNickname") or thread.get("name") or thread.get("preview") or "Codex subagent"
             db.execute("INSERT OR REPLACE INTO codex_children VALUES (?,?,?,?,?)",
@@ -218,7 +229,7 @@ def observe(client, db, key, previous, cache):
     return previous
 
 
-def run(key, db, directory, beads, guide):
+def run(key, db, directory, beads, guide, capture_handoff=None):
     path = endpoint(directory,key)
     started = time.time()
     path.unlink(missing_ok=True)
@@ -260,7 +271,7 @@ def run(key, db, directory, beads, guide):
                 try:
                     with contextlib.closing(Client(path)) as client:
                         while tui.poll() is None:
-                            previous = observe(client,db,key,previous,cache)
+                            previous = observe(client,db,key,previous,cache,capture_handoff)
                             time.sleep(1)
                 except (OSError, ValueError, EOFError, struct.error) as error:
                     db.execute("UPDATE activity SET detail=? WHERE id=? AND state='Ready'",

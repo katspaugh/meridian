@@ -117,6 +117,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertIn("workstream mx-example.", context)
         self.assertIn("--parent mx-example", context)
         self.assertIn("mx-example.1 [in_progress]", context)
+        self.assertIn("<!-- meridian-review ", context)
         self.assertNotIn(key, context)
 
     def test_blocker_details_reach_app_and_update_when_resolved(self):

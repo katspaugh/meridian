@@ -2,12 +2,13 @@
 
 [Back to the Meridian quickstart](../README.md)
 
-Open **Bots** in the sidebar and select a bot. Its **Home Chat** uses your local Hermes Agent profile and keeps its conversation between visits. Read **Briefing** beside Manager’s chat or **Overview** beside Scout and Review buddy for questions and recent activity. The window title shows the bot’s last activity. Press **⌥⌘I** to show or hide the panel. Workstream agents can still be either Claude Code or Codex.
+Open **Bots** in the sidebar and select a bot. Manager, Scout, Review buddy and custom bots have a **Home Chat** that uses your local Hermes Agent profile and keeps its conversation between visits. Reviewer opens its workstream review overview. Read **Briefing** beside Manager’s chat or **Overview** beside Scout and Review buddy for questions and recent activity. The window title shows the bot’s last activity. Press **⌥⌘I** to show or hide the panel. Workstream agents can still be either Claude Code or Codex.
 
 | Bot | When to open it |
 | --- | --- |
 | **Manager** | Get a briefing on active workstreams or respond to a decision. **⇧⌘M** opens Manager Home Chat from a workstream. |
 | **Scout** | See where new GitHub or Linear feedback went, or pick a checkout for feedback Scout couldn’t route. |
+| **Reviewer** | Inspect automatic Fable and Codex reviews on completed implementation handoffs. Each run has its own workstream terminal and conversation. |
 | **Review buddy** | See incoming direct PR review requests and the workstreams reviewing them. |
 
 In Manager’s briefing, expand **Other items blocked on you** and select a task to open its blocker. The **From Manager** card at the foot of the sidebar shows questions and suggested actions for the selected workstream, or for all workstreams when you open a bot chat. Use **Refresh** in the briefing or **Run now** in a watcher’s overview for a manual check.

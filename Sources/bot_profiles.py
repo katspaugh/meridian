@@ -13,6 +13,7 @@ import manager_store
 ROLES = {
     "manager": ("Manager", "Coordinate workstreams, prepare briefings and help agents with decisions."),
     "scout": ("Scout", "Watch GitHub and Linear for actionable feedback and route it to the right workstream."),
+    "reviewer": ("Reviewer", "Review implementation handoffs with Fable and Codex in separate workstream terminals."),
     "reviews": ("Review buddy", "Track direct PR review requests and the workstreams carrying out those reviews."),
 }
 
@@ -83,6 +84,8 @@ def _saved(root):
 def _profiles(saved, deleted=()):
     profiles = {key: dict(id=key, name=name, prompt=description)
                 for key, (name, description) in ROLES.items()}
+    import workstream_review
+    profiles["reviewer"]["prompt"] = workstream_review.RULES
     profiles["manager"]["prompt"] = MANAGER_ROLE.read_text(encoding="utf-8").strip()
     for key, entry in saved.items():
         if key in ROLES or CUSTOM_ID.fullmatch(key):

@@ -57,6 +57,7 @@ struct Stream: Decodable, Identifiable {
     let agents: [Subagent]
     let tasks: [BeadsTask]
     let links: [WorkstreamLink]
+    private(set) var reviewHistory: [WorkstreamReview] = []
     let pipeline: Pipeline?
     let documents: [WorkstreamDocument]
     let provider: String
@@ -82,7 +83,7 @@ struct Stream: Decodable, Identifiable {
 
 extension Stream {
     private enum CodingKeys: String, CodingKey {
-        case primary, linearQuestions, lastUserMessage
+        case primary, linearQuestions, lastUserMessage, reviewHistory
         case terminals, agents, tasks, links, pipeline, documents, provider, session, terminalSocket
         case sourceFolder, worktreeBranch, live, nativeView, id, title, folder, reference, state, detail, created
     }
@@ -94,6 +95,7 @@ extension Stream {
         agents = try container.decode([Subagent].self, forKey: .agents)
         tasks = try container.decode([BeadsTask].self, forKey: .tasks)
         links = try container.decode([WorkstreamLink].self, forKey: .links)
+        reviewHistory = try container.decodeIfPresent([WorkstreamReview].self, forKey: .reviewHistory) ?? []
         primary = try container.decodeIfPresent(LinearIssue.self, forKey: .primary)
         linearQuestions = try container.decodeIfPresent([LinearQuestion].self, forKey: .linearQuestions)
         pipeline = (try? container.decodeIfPresent(Pipeline.self, forKey: .pipeline)) ?? nil
@@ -695,7 +697,7 @@ struct MainWindowView: View {
 
     private var windowActions: some View {
         HStack(spacing: 12) {
-            if pane == .meridian, let bot = selectedBot, !botPanelVisible && bot.hasWorker {
+            if pane == .meridian, let bot = selectedBot, !botPanelVisible && bot.hasWorker && bot.id != "reviewer" {
                 Button(bot.id == "manager" ? "Refresh briefing" : "Run now") {
                     Task { await manager.runBot(bot.id, manual: true) }
                 }
@@ -704,7 +706,7 @@ struct MainWindowView: View {
                 .help("Run \(bot.name) now")
                 Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1, height: 18)
             }
-            if pane == .workstream || selectedBot != nil {
+            if pane == .workstream || (selectedBot != nil && selectedBot?.id != "reviewer") {
                 Button(panelToggleTitle) {
                     if pane == .meridian { botPanelVisible.toggle() } else { inspectorVisible.toggle() }
                 }
@@ -740,7 +742,12 @@ struct MainWindowView: View {
                 VStack(spacing: 0) {
                     if !store.loadError.isEmpty { Text(store.loadError).foregroundStyle(.red).padding(8) }
                     if pane == .meridian {
-                        if let selectedBot {
+                        if selectedBot?.id == "reviewer" {
+                            ReviewerOverview(streams: store.rows) { stream in
+                                inspectorVisible = true
+                                openFromOverview(stream)
+                            }
+                        } else if let selectedBot {
                             ManagerView(store: manager, bot: selectedBot, streams: store.rows, openStream: openFromOverview,
                                         openBlocker: openBlocker, appearance: appearance)
                                 .id(selectedBot.id)

@@ -15,15 +15,20 @@ struct DocumentWindow: View {
         ZStack {
             if let text {
                 ScrollView {
-                    Markdown(text)
-                        .markdownTextStyle { FontSize(14) }
-                        // Bundled images only: opening a document never touches the network.
-                        .markdownImageProvider(.asset)
-                        .markdownInlineImageProvider(.asset)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: 760, alignment: .leading)
-                        .padding(24)
-                        .frame(maxWidth: .infinity)
+                    if url.pathExtension == "diff" {
+                        Text(verbatim: text).font(.system(.body, design: .monospaced))
+                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                    } else {
+                        Markdown(text)
+                            .markdownTextStyle { FontSize(14) }
+                            // Bundled images only: opening a document never touches the network.
+                            .markdownImageProvider(.asset)
+                            .markdownInlineImageProvider(.asset)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: 760, alignment: .leading)
+                            .padding(24)
+                            .frame(maxWidth: .infinity)
+                    }
                 }
             } else if checked {
                 ContentUnavailableView("Document not found", systemImage: "doc.questionmark", description: Text(url.path))

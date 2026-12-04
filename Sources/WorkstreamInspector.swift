@@ -45,9 +45,13 @@ struct WorkstreamInspector: View {
 
     private var content: some View {
         VStack(spacing: 0) {
-            if !changes.isEmpty || stream.pipeline != nil || !stream.documents.isEmpty || stream.primary != nil || stream.links.contains(where: { $0.kind == "linear" }) {
+            if !stream.reviewHistory.isEmpty || !changes.isEmpty || stream.pipeline != nil || !stream.documents.isEmpty || stream.primary != nil || stream.links.contains(where: { $0.kind == "linear" }) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
+                        if !stream.reviewHistory.isEmpty {
+                            WorkstreamReviewSection(reviews: stream.reviewHistory, streamID: stream.id)
+                            Divider()
+                        }
                         if !changes.isEmpty {
                             WorkstreamChanges(links: changes, pulls: pulls, streamID: stream.id,
                                               terminal: stream.state != "Done" && viewingParent ? terminal : nil)

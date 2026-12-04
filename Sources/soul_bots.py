@@ -1,6 +1,8 @@
 """Role identities, independent worker schedules and the sidebar's workstream associations."""
 import time
 
+import workstream_review
+
 import bot_profiles
 import manager
 import manager_comments as comments
@@ -68,6 +70,16 @@ def statuses(bridge, db, rows, state):
     for bot, profile in bot_profiles.catalog(bridge.ROOT, store.deleted_bots(db)).items():
         name = profile["name"]
         enabled = not store.paused(db, bot, bridge.ROOT, on_demand=profile.get("frequency") == "onDemand")
+        if bot == "reviewer":
+            streams = [r for r in active if r.get("reviewHistory")]
+            pending = any(run["status"] in workstream_review.ACTIVE or run["awaitingDelivery"]
+                          for stream in streams for run in stream["reviewHistory"])
+            last = db.execute("SELECT MAX(created) FROM workstream_reviews").fetchone()[0]
+            poll = manager._number(store.setting(db, "reviewer_poll_time"))
+            result.append(dict(id=bot, name=name, description=bot_profiles.ROLES[bot][1], hasWorker=True, enabled=enabled,
+                               due=bool(pending) and enabled and time.time()-poll >= 5,
+                               lastRun=last, errors=[], streams=[r["id"] for r in streams]))
+            continue
         if bot not in bot_profiles.ROLES:
             interval = bot_profiles.FREQUENCIES[profile["frequency"]]
             last = manager._number(store.setting(db, bot + "_poll_time"))
@@ -117,6 +129,10 @@ def run(bridge, bot, manual=False, exclude=None):
                 store.set_setting(db, bot + "_error", error)
                 store.record_event(db, "", "", "custom", "unavailable" if error else "completed", summary, {"bot": bot})
             return
+        if bot == "reviewer":
+            with manager.transaction(bridge) as db:
+                store.set_setting(db, "reviewer_poll_time", str(time.time()))
+            return workstream_review.tick(bridge)
         if bot == "manager":
             with manager.transaction(bridge) as db:
                 if store.is_deleted(db, bot) or (not manual and store.paused(db)):
