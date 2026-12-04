@@ -4,8 +4,6 @@
 
 Give each task a **workstream**. In a Git project, that gives the agent its own branch and working copy. You can start another task while the first one runs, see which agent needs an answer, and come back to its terminal, task list, and pull request together.
 
-![Meridian with workstreams on the left, Claude Code in the center, and blocked and completed tasks in the inspector on the right.](docs/images/workstreams.png)
-
 ## Build and open Meridian
 
 You'll need macOS 15 or later, Swift 6.2 or newer (`swift --version`), Homebrew, and one agent CLI installed and signed in on this Mac. Choose [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. Bot Home Chats and background assessments also require [Hermes Agent](https://hermes-agent.nousresearch.com/docs/).
