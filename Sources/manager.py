@@ -809,7 +809,7 @@ def accept_messages(db, reply, rows, trigger, stream=None):
                                   project=project, rule=rule if kind == 'rule' else ''))
 
 
-def message_action(bridge, message_id, revision, action, index=None):
+def message_action(bridge, message_id, revision, action, index=None, owner=True):
     # Read the exact displayed revision; a stale click must never act on a replacement.
     with bridge.bridge_lock():
         rows = bridge.streams()
@@ -848,7 +848,7 @@ def message_action(bridge, message_id, revision, action, index=None):
     if not tell(bridge, button['terminal'], button['value']):
         return False
     with transaction(bridge) as db:
-        if button['label'] == 'Merge' and button['value'].startswith(MERGE_PROMPT):
+        if owner and button['label'] == 'Merge' and button['value'].startswith(MERGE_PROMPT):
             # The owner's click is the only approval the merge guard accepts, once, for this pull request.
             store.set_setting(db, 'merge_approval:' + button['terminal'],
                               json.dumps([button['value'][len(MERGE_PROMPT):].strip(), time.time()]))

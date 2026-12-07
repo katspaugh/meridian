@@ -458,7 +458,7 @@ def close(bridge, parent, stream, reason):
 def guard(bridge, key, stream, sub, event):
     """Deny merges, wrong-base pull requests and pushes to the default branch outside the epic's rules."""
     tool, tool_input = event.get("tool_name") or "", event.get("tool_input") or {}
-    merging, pushes, bases = None, [], []
+    merging, pushes, bases, clicking = None, [], [], False
     if MCP_MERGE.search(tool):
         merging = [str(tool_input.get(name)) for name in ("pullNumber", "pull_number", "number") if tool_input.get(name)]
     else:
@@ -470,8 +470,12 @@ def guard(bridge, key, stream, sub, event):
             base = pull_base(tokens)
             if base:
                 bases.append(base)
+            # Pressing Meridian Manager's buttons, such as Merge, is the owner's alone.
+            clicking = clicking or (any(Path(t).name == "streams.py" for t in tokens) and "manager-message" in tokens)
     reason = None
-    if merging is not None:
+    if clicking:
+        reason = "Only the owner presses Meridian Manager's buttons."
+    if reason is None and merging is not None:
         if sub:
             reason = "Sub-workstreams do not merge pull requests. Your manager workstream merges them."
         else:

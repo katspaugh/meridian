@@ -617,6 +617,57 @@ class PullTests(PullCase):
             self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")  # Used once.
 
 
+    def merge_message(self, url):
+        """A Merge button for the epic PR, as Meridian Manager posts it when its checks pass."""
+        self.live.add(self.epic)
+        self.set_state(self.epic, "Ready")
+        with streams.database() as db:
+            manager_store.set_setting(db, "epic_pr:" + self.epic, url)
+            manager_store.set_setting(db, "bot_paused:manager", "0")
+            streams.links.save(db, self.epic, "pr", "o/r#40", url)
+        streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0)})
+        with streams.database() as db:
+            return next(m for m in manager_store.messages(db) if m["stream"] == self.epic and m["buttons"])
+
+    def test_agent_terminal_cannot_click_merge_for_itself(self):
+        url = "https://github.com/o/r/pull/40"
+        item = self.merge_message(url)
+        click = ["manager-message", str(item["id"]), str(item["revision"]), "tell", "0"]
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
+                patch.object(substreams.links, "repository", return_value="o/r"):
+            self.assertEqual(self.guard(self.epic, "python3 streams.py " + " ".join(click)), "deny")
+            with patch.dict(os.environ, MERIDIAN_TERMINAL=self.epic), contextlib.redirect_stdout(io.StringIO()):
+                streams.main(*click)
+            self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
+
+    def test_owner_approval_expires_and_binds_repository(self):
+        url = "https://github.com/o/r/pull/40"
+        item = self.merge_message(url)
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            self.assertTrue(streams.manager.message_action(streams, item["id"], item["revision"], "tell", 0))
+            with patch.object(substreams.links, "repository", return_value="someone/else"):
+                self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
+            with streams.database() as db:
+                stored = json.loads(manager_store.setting(db, "merge_approval:" + self.epic))
+                manager_store.set_setting(db, "merge_approval:" + self.epic, json.dumps([stored[0], time.time() - 1801]))
+            with patch.object(substreams.links, "repository", return_value="o/r"):
+                self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
+
+    def test_owner_click_in_one_terminal_does_not_approve_another(self):
+        url = "https://github.com/o/r/pull/40"
+        item = self.merge_message(url)
+        with streams.database() as db:
+            db.execute("INSERT INTO workstream_terminals VALUES ('term-2',?,'claude','Claude 2')", (self.epic,))
+            db.execute("INSERT INTO activity VALUES ('term-2','sid-term-2','Ready','',NULL)")
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
+                patch.object(substreams.links, "repository", return_value="o/r"):
+            self.assertTrue(streams.manager.message_action(streams, item["id"], item["revision"], "tell", 0))
+            out = self.run_hook("term-2", hook_event_name="PreToolUse", tool_name="Bash",
+                                tool_input=dict(command="gh pr merge 40 --squash"),
+                                cwd=self.beads.get(self.epic)["metadata"]["folder"])
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+
 class RowTests(EventCase):
     def rows(self):
         with streams.bridge_lock():
@@ -1039,6 +1090,35 @@ class ReviewFourTests(PullCase):
         streams.capture_handoff(second, "sid", "Still need the icon set.")
         substreams.deliver(streams, self.epic)
         self.assertEqual([t for t, _ in self.told], [self.epic])  # Falls back when its terminal closed.
+
+    def test_focused_terminal_holds_only_its_own_subs_updates(self):
+        with streams.database() as db:
+            db.execute("INSERT INTO workstream_terminals VALUES ('term-2',?,'claude','Claude 2')", (self.epic,))
+            db.execute("INSERT INTO activity VALUES ('term-2','sid-term-2','Working','',NULL)")
+            manager_store.set_setting(db, "focus", "term-2")
+        second, _ = self.create(self.epic, title="Icons", terminal="term-2")
+        streams.capture_handoff(self.child, "sid", "Which rows first?")
+        streams.capture_handoff(second, "sid", "Which icon set?")
+        substreams.tick(streams)
+        self.assertEqual([t for t, _ in self.told], [self.epic])
+        self.assertEqual([k for k, _, d in self.events() if d is None], ["stopped"])
+        with streams.database() as db:
+            manager_store.set_setting(db, "focus", "")
+        substreams.tick(streams)
+        self.assertEqual([t for t, _ in self.told], [self.epic, "term-2"])
+
+    def test_review_and_pull_events_follow_the_same_route(self):
+        with streams.database() as db:
+            db.execute("INSERT INTO workstream_terminals VALUES ('term-2',?,'claude','Claude 2')", (self.epic,))
+            db.execute("INSERT INTO activity VALUES ('term-2','sid-term-2','Working','',NULL)")
+        second, _ = self.create(self.epic, title="Icons", terminal="term-2")
+        with streams.database() as db:
+            substreams.queue(db, self.epic, second, "review", substreams.VERDICTS["Passed"])
+            substreams.queue(db, self.epic, self.child, "pr-opened", "Opened PR #12.")
+        substreams.deliver(streams, self.epic)
+        told = dict(self.told)
+        self.assertIn("Review passed", told["term-2"])
+        self.assertIn("Opened PR #12.", told[self.epic])
 
     def test_stop_flush_takes_only_its_own_subs_updates(self):
         with streams.database() as db:
