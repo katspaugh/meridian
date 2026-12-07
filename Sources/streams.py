@@ -380,8 +380,7 @@ Linear syncs to Slack, so never talk to people on Linear by yourself. Every Line
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
     guide += workstream_review.HANDOFF_GUIDE
-    issues = json.loads(bd("list", "--all", "--limit", "0", "--json")) or []
-    guide += substreams.guide(sys.modules[__name__], key, issues, event == "SessionStart")
+    guide += substreams.guide(sys.modules[__name__], key, event == "SessionStart")
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
         children = json.loads(bd("list", "--parent", key, "--all", "--limit", "0", "--json")) or []
@@ -1092,6 +1091,13 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action == "substream":
+        # Takes bridge.lock itself, only around creation: the fetch and push may be slow.
+        parent, title, brief, *provider = args
+        key, warnings = substreams.create(sys.modules[__name__], parent, title, brief,
+                                          next(iter(provider), None) or None, os.environ.get("MERIDIAN_TERMINAL"))
+        print("\n".join([key] + warnings) + substreams.duties(sys.modules[__name__], parent))
+        return
     if action == "substreams":
         print(substreams.status(sys.modules[__name__], *args))
         return
@@ -1341,11 +1347,6 @@ def main(action, *args):
             print(json.dumps(streams()))
         elif action == "create":
             print(create_stream(*args))
-        elif action == "substream":
-            parent, title, brief, *provider = args
-            key, warnings = substreams.create(sys.modules[__name__], parent, title, brief,
-                                              next(iter(provider), None) or None, os.environ.get("MERIDIAN_TERMINAL"))
-            print("\n".join([key] + warnings))
         elif action == "bot-terminal":
             bot, = args
             print(manager_terminal(bot))

@@ -427,9 +427,12 @@ def watch_comments(bridge):
 
 
 def state(bridge):
+    import substreams
     with bridge.bridge_lock():
         rows = bridge.streams()
-    due = signature(rows)
+    # Signatures match what sweep() stores: sub-workstreams folded into their parents.
+    folded = substreams.managed(rows)
+    due = signature(folded)
     with transaction(bridge) as db:
         result = store.state(db)
         swept, sweep_time, briefed = (store.setting(db, key) for key in
@@ -449,7 +452,7 @@ def state(bridge):
     with transaction(bridge) as db:
         result["bots"] = soul_bots.statuses(bridge, db, rows, result)
     result["commentErrors"] = list(dict.fromkeys(error for bot in result["bots"] for error in bot["errors"]))
-    result["briefingStale"] = briefed != overall_signature(rows)
+    result["briefingStale"] = briefed != overall_signature(folded)
     return result
 
 
@@ -857,12 +860,16 @@ def pull_messages(bridge, found):
     with transaction(bridge) as db:
         if store.paused(db):
             return
+        # The parent agent merges its sub-workstreams' pull requests; the owner gets no Merge button for them,
+        # even where a parent has also collected the link.
+        sub_urls = {link.get('url') for row in rows if row.get('parentStream') for link in row.get('links', [])}
         for row in rows:
-            # The parent agent merges its sub-workstreams' pull requests; the owner gets no Merge button for them.
             if row.get('state') == 'Done' or row.get('parentStream'):
                 continue
             for link in row.get('links', []):
                 url = link.get('url')
+                if url in sub_urls:
+                    continue
                 pull = found.get(url)
                 if not isinstance(pull, dict):
                     continue

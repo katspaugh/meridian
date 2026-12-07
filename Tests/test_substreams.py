@@ -45,6 +45,8 @@ class Beads:
         if args[0] == "show":
             return json.dumps([self.get(args[1])])
         if args[0] == "close":
+            if "--force" not in args and any(i.get("parent") == args[1] and i["status"] != "closed" for i in self.issues):
+                raise ValueError(f"cannot close {args[1]}: 1 open child issue(s); close children first or use --force to override")
             self.get(args[1])["status"] = "closed"
             return ""
         if args[0] == "list":
@@ -99,8 +101,11 @@ class SubstreamTestCase(unittest.TestCase):
         return key
 
     def create(self, parent, title="Part", brief="Do the part.", provider=None, terminal=None):
-        with streams.bridge_lock():
-            return substreams.create(streams, parent, title, brief, provider, terminal)
+        return substreams.create(streams, parent, title, brief, provider, terminal)
+
+    def task(self, stream):
+        """An open Beads task under a workstream, as agents create them."""
+        self.beads.issues.append(dict(id=stream + ".1", parent=stream, title="Step", status="open", metadata={}))
 
 
 class CreateTests(SubstreamTestCase):
@@ -170,7 +175,7 @@ class GuideTests(SubstreamTestCase):
         return streams.shlex.join([sys.executable, str(Path(streams.__file__).resolve()), *args])
 
     def guide(self, key, session_start=False):
-        return substreams.guide(streams, key, self.beads.issues, session_start)
+        return substreams.guide(streams, key, session_start)
 
     def test_guide_for_ordinary_stream_offers_substream_command(self):
         parent = self.parent()
@@ -181,6 +186,8 @@ class GuideTests(SubstreamTestCase):
         plain = self.root / "plain"
         plain.mkdir()
         self.assertEqual(self.guide(streams.create_stream("Loose", str(plain), "", "claude")), "")
+        with patch.object(substreams.links, "repository", return_value=""):
+            self.assertEqual(self.guide(streams.create_stream("No GitHub", str(self.checkout), "", "claude")), "")
 
     def test_guide_for_parent_lists_manager_duties(self):
         parent = self.parent()
@@ -345,6 +352,7 @@ class EventTests(EventCase):
         self.assertIsNone(self.events()[0][2])
 
     def test_parent_stop_waiting_on_children_skips_consult(self):
+        self.live.add(self.child)
         with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING) as review:
             out = self.run_hook(self.epic, hook_event_name="Stop", last_assistant_message="Waiting.")
         review.assert_not_called()
@@ -417,7 +425,10 @@ elif args[:2] == ["pr", "close"]:
     find(args[2])["state"] = "CLOSED"
 elif args[:2] == ["pr", "checks"]:
     code = state.get("checks", {}).get(str(args[2]), 0)
-    if code:
+    if "--required" in args:
+        # Like gh: an unprotected base branch has no required checks, whatever the PR's checks say.
+        print("no required checks reported on the 'x' branch", file=sys.stderr); code = 1
+    elif code:
         print("some checks were not successful", file=sys.stderr)
 else:
     print("unexpected gh " + " ".join(args), file=sys.stderr); code = 2
@@ -426,7 +437,7 @@ sys.exit(code)
 """
 
 
-class PullTests(EventCase):
+class PullCase(EventCase):
     def setUp(self):
         super().setUp()
         bin_dir = self.root / "bin"
@@ -480,6 +491,14 @@ class PullTests(EventCase):
     def kinds(self):
         return [kind for kind, _, _ in self.events()]
 
+
+    def guard(self, key, command):
+        folder = self.beads.get(key)["metadata"]["folder"]
+        out = self.run_hook(key, hook_event_name="PreToolUse", tool_name="Bash", tool_input=dict(command=command), cwd=folder)
+        return (out or {}).get("hookSpecificOutput", {}).get("permissionDecision")
+
+
+class PullTests(PullCase):
     def test_poll_reports_wrong_base_once(self):
         self.open_pull(base="main")
         self.poll()
@@ -556,11 +575,6 @@ class PullTests(EventCase):
         self.assertEqual(self.gh()["pulls"][0]["state"], "CLOSED")
         self.assertEqual(self.beads.get(self.child)["status"], "closed")
         self.create(self.epic)
-
-    def guard(self, key, command):
-        folder = self.beads.get(key)["metadata"]["folder"]
-        out = self.run_hook(key, hook_event_name="PreToolUse", tool_name="Bash", tool_input=dict(command=command), cwd=folder)
-        return (out or {}).get("hookSpecificOutput", {}).get("permissionDecision")
 
     def test_guard_denies_direct_merge_and_push_to_default(self):
         with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
@@ -653,6 +667,192 @@ class RowTests(EventCase):
         _, diff = streams.workstream_review.snapshot(meta, [])
         self.assertIn("mine.txt", diff)
         self.assertNotIn("sibling.txt", diff)
+
+
+class ReviewFixTests(PullCase):
+    def test_merge_poll_and_close_force_past_open_tasks(self):
+        self.task(self.child)
+        self.open_pull()
+        self.pass_review()
+        substreams.merge(streams, self.epic, self.child)
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+        second, _ = self.create(self.epic)
+        self.task(second)
+        meta = self.beads.get(second)["metadata"]
+        state = self.gh()
+        state["pulls"].append(dict(number=30, url="https://github.com/o/r/pull/30", state="MERGED", baseRefName=self.epic_branch,
+                                   headRefName=meta["worktreeBranch"], headRefOid=""))
+        self.state.write_text(json.dumps(state))
+        self.poll()
+        self.assertEqual(self.beads.get(second)["status"], "closed")
+        third, _ = self.create(self.epic)
+        self.task(third)
+        substreams.close(streams, self.epic, third, "Not needed.")
+        self.assertEqual(self.beads.get(third)["status"], "closed")
+
+    def test_poll_continues_after_one_sub_fails(self):
+        second, _ = self.create(self.epic)
+        meta = self.beads.get(second)["metadata"]
+        state = self.gh()
+        state["pulls"] = [dict(number=31, url="https://github.com/o/r/pull/31", state="OPEN", baseRefName=self.epic_branch,
+                               headRefName=meta["worktreeBranch"], headRefOid="")]
+        self.state.write_text(json.dumps(state))
+        real = substreams.branch_pull
+
+        def flaky(folder, branch, state="all"):
+            if branch == self.child_meta["worktreeBranch"]:
+                raise KeyError("unexpected gh output")
+            return real(folder, branch, state)
+        with patch.object(substreams, "branch_pull", side_effect=flaky):
+            self.poll()
+        self.assertIn("pr-opened", self.kinds())
+
+    def test_guard_covers_subagents_mcp_and_other_gh_forms(self):
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            folder = self.beads.get(self.epic)["metadata"]["folder"]
+            out = self.run_hook(self.epic, hook_event_name="PreToolUse", tool_name="Bash", agent_id="a1",
+                                tool_input=dict(command="gh pr merge 12 --squash"), cwd=folder)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+            out = self.run_hook(self.child, hook_event_name="PreToolUse", tool_name="mcp__github__merge_pull_request",
+                                tool_input=dict(owner="o", repo="r", pullNumber=12))
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertEqual(self.guard(self.epic, "gh -R o/r pr merge 12"), "deny")
+            self.assertEqual(self.guard(self.epic, "gh api -X PUT repos/o/r/pulls/12/merge"), "deny")
+
+    def test_guard_allows_ordinary_commands_mentioning_main(self):
+        branch = self.child_meta["worktreeBranch"]
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            for command in (f'git add -A && git commit -m "Fix main window layout" && git push origin {branch}',
+                            'git commit -am "Run on the main actor" && git push',
+                            f"git fetch origin main && git merge origin/{self.epic_branch} && git push origin {branch}",
+                            f'git push -u origin {branch} && gh pr create --base {self.epic_branch} --title "Tidy main menu"',
+                            'grep -rn "gh pr merge" Sources/', 'git commit -m "Explain gh pr merge"', "gh pr merge --help"):
+                self.assertIsNone(self.guard(self.child, command), command)
+            self.assertEqual(self.guard(self.child, f"git commit -m x && git push origin {branch}:main"), "deny")
+            self.assertEqual(self.guard(self.child, "git -C . push --force origin +main"), "deny")
+
+    def test_merge_checks_all_checks_not_only_required(self):
+        self.open_pull()
+        self.pass_review()
+        state = self.gh()
+        state["checks"] = {"12": 8}
+        self.state.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ValueError, "CI on PR #12 is not green yet"):
+            substreams.merge(streams, self.epic, self.child)
+
+    def test_merge_allows_untracked_handoff_files(self):
+        (Path(self.child_meta["worktreeRoot"]) / "screenshot.png").write_bytes(b"png")
+        self.open_pull()
+        self.pass_review()
+        substreams.merge(streams, self.epic, self.child)
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+
+    def test_merge_names_unpushed_commits(self):
+        self.open_pull()
+        self.pass_review()
+        self.set_pull(12, headRefOid="0" * 40)
+        with self.assertRaisesRegex(ValueError, "Push the sub-workstream's reviewed commits"):
+            substreams.merge(streams, self.epic, self.child)
+
+    def test_parent_stop_ignores_finished_reviewer_terminals(self):
+        self.set_state(self.child, "Review")
+        with streams.database() as db:
+            db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,?)", ("review-x", self.child, "claude", "Fable reviewer"))
+            db.execute("INSERT INTO activity VALUES ('review-x',NULL,'Working','Fable reviewer is reviewing.',NULL)")
+            db.execute("INSERT INTO closed_terminals VALUES ('review-x')")
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING) as review:
+            self.run_hook(self.epic, hook_event_name="Stop", last_assistant_message="Waiting.")
+        review.assert_called_once()
+        self.set_state(self.child, "Working")  # Not live: its agent is gone.
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING) as review:
+            self.run_hook(self.epic, hook_event_name="Stop", last_assistant_message="Waiting.")
+        review.assert_called_once()
+
+    def test_parent_stop_flush_only_in_creating_terminal(self):
+        with streams.database() as db:
+            db.execute("INSERT INTO workstream_terminals VALUES ('term-2',?,'claude','Claude 2')", (self.epic,))
+            db.execute("INSERT INTO activity VALUES ('term-2','sid-term-2','Working','',NULL)")
+        streams.capture_handoff(self.child, "sid", "Done with the rows.")
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            self.assertIsNone(self.run_hook("term-2", hook_event_name="Stop", last_assistant_message="Other work."))
+            out = self.run_hook(self.epic, hook_event_name="Stop", last_assistant_message="Waiting.")
+        self.assertEqual(out["decision"], "block")
+
+    def test_owner_turn_has_no_time_limit(self):
+        with streams.database() as db:
+            manager_store.note_tell(db, self.child, "Brief.", now=time.time() - 7200)
+            manager_store.note_user_prompt(db, self.child, "Use the folder icon.", now=time.time() - 3600)
+        streams.capture_handoff(self.child, "sid", "Which shade of blue?")
+        self.assertEqual([k for k, _, _ in self.events()], ["owner"])
+
+    def test_send_and_tick_skip_focused_sub(self):
+        with streams.database() as db:
+            manager_store.set_setting(db, "focus", self.child)
+        self.assertEqual(substreams.send(streams, self.epic, self.child, "Use the folder icon."), "queued")
+        substreams.tick(streams)
+        self.assertEqual(self.told, [])
+        with streams.database() as db:
+            manager_store.set_setting(db, "focus", "")
+        substreams.tick(streams)
+        self.assertEqual(self.told, [(self.child, "Use the folder icon.")])
+
+    def test_sub_urls_never_reach_parent_merge_button_or_events(self):
+        url = "https://github.com/o/r/pull/12"
+        with streams.database() as db:
+            manager_store.set_setting(db, "bot_paused:manager", "0")
+            streams.links.save(db, self.child, "pr", "o/r#12", url)
+            streams.links.save(db, self.epic, "pr", "o/r#12", url)
+        with patch.object(streams.manager, "accept_messages") as accept:
+            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0)})
+        accept.assert_not_called()
+        streams.capture_handoff(self.child, "sid", f"Opened {url} for review.")
+        self.assertEqual(self.events()[0][1], "Opened PR #12 for review.")
+
+    def test_manager_state_signatures_use_folded_rows(self):
+        with streams.bridge_lock():
+            folded = substreams.managed(streams.streams())
+        with streams.database() as db:
+            manager_store.set_setting(db, "briefing_signature", streams.manager.overall_signature(folded))
+        self.assertFalse(streams.manager.state(streams)["briefingStale"])
+
+    def test_create_does_network_outside_bridge_lock(self):
+        held = []
+        real_lock, real_git = streams.bridge_lock, substreams.git
+
+        @contextlib.contextmanager
+        def lock():
+            held.append(True)
+            try:
+                with real_lock():
+                    yield
+            finally:
+                held.pop()
+
+        def checked(folder, *args, **kwargs):
+            if args[0] in ("fetch", "push"):
+                self.assertFalse(held, "git " + args[0] + " ran under bridge.lock")
+            return real_git(folder, *args, **kwargs)
+        real_create = streams.create_stream
+
+        def create_stream(*args, **kwargs):
+            self.assertTrue(held, "the workstream was created without bridge.lock")
+            return real_create(*args, **kwargs)
+        with patch.object(streams, "bridge_lock", side_effect=lock), patch.object(substreams, "git", side_effect=checked), \
+                patch.object(streams, "create_stream", side_effect=create_stream):
+            self.create(self.epic)
+
+    def test_substream_command_prints_parent_duties(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.dict(os.environ, MERIDIAN_TERMINAL=self.epic):
+            streams.main("substream", self.epic, "Icons", "Pick icons.")
+        self.assertIn(substreams.command(streams, "substream-merge", self.epic), out.getvalue())
+
+    def test_prompt_context_runs_no_bd_after_session_start(self):
+        substreams.guide(streams, self.epic, True)
+        with patch.object(streams, "bd", side_effect=AssertionError("bd ran on a prompt")):
+            text = substreams.guide(streams, self.epic, False)
+        self.assertIn(substreams.command(streams, "substream-merge", self.epic), text)
+        self.assertIn(substreams.command(streams, "substream", self.epic), text)
 
 
 if __name__ == "__main__":
