@@ -1097,6 +1097,15 @@ def main(action, *args):
         result = substreams.send(sys.modules[__name__], parent, stream, text)
         print("Sent." if result == "sent" else "Queued until the sub-workstream is idle.")
         return
+    if action == "substream-merge":
+        parent, stream = args
+        epic = substreams.merge(sys.modules[__name__], parent, stream)
+        print("Merged." + (" Epic pull request: " + epic if epic else ""))
+        return
+    if action == "substream-close":
+        parent, stream, reason = args
+        substreams.close(sys.modules[__name__], parent, stream, reason)
+        return
     if action == "substream-tick":
         return substreams.tick(sys.modules[__name__])
     if action == "substream-deliver":

@@ -215,7 +215,7 @@ class GuideTests(SubstreamTestCase):
         self.assertNotIn("Queued updates", self.guide(parent))
 
 
-class EventTests(SubstreamTestCase):
+class EventCase(SubstreamTestCase):
     def setUp(self):
         super().setUp()
         self.told = []
@@ -230,6 +230,8 @@ class EventTests(SubstreamTestCase):
             for key in (self.epic, self.child):
                 streams.register_original(db, self.beads.get(key))
                 db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,NULL)", (key, "sid-" + key, "Working", ""))
+            # Pull requests are polled only where a test asks for it, through a fake gh.
+            manager_store.set_setting(db, "substream_poll_time", str(time.time() + 3600))
 
     def tell(self, bridge, terminal, text, user_initiated=False, expected_session=None):
         if not self.idle:
@@ -264,6 +266,8 @@ class EventTests(SubstreamTestCase):
                            ("review-" + provider + str(review), review, provider, "m", status))
         return review
 
+
+class EventTests(EventCase):
     def test_stop_without_handoff_queues_stopped_event(self):
         streams.capture_handoff(self.child, "sid-" + self.child, "Which icon should nested rows use?")
         self.assertEqual(self.events(), [("stopped", "Which icon should nested rows use?", None)])
@@ -378,6 +382,203 @@ class EventTests(SubstreamTestCase):
         (_, text), = self.told
         self.assertRegex(text, r"PR #12")
         self.assertIsNone(streams.links.PR.search(text))
+
+
+FAKE_GH = """#!PYTHON
+import json, os, sys
+path = os.environ["FAKE_GH_STATE"]
+state = json.load(open(path))
+args = sys.argv[1:]
+state.setdefault("calls", []).append(args)
+def value(flag, default=None):
+    return args[args.index(flag) + 1] if flag in args else default
+def save():
+    json.dump(state, open(path, "w"))
+pulls = state.setdefault("pulls", [])
+def find(number):
+    return next(p for p in pulls if str(p["number"]) == str(number).rsplit("/", 1)[-1])
+code = 0
+if args[:2] == ["pr", "list"]:
+    wanted = value("--state", "open").upper()
+    rows = [p for p in reversed(pulls) if p["headRefName"] == value("--head") and wanted in ("ALL", p["state"])]
+    print(json.dumps(rows[:1]))
+elif args[:2] == ["pr", "create"]:
+    if any(p["headRefName"] == value("--head") and p["state"] == "OPEN" for p in pulls):
+        print("a pull request already exists", file=sys.stderr); code = 1
+    else:
+        number = 100 + len(pulls)
+        url = "https://github.com/o/r/pull/%d" % number
+        pulls.append(dict(number=number, url=url, state="OPEN", baseRefName=value("--base"), headRefName=value("--head"),
+                          headRefOid="", isDraft="--draft" in args, title=value("--title")))
+        print(url)
+elif args[:2] == ["pr", "merge"]:
+    find(args[2])["state"] = "MERGED"
+elif args[:2] == ["pr", "close"]:
+    find(args[2])["state"] = "CLOSED"
+elif args[:2] == ["pr", "checks"]:
+    code = state.get("checks", {}).get(str(args[2]), 0)
+    if code:
+        print("some checks were not successful", file=sys.stderr)
+else:
+    print("unexpected gh " + " ".join(args), file=sys.stderr); code = 2
+save()
+sys.exit(code)
+"""
+
+
+class PullTests(EventCase):
+    def setUp(self):
+        super().setUp()
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(FAKE_GH.replace("PYTHON", sys.executable))
+        (bin_dir / "gh").chmod(0o755)
+        self.state = self.root / "gh.json"
+        self.state.write_text("{}")
+        env = patch.dict(os.environ, FAKE_GH_STATE=str(self.state), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
+        env.start()
+        self.addCleanup(env.stop)
+        self.epic_branch = self.beads.get(self.epic)["metadata"]["worktreeBranch"]
+        self.child_meta = self.beads.get(self.child)["metadata"]
+
+    def gh(self):
+        return json.loads(self.state.read_text())
+
+    def open_pull(self, base=None, number=12):
+        folder = Path(self.child_meta["worktreeRoot"])
+        (folder / "rows.txt").write_text("rows\n")
+        git(folder, "add", "rows.txt")
+        git(folder, "commit", "-qm", "rows")
+        git(folder, "push", "-q", "origin", self.child_meta["worktreeBranch"])
+        state = self.gh()
+        state.setdefault("pulls", []).append(dict(
+            number=number, url="https://github.com/o/r/pull/%d" % number, state="OPEN",
+            baseRefName=base or self.epic_branch, headRefName=self.child_meta["worktreeBranch"],
+            headRefOid=git(folder, "rev-parse", "HEAD")))
+        self.state.write_text(json.dumps(state))
+        return number
+
+    def set_pull(self, number, **fields):
+        state = self.gh()
+        next(p for p in state["pulls"] if p["number"] == number).update(fields)
+        self.state.write_text(json.dumps(state))
+
+    def pass_review(self):
+        packet = self.root / "packet"
+        packet.mkdir(exist_ok=True)
+        (packet / "handoff.json").write_text(json.dumps(dict(files=[], localPaths=[])))
+        revision = streams.workstream_review.snapshot(self.child_meta, [], revision_only=True)[0]
+        review = self.finish_review(["Passed", "Passed"])
+        with streams.database() as db:
+            db.execute("UPDATE workstream_reviews SET revision=?, packet=? WHERE id=?", (revision, str(packet), review))
+
+    def poll(self):
+        with streams.database() as db:
+            manager_store.set_setting(db, "substream_poll_time", "0")
+        substreams.tick(streams)
+
+    def kinds(self):
+        return [kind for kind, _, _ in self.events()]
+
+    def test_poll_reports_wrong_base_once(self):
+        self.open_pull(base="main")
+        self.poll()
+        self.poll()
+        self.assertEqual(self.kinds().count("wrong-base"), 1)
+        self.assertIn((self.child, f"Retarget PR #12 to {self.epic_branch} with gh pr edit 12 --base {self.epic_branch}."),
+                      self.told)
+
+    def test_poll_merged_closes_sub_and_opens_epic_draft(self):
+        number = self.open_pull()
+        git(Path(self.child_meta["worktreeRoot"]), "push", "-q", "origin",
+            f"{self.child_meta['worktreeBranch']}:{self.epic_branch}")
+        self.set_pull(number, state="MERGED")
+        self.poll()
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+        self.assertIn("merged", self.kinds())
+        epic = [p for p in self.gh()["pulls"] if p["headRefName"] == self.epic_branch]
+        self.assertEqual(len(epic), 1)
+        self.assertTrue(epic[0]["isDraft"])
+        self.assertEqual(epic[0]["baseRefName"], "main")
+        with streams.database() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM links WHERE stream=? AND url=?", (self.epic, epic[0]["url"])).fetchone())
+
+    def test_epic_pr_adopts_existing_parent_pr(self):
+        state = self.gh()
+        state["pulls"] = [dict(number=7, url="https://github.com/o/r/pull/7", state="OPEN", baseRefName="main",
+                               headRefName=self.epic_branch, headRefOid="", isDraft=False)]
+        self.state.write_text(json.dumps(state))
+        self.assertEqual(substreams.ensure_epic_pr(streams, self.epic), "https://github.com/o/r/pull/7")
+        self.assertFalse(any(call[:2] == ["pr", "create"] for call in self.gh()["calls"]))
+
+    def test_epic_pr_skipped_without_commits_ahead(self):
+        git(Path(self.beads.get(self.epic)["metadata"]["worktreeRoot"]), "push", "-q", "origin", "main:" + self.epic_branch, "--force")
+        self.assertIsNone(substreams.ensure_epic_pr(streams, self.epic))
+        self.assertFalse(any(call[:2] == ["pr", "create"] for call in self.gh()["calls"]))
+
+    def test_merge_refuses_without_passed_review_on_head(self):
+        self.open_pull()
+        with self.assertRaisesRegex(ValueError, "has not passed review"):
+            substreams.merge(streams, self.epic, self.child)
+        self.pass_review()
+        (Path(self.child_meta["worktreeRoot"]) / "later.txt").write_text("later\n")
+        with self.assertRaisesRegex(ValueError, "changed since its review"):
+            substreams.merge(streams, self.epic, self.child)
+
+    def test_merge_refuses_wrong_base_and_failing_checks(self):
+        number = self.open_pull(base="main")
+        self.pass_review()
+        with self.assertRaisesRegex(ValueError, "targets main"):
+            substreams.merge(streams, self.epic, self.child)
+        self.set_pull(number, baseRefName=self.epic_branch)
+        state = self.gh()
+        state["checks"] = {str(number): 1}
+        self.state.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ValueError, "CI"):
+            substreams.merge(streams, self.epic, self.child)
+
+    def test_merge_squashes_and_closes_sub(self):
+        self.open_pull()
+        self.pass_review()
+        substreams.merge(streams, self.epic, self.child)
+        self.assertIn(["pr", "merge", "12", "--squash"], self.gh()["calls"])
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+        self.poll()
+        self.assertNotIn("merged", self.kinds())
+
+    def test_close_closes_pr_and_frees_slot(self):
+        self.open_pull()
+        for _ in range(3):
+            self.create(self.epic)
+        with self.assertRaisesRegex(ValueError, "already has 4"):
+            self.create(self.epic)
+        substreams.close(streams, self.epic, self.child, "Superseded by a simpler approach.")
+        self.assertEqual(self.gh()["pulls"][0]["state"], "CLOSED")
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+        self.create(self.epic)
+
+    def guard(self, key, command):
+        folder = self.beads.get(key)["metadata"]["folder"]
+        out = self.run_hook(key, hook_event_name="PreToolUse", tool_name="Bash", tool_input=dict(command=command), cwd=folder)
+        return (out or {}).get("hookSpecificOutput", {}).get("permissionDecision")
+
+    def test_guard_denies_direct_merge_and_push_to_default(self):
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            self.assertEqual(self.guard(self.epic, "gh pr merge 12 --squash"), "deny")
+            self.assertEqual(self.guard(self.child, "gh pr merge 12"), "deny")
+            self.assertEqual(self.guard(self.epic, "git push origin HEAD:main"), "deny")
+            self.assertEqual(self.guard(self.child, "git push origin main"), "deny")
+            self.assertIsNone(self.guard(self.child, "git push origin " + self.child_meta["worktreeBranch"]))
+            self.assertIsNone(self.guard(self.epic, "gh pr view 12"))
+
+    def test_guard_allows_owner_requested_epic_merge(self):
+        url = "https://github.com/o/r/pull/40"
+        with streams.database() as db:
+            manager_store.set_setting(db, "epic_pr:" + self.epic, url)
+            manager_store.note_tell(db, self.epic, "The PR checks passed. Merge it: " + url)
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            self.assertIsNone(self.guard(self.epic, "gh pr merge 40 --squash"))
+            self.assertEqual(self.guard(self.epic, "gh pr merge 12 --squash"), "deny")
 
 
 if __name__ == "__main__":
