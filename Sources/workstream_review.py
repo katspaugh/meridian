@@ -72,6 +72,12 @@ def snapshot(meta, paths, *, revision_only=False, local_evidence=()):
         diff = "\n".join(data)
         return hashlib.sha256(diff.encode()).hexdigest(), diff
     base = meta.get("worktreeBase")
+    if meta.get("epicBranch"):
+        # A sub-workstream may have merged newer epic work; review only its own change.
+        found = subprocess.run(["git", "-C", str(root), "merge-base", "HEAD", "refs/remotes/origin/" + meta["epicBranch"]],
+                               capture_output=True, text=True, timeout=90)
+        if not found.returncode and found.stdout.strip():
+            base = found.stdout.strip()
     if not base:
         history = git(root, "reflog", "show", "--format=%H%x09%gs", meta["worktreeBranch"]).decode().splitlines()
         base = next((line.split("\t")[0] for line in reversed(history) if "\tbranch: Created from " in line), None)

@@ -530,6 +530,45 @@ def hook_outcome(bridge, key, sid, event):
     return manager.NOTHING if working else None
 
 
+def annotate(db, rows):
+    """Parent rows wait on, and draw attention from, their sub-workstreams."""
+    counts = dict(db.execute("SELECT parent, count(*) FROM substream_events WHERE delivered IS NULL GROUP BY parent"))
+    for row in rows:
+        kids = [r for r in rows if r.get("parentStream") == row["id"] and r["state"] != "Done"]
+        row["queuedUpdates"] = counts.get(row["id"], 0)
+        row["subAttention"] = any(k["state"] == "Needs you" or k.get("subAttention")
+                                  or any(t.get("status") == "blocked" for t in k.get("tasks") or []) for k in kids)
+        if row["state"] not in ("Review", "Ready"):
+            continue
+        working = sum(1 for k in kids if k["state"] == "Working")
+        if working:
+            row["state"] = "Working"
+            row["detail"] = f"Waiting on {working} sub-workstream" + ("" if working == 1 else "s")
+        if row["queuedUpdates"]:
+            n = row["queuedUpdates"]
+            row["detail"] = f"{n} update{'' if n == 1 else 's'} for the manager"
+
+
+def managed(rows):
+    """Rows as the global manager sees them: each sub-workstream folded into its parent."""
+    kids = {}
+    for row in rows:
+        if row.get("parentStream"):
+            kids.setdefault(row["parentStream"], []).append(row)
+    result = []
+    for row in rows:
+        if row.get("parentStream"):
+            continue
+        if row["id"] in kids:
+            extra = [link for k in kids[row["id"]] for link in k.get("links") or []
+                     if link.get("kind") == "pr" and link not in (row.get("links") or [])]
+            row = dict(row, links=list(row.get("links") or []) + extra,
+                       subStreams=[dict(id=k["id"], title=k["title"], state=k["state"],
+                                        detail=" ".join(str(k.get("detail") or "").split())[:200]) for k in kids[row["id"]]])
+        result.append(row)
+    return result
+
+
 def status(bridge, parent):
     """Plain-text status of a parent's sub-workstreams, for its agent."""
     with bridge.bridge_lock():

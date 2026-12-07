@@ -665,7 +665,10 @@ def streams():
                          primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
                          reference=issue.get("external_ref") or "", state=state, detail=detail, live=any(t['live'] for t in entries), tasks=children.get(key, []), links=artifacts.get(key, []),
                          reviewHistory=reviews[key], agents=stream_agents, terminals=entries, pipeline=pipeline_view, documents=documents,
-                         session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir())))
+                         session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),
+                         parentStream=meta.get("parentStream"), epicBranch=meta.get("epicBranch"),
+                         queuedUpdates=0, subAttention=False))
+    substreams.annotate(db, rows)
     return rows
 
 

@@ -354,6 +354,8 @@ def _stream_lines(row):
         if task.get("status") == "blocked":
             lines.append(f"  Blocked because: {task.get('blockedReason') or 'not given'}")
             lines.append(f"  To unblock: {task.get('unblockAction') or 'not given'}")
+    for sub in row.get("subStreams") or []:
+        lines.append(f"Sub-workstream {sub['id']} [{sub['state']}] {sub['title']}: {sub['detail']}")
     return lines
 
 
@@ -520,8 +522,9 @@ def restart(bridge, terminal):
 
 
 def _snapshot(bridge):
+    import substreams
     with bridge.bridge_lock():
-        rows = bridge.streams()
+        rows = substreams.managed(bridge.streams())
     known = {t.get("id"): row.get("id") for row in rows if row.get("state") != "Done"
              for t in row.get("terminals") or [] if isinstance(t.get("id"), str)}
     folders = list(dict.fromkeys(row["folder"] for row in rows if row.get("folder")))
@@ -855,7 +858,8 @@ def pull_messages(bridge, found):
         if store.paused(db):
             return
         for row in rows:
-            if row.get('state') == 'Done':
+            # The parent agent merges its sub-workstreams' pull requests; the owner gets no Merge button for them.
+            if row.get('state') == 'Done' or row.get('parentStream'):
                 continue
             for link in row.get('links', []):
                 url = link.get('url')

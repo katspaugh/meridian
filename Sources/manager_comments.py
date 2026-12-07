@@ -420,10 +420,15 @@ def checkout(rows, target):
     return None
 
 
+def managed(rows):
+    import substreams
+    return substreams.managed(rows)
+
+
 def open_stream(bridge, rows, transaction, item):
     """Open a workstream for an unmatched PR conflict. Returns fresh rows, None to retry, or False when no checkout."""
     with bridge.bridge_lock():
-        current = bridge.streams()
+        current = managed(bridge.streams())
     if matching(current, item['target']):
         # Opened since this snapshot, possibly moments ago: deliver on a later poll, once its agent has started.
         return None
@@ -445,7 +450,7 @@ def open_stream(bridge, rows, transaction, item):
         store.record_event(db, stream, '', 'comments', 'create', 'Opened a workstream to resolve a merge conflict.',
                            {'message': item['url']})
     with bridge.bridge_lock():
-        return bridge.streams()
+        return managed(bridge.streams())
 
 
 def agent_terminals(row):
@@ -605,7 +610,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
                 db.execute('UPDATE manager_comments SET plan=? WHERE id=?', (json.dumps(plan), key))
         # Re-read under the bridge lock before reopening: another terminal may have changed it.
         with bridge.bridge_lock():
-            current = next((r for r in bridge.streams() if r['id'] == row['id']), None)
+            current = next((r for r in managed(bridge.streams()) if r['id'] == row['id']), None)
             if current is None:
                 continue
             if current.get('state') == 'Done':

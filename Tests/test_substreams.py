@@ -581,5 +581,79 @@ class PullTests(EventCase):
             self.assertEqual(self.guard(self.epic, "gh pr merge 12 --squash"), "deny")
 
 
+class RowTests(EventCase):
+    def rows(self):
+        with streams.bridge_lock():
+            return {row["id"]: row for row in streams.streams()}
+
+    def test_rows_mark_parent_waiting_and_child_attention(self):
+        self.live.update({self.epic, self.child})
+        self.set_state(self.epic, "Review")
+        self.set_state(self.child, "Working")
+        rows = self.rows()
+        self.assertEqual(rows[self.child]["parentStream"], self.epic)
+        self.assertEqual(rows[self.epic]["parentStream"], None)
+        self.assertEqual(rows[self.epic]["state"], "Working")
+        self.assertEqual(rows[self.epic]["detail"], "Waiting on 1 sub-workstream")
+        self.assertFalse(rows[self.epic]["subAttention"])
+        self.set_state(self.child, "Needs you")
+        with streams.database() as db:
+            substreams.queue(db, self.epic, self.child, "stopped", "Question.")
+            substreams.queue(db, self.epic, self.child, "stopped", "Another.")
+        rows = self.rows()
+        self.assertTrue(rows[self.epic]["subAttention"])
+        self.assertEqual(rows[self.epic]["queuedUpdates"], 2)
+        self.assertEqual(rows[self.epic]["detail"], "2 updates for the manager")
+
+    def test_managed_folds_children_and_links(self):
+        with streams.database() as db:
+            streams.links.save(db, self.child, "pr", "o/r#12", "https://github.com/o/r/pull/12")
+        managed = {row["id"]: row for row in substreams.managed(list(self.rows().values()))}
+        self.assertNotIn(self.child, managed)
+        self.assertEqual([s["id"] for s in managed[self.epic]["subStreams"]], [self.child])
+        self.assertIn("https://github.com/o/r/pull/12", [link["url"] for link in managed[self.epic]["links"]])
+
+    def test_overview_lists_substreams_under_parent(self):
+        text = streams.manager.overview(streams, substreams.managed(list(self.rows().values())))
+        self.assertNotIn("## Workstream " + self.child, text)
+        self.assertIn("Sub-workstream " + self.child, text)
+
+    def test_sweep_cannot_target_substream_terminal(self):
+        _, known, _ = streams.manager._snapshot(streams)
+        self.assertIn(self.epic, known)
+        self.assertNotIn(self.child, known)
+
+    def test_pull_messages_skip_substreams(self):
+        url = "https://github.com/o/r/pull/12"
+        with streams.database() as db:
+            streams.links.save(db, self.child, "pr", "o/r#12", url)
+        found = {url: dict(state="OPEN", checks=1, finished=1, failed=0)}
+        with streams.database() as db:
+            manager_store.set_setting(db, "bot_paused:manager", "0")
+            streams.links.save(db, self.epic, "pr", "o/r#7", "https://github.com/o/r/pull/7")
+        found["https://github.com/o/r/pull/7"] = dict(found[url])
+        with patch.object(streams.manager, "accept_messages") as accept:
+            streams.manager.pull_messages(streams, found)
+        self.assertEqual([c.args[1]["messages"][0]["stream"] for c in accept.call_args_list], [self.epic])
+
+    def test_substream_diff_excludes_merged_sibling_code(self):
+        meta = self.beads.get(self.child)["metadata"]
+        sibling, _ = self.create(self.epic, title="Sibling")
+        sibling_root = Path(self.beads.get(sibling)["metadata"]["worktreeRoot"])
+        (sibling_root / "sibling.txt").write_text("sibling\n")
+        git(sibling_root, "add", "sibling.txt")
+        git(sibling_root, "commit", "-qm", "sibling")
+        git(sibling_root, "push", "-q", "origin", f"HEAD:{meta['epicBranch']}")
+        root = Path(meta["worktreeRoot"])
+        (root / "mine.txt").write_text("mine\n")
+        git(root, "add", "mine.txt")
+        git(root, "commit", "-qm", "mine")
+        git(root, "fetch", "-q", "origin", f"{meta['epicBranch']}:refs/remotes/origin/{meta['epicBranch']}")
+        git(root, "merge", "-q", "--no-edit", "refs/remotes/origin/" + meta["epicBranch"])
+        _, diff = streams.workstream_review.snapshot(meta, [])
+        self.assertIn("mine.txt", diff)
+        self.assertNotIn("sibling.txt", diff)
+
+
 if __name__ == "__main__":
     unittest.main()
