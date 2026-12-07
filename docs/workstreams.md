@@ -41,6 +41,20 @@ Expand a workstream in the sidebar and select a subagent. For Codex this selects
 
 The live Claude view requires Claude Code 2.1.300 or later and a terminal launched with Meridian’s agent-view plugin. Older sessions and unloaded agents open as transcript snapshots. If you already have a Claude keybindings file, add the Chat binding `ctrl+x ctrl+y` → `command:meridian-view`, or run `/meridian-view` after selecting the agent. Meridian creates the shortcut when there is no keybindings file.
 
+## Split work into sub-workstreams
+
+A sub-workstream is a full workstream that another workstream's agent starts and manages. Unlike a subagent, it has its own terminal, worktree, tasks, pull request and review, so you can open it, watch it, and talk to it directly.
+
+| Question | Answer |
+| --- | --- |
+| How do I start them? | Ask the agent to split the work, for example *"Plan this, then run the independent parts as sub-workstreams."* Agents in Git workstreams with a GitHub remote are told how. Up to four can be active per workstream. |
+| Where do they appear? | Under their parent in the sidebar, above its subagents. Each shows its own status. A sub-workstream that needs you also marks its parent. Select one to open its terminal, or select **Part of …** in its inspector to go back. |
+| Where does their code go? | The parent's branch becomes the epic branch. Each sub-workstream branches from it and opens its pull request into it, never into main. Once the epic branch has merged work, Meridian opens a draft pull request from it into main. |
+| Who answers them? | The parent's agent. When a sub-workstream stops, asks something, finishes review, or has its pull request merged or closed, Meridian types the update into the parent's terminal once it is idle. If you have that terminal selected, the update waits; the inspector shows **N updates for the manager** with **Deliver**. If you are talking to a sub-workstream yourself, the parent only learns that you are. |
+| Who merges what? | The parent merges a sub-workstream's pull request into the epic branch once both reviewers passed it and its checks are green, and the sub-workstream moves to **Completed**. You merge the epic pull request into main. In Claude terminals, Meridian blocks direct `gh pr merge` and pushes to the default branch. |
+
+Sub-workstreams cannot start their own sub-workstreams. Meridian Manager still reviews their permission prompts and plans, and leaves everything else to the parent.
+
 ## Review a finished change
 
 When an implementation is ready, its agent submits the request, change, and verification evidence to **Reviewer**. With bots running, Meridian opens **Fable reviewer** and **Codex reviewer** terminals in that workstream. Both use high effort and receive the same captured change and instructions in fresh sessions. Uncommitted files are included. A question or an unfinished implementation does not start a review.
