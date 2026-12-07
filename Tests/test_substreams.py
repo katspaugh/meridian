@@ -913,6 +913,25 @@ class ReviewFourTests(PullCase):
         self.poll()
         self.assertEqual(self.beads.get(self.child)["status"], "open")
 
+    def test_failed_close_after_merge_is_retried(self):
+        self.open_pull()
+        self.pass_review()
+        failures = []
+
+        def flaky(*args):
+            if args[0] == "close" and not failures:
+                failures.append(args)
+                raise ValueError("bd is busy")
+            return streams_bd(*args)
+        streams_bd = streams.bd
+        with patch.object(streams, "bd", side_effect=flaky):
+            result = substreams.merge(streams, self.epic, self.child)
+        self.assertTrue(result.startswith("Merged."), result)
+        self.assertIn("bd is busy", result)
+        self.assertEqual(self.beads.get(self.child)["status"], "open")
+        self.poll()
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+
     def test_merged_wrong_base_is_not_an_epic_merge(self):
         self.open_pull(base="main")
         self.set_pull(12, state="MERGED")

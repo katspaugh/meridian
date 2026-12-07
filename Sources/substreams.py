@@ -423,9 +423,13 @@ def merge(bridge, parent, stream):
     gh(root, "pr", "merge", number, "--squash", "--match-head-commit", head)
     with bridge.database() as db:
         once(db, "merged:" + pull["url"])  # The parent knows; the poll must not report it again.
-        close_now = finish_merged(bridge, db, parent, pull["url"])
-    if close_now:
-        bridge.bd("close", stream, "--force", "--reason", "Merged into the epic branch")
+        manager_store.set_setting(db, "epic_pending:" + parent, "1")
+    try:
+        close_merged(bridge, stream, pull["url"])
+    except Exception as error:
+        trace(bridge, f"sub-workstream close failed stream={stream} type={type(error).__name__}")
+        return (f"Merged. Closing the sub-workstream failed ({str(error)[:200]}); Meridian retries it. "
+                "The epic pull request is checked on the next poll.")
     try:
         epic_pr = ensure_epic_pr(bridge, parent)
     except Exception as error:
@@ -640,7 +644,7 @@ def poll_one(bridge, stream, parent, epic, meta):
     pull = branch_pull(meta["worktreeRoot"], meta["worktreeBranch"])
     if not pull:
         return
-    url, number, retarget, close_now = pull["url"], str(pull["number"]), None, False
+    url, number, retarget = pull["url"], str(pull["number"]), None
     base, state = pull["baseRefName"], pull["state"]
     with bridge.database() as db:
         links.save(db, stream, "pr", label(url), url)
@@ -657,12 +661,11 @@ def poll_one(bridge, stream, parent, epic, meta):
         elif state == "MERGED":
             if once(db, "merged:" + url):
                 queue(db, parent, stream, "merged", pull_text("merged", url))
-            close_now = finish_merged(bridge, db, parent, url)
+                manager_store.set_setting(db, "epic_pending:" + parent, "1")
     if retarget:
         send(bridge, parent, stream, retarget)
-    if close_now:
-        # Open tasks stay open, as with Mark complete; the sub-workstream itself is finished.
-        bridge.bd("close", stream, "--force", "--reason", "Merged into the epic branch")
+    if state == "MERGED" and base == epic:
+        close_merged(bridge, stream, url)
     if state == "OPEN" and base == epic:
         notify_ready(bridge, stream, parent, meta, pull)
 
@@ -742,10 +745,15 @@ def trace(bridge, text):
         recorder.record(text)
 
 
-def finish_merged(bridge, db, parent, url):
-    """After a merge into the epic: whether the sub-workstream still needs closing, and the epic PR a retry."""
-    manager_store.set_setting(db, "epic_pending:" + parent, "1")
-    return once(db, "closed-sub:" + url)  # Close once, so the owner can reopen a merged sub-workstream.
+def close_merged(bridge, stream, url):
+    """Close a merged sub-workstream once, so the owner can reopen it; a failed close is retried."""
+    with bridge.database() as db:
+        if db.execute("SELECT 1 FROM substream_reported WHERE key=?", ("closed-sub:" + url,)).fetchone():
+            return
+    # Open tasks stay open, as with Mark complete; the sub-workstream itself is finished.
+    bridge.bd("close", stream, "--force", "--reason", "Merged into the epic branch")
+    with bridge.database() as db:
+        once(db, "closed-sub:" + url)
 
 
 def passed_review(db, stream):
