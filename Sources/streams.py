@@ -35,6 +35,7 @@ import manager_reviews
 import bot_profiles
 import soul_bots
 import workstream_review
+import substreams
 
 import meridian_paths
 
@@ -74,6 +75,7 @@ def database():
     subagents.initialize(db)
     tracker.initialize(db)
     manager_store.initialize(db)
+    substreams.initialize(db)
     trace.record("activity database ready")
     return db
 
@@ -142,7 +144,8 @@ def initial_stream_title(folder, reference):
     return folder.name or str(folder)
 
 
-def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None):
+def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
+                  extra_metadata=None):
     if provider not in ("claude", "codex"):
         raise ValueError("Unknown agent.")
     folder = Path(folder).expanduser().resolve()
@@ -152,6 +155,7 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
     metadata["provider"] = provider
     if linear_id:
         metadata["linearIssueID"] = linear_id
+    metadata.update(extra_metadata or {})
     try:
         return bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
                   "--metadata", json.dumps(metadata), "--silent",
@@ -985,7 +989,8 @@ def launch(key):
         args.extend(["--plugin-dir", str(plugin)])
         if not resume and key == issue["id"]:
             with database() as db:
-                prompt = linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
+                prompt = (linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
+                          or substreams.initial_prompt(db, key))
             if prompt:
                 args.append(prompt)
         env.pop("TMUX", None)
@@ -1300,6 +1305,11 @@ def main(action, *args):
             print(json.dumps(streams()))
         elif action == "create":
             print(create_stream(*args))
+        elif action == "substream":
+            parent, title, brief, *provider = args
+            key, warnings = substreams.create(sys.modules[__name__], parent, title, brief,
+                                              next(iter(provider), None) or None, os.environ.get("MERIDIAN_TERMINAL"))
+            print("\n".join([key] + warnings))
         elif action == "bot-terminal":
             bot, = args
             print(manager_terminal(bot))
