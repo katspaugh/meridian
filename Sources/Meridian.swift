@@ -69,6 +69,13 @@ struct Stream: Decodable, Identifiable {
     let live, nativeView: Bool
     let id, title, folder, reference, state, detail, created: String
     var lastUserMessage: Double? = nil
+    /// Set on a sub-workstream: the workstream that manages it.
+    var parentStream: String? = nil
+    var epicBranch: String? = nil
+    /// Sub-workstream updates waiting for this workstream's agent.
+    var queuedUpdates = 0
+    /// A sub-workstream of this one needs the owner.
+    var subAttention = false
 
     var sidebarProviders: [String] {
         let providers = Set(terminals.filter { $0.live && $0.provider != "shell" }.map(\.provider))
@@ -76,7 +83,7 @@ struct Stream: Decodable, Identifiable {
     }
 
     var needsAttention: Bool {
-        state != "Done" && (state == "Needs you" || tasks.contains { $0.status == "blocked" })
+        state != "Done" && (state == "Needs you" || subAttention || tasks.contains { $0.status == "blocked" })
     }
     var displayState: String { needsAttention ? "Needs you" : state }
 }
@@ -86,6 +93,7 @@ extension Stream {
         case primary, linearQuestions, lastUserMessage, reviewHistory
         case terminals, agents, tasks, links, pipeline, documents, provider, session, terminalSocket
         case sourceFolder, worktreeBranch, live, nativeView, id, title, folder, reference, state, detail, created
+        case parentStream, epicBranch, queuedUpdates, subAttention
     }
 
     /// A pipeline or document list the app cannot read is dropped, so it never fails the stream or the list.
@@ -115,6 +123,10 @@ extension Stream {
         detail = try container.decode(String.self, forKey: .detail)
         created = try container.decode(String.self, forKey: .created)
         lastUserMessage = try container.decodeIfPresent(Double.self, forKey: .lastUserMessage)
+        parentStream = try container.decodeIfPresent(String.self, forKey: .parentStream)
+        epicBranch = try container.decodeIfPresent(String.self, forKey: .epicBranch)
+        queuedUpdates = try container.decodeIfPresent(Int.self, forKey: .queuedUpdates) ?? 0
+        subAttention = try container.decodeIfPresent(Bool.self, forKey: .subAttention) ?? false
     }
 }
 
@@ -469,13 +481,18 @@ struct MainWindowView: View {
     }
 
     @ViewBuilder private func streamBranch(_ stream: Stream) -> some View {
-        if stream.agents.isEmpty {
+        let children = store.rows.children(of: stream.id)
+        if stream.agents.isEmpty && children.isEmpty {
             sidebarRow(stream)
         } else {
             DisclosureGroup(isExpanded: Binding(
-                get: { expandedStreams.contains(stream.id) },
+                get: {
+                    expandedStreams.contains(stream.id) || children.contains { $0.id == selection }
+                        || (!workstreamQuery.isEmpty && !children.isEmpty)
+                },
                 set: { if $0 { expandedStreams.insert(stream.id) } else { expandedStreams.remove(stream.id) } }
             )) {
+                ForEach(children) { child in subStreamRow(child) }
                 ForEach(stream.agents) { agent in
                     Button {
                         selectTerminal(stream, agent: agent)
@@ -492,6 +509,30 @@ struct MainWindowView: View {
                 }
             } label: { sidebarRow(stream) }
         }
+    }
+
+    /// A sub-workstream nested under the workstream that manages it.
+    private func subStreamRow(_ child: Stream) -> some View {
+        let done = child.state == "Done"
+        return Button {
+            selectTerminal(child, agent: nil)
+        } label: {
+            HStack(spacing: 8) {
+                AgentIcon(provider: child.provider).frame(width: 14, height: 14)
+                Text(child.title).lineLimit(1).foregroundStyle(done ? .secondary : .primary)
+                Spacer(minLength: 4)
+                if done {
+                    Image(systemName: "checkmark").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    StatusDot(color: stateColor(child.displayState), size: 6)
+                }
+            }
+            .padding(.vertical, 2).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(switching)
+        .help(child.title + " · sub-workstream · " + child.stateLabel)
+        .accessibilityLabel(child.title + ", sub-workstream, " + child.stateLabel)
+        .listRowBackground(selectionFill(pane == .workstream && selection == child.id && agentSelection == nil))
     }
 
     private func selectTerminal(_ stream: Stream, agent: Subagent?) {
@@ -582,9 +623,13 @@ struct MainWindowView: View {
 
     @ViewBuilder private var workstreamList: some View {
         let query = workstreamQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = query.isEmpty ? store.rows : store.rows.filter {
+        let hits = query.isEmpty ? store.rows : store.rows.filter {
             $0.title.localizedStandardContains(query) || $0.id.localizedStandardContains(query)
                 || $0.projectPath.localizedStandardContains(query)
+        }
+        // Sub-workstreams appear only under their parent; a match on one reveals its parent.
+        let matches = query.isEmpty ? store.rows.topLevel : store.rows.topLevel.filter { stream in
+            hits.contains { $0.id == stream.id || $0.parentStream == stream.id }
         }
         ForEach(Inbox.allCases, id: \.self) { box in
             let streams = matches.filter(box.includes)
@@ -951,7 +996,13 @@ struct MainWindowView: View {
         WorkstreamInspector(stream: stream,
                             terminal: selectedTerminal(stream), busy: store.busy, blockerDestination: $blockerDestination,
                             clearPipeline: { Task { _ = await store.perform(["pipeline-reset", stream.id]) } },
-                            pulls: store.pulls, viewingParent: agentSelection == nil && !switching) { keepTasksOpen in
+                            pulls: store.pulls, viewingParent: agentSelection == nil && !switching,
+                            parentTitle: stream.parentStream.flatMap { id in store.rows.first { $0.id == id }?.title },
+                            children: store.rows.children(of: stream.id),
+                            openStream: { id in
+                                if let target = store.rows.first(where: { $0.id == id }) { selectTerminal(target, agent: nil) }
+                            },
+                            deliverUpdates: { Task { _ = await store.perform(["substream-deliver", stream.id]) } }) { keepTasksOpen in
             let reopening = stream.state == "Done"
             let args = [reopening ? "reopen" : "close", stream.id] + (keepTasksOpen && !reopening ? ["--force"] : [])
             Task {
