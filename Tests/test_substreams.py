@@ -855,5 +855,30 @@ class ReviewFixTests(PullCase):
         self.assertIn(substreams.command(streams, "substream", self.epic), text)
 
 
+    def test_slow_launch_brief_is_not_the_owners_prompt(self):
+        key, _ = self.create(self.epic)
+        with streams.database() as db:
+            brief = substreams.initial_prompt(db, key)
+            db.execute("DELETE FROM manager_terminals WHERE terminal=?", (key,))
+            manager_store.note_tell(db, key, brief, now=time.time() - 200)
+            manager_store.note_user_prompt(db, key, brief)
+        streams.capture_handoff(key, "sid", "Started on the part.")
+        self.assertEqual([k for k, _, _ in self.events() if k in ("owner", "stopped")][-1:], ["stopped"])
+
+    def test_ordinary_stream_prompt_context_runs_no_bd(self):
+        plain = streams.create_stream("Ordinary", str(self.checkout), "", "claude")
+        first = substreams.guide(streams, plain, True)
+        with patch.object(streams, "bd", side_effect=AssertionError("bd ran on a prompt")):
+            self.assertEqual(substreams.guide(streams, plain, False), first)
+
+    def test_parent_owner_turn_still_waits_on_working_children(self):
+        self.live.add(self.child)
+        with streams.database() as db:
+            manager_store.note_user_prompt(db, self.epic, "Split this.")
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING) as review:
+            self.run_hook(self.epic, hook_event_name="Stop", last_assistant_message="Started two parts.")
+        review.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
