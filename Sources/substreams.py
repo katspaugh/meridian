@@ -5,7 +5,11 @@ queued here and delivered to the parent's terminal; the parent answers through `
 """
 import json
 import os
+from pathlib import Path
+import shlex
 import subprocess
+import sys
+import time
 
 import workstream_links as links
 
@@ -95,3 +99,56 @@ def create(bridge, parent, title, brief, provider=None, terminal=None):
 def initial_prompt(db, stream):
     row = db.execute("SELECT prompt FROM substream_briefs WHERE stream=?", (stream,)).fetchone()
     return row[0] if row else None
+
+
+def command(bridge, *args):
+    return shlex.join([sys.executable, str(Path(bridge.__file__).resolve()), *args])
+
+
+def queue(db, parent, stream, kind, text):
+    db.execute("INSERT INTO substream_events (parent,stream,kind,text,created) VALUES (?,?,?,?,?)",
+               (parent, stream, kind, text, time.time()))
+
+
+def queued(db, parent):
+    return db.execute("SELECT count(*) FROM substream_events WHERE parent=? AND delivered IS NULL", (parent,)).fetchone()[0]
+
+
+def guide(bridge, key, issues, session_start):
+    """The part of an agent's context that explains its place in an epic."""
+    issue = next((i for i in issues if i["id"] == key), None)
+    if not issue:
+        return ""
+    meta = issue.get("metadata") or {}
+    parent = parent_of(issue)
+    if parent:
+        epic = meta.get("epicBranch", "")
+        title = next((i["title"] for i in issues if i["id"] == parent), parent)
+        return (f"\nThis is a sub-workstream of {parent} ({title}), which manages you. Your PR base is {epic}: "
+                f"open it with gh pr create --base {epic}, never against the default branch. "
+                "Do not use AskUserQuestion or plan mode: end your turn with the question as text and your manager "
+                "will answer. Do not create sub-workstreams or merge pull requests.")
+    if not meta.get("worktreeRoot"):
+        return ""
+    text = (f"\nPrefer sub-workstreams over Task-tool subagents for parallel work that changes code. "
+            "Each gets its own worktree, terminal and pull request that the owner can watch. Start one with "
+            f"{command(bridge, 'substream', key)} \"Title\" \"Brief with the acceptance criteria\" [claude|codex]. "
+            f"Up to {LIMIT} can be active at once. They branch from this workstream's branch, which becomes the epic "
+            "branch, and their pull requests target it. Keep using subagents for short searches and reading.")
+    open_children = [c for c in children(issues, key) if c["status"] != "closed"]
+    if not children(issues, key):
+        return text
+    text += ("\nYou manage this workstream's sub-workstreams. Meridian types their updates into this terminal. "
+             f"Check them with {command(bridge, 'substreams', key)}. Answer one with "
+             f"{command(bridge, 'tell', key)} SUB \"message\". Once a sub-workstream's review passed and its CI is "
+             f"green, merge its pull request into the epic branch with {command(bridge, 'substream-merge', key)} SUB, "
+             "then git pull. If two conflict, tell the right one to merge the epic branch. Abandon one with "
+             f"{command(bridge, 'substream-close', key)} SUB \"reason\". Never merge the epic pull request or "
+             "anything into the default branch: that is the owner's decision. Do not open another pull request from "
+             "this branch; Meridian opens the epic draft pull request. Escalate to the owner only what you cannot decide.")
+    if session_start:
+        lines = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in open_children]
+        with bridge.database() as db:
+            count = queued(db, key)
+        text += "\nOpen sub-workstreams:\n" + ("\n".join(lines) or "(none)") + f"\nQueued updates: {count}"
+    return text

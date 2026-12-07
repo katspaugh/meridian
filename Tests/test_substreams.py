@@ -162,5 +162,55 @@ class CreateTests(SubstreamTestCase):
             self.assertFalse(manager_store.record_user_prompt_time(db, key, prompt))
 
 
+class GuideTests(SubstreamTestCase):
+    def command(self, *args):
+        return streams.shlex.join([sys.executable, str(Path(streams.__file__).resolve()), *args])
+
+    def guide(self, key, session_start=False):
+        return substreams.guide(streams, key, self.beads.issues, session_start)
+
+    def test_guide_for_ordinary_stream_offers_substream_command(self):
+        parent = self.parent()
+        text = self.guide(parent)
+        self.assertIn(self.command("substream", parent), text)
+        self.assertIn("prefer sub-workstreams over task-tool subagents for parallel work that changes code", text.lower())
+        self.assertIn("Up to 4", text)
+        plain = self.root / "plain"
+        plain.mkdir()
+        self.assertEqual(self.guide(streams.create_stream("Loose", str(plain), "", "claude")), "")
+
+    def test_guide_for_parent_lists_manager_duties(self):
+        parent = self.parent()
+        self.create(parent)
+        text = self.guide(parent)
+        for verb in ("tell", "substream-merge", "substream-close", "substreams"):
+            self.assertIn(self.command(verb, parent), text)
+        self.assertIn("Never merge the epic pull request", text)
+        self.assertIn("Do not open another pull request", text)
+
+    def test_guide_for_substream_forbids_questions_and_nesting(self):
+        parent = self.parent()
+        child, _ = self.create(parent)
+        epic = self.beads.get(parent)["metadata"]["worktreeBranch"]
+        text = self.guide(child)
+        self.assertIn("PR base is " + epic, text)
+        self.assertIn("gh pr create --base " + epic, text)
+        self.assertIn("Do not use AskUserQuestion or plan mode", text)
+        self.assertNotIn(self.command("substream", child), text)
+
+    def test_session_start_lists_substreams(self):
+        parent = self.parent()
+        first, _ = self.create(parent, title="First part")
+        second, _ = self.create(parent, title="Second part")
+        self.beads.get(second)["status"] = "closed"
+        with streams.database() as db:
+            substreams.queue(db, parent, first, "stopped", "Finished the turn.")
+        text = self.guide(parent, session_start=True)
+        self.assertIn(f"{first} [open] First part", text)
+        self.assertNotIn("Second part", text)
+        self.assertIn("Queued updates: 1", text)
+        self.assertNotIn("Queued updates", self.guide(parent))
+
+
 if __name__ == "__main__":
     unittest.main()

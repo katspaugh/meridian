@@ -380,6 +380,8 @@ Linear syncs to Slack, so never talk to people on Linear by yourself. Every Line
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
     guide += workstream_review.HANDOFF_GUIDE
+    issues = json.loads(bd("list", "--all", "--limit", "0", "--json")) or []
+    guide += substreams.guide(sys.modules[__name__], key, issues, event == "SessionStart")
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
         children = json.loads(bd("list", "--parent", key, "--all", "--limit", "0", "--json")) or []
