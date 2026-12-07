@@ -848,9 +848,16 @@ def message_action(bridge, message_id, revision, action, index=None):
     if not tell(bridge, button['terminal'], button['value']):
         return False
     with transaction(bridge) as db:
+        if button['label'] == 'Merge' and button['value'].startswith(MERGE_PROMPT):
+            # The owner's click is the only approval the merge guard accepts, once, for this pull request.
+            store.set_setting(db, 'merge_approval:' + button['terminal'],
+                              json.dumps([button['value'][len(MERGE_PROMPT):].strip(), time.time()]))
         db.execute('UPDATE manager_messages SET seen=1,hidden=1 WHERE id=? AND revision=?', (message_id, revision))
         store.record_event(db, item['stream'], button['terminal'], 'button', 'tell', item['text'], {'message': button['value']})
     return True
+
+
+MERGE_PROMPT = 'The PR checks passed. Merge it: '
 
 
 def pull_messages(bridge, found):
@@ -885,7 +892,7 @@ def pull_messages(bridge, found):
                            dict(label='Later', action='later', terminal='', value='')]
                 if terminal:
                     buttons.insert(0, dict(label='Merge', action='tell', terminal=terminal,
-                                           value='The PR checks passed. Merge it: ' + url))
+                                           value=MERGE_PROMPT + url))
                 text = 'PR #' + url.rstrip('/').split('/')[-1] + ' checks passed. Merge it?'
                 accept_messages(db, {'messages': [dict(stream=row['id'], terminal=terminal, kind='next', text=text,
                                                        buttons=buttons, newSubject=True)]}, rows, 'sweep')

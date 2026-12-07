@@ -54,7 +54,7 @@
   - `substreams.create(bridge, parent: str, title: str, brief: str, provider: str | None, terminal: str | None) -> tuple[str, list[str]]` returns the new key and a list of warnings.
   - `substreams.initial_prompt(db, stream) -> str | None`.
   - `streams.create_stream(..., extra_metadata: dict | None = None)` merges `extra_metadata` into the Beads metadata.
-  - CLI: `streams.py substream PARENT TITLE BRIEF [PROVIDER]` prints the key, then each warning on its own line. It runs under `bridge_lock`. The caller's terminal comes from `MERIDIAN_TERMINAL` and is stored as `parentTerminal`.
+  - CLI: `streams.py substream PARENT TITLE BRIEF [PROVIDER]` prints the key, then each warning on its own line. It takes `bridge_lock` only around the cap check, workstream creation and launch; fetch and push run outside it. The caller's terminal comes from `MERIDIAN_TERMINAL` and is stored as `parentTerminal`.
 
 - [ ] **Step 1: Write failing tests** in `Tests/test_substreams.py`. Copy the isolation pattern from `Tests/test_workstream_terminals.py`: import `streams` under a temporary `MERIDIAN_HOME`, then patch `ROOT`, `TERMINALS`, `bd`, `terminals` and `legacy_sessions`. Use a real temporary Git repo with a bare `origin` and default branch `main`, and stub `launch` and `links.repository` (to return `"o/r"`). Tests:
   - `test_create_branches_from_pushed_epic_tip`: the parent worktree has one commit. After `create`, the parent branch exists on origin, and the new stream's `worktreeBase == git rev-parse origin/<parent branch>`. Its metadata has `parentStream`, `epicBranch == parent worktreeBranch` and `parentTerminal`. `initial_prompt(db, key)` contains the brief and the line `Your PR base is <epic>`.
@@ -176,22 +176,25 @@
   - `substreams.poll_pulls(bridge) -> None` runs for each open sub-workstream:
     - a new PR queues `pr-opened`;
     - `baseRefName != epicBranch` queues `wrong-base` and sends the sub "Retarget PR #N to <epic> with gh pr edit N --base <epic>." once per head, keyed `base:<url>:<head>`;
-    - `MERGED` runs `bd close <sub> --reason "Merged into the epic branch"`, queues `merged`, then calls `ensure_epic_pr`;
+    - `MERGED` into the epic runs `bd close <sub> --force --reason "Merged into the epic branch"` once per PR (a reopened sub stays open), queues `merged`, and marks the epic PR for a retried `ensure_epic_pr`;
+    - `MERGED` into another branch queues `wrong-base-merged` and leaves the sub open;
+    - an open, reviewed PR whose checks turn green queues `ready` once per head;
     - `CLOSED` queues `closed` once.
   - `substreams.merge(bridge, parent, stream) -> str` fails with an explanation unless all of these hold:
     - the PR is `OPEN` with base `epicBranch`;
-    - the latest `workstream_reviews` row for the sub has stage `Passed` and the same head as `git rev-parse HEAD` in the sub worktree;
-    - `gh pr checks <n> --required` exits 0, or there are no checks.
+    - the latest `workstream_reviews` row for the sub has stage `Passed` and its revision equals the current tree; the only untracked files are the handoff's attachments and local evidence; the tree is pushed and `HEAD` equals the PR head;
+    - `gh pr checks <n>` (all checks) exits 0; "no checks reported" counts only in a repository without `.github/workflows`.
 
-    It then runs `gh pr merge <n> --squash`, closes the sub in Beads, queues nothing (the caller already knows), calls `ensure_epic_pr`, and returns the epic PR URL or `""`.
-  - `substreams.close(bridge, parent, stream, reason) -> None` runs `gh pr close` on the sub's open PR, if any, then `bd close <sub> --reason <reason>`.
+    It then runs `gh pr merge <n> --squash --match-head-commit <reviewed head>`, closes the sub in Beads with `--force`, queues nothing (the caller already knows), calls `ensure_epic_pr`, and returns "Merged." with the epic PR URL, or a warning when the epic PR could not be opened (it is retried by the poll).
+  - `substreams.close(bridge, parent, stream, reason) -> None` runs `gh pr close` on the sub's open PR, if any, then `bd close <sub> --force --reason <reason>`.
   - `substreams.ensure_epic_pr(bridge, parent) -> str | None`:
-    - an open PR with head `epicBranch` is adopted and linked;
+    - an open PR with head `epicBranch` and base `<default>` is adopted and linked; one with another base is an error;
     - otherwise, if `git rev-list --count origin/<default>..origin/<epic>` is greater than 0, it runs `gh pr create --draft --base <default> --head <epic> --title <parent title> --body "Epic for sub-workstreams of <parent title>."` and links the PR;
     - otherwise it returns None.
-  - Guard, in `hook_outcome`, for `PreToolUse` on `Bash` in a parent-with-children or sub-workstream terminal:
-    - deny when the command matches `\bgh\s+pr\s+merge\b`. In a parent terminal it is allowed only when the command contains the epic PR number and the terminal's last `tell_text` within 1800 s ends with `Merge it: <epic url>`;
-    - deny when it matches `\bgit\s+push\b` and contains the default branch as a whole word.
+  - Guard, in `hook_outcome`, for `PreToolUse` on `Bash` and GitHub MCP merge tools in a parent-with-children or sub-workstream terminal, including its subagents. Commands are split with `shlex` into simple commands; `env`/`command`/`exec` wrappers are dropped and `sh -c` scripts expanded:
+    - deny `gh pr merge` and `gh api …/pulls/N/merge`. In a parent terminal the epic PR merge is allowed once, within 1800 s, after the owner clicked Merge on that PR in Meridian Manager (recorded as `merge_approval:<terminal>`);
+    - deny a `git push` whose destination is the default branch;
+    - in a sub-workstream, deny `gh pr create` without `--base <epic>` and `gh pr edit --base <other>`.
 
     Reasons: "Merge sub-workstream pull requests with <substream-merge command>." and "Pushing to <default> is the owner's decision."
   - CLI: `substream-merge PARENT SUB`, `substream-close PARENT SUB REASON`.

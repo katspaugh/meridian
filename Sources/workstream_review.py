@@ -171,6 +171,9 @@ def handoff(bridge, owner, payload, expected_session=None):
             local_names.append(target.name)
         material["localEvidence"] = local_names
         material["localPaths"] = [p.relative_to(root).as_posix() for p in local_evidence]
+        # Evidence files may stay untracked; a sub-workstream merge checks every other untracked file.
+        material["attachmentPaths"] = [local_file(root, n, 5_000_000).relative_to(root).as_posix()
+                                       for n in payload.get("attachments", [])]
         (packet / "handoff.json").write_text(json.dumps(material))
         (packet / "change.diff").write_text(diff)
         fingerprint = hashlib.sha256(json.dumps([revision, material, rules]).encode())

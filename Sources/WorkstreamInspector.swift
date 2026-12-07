@@ -168,7 +168,8 @@ struct WorkstreamInspector: View {
 
     @ViewBuilder private var completionButton: some View {
         if case .complete = stream.nextCue(pulls: pulls) {
-            Button { toggleCompletion(false) } label: {
+            // Tasks being done says nothing about sub-workstreams; open ones still need confirming.
+            Button { if openChildren.isEmpty { toggleCompletion(false) } else { confirmingCompletion = true } } label: {
                 Label {
                     Text("Mark complete")
                 } icon: {

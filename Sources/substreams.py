@@ -181,6 +181,8 @@ def handed_off(reply):
 
 def turn_ended(bridge, key, reply):
     """Queue what a sub-workstream's finished turn means for its parent."""
+    if key.startswith("review-"):
+        return  # Reviewer verdicts reach the parent through report_reviews.
     stream = bridge.terminal_owner(key)
     with bridge.database() as db:
         row = link(db, stream)
@@ -192,7 +194,7 @@ def turn_ended(bridge, key, reply):
             queue(db, row[0], stream, "stopped", numbered(" ".join(reply.split()))[:600] or "Finished its turn.")
 
 
-VERDICTS = {"Passed": "Review passed. Merge it when CI is green.",
+VERDICTS = {"Passed": "Review passed. Meridian tells you when its CI is green.",
             "Changes requested": "Reviewers requested changes; the findings went to the sub-workstream.",
             "Incomplete": "Review could not finish. Look at the sub-workstream's review in Meridian."}
 
@@ -215,15 +217,16 @@ def pull_text(kind, url, extra=""):
     return {"pr-opened": f"Opened {number}.",
             "merged": f"{number} was merged into the epic branch.",
             "closed": f"{number} was closed without merging.",
-            "wrong-base": f"{number} targets {extra} instead of the epic branch. It was asked to retarget it."}[kind]
+            "wrong-base": f"{number} targets {extra} instead of the epic branch. It was asked to retarget it.",
+            "wrong-base-merged": f"{number} was merged into {extra}, not the epic branch. Its changes are not in the "
+                                 "epic, and the sub-workstream stays open.",
+            "ready": f"{number} passed review and its CI is green. Merge it with {extra} SUB."}[kind]
 
 
 def target_terminal(bridge, db, parent):
     """The parent terminal that started the newest sub-workstream, or the parent's first terminal."""
     for (terminal,) in db.execute("SELECT terminal FROM substream_links WHERE parent=? ORDER BY rowid DESC", (parent,)):
-        owner = db.execute("SELECT stream FROM workstream_terminals WHERE id=?", (terminal,)).fetchone()
-        closed = db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (terminal,)).fetchone()
-        if owner and owner[0] == parent and not closed:
+        if live_terminal(db, parent, terminal):
             return terminal
     return parent
 
@@ -243,21 +246,19 @@ def message(bridge, db, rows):
 
 
 def deliver(bridge, parent, force=False):
-    """Type the parent's queued updates into its terminal. Returns whether they were delivered."""
+    """Type the parent's queued updates into the terminals that started each sub-workstream."""
     with bridge.database() as db:
-        rows = db.execute("SELECT id,stream,text FROM substream_events WHERE parent=? AND delivered IS NULL ORDER BY id",
-                          (parent,)).fetchall()
-        if not rows:
-            return False
-        terminal = target_terminal(bridge, db, parent)
-        if not force and manager_store.setting(db, "focus") == terminal:
-            return False  # Never paste into a prompt the owner may be typing.
-        text = message(bridge, db, [(stream, body) for _, stream, body in rows])
-    if not manager.tell(bridge, terminal, text):
-        return False
-    with bridge.database() as db:
-        db.executemany("UPDATE substream_events SET delivered=? WHERE id=?", [(time.time(), i) for i, _, _ in rows])
-    return True
+        groups = routed(bridge, db, parent)
+        focus = manager_store.setting(db, "focus")
+        batches = [(terminal, rows, message(bridge, db, [(s, t) for _, s, t in rows]))
+                   for terminal, rows in groups.items() if force or terminal != focus]  # Never paste into the owner's prompt.
+    delivered = False
+    for terminal, rows, text in batches:
+        if manager.tell(bridge, terminal, text):
+            delivered = True
+            with bridge.database() as db:
+                db.executemany("UPDATE substream_events SET delivered=? WHERE id=?", [(time.time(), i) for i, _, _ in rows])
+    return delivered
 
 
 def send(bridge, parent, stream, text):
@@ -336,9 +337,9 @@ def ensure_epic_pr(bridge, parent):
     """Adopt or open the parent's draft pull request into the default branch, once the epic branch is ahead."""
     meta = issue(bridge, parent)["metadata"]
     root, branch = meta["worktreeRoot"], meta["worktreeBranch"]
+    default = default_branch(root)
     existing = branch_pull(root, branch, "open")
     if not existing:
-        default = default_branch(root)
         git(root, "fetch", "--quiet", "--no-tags", "origin", f"{default}:refs/remotes/origin/{default}",
             f"{branch}:refs/remotes/origin/{branch}")
         ahead = git(root, "rev-list", "--count", f"refs/remotes/origin/{default}..refs/remotes/origin/{branch}").stdout
@@ -350,6 +351,9 @@ def ensure_epic_pr(bridge, parent):
         existing = branch_pull(root, branch, "open")  # Also covers a create that lost a race.
         if not existing:
             raise ValueError(made.stderr.strip() or "Could not open the epic pull request.")
+    if existing.get("baseRefName") != default:
+        raise ValueError(f"The open pull request from {branch} targets {existing.get('baseRefName')}, not {default}. "
+                         f"Retarget it to {default} to make it the epic pull request.")
     url = existing["url"]
     with bridge.database() as db:
         links.save(db, parent, "pr", label(url), url)
@@ -360,17 +364,18 @@ def ensure_epic_pr(bridge, parent):
 def poll_pulls(bridge):
     with bridge.database() as db:
         rows = db.execute("SELECT stream,parent,epic FROM substream_links ORDER BY rowid").fetchall()
-    if not rows:
-        return
-    issues = {i["id"]: i for i in json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []}
-    for stream, parent, epic in rows:
-        item = issues.get(stream)
-        if not item or item["status"] == "closed":
-            continue
-        try:
-            poll_one(bridge, stream, parent, epic, item["metadata"])
-        except Exception:
-            continue  # One sub-workstream that cannot be read must not stop the others.
+    if rows:
+        issues = {i["id"]: i for i in json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []}
+        for stream, parent, epic in rows:
+            item = issues.get(stream)
+            if not item or item["status"] == "closed":
+                continue
+            try:
+                poll_one(bridge, stream, parent, epic, item["metadata"])
+            except Exception as error:
+                # One sub-workstream that cannot be read must not stop the others.
+                trace(bridge, f"sub-workstream poll failed stream={stream} type={type(error).__name__}")
+    retry_epic_prs(bridge)
 
 
 def relation(bridge, parent, stream):
@@ -381,14 +386,8 @@ def relation(bridge, parent, stream):
     return row
 
 
-def checks_pass(root, number):
-    """All of the PR's checks, not only required ones: a sub-workstream's base branch is rarely protected."""
-    proc = gh(root, "pr", "checks", number, check=False)
-    return not proc.returncode or "no checks reported" in (proc.stdout + proc.stderr).lower()
-
-
 def merge(bridge, parent, stream):
-    """Squash-merge a reviewed sub-workstream pull request into the epic branch. Returns the epic PR URL or ""."""
+    """Squash-merge a reviewed sub-workstream pull request into the epic branch. Returns what to tell the parent."""
     epic = relation(bridge, parent, stream)[1]
     meta = issue(bridge, stream)["metadata"]
     root = meta["worktreeRoot"]
@@ -399,25 +398,42 @@ def merge(bridge, parent, stream):
     if pull["baseRefName"] != epic:
         raise ValueError(f"PR #{number} targets {pull['baseRefName']}, not the epic branch {epic}. Retarget it first.")
     with bridge.database() as db:
-        review = db.execute("SELECT id,revision,packet FROM workstream_reviews WHERE stream=? ORDER BY id DESC LIMIT 1",
-                            (stream,)).fetchone()
-        statuses = [s for s, in db.execute("SELECT status FROM workstream_reviewers WHERE review=?",
-                                           (review[0],))] if review else []
-    if not review or workstream_review.stage(statuses) != "Passed":
+        review = passed_review(db, stream)
+    if not review:
         raise ValueError(f"PR #{number} has not passed review. Wait for the sub-workstream's review.")
     if workstream_review.current_revision(bridge, stream, review[2]) != review[1]:
         raise ValueError(f"PR #{number} changed since its review. Ask the sub-workstream to hand it off again.")
-    # Untracked files, such as handoff screenshots, are part of the reviewed tree but never of the PR.
+    # Untracked files are part of the reviewed tree but never of the PR; only handoff evidence may stay untracked.
+    handoff = json.loads((Path(review[2]) / "handoff.json").read_text())
+    evidence = set(handoff.get("attachmentPaths", [])) | set(handoff.get("localPaths", []))
+    untracked = [f for f in git(root, "ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if f]
+    missing = sorted(set(untracked) - evidence)
+    if missing:
+        raise ValueError(f"PR #{number} would merge without files the review saw: {', '.join(missing[:5])}. "
+                         "Ask the sub-workstream to commit or remove them and hand off again.")
     head = git(root, "rev-parse", "HEAD").stdout.strip()
     if git(root, "status", "--porcelain", "--untracked-files=no").stdout.strip() or pull.get("headRefOid") != head:
         raise ValueError(f"Push the sub-workstream's reviewed commits before merging PR #{number}.")
-    if not checks_pass(root, number):
-        raise ValueError(f"CI on PR #{number} is not green yet.")
-    gh(root, "pr", "merge", number, "--squash")
+    green = checks_green(root, number)
+    if green is None:
+        raise ValueError(f"CI on PR #{number} has not reported yet. Meridian tells you when it is green.")
+    if not green:
+        raise ValueError(f"CI on PR #{number} is not green yet. Meridian tells you when it is.")
+    # GitHub refuses the merge if anything was pushed after the reviewed head.
+    gh(root, "pr", "merge", number, "--squash", "--match-head-commit", head)
     with bridge.database() as db:
         once(db, "merged:" + pull["url"])  # The parent knows; the poll must not report it again.
-    bridge.bd("close", stream, "--force", "--reason", "Merged into the epic branch")
-    return ensure_epic_pr(bridge, parent) or ""
+        close_now = finish_merged(bridge, db, parent, pull["url"])
+    if close_now:
+        bridge.bd("close", stream, "--force", "--reason", "Merged into the epic branch")
+    try:
+        epic_pr = ensure_epic_pr(bridge, parent)
+    except Exception as error:
+        return (f"Merged. The epic pull request could not be opened yet ({str(error)[:300]}); "
+                "Meridian retries it.")
+    with bridge.database() as db:
+        manager_store.set_setting(db, "epic_pending:" + parent, "0")
+    return "Merged." + (" Epic pull request: " + epic_pr if epic_pr else "")
 
 
 def close(bridge, parent, stream, reason):
@@ -436,18 +452,20 @@ def close(bridge, parent, stream, reason):
 
 
 def guard(bridge, key, stream, sub, event):
-    """Deny merges and pushes to the default branch that only the owner, or substream-merge, may do."""
+    """Deny merges, wrong-base pull requests and pushes to the default branch outside the epic's rules."""
     tool, tool_input = event.get("tool_name") or "", event.get("tool_input") or {}
-    merging, pushes = None, []
+    merging, pushes, bases = None, [], []
     if MCP_MERGE.search(tool):
         merging = [str(tool_input.get(name)) for name in ("pullNumber", "pull_number", "number") if tool_input.get(name)]
     else:
-        for segment in SEGMENT.split(str(tool_input.get("command") or "")):
-            tokens = words(segment)
+        for tokens in segments(str(tool_input.get("command") or "")):
             found = merge_args(tokens)
             if found is not None and merging is None:
                 merging = found
             pushes += push_targets(tokens) or []
+            base = pull_base(tokens)
+            if base:
+                bases.append(base)
     reason = None
     if merging is not None:
         if sub:
@@ -455,13 +473,14 @@ def guard(bridge, key, stream, sub, event):
         else:
             with bridge.database() as db:
                 url = manager_store.setting(db, "epic_pr:" + stream)
-                told = db.execute("SELECT tell_text, tell_time FROM manager_terminals WHERE terminal=?", (key,)).fetchone()
-            number = url.rstrip("/").rsplit("/", 1)[-1] if url else ""
-            asked = bool(url and told and told[0] and told[1] and time.time() - told[1] < 1800
-                         and told[0].endswith("Merge it: " + url))
-            if not (asked and set(merging) & {number, "#" + number, url}):
+            if not approved(bridge, key, url, merging, event.get("cwd")):
                 reason = (f"Merge sub-workstream pull requests with {command(bridge, 'substream-merge', stream)} SUB. "
                           "The epic pull request is the owner's to merge.")
+    if reason is None and sub:
+        epic = sub[1]
+        for subcommand, base in bases:
+            if base != epic and (subcommand == "create" or base is not None):
+                reason = f"Your pull request must target the epic branch: use --base {epic}."
     if reason is None and pushes and event.get("cwd"):
         try:
             default = default_branch(event["cwd"])
@@ -497,13 +516,11 @@ def hook_outcome(bridge, key, sid, event):
         return None
     with bridge.database() as db:
         # Updates go back to the conversation that started the sub-workstreams, outside the owner's own turn.
-        if key == target_terminal(bridge, db, stream) and not owner_turn(db, key):
-            rows = db.execute("SELECT id,stream,text FROM substream_events WHERE parent=? AND delivered IS NULL ORDER BY id",
-                              (stream,)).fetchall()
-            if rows:
-                db.executemany("UPDATE substream_events SET delivered=? WHERE id=?", [(time.time(), i) for i, _, _ in rows])
-                return manager.Outcome({"decision": "block", "reason": message(bridge, db, [(s, t) for _, s, t in rows])},
-                                       "Working", "Reading updates from sub-workstreams.")
+        rows = routed(bridge, db, stream).get(key) if not owner_turn(db, key) else None
+        if rows:
+            db.executemany("UPDATE substream_events SET delivered=? WHERE id=?", [(time.time(), i) for i, _, _ in rows])
+            return manager.Outcome({"decision": "block", "reason": message(bridge, db, [(s, t) for _, s, t in rows])},
+                                   "Working", "Reading updates from sub-workstreams.")
         marks = ",".join("?" * len(children_keys))
         working = [t for t, in db.execute(f"""SELECT t.id FROM workstream_terminals t JOIN activity a ON a.id=t.id
             WHERE t.stream IN ({marks}) AND a.state='Working' AND t.id NOT LIKE 'review-%'
@@ -623,56 +640,41 @@ def poll_one(bridge, stream, parent, epic, meta):
     pull = branch_pull(meta["worktreeRoot"], meta["worktreeBranch"])
     if not pull:
         return
-    url, number, retarget = pull["url"], str(pull["number"]), None
+    url, number, retarget, close_now = pull["url"], str(pull["number"]), None, False
+    base, state = pull["baseRefName"], pull["state"]
     with bridge.database() as db:
         links.save(db, stream, "pr", label(url), url)
         if once(db, "opened:" + url):
             queue(db, parent, stream, "pr-opened", pull_text("pr-opened", url))
-        if pull["state"] == "OPEN" and pull["baseRefName"] != epic \
-                and once(db, f"base:{url}:{pull.get('headRefOid', '')}"):
-            queue(db, parent, stream, "wrong-base", pull_text("wrong-base", url, pull["baseRefName"]))
+        if state == "OPEN" and base != epic and once(db, f"base:{url}:{pull.get('headRefOid', '')}"):
+            queue(db, parent, stream, "wrong-base", pull_text("wrong-base", url, base))
             retarget = f"Retarget PR #{number} to {epic} with gh pr edit {number} --base {epic}."
-        if pull["state"] == "CLOSED" and once(db, "closed:" + url):
+        if state == "CLOSED" and once(db, "closed:" + url):
             queue(db, parent, stream, "closed", pull_text("closed", url))
-        merged = pull["state"] == "MERGED" and once(db, "merged:" + url)
-        if merged:
-            queue(db, parent, stream, "merged", pull_text("merged", url))
+        if state == "MERGED" and base != epic:
+            if once(db, "wrong-merge:" + url):
+                queue(db, parent, stream, "wrong-base-merged", pull_text("wrong-base-merged", url, base))
+        elif state == "MERGED":
+            if once(db, "merged:" + url):
+                queue(db, parent, stream, "merged", pull_text("merged", url))
+            close_now = finish_merged(bridge, db, parent, url)
     if retarget:
         send(bridge, parent, stream, retarget)
-    if pull["state"] == "MERGED":
+    if close_now:
         # Open tasks stay open, as with Mark complete; the sub-workstream itself is finished.
         bridge.bd("close", stream, "--force", "--reason", "Merged into the epic branch")
-        if merged:
-            try:
-                ensure_epic_pr(bridge, parent)
-            except (ValueError, OSError, subprocess.SubprocessError):
-                pass  # Retried by the next merge or by substream-merge.
+    if state == "OPEN" and base == epic:
+        notify_ready(bridge, stream, parent, meta, pull)
 
 
 MCP_MERGE = re.compile(r"merge_pull_request$")
 
 
-SEGMENT = re.compile(r"&&|\|\||[;|\n]")
-
-
-def words(segment):
-    try:
-        tokens = shlex.split(segment)
-    except ValueError:
-        tokens = segment.split()
-    while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
-        tokens.pop(0)  # Environment assignments before the command.
-    return tokens
-
-
 def merge_args(tokens):
     """The arguments of a command that merges a pull request with gh, or None."""
-    if not tokens or Path(tokens[0]).name != "gh":
+    rest = gh_rest(tokens)
+    if rest is None:
         return None
-    rest = tokens[1:]
-    while rest[:1] and rest[0] in ("-R", "--repo"):
-        rest = rest[2:]
-    rest = [t for t in rest if not t.startswith("--repo=")]
     if rest[:2] == ["pr", "merge"] and not {"--help", "-h"} & set(rest):
         return rest[2:]
     if rest[:1] == ["api"] and any(re.search(r"/pulls/\d+/merge$", t) for t in rest):
@@ -695,3 +697,174 @@ def push_targets(tokens):
         dest = spec.lstrip("+").split(":")[-1]
         targets.append(dest[len("refs/heads/"):] if dest.startswith("refs/heads/") else dest)
     return targets
+
+
+def live_terminal(db, parent, terminal):
+    owner = db.execute("SELECT stream FROM workstream_terminals WHERE id=?", (terminal,)).fetchone()
+    closed = db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (terminal,)).fetchone()
+    return bool(owner and owner[0] == parent and not closed)
+
+
+def route(bridge, db, parent, stream):
+    """The parent conversation that started this sub-workstream, while it is open."""
+    row = link(db, stream)
+    if row and live_terminal(db, parent, row[2]):
+        return row[2]
+    return target_terminal(bridge, db, parent)
+
+
+def routed(bridge, db, parent):
+    """Undelivered events of a parent, grouped by the terminal each one goes to, in queue order."""
+    groups = {}
+    for event_id, stream, text in db.execute(
+            "SELECT id,stream,text FROM substream_events WHERE parent=? AND delivered IS NULL ORDER BY id", (parent,)):
+        groups.setdefault(route(bridge, db, parent, stream), []).append((event_id, stream, text))
+    return groups
+
+
+def retry_epic_prs(bridge):
+    with bridge.database() as db:
+        parents = [key[len("epic_pending:"):] for key, in db.execute(
+            "SELECT key FROM manager_settings WHERE key LIKE 'epic_pending:%' AND value='1'")]
+    for parent in parents:
+        try:
+            ensure_epic_pr(bridge, parent)
+        except Exception as error:
+            trace(bridge, f"epic pull request failed parent={parent} type={type(error).__name__}")
+            continue
+        with bridge.database() as db:
+            manager_store.set_setting(db, "epic_pending:" + parent, "0")
+
+
+def trace(bridge, text):
+    recorder = getattr(bridge, "trace", None)
+    if recorder is not None:
+        recorder.record(text)
+
+
+def finish_merged(bridge, db, parent, url):
+    """After a merge into the epic: whether the sub-workstream still needs closing, and the epic PR a retry."""
+    manager_store.set_setting(db, "epic_pending:" + parent, "1")
+    return once(db, "closed-sub:" + url)  # Close once, so the owner can reopen a merged sub-workstream.
+
+
+def passed_review(db, stream):
+    review = db.execute("SELECT id,revision,packet FROM workstream_reviews WHERE stream=? ORDER BY id DESC LIMIT 1",
+                        (stream,)).fetchone()
+    statuses = [s for s, in db.execute("SELECT status FROM workstream_reviewers WHERE review=?",
+                                       (review[0],))] if review else []
+    return review if review and workstream_review.stage(statuses) == "Passed" else None
+
+
+def notify_ready(bridge, stream, parent, meta, pull):
+    """Tell the parent once per head when a reviewed pull request's CI turns green."""
+    key = f"ready:{pull['url']}:{pull.get('headRefOid', '')}"
+    with bridge.database() as db:
+        if not passed_review(db, stream) or db.execute("SELECT 1 FROM substream_reported WHERE key=?", (key,)).fetchone():
+            return
+    if checks_green(meta["worktreeRoot"], str(pull["number"])) is not True:
+        return
+    with bridge.database() as db:
+        if once(db, key):
+            queue(db, parent, stream, "ready", pull_text("ready", pull["url"], command(bridge, "substream-merge", parent)))
+
+
+def checks_green(root, number):
+    """True when every check passed, False when one failed or is pending, None when none reported.
+
+    All checks, not only required ones: a sub-workstream's base branch is rarely protected. No checks
+    counts as green only in a repository without GitHub Actions workflows, where none will ever come."""
+    proc = gh(root, "pr", "checks", number, check=False)
+    if not proc.returncode:
+        return True
+    if "no checks reported" in (proc.stdout + proc.stderr).lower():
+        workflows = Path(root) / ".github" / "workflows"
+        return None if workflows.is_dir() and any(workflows.glob("*.y*ml")) else True
+    return False
+
+
+SEPARATOR = set(";&|()\n")
+
+
+WRAPPERS = {"env", "command", "exec", "nohup", "time", "sudo", "xargs"}
+
+
+SHELLS = {"bash", "sh", "zsh", "dash"}
+
+
+def segments(command, depth=0):
+    """The simple commands in a shell line, with wrappers removed and `sh -c` scripts expanded."""
+    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = command.split()
+    found, current = [], []
+    for token in tokens + [";"]:
+        if token and set(token) <= SEPARATOR:
+            if current:
+                found.extend(simple(current, depth))
+            current = []
+        else:
+            current.append(token)
+    return found
+
+
+def simple(tokens, depth):
+    while tokens:
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
+            tokens = tokens[1:]  # Environment assignments before the command.
+        elif Path(tokens[0]).name in WRAPPERS:
+            tokens = tokens[1:]
+            while tokens and tokens[0].startswith("-"):
+                tokens = tokens[1:]
+        else:
+            break
+    if tokens and Path(tokens[0]).name in SHELLS and "-c" in tokens[1:-1] and depth < 3:
+        return segments(tokens[tokens.index("-c") + 1], depth + 1)
+    return [tokens] if tokens else []
+
+
+def gh_rest(tokens):
+    """The gh subcommand and arguments after global flags, or None for other commands."""
+    if not tokens or Path(tokens[0]).name != "gh":
+        return None
+    rest = tokens[1:]
+    while rest[:1] and rest[0] in ("-R", "--repo"):
+        rest = rest[2:]
+    return [t for t in rest if not t.startswith("--repo=")]
+
+
+def pull_base(tokens):
+    """For gh pr create or gh pr edit: (subcommand, base branch or None). None for other commands."""
+    rest = gh_rest(tokens)
+    if rest is None or rest[:1] != ["pr"] or rest[1:2] not in (["create"], ["edit"]) or {"--help", "-h"} & set(rest):
+        return None
+    base = None
+    for i, token in enumerate(rest):
+        if token in ("--base", "-B") and i + 1 < len(rest):
+            base = rest[i + 1]
+        elif token.startswith("--base="):
+            base = token.split("=", 1)[1]
+    return rest[1], base
+
+
+def approved(bridge, key, url, merging, cwd):
+    """Whether the owner clicked Merge on this epic pull request for this terminal; consumes the approval."""
+    with bridge.database() as db:
+        stored = manager_store.setting(db, "merge_approval:" + key)
+    try:
+        approved_url, when = json.loads(stored) if stored else ("", 0)
+    except (ValueError, TypeError):
+        return False
+    if not url or approved_url != url or time.time() - when > 1800:
+        return False
+    number = url.rstrip("/").rsplit("/", 1)[-1]
+    if url not in merging:
+        repo = "/".join(url.split("github.com/", 1)[-1].split("/")[:2])
+        if not ({number, "#" + number} & set(merging)) or not cwd or links.repository(cwd, "origin").lower() != repo.lower():
+            return False
+    with bridge.database() as db:
+        db.execute("DELETE FROM manager_settings WHERE key=?", ("merge_approval:" + key,))
+    return True

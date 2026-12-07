@@ -1108,8 +1108,7 @@ def main(action, *args):
         return
     if action == "substream-merge":
         parent, stream = args
-        epic = substreams.merge(sys.modules[__name__], parent, stream)
-        print("Merged." + (" Epic pull request: " + epic if epic else ""))
+        print(substreams.merge(sys.modules[__name__], parent, stream))
         return
     if action == "substream-close":
         parent, stream, reason = args
