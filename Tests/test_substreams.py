@@ -1,6 +1,9 @@
 """Sub-workstreams: creation from an epic branch, events to the parent, merging and folding."""
+import contextlib
+import io
 import json
 import os
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -210,6 +213,171 @@ class GuideTests(SubstreamTestCase):
         self.assertNotIn("Second part", text)
         self.assertIn("Queued updates: 1", text)
         self.assertNotIn("Queued updates", self.guide(parent))
+
+
+class EventTests(SubstreamTestCase):
+    def setUp(self):
+        super().setUp()
+        self.told = []
+        self.initiated = []
+        self.idle = True
+        tell = patch.object(streams.manager, "tell", side_effect=self.tell)
+        tell.start()
+        self.addCleanup(tell.stop)
+        self.epic = self.parent()
+        self.child, _ = self.create(self.epic, title="Sidebar nesting")
+        with streams.database() as db:
+            for key in (self.epic, self.child):
+                streams.register_original(db, self.beads.get(key))
+                db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,NULL)", (key, "sid-" + key, "Working", ""))
+
+    def tell(self, bridge, terminal, text, user_initiated=False, expected_session=None):
+        if not self.idle:
+            return False
+        self.told.append((terminal, text))
+        self.initiated.append(user_initiated)
+        return True
+
+    def set_state(self, key, state):
+        with streams.database() as db:
+            db.execute("UPDATE activity SET state=? WHERE id=?", (state, key))
+
+    def events(self, parent=None):
+        with streams.database() as db:
+            return db.execute("SELECT kind,text,delivered FROM substream_events WHERE parent=? ORDER BY id",
+                              (parent or self.epic,)).fetchall()
+
+    def run_hook(self, key, **event):
+        out = io.StringIO()
+        sid = "sid-" + key
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(session_id=sid, **event)))), \
+                contextlib.redirect_stdout(out):
+            streams.hook(key, sid)
+        return json.loads(out.getvalue()) if out.getvalue().strip() else None
+
+    def finish_review(self, statuses):
+        with streams.database() as db:
+            review = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created)
+                                   VALUES (?,?,?,?,?,?,?)""", (self.child, self.child, "s", "r", "/nowhere", "", 0)).lastrowid
+            for provider, status in zip(("claude", "codex"), statuses):
+                db.execute("INSERT INTO workstream_reviewers(terminal,review,provider,model,status) VALUES (?,?,?,?,?)",
+                           ("review-" + provider + str(review), review, provider, "m", status))
+        return review
+
+    def test_stop_without_handoff_queues_stopped_event(self):
+        streams.capture_handoff(self.child, "sid-" + self.child, "Which icon should nested rows use?")
+        self.assertEqual(self.events(), [("stopped", "Which icon should nested rows use?", None)])
+        streams.capture_handoff(self.epic, "sid-" + self.epic, "Parent turn.")
+        self.assertEqual(len(self.events()), 1)
+
+    def test_handoff_waits_for_review_verdict(self):
+        with patch.object(streams.workstream_review, "capture", return_value=("Review", "Done")):
+            streams.capture_handoff(self.child, "sid", 'Done\n<!-- meridian-review {"request":"a","evidence":"b"} -->')
+        self.assertEqual(self.events(), [])
+        self.finish_review(["Reviewing", "Passed"])
+        substreams.report_reviews(streams)
+        self.assertEqual(self.events(), [])
+        with streams.database() as db:
+            db.execute("UPDATE workstream_reviewers SET status='Passed'")
+        substreams.report_reviews(streams)
+        substreams.report_reviews(streams)
+        self.assertEqual([e[0] for e in self.events()], ["review"])
+        self.assertIn("passed", self.events()[0][1])
+
+    def test_owner_turn_sends_note_not_question(self):
+        with streams.database() as db:
+            manager_store.note_user_prompt(db, self.child, "Use the folder icon instead.")
+        streams.capture_handoff(self.child, "sid", "Switched to the folder icon. Anything else?")
+        self.assertEqual(self.events(), [("owner", "The owner is working with this sub-workstream directly.", None)])
+
+    def test_send_queues_for_busy_sub_and_tick_delivers_when_idle(self):
+        self.idle = False
+        self.assertEqual(substreams.send(streams, self.epic, self.child, "Use the folder icon."), "queued")
+        substreams.tick(streams)
+        self.assertEqual(self.told, [])
+        self.idle = True
+        substreams.tick(streams)
+        substreams.tick(streams)
+        self.assertEqual(self.told, [(self.child, "Use the folder icon.")])
+
+    def test_send_rejects_unrelated_stream(self):
+        other = self.parent()
+        with self.assertRaisesRegex(ValueError, "Not a sub-workstream of this workstream."):
+            substreams.send(streams, other, self.child, "Hi")
+
+    def test_tick_skips_focused_parent_and_deliver_now_sends(self):
+        streams.capture_handoff(self.child, "sid", "Need a decision on icons.")
+        with streams.database() as db:
+            manager_store.set_setting(db, "focus", self.epic)
+        substreams.tick(streams)
+        self.assertEqual(self.told, [])
+        self.assertTrue(substreams.deliver(streams, self.epic, force=True))
+        (terminal, text), = self.told
+        self.assertEqual(terminal, self.epic)
+        self.assertIn(f"- {self.child} · Sidebar nesting: Need a decision on icons.", text)
+        self.assertIsNotNone(self.events()[0][2])
+        # manager.tell records a non-owner tell, so the delivery does not count as the owner's prompt.
+        self.assertEqual(self.initiated, [False])
+
+    def test_parent_stop_delivers_queue_without_manager_consult(self):
+        streams.capture_handoff(self.child, "sid", "Done with the rows.")
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING) as review:
+            out = self.run_hook(self.epic, hook_event_name="Stop", last_assistant_message="Waiting.")
+        review.assert_not_called()
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Done with the rows.", out["reason"])
+        self.assertIsNotNone(self.events()[0][2])
+        with streams.database() as db:
+            self.assertEqual(manager_store.nudges(db, self.epic), 0)
+            self.assertEqual(db.execute("SELECT state FROM activity WHERE id=?", (self.epic,)).fetchone()[0], "Working")
+
+    def test_parent_stop_holds_queue_during_owner_conversation(self):
+        streams.capture_handoff(self.child, "sid", "Done with the rows.")
+        with streams.database() as db:
+            manager_store.note_user_prompt(db, self.epic, "How is it going?")
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            out = self.run_hook(self.epic, hook_event_name="Stop", last_assistant_message="Fine.")
+        self.assertIsNone(out)
+        self.assertIsNone(self.events()[0][2])
+
+    def test_parent_stop_waiting_on_children_skips_consult(self):
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING) as review:
+            out = self.run_hook(self.epic, hook_event_name="Stop", last_assistant_message="Waiting.")
+        review.assert_not_called()
+        self.assertIsNone(out)
+        self.set_state(self.child, "Review")
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING) as review:
+            self.run_hook(self.epic, hook_event_name="Stop", last_assistant_message="Waiting.")
+        review.assert_called_once()
+
+    def test_substream_question_is_denied_and_plan_is_left_to_manager(self):
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING) as review:
+            out = self.run_hook(self.child, hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input={})
+            review.assert_not_called()
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("Your manager workstream will answer", out["hookSpecificOutput"]["permissionDecisionReason"])
+            self.run_hook(self.child, hook_event_name="PreToolUse", tool_name="ExitPlanMode", tool_input={})
+            review.assert_called_once()
+            self.run_hook(self.child, hook_event_name="Stop", last_assistant_message="Done.")
+            review.assert_called_once()
+
+    def test_events_survive_new_connection(self):
+        streams.capture_handoff(self.child, "sid", "Stopped.")
+        self.idle = False
+        substreams.tick(streams)
+        self.idle = True
+        substreams.tick(streams)
+        self.assertEqual(len(self.told), 1)
+        self.assertIsNotNone(self.events()[0][2])
+
+    def test_event_text_has_no_pr_urls(self):
+        with streams.database() as db:
+            substreams.queue(db, self.epic, self.child, "merged",
+                             substreams.pull_text("merged", "https://github.com/o/r/pull/12"))
+        substreams.deliver(streams, self.epic, force=True)
+        (_, text), = self.told
+        self.assertRegex(text, r"PR #12")
+        self.assertIsNone(streams.links.PR.search(text))
 
 
 if __name__ == "__main__":

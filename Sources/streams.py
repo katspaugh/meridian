@@ -400,7 +400,12 @@ In these examples, replace bd with the command prefix above."""
 
 
 def capture_handoff(key, session, detail):
-    return workstream_review.capture(sys.modules[__name__], key, session, detail)
+    result = workstream_review.capture(sys.modules[__name__], key, session, detail)
+    try:
+        substreams.turn_ended(sys.modules[__name__], key, str(detail))
+    except Exception as error:
+        trace.record(f"sub-workstream event failed type={type(error).__name__}")
+    return result
 
 
 def interrupted(signum, frame):
@@ -435,7 +440,9 @@ def hook(key, sid):
                 db.execute('DELETE FROM manager_tools WHERE terminal=?', (key,))
     # First, with no connection open here: a review may consult the manager for minutes.
     try:
-        outcome = held if held is not None else manager.review(sys.modules[__name__], key, sid, event)
+        outcome = held if held is not None else substreams.hook_outcome(sys.modules[__name__], key, sid, event)
+        if outcome is None:
+            outcome = manager.review(sys.modules[__name__], key, sid, event)
     except Exception as error:
         trace.record(f"manager review failed type={type(error).__name__}")
         outcome = manager.NOTHING
@@ -1082,6 +1089,21 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action == "substreams":
+        print(substreams.status(sys.modules[__name__], *args))
+        return
+    if action == "tell":
+        parent, stream, text = args
+        result = substreams.send(sys.modules[__name__], parent, stream, text)
+        print("Sent." if result == "sent" else "Queued until the sub-workstream is idle.")
+        return
+    if action == "substream-tick":
+        return substreams.tick(sys.modules[__name__])
+    if action == "substream-deliver":
+        parent, = args
+        if not substreams.deliver(sys.modules[__name__], parent, force=True):
+            raise ValueError("The manager terminal is busy or has no updates. Try again when it is idle.")
+        return
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
         message_id, revision, verb, *index = args
