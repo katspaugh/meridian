@@ -210,6 +210,16 @@ class ScoreTests(unittest.TestCase):
                 self.assertEqual((result["headline"], result["projects"], result["intake"]["manual"]),
                                  ("No reviews yet", [], 0))
 
+    def test_bd_error_counts_as_no_streams(self):
+        # streams.run raises ValueError when bd exits non-zero; OSError when bd cannot start.
+        self.round("mx-gone", [P, P], NOW - DAY)
+        for error in (ValueError("bd: no database found"), OSError("bd not found")):
+            with self.subTest(error=error), patch.object(self.bridge, "bd", side_effect=error):
+                result = self.summary()
+                self.assertEqual((result["projects"], result["intake"]["manual"], result["questions"]["asked"]),
+                                 ([], 0, 0))
+                self.assertEqual(result["review"]["episodes"], 1)
+
     def test_empty_install_summary(self):
         output = io.StringIO()
         with patch.object(streams, "ROOT", self.root), patch.object(streams, "bd", return_value="[]"), \
