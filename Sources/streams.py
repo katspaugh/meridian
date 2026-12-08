@@ -120,7 +120,8 @@ GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgre
 READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
                     "Answer from what you can read.")
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
-                  "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list.")
+                  "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
+                  "Quote revisions that contain braces, such as 'HEAD@{1}'.")
 
 
 def workstream_folder(folder, start_commit=None):
@@ -459,7 +460,7 @@ def shell_tokens(command):
             in_word = True
         elif char in "'\"":
             quote, in_word = char, True
-        elif char.isspace() or char in OPERATORS:
+        elif char in " \t" or char in OPERATORS:
             if in_word:
                 tokens.append(("".join(word), False))
                 word, in_word = [], False
@@ -485,9 +486,13 @@ def read_only_command(command):
     """True for a Bash command made only of allowlisted programs, with no writing redirection or substitution."""
     if not isinstance(command, str):
         return False
-    # A newline ends a command, and a backslash-newline joins words the classifier would read apart: deny both.
+    # The shell splits words only on space and tab, and a newline ends a command (a backslash-newline joins
+    # words): deny every other whitespace or control character, so the classifier never splits differently.
+    if any(char == "\x7f" or (ord(char) < 32 and char != "\t") or (char.isspace() and char not in " \t")
+           for char in command):
+        return False
     parameter, glob, braces = shell_expansions(command)
-    if not command.strip() or any(mark in command for mark in ("\n", "\r", "`", "$(")) or parameter or braces:
+    if not command.strip() or any(mark in command for mark in ("`", "$(")) or parameter or braces:
         return False
     try:
         tokens = shell_tokens(command)
@@ -497,7 +502,7 @@ def read_only_command(command):
     for token, operator in tokens:
         if target:
             # Output may only be discarded or merged into another stream; input may come from any file.
-            if not (target == "<" or (target == ">&" and token in ("1", "2")) or token == "/dev/null"):
+            if operator or not (target == "<" or (target == ">&" and token in ("1", "2")) or token == "/dev/null"):
                 return False
             target = None
         elif operator:
@@ -675,10 +680,10 @@ def terminal_exited(key):
     if key in terminals() or key in legacy_sessions():
         return
     issue, provider = terminal_issue(key)
+    if issue['metadata'].get('kind') == 'question':
+        return  # Never closed, even when Build this closed the question: a reopened question resumes it.
     if provider == 'shell' or issue['status'] == 'closed':
         mark_terminal_closed(key)
-    elif issue['metadata'].get('kind') == 'question':
-        return
     elif use_shell(key):
         launch(key)
 

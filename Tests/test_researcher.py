@@ -231,6 +231,18 @@ class QuestionStreamTests(unittest.TestCase):
             streams.terminal_exited(self.owner)
         launch.assert_not_called()
 
+    def test_a_closed_question_keeps_its_terminal_for_reopen(self):
+        self.env.parent['status'] = 'closed'
+        streams.terminal_exited(self.owner)
+        with streams.database() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM closed_terminals WHERE id=?', (self.owner,)).fetchone())
+        self.env.parent['status'] = 'open'
+        issue, provider = streams.terminal_issue(self.owner)
+        self.assertEqual(provider, 'claude')
+
+    def test_researcher_is_told_to_quote_brace_revisions(self):
+        self.assertIn("'HEAD@{1}'", streams.READ_ONLY_NOTE)
+
     def test_build_from_question_draft(self):
         self.env.parent['title'] = 'Where is the cache?'
         with streams.database() as db:
@@ -351,9 +363,11 @@ DENIED = ['sed -i x f', 'echo a > f', 'make', 'npm test', 'swift build', 'git co
           'ls \\\nrm -rf .', 'find . -del\\\nete', 'sort -\\\no out in', 'ls \\\r\nrm f',
           "find . '<' -delete", "rg foo . '<' --pre=rm", "find . ';' cat -delete", 'find . \\; cat -delete',
           "find . '&&' cat -delete", 'find . "|" cat -delete', "find . '>' -delete", "ls 'unterminated",
+          'echo x >&1\x0cout', 'ls >&2\u00a0f', 'ls\x0b>&1\x0bf', 'cat < ;rm f', 'ls > |cat', 'ls >& &',
+          'git log HEAD@{1}..HEAD', 'git diff HEAD@{1} -- ../Sources',
           'find . -name a -o -{delete,true}', 'find . {a\\},-delete}', 'find . {a"}",-delete}', 'find . {{x},-delete}',
           'sort {a\\},-o,out} in', 'find . {a,b\\}-delete}', 'find . -{x..y}', 'rg foo *', 'find * -name x', 'sort -n *', 'git log -- *']
-ALLOWED = ['git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
+ALLOWED = ["git log 'HEAD@{1}..HEAD'", 'ls\t-la', 'git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
            'ls 2>/dev/null', 'git log --oneline | head -5', 'grep -n foo a.py | wc -l', "sed -n '1,20p' f",
            "sed -n '/start/,/end/p' f", 'git -C repo status', "find . -name '*.py'", 'cd Sources && rg -n hook',
            'git diff HEAD~1 -- Sources', 'git show HEAD:README.md', 'bd list --parent mx-1 --json', 'pwd',
