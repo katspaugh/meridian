@@ -199,6 +199,9 @@ class RetroRunTests(RetroFixture):
         self.assertEqual(self.run_with(reply)["proposals"], 1)
         self.assertEqual(self.proposals(), [("reviewer_instructions", "", "Check migrations.\n" + current, "pending")])
         self.assertEqual(self.query("SELECT base FROM retro_proposals")[0][0], current)
+        # Proposals wait for the owner: nothing is applied by the run itself.
+        self.assertEqual(retro.bot_profiles.get(self.root, "reviewer")["prompt"], current)
+        self.assertEqual(store.parse_rules(store.rules_text(self.root, self.project))[1], ["Already a rule."])
         # The same proposal from a later run is not added twice.
         self.assertEqual(self.run_with(reply, now=WEEK * 4)["proposals"], 0)
 
@@ -274,6 +277,97 @@ class RetroRunTests(RetroFixture):
 def blocked(task, reason, action="Tell the agent", status="blocked"):
     return dict(id=task, parent="mx-a", status=status, title="Step",
                 metadata=dict(blocked_reason=reason, unblock_action=action) if reason else {})
+
+
+class DecisionTests(RetroFixture):
+    def propose(self, kind, text, project=None, base=None):
+        if base is None:
+            base = (store.rules_text(self.root, project or self.project) if kind == "project_rule"
+                    else retro.bot_profiles.get(self.root, "reviewer")["prompt"])
+        with self.db() as db:
+            return db.execute("""INSERT INTO retro_proposals (kind,project,text,rationale,evidence,base,created)
+                                 VALUES (?,?,?,?,?,?,?)""",
+                              (kind, (project or self.project) if kind == "project_rule" else "", text, "Seen twice.",
+                               json.dumps([dict(stream="w1", review=1), dict(stream="w2", review=2)]), base, 1000)).lastrowid
+
+    def status(self, proposal):
+        return self.query("SELECT status FROM retro_proposals WHERE id=?", (proposal,))[0][0]
+
+    def rules(self):
+        return store.parse_rules(store.rules_text(self.root, self.project))[1]
+
+    def test_apply_project_rule_calls_save_rule(self):
+        store.save_rule(self.root, self.project, "Existing rule.")
+        first = self.propose("project_rule", "Test every migration.")
+        second = self.propose("project_rule", "Name the issue in each commit.")
+        with patch.object(retro.store, "save_rule", wraps=store.save_rule) as save:
+            retro.decide(self.bridge, first, "apply")
+            save.assert_called_once_with(self.root, self.project, "Test every migration.")
+        self.assertEqual(self.rules(), ["Existing rule.", "Test every migration."])
+        self.assertEqual(self.status(first), "accepted")
+        with self.assertRaisesRegex(ValueError, "already"):
+            retro.decide(self.bridge, first, "apply")
+        # Retro's own apply is not an owner edit, so the sibling proposal still applies.
+        retro.decide(self.bridge, second, "apply")
+        self.assertEqual(self.rules(), ["Existing rule.", "Test every migration.", "Name the issue in each commit."])
+        self.assertEqual(self.query("SELECT trigger,verdict FROM manager_events")[-1], ("retro", "apply"))
+
+    def test_no_project_rule_appends_rejected_rules(self):
+        self.set("rejected_rules:" + self.project, json.dumps(["Older rejection."]))
+        proposal = self.propose("project_rule", "Use tabs.")
+        retro.decide(self.bridge, proposal, "no")
+        self.assertEqual(json.loads(self.setting("rejected_rules:" + self.project)), ["Older rejection.", "Use tabs."])
+        self.assertEqual(self.status(proposal), "rejected")
+        self.assertEqual(self.rules(), [])
+
+    def test_apply_reviewer_instructions_saves_profile(self):
+        proposal = self.propose("reviewer_instructions", "Check every migration for a test.")
+        with patch.object(retro.bot_profiles, "save", wraps=retro.bot_profiles.save) as save:
+            retro.decide(self.bridge, proposal, "apply")
+        self.assertEqual(save.call_args.args[2], "reviewer")
+        self.assertEqual(retro.bot_profiles.get(self.root, "reviewer")["prompt"], "Check every migration for a test.")
+        self.assertEqual(self.status(proposal), "accepted")
+
+    def test_no_reviewer_edit_remembered(self):
+        before = retro.bot_profiles.get(self.root, "reviewer")["prompt"]
+        proposal = self.propose("reviewer_instructions", "Approve small changes.")
+        retro.decide(self.bridge, proposal, "no")
+        self.assertEqual(json.loads(self.setting("rejected_reviewer_edits")), ["Approve small changes."])
+        self.assertEqual(retro.bot_profiles.get(self.root, "reviewer")["prompt"], before)
+        self.assertEqual(self.status(proposal), "rejected")
+
+    def test_apply_refused_when_base_changed(self):
+        message = r"changed since Retro proposed this\. Run Retro again\."
+        rule = self.propose("project_rule", "Test every migration.")
+        store.save_rule(self.root, self.project, "The owner added this meanwhile.")
+        before = store.rules_text(self.root, self.project)
+        with self.assertRaisesRegex(ValueError, message):
+            retro.decide(self.bridge, rule, "apply")
+        self.assertEqual(store.rules_text(self.root, self.project), before)
+        self.assertEqual(self.status(rule), "pending")
+        edit = self.propose("reviewer_instructions", "New instructions.")
+        retro.bot_profiles.save(self.bridge, dict(prompt="The owner's own instructions."), "reviewer")
+        with self.assertRaisesRegex(ValueError, message):
+            retro.decide(self.bridge, edit, "apply")
+        self.assertEqual(retro.bot_profiles.get(self.root, "reviewer")["prompt"], "The owner's own instructions.")
+        self.assertEqual(self.status(edit), "pending")
+        # Saying No still works on a stale proposal.
+        retro.decide(self.bridge, edit, "no")
+        self.assertEqual(self.status(edit), "rejected")
+
+    def test_decide_works_when_manager_paused(self):
+        with self.db() as db:
+            store.set_setting(db, "paused", "1")
+            for bot in ("manager", "retro"):
+                store.set_setting(db, "bot_paused:" + bot, "1")
+            db.execute("INSERT INTO deleted_bots VALUES ('manager')")
+        proposal = self.propose("project_rule", "Test every migration.")
+        retro.decide(self.bridge, proposal, "apply")
+        self.assertEqual(self.rules(), ["Test every migration."])
+        with self.assertRaisesRegex(ValueError, "Unknown Retro proposal"):
+            retro.decide(self.bridge, 999, "apply")
+        with self.assertRaises(ValueError):
+            retro.decide(self.bridge, proposal, "later")
 
 
 class BlockerHistoryTests(unittest.TestCase):
@@ -369,6 +463,22 @@ class BridgeActionTests(unittest.TestCase):
         self.main("bot-pause", "retro", "0")
         with patch.object(retro.shutil, "which", return_value="/bin/hermes"):
             self.assertEqual((self.main("retro-state")["enabled"], self.main("retro-state")["error"]), (True, ""))
+
+    def test_retro_decide_action_and_pending_state(self):
+        with self.streams.database() as db:
+            proposal = db.execute("""INSERT INTO retro_proposals (kind,project,text,rationale,evidence,base,created)
+                                     VALUES ('project_rule',?,'Test every migration.','Seen twice.','[]','',5)""",
+                                  ("/elsewhere/proj",)).lastrowid
+        with patch.object(retro.shutil, "which", return_value="/bin/hermes"):
+            pending = self.main("retro-state")["pending"]
+        self.assertEqual([(p["id"], p["label"], p["text"]) for p in pending], [(proposal, "proj", "Test every migration.")])
+        self.assertIn("/elsewhere/proj", [r["project"] for r in self.main("rules-list", "all")])
+        self.main("retro-decide", str(proposal), "apply")
+        self.assertEqual(store.parse_rules(store.rules_text(self.root, "/elsewhere/proj"))[1], ["Test every migration."])
+        with patch.object(retro.shutil, "which", return_value="/bin/hermes"):
+            state = self.main("retro-state")
+        self.assertEqual((state["pending"], state["counts"]), ([], dict(proposed=1, accepted=1, rejected=0)))
+        self.assertFalse((self.root / "repo").exists())  # Nothing is written outside the data directory's own files.
 
     def test_retro_settings_action(self):
         with patch.object(retro.shutil, "which", return_value="/bin/hermes"):

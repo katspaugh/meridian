@@ -10,7 +10,7 @@ import bot_profiles
 import manager_brain
 import manager_store as store
 
-ACTIONS = ("rules-list", "rules-save", "retro-state", "retro-settings")
+ACTIONS = ("rules-list", "rules-save", "retro-state", "retro-settings", "retro-decide")
 INTERVALS = {"weekly": 604800, "daily": 86400}
 SCHEDULES = (*INTERVALS, "off")
 THRESHOLD = 5
@@ -278,10 +278,54 @@ def save_settings(bridge, payload):
             store.set_setting(db, "retro_threshold", str(count))
 
 
+def decide(bridge, proposal_id, action):
+    """The owner's Apply or No. It never depends on Manager, which may be paused or deleted."""
+    import manager
+    if action not in ("apply", "no"):
+        raise ValueError("Use apply or no.")
+    with manager.try_lock(bridge, "retro.decide") as acquired:
+        if not acquired:
+            raise ValueError("Another Retro decision is in progress. Try again.")
+        with manager.transaction(bridge) as db:
+            row = db.execute("SELECT kind,project,text,base,status FROM retro_proposals WHERE id=?",
+                             (int(proposal_id),)).fetchone()
+        if not row:
+            raise ValueError("Unknown Retro proposal.")
+        kind, project, text, base, status = row
+        if status != "pending":
+            raise ValueError("This Retro proposal was already decided.")
+        updated = None
+        if action == "apply" and kind == "project_rule":
+            if store.rules_text(bridge.ROOT, project) != base:
+                raise ValueError("This project's standing rules changed since Retro proposed this. Run Retro again.")
+            store.save_rule(bridge.ROOT, project, text)
+            updated = store.rules_text(bridge.ROOT, project)
+        elif action == "apply":
+            if bot_profiles.get(bridge.ROOT, "reviewer")["prompt"] != base:
+                raise ValueError("The Reviewer instructions changed since Retro proposed this. Run Retro again.")
+            bot_profiles.save(bridge, dict(prompt=text, previousPrompt=base), "reviewer")
+        with manager.transaction(bridge) as db:
+            if action == "no":
+                key = "rejected_rules:" + project if kind == "project_rule" else "rejected_reviewer_edits"
+                rejected = store.loads(store.setting(db, key), [])
+                store.set_setting(db, key, json.dumps((rejected + [text])[-100:]))
+            db.execute("UPDATE retro_proposals SET status=? WHERE id=? AND status='pending'",
+                       ("accepted" if action == "apply" else "rejected", int(proposal_id)))
+            if updated is not None:
+                # Retro's own change is not an owner edit: other rules for the project still apply on top of it.
+                db.execute("""UPDATE retro_proposals SET base=? WHERE status='pending' AND kind='project_rule'
+                              AND project=? AND base=?""", (updated, project, base))
+            label = "a standing rule" if kind == "project_rule" else "a Reviewer instructions change"
+            store.record_event(db, "", "", "retro", action,
+                               ("Owner applied " if action == "apply" else "Owner declined ") + label + " from Retro.",
+                               dict(bot="retro", proposal=int(proposal_id)))
+
+
 def projects(db):
-    """Every project key Meridian has seen on a workstream."""
+    """Every project key Meridian has seen on a workstream or in a pending proposal."""
     return sorted({value for value, in db.execute(
-        "SELECT value FROM manager_settings WHERE key LIKE 'project:%' AND value<>''")})
+        """SELECT value FROM manager_settings WHERE key LIKE 'project:%' AND value<>''
+           UNION SELECT project FROM retro_proposals WHERE status='pending' AND project<>''""")})
 
 
 def command(bridge, action, args, stdin):
@@ -302,6 +346,10 @@ def command(bridge, action, args, stdin):
         store.save_rules(bridge.ROOT, key, payload.get("rules"), payload.get("previousRules"))
         return store.rules_summary(bridge.ROOT, key)
     if action == "retro-state":
+        return state(bridge)
+    if action == "retro-decide":
+        proposal, verb = args
+        decide(bridge, int(proposal), verb)
         return state(bridge)
     if action == "retro-settings":
         save_settings(bridge, json.loads(stdin.read(4096) or "{}"))
