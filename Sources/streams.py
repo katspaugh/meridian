@@ -88,6 +88,13 @@ def bridge_lock():
 
 
 PROVIDERS = {"claude": "Claude", "codex": "Codex", "shell": "Terminal"}
+KINDS = ("build", "question")
+RESEARCHER_GUIDE = """You are Meridian's Researcher. The owner asked a question about this codebase; answer it.
+Read the code, its Git history and its documentation. Cite files and lines for your claims, separate what you
+verified from what you infer, and say what you could not determine. Keep the answer in your reply.
+When the answer points to code work, describe that work so the owner can start it with Build this."""
+READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
+                  "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list.")
 
 
 def workstream_folder(folder, start_commit=None):
@@ -142,21 +149,38 @@ def initial_stream_title(folder, reference):
     return folder.name or str(folder)
 
 
-def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None):
+def question_folder(folder):
+    """A question reads the chosen folder in place: no worktree or branch, but the project is still its repository."""
+    metadata = {"folder": str(folder), "sourceFolder": str(folder), "kind": "question"}
+    probe = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
+    if not probe.returncode and probe.stdout.strip():
+        metadata["repository"] = str(Path(probe.stdout.strip()).resolve())
+    return metadata
+
+
+def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
+                  kind="build"):
     if provider not in ("claude", "codex"):
         raise ValueError("Unknown agent.")
+    if kind not in KINDS:
+        raise ValueError("Unknown workstream kind.")
     folder = Path(folder).expanduser().resolve()
     if not folder.is_dir():
         raise ValueError("Choose an existing folder.")
-    metadata = workstream_folder(folder, start_commit)
+    metadata = question_folder(folder) if kind == "question" else workstream_folder(folder, start_commit)
     metadata["provider"] = provider
     if linear_id:
         metadata["linearIssueID"] = linear_id
     try:
-        return bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
-                  "--metadata", json.dumps(metadata), "--silent",
-                  *(["--description", brief] if brief else []),
-                  *(["--external-ref", reference.strip()] if reference.strip() else []))
+        key = bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
+                 "--metadata", json.dumps(metadata), "--silent",
+                 *(["--description", brief] if brief else []),
+                 *(["--external-ref", reference.strip()] if reference.strip() else []))
+        if kind == "question":
+            with database() as db:
+                manager_store.mark_question(db, key)
+        return key
     except Exception as error:
         if metadata.get("worktreeRoot"):
             try:
@@ -170,6 +194,24 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
             except ValueError as cleanup:
                 raise ValueError(f"{error}\nWorktree cleanup needs attention: {metadata['worktreeRoot']}\n{cleanup}") from error
         raise
+
+
+def create_action(args):
+    """create TITLE FOLDER REFERENCE [PROVIDER [LINEAR_ID]] [--question] [--brief TEXT]"""
+    positional, options = [], {}
+    items = iter(args)
+    for arg in items:
+        if arg == "--question":
+            options["kind"] = "question"
+        elif arg == "--brief":
+            options["brief"] = next(items, "")
+        else:
+            positional.append(arg)
+    if options.get("kind") == "question":
+        # A question without a chosen agent uses the default question agent.
+        positional += [""] * (4 - len(positional))
+        positional[3] = positional[3] or researcher_settings()["question_provider"]
+    return create_stream(*positional, **options)
 
 
 def linked_stream(url):
@@ -254,12 +296,41 @@ def terminal_issue(key, allow_closed=False):
     return issue, row[0]
 
 
+def question_stream(key):
+    """Whether a terminal or workstream belongs to a read-only question, without a Beads lookup."""
+    owner = terminal_owner(key)
+    with database() as db:
+        return manager_store.is_question(db, owner)
+
+
+def researcher_settings(payload=None):
+    """The default question agent and the Researcher instructions; a payload saves the fields it names."""
+    if payload is not None:
+        if not isinstance(payload, dict):
+            raise ValueError("Expected Researcher settings.")
+        if "question_provider" in payload and payload["question_provider"] not in ("claude", "codex"):
+            raise ValueError("Choose Claude or Codex for questions.")
+        if "researcher_prompt" in payload and not isinstance(payload["researcher_prompt"], str):
+            raise ValueError("Expected Researcher instructions as text.")
+    with database() as db:
+        if payload is not None:
+            if "question_provider" in payload:
+                manager_store.set_setting(db, "question_provider", payload["question_provider"])
+            if "researcher_prompt" in payload:
+                text = payload["researcher_prompt"].strip()
+                manager_store.set_setting(db, "researcher_prompt", "" if text == RESEARCHER_GUIDE else text)
+        return dict(question_provider=manager_store.setting(db, "question_provider") or "claude",
+                    researcher_prompt=manager_store.setting(db, "researcher_prompt") or RESEARCHER_GUIDE)
+
+
 def add_terminal(parent, provider):
     if provider not in PROVIDERS:
         raise ValueError("Choose a plain terminal, Claude, or Codex.")
     issue, _ = terminal_issue(parent, allow_closed=True)
     if issue["id"] != parent or issue["status"] == "closed":
         raise ValueError("Reopen this workstream before adding a terminal.")
+    if issue["metadata"].get("kind") == "question":
+        raise ValueError("Questions are read-only and take no other terminals. Use Build this to start a workstream that can change files.")
     key = "term-" + uuid.uuid4().hex[:16]
     with database() as db:
         count = db.execute("SELECT count(*) FROM workstream_terminals WHERE stream=? AND provider=?", (parent, provider)).fetchone()[0]
@@ -295,6 +366,8 @@ def use_shell(key):
 def run_terminal(key, command):
     """The PTY outlives its agent; the shell's exit ends the terminal itself."""
     _, provider = terminal_issue(key)
+    # A question's agent never turns into a writable shell. It stays offline so Start terminal resumes it.
+    question = question_stream(key)
     def stop(signum, frame):
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGHUP, stop)
@@ -304,17 +377,20 @@ def run_terminal(key, command):
     tty = termios.tcgetattr(0) if os.isatty(0) else None
     try:
         subprocess.run(command, check=False)
-        if provider != 'shell' and use_shell(key):
+        if provider != 'shell' and not question and use_shell(key):
             if tty is not None:
                 termios.tcsetattr(0, termios.TCSANOW, tty)
                 print('\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[0m', end='', flush=True)
             subprocess.run([os.environ.get('SHELL') or '/bin/zsh', '-l'], check=False)
     finally:
-        mark_terminal_closed(key)
+        if not question:
+            mark_terminal_closed(key)
 
 
 def close_terminal(key):
     terminal_issue(key, allow_closed=True)
+    # Closing a question's only terminal stops its agent; Start terminal resumes it.
+    reusable = question_stream(key)
     if key in terminals():
         path = str(TERMINALS / key)
         # The socket identifies the owning dtach daemon, never an agent by its name.
@@ -323,7 +399,8 @@ def close_terminal(key):
         pids = [int(p) for p in result.stdout.split() if p.isdigit()]
         if not pids:
             raise ValueError('Cannot find the terminal process. Try closing it again.')
-        mark_terminal_closed(key)
+        if not reusable:
+            mark_terminal_closed(key)
         for pid in pids:
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -331,9 +408,11 @@ def close_terminal(key):
                 pass
     elif key in legacy_sessions():
         run(LEGACY_TMUX + ['kill-session', '-t', '=' + key])
-        mark_terminal_closed(key)
+        if not reusable:
+            mark_terminal_closed(key)
     else:
-        mark_terminal_closed(key)
+        if not reusable:
+            mark_terminal_closed(key)
 
 
 def terminal_exited(key):
@@ -348,12 +427,26 @@ def terminal_exited(key):
     issue, provider = terminal_issue(key)
     if provider == 'shell' or issue['status'] == 'closed':
         mark_terminal_closed(key)
+    elif issue['metadata'].get('kind') == 'question':
+        return
     elif use_shell(key):
         launch(key)
 
 
+def researcher_context(db, key):
+    """A question session gets the Researcher instructions and the project rules, never handoff or Beads guidance."""
+    guide = researcher_settings()["researcher_prompt"] + "\n" + READ_ONLY_NOTE
+    rules = manager_store.project_rules(ROOT, manager_store.setting(db, 'project:' + key, ''))
+    if rules:
+        guide += '\nProject standing rules saved by the owner:\n' + rules
+    return guide
+
+
 def agent_context(key, event):
     key = terminal_owner(key)
+    with database() as db:
+        if manager_store.is_question(db, key):
+            return researcher_context(db, key)
     # Always provide an explicit tracker path. Already-running sessions predate the
     # workstream environment below, and a working directory can have its own database.
     cli = "BEADS_DIR=" + shlex.quote(str(ROOT/".beads")) + " " + shlex.quote(shutil.which("bd") or "bd")
@@ -394,6 +487,13 @@ In these examples, replace bd with the command prefix above."""
 
 
 def capture_handoff(key, session, detail):
+    if question_stream(key):
+        # Questions are never reviewed, even when the agent adds a review marker.
+        body, separator, final = detail.rstrip().rpartition("\n")
+        line = final if separator else detail.strip()
+        if line.startswith(workstream_review.MARKER) and line.endswith("-->"):
+            return "Review", body.strip() or "Answer ready."
+        return "Review", detail
     return workstream_review.capture(sys.modules[__name__], key, session, detail)
 
 
@@ -574,6 +674,8 @@ def streams():
         for issue in parents.values():
             meta = issue.get('metadata') or {}
             manager_store.set_setting(db, 'project:' + issue['id'], manager_store.project_key(meta))
+            if meta.get('kind') == 'question':
+                manager_store.mark_question(db, issue['id'])
         sessions = {}
         for key, sid, state, detail, transcript in db.execute("SELECT id,session,state,detail,transcript FROM activity"):
             sessions[key] = sid
@@ -652,6 +754,7 @@ def streams():
                          primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
                          reference=issue.get("external_ref") or "", state=state, detail=detail, live=any(t['live'] for t in entries), tasks=children.get(key, []), links=artifacts.get(key, []),
                          reviewHistory=reviews[key], agents=stream_agents, terminals=entries, pipeline=pipeline_view, documents=documents,
+                         kind=issue["metadata"].get("kind") or "build",
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir())))
     return rows
 
@@ -1075,6 +1178,10 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action == "researcher-settings":
+        payload = sys.stdin.read(65536) if not sys.stdin.isatty() else ""
+        print(json.dumps(researcher_settings(json.loads(payload) if payload.strip() else None)))
+        return
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
         message_id, revision, verb, *index = args
@@ -1299,7 +1406,7 @@ def main(action, *args):
         if action == "list":
             print(json.dumps(streams()))
         elif action == "create":
-            print(create_stream(*args))
+            print(create_action(args))
         elif action == "bot-terminal":
             bot, = args
             print(manager_terminal(bot))

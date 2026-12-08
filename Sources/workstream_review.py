@@ -134,6 +134,8 @@ def handoff(bridge, owner, payload, expected_session=None):
     issue, provider = bridge.terminal_issue(owner)
     if owner.startswith("review-") or provider not in NAMES or issue["status"] == "closed":
         raise ValueError("Review handoffs belong to an open implementation terminal.")
+    if issue["metadata"].get("kind") == "question":
+        raise ValueError("Question workstreams are never reviewed.")
     meta = issue["metadata"]
     root = Path(meta.get("worktreeRoot") or meta["folder"]).resolve()
     local_evidence = [local_file(root, name, 100_000_000) for name in payload.get("localEvidence", [])]

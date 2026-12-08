@@ -54,6 +54,15 @@ def set_setting(db, key, value):
     db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)", (key, value))
 
 
+def mark_question(db, stream):
+    """Record a read-only question stream, so hooks and the manager need no Beads lookup."""
+    set_setting(db, 'question:' + stream, '1')
+
+
+def is_question(db, stream):
+    return setting(db, 'question:' + stream) == '1'
+
+
 def deleted_bots(db):
     return {bot for bot, in db.execute("SELECT id FROM deleted_bots")}
 
