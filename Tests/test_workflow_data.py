@@ -65,7 +65,7 @@ class MergeTests(unittest.TestCase):
                                        author=dict(login="me"), mergedAt="2026-12-01T10:00:00Z" if state == "MERGED" else None))
 
             output = io.StringIO()
-            with patch.object(streams.links, "command_output", side_effect=gh), \
+            with patch.object(streams.links, "command_output", side_effect=gh), patch.object(streams, "bd", return_value="[]"), \
                     patch.object(streams.manager, "pull_messages"), contextlib.redirect_stdout(output):
                 streams.main("pulls", URL, OTHER)
             printed = json.loads(output.getvalue())
@@ -75,6 +75,29 @@ class MergeTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT stream,url,author FROM pr_merges").fetchall(), [("mx-a", URL, "me")])
                 self.assertEqual(streams.manager_store.setting(db, "github_login"), "me")
                 self.assertEqual(workflow_data.merged_streams(db, None, "me", set()), {"mx-a"})
+
+    def test_reference_only_stream_records_its_merge(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        # No links row: the PR is only the stream's Beads external reference, spelled with another case.
+        issues = [dict(id="mx-ref", title="Fix", status="closed", external_ref="https://github.com/Example/Project/pull/12/",
+                       metadata=dict(folder=str(root))),
+                  dict(id="mx-ref.1", parent="mx-ref", external_ref=URL, metadata={}),
+                  dict(id="mx-plain", title="Other", status="open", metadata=dict(folder=str(root)))]
+
+        def gh(args, folder, timeout=None):
+            if args[:3] == ["gh", "api", "--hostname"]:
+                return "me"
+            return json.dumps(dict(title="Fix", state="MERGED", isDraft=False, statusCheckRollup=[],
+                                   author=dict(login="me"), mergedAt="2026-12-01T10:00:00Z"))
+
+        with patch.object(streams, "ROOT", root), patch.object(streams, "bd", return_value=json.dumps(issues)), \
+                patch.object(streams.links, "command_output", side_effect=gh), \
+                patch.object(streams.manager, "pull_messages"), contextlib.redirect_stdout(io.StringIO()):
+            streams.main("pulls", URL)
+            with streams.database() as db:
+                self.assertEqual(db.execute("SELECT stream,url FROM pr_merges").fetchall(), [("mx-ref", URL)])
 
 
 if __name__ == "__main__":

@@ -204,7 +204,7 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(shape(self.summary()), shape(contract))
 
     def test_empty_bd_output_counts_as_no_streams(self):
-        for output in ("", "null", "[]"):
+        for output in ("", "null", "[]", '{"error": "no database"}', "42", '["mx-a"]'):
             with self.subTest(output=output), patch.object(self.bridge, "bd", return_value=output):
                 result = self.summary()
                 self.assertEqual((result["headline"], result["projects"], result["intake"]["manual"]),

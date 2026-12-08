@@ -38,13 +38,16 @@ def summary(bridge, period, project, now=None):
     since = None if PERIODS[period] is None else now - PERIODS[period]
     in_period = lambda moment: since is None or moment >= since
 
-    # On a fresh data directory bd may print nothing or null, or exit non-zero (ValueError from the bridge's
+    # On a fresh data directory bd may print nothing, null or other non-list JSON, or exit non-zero (ValueError from the bridge's
     # run, OSError when bd cannot start). Each means no streams yet; review history still counts.
     try:
         issues = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json") or "null") or []
     except (ValueError, OSError):
         issues = []
-    parents = {i["id"]: i for i in issues if not i.get("parent") and (i.get("metadata") or {}).get("folder")}
+    if not isinstance(issues, list):
+        issues = []
+    parents = {i["id"]: i for i in issues if isinstance(i, dict) and "id" in i and not i.get("parent")
+               and isinstance(i.get("metadata"), dict) and i["metadata"].get("folder")}
     with bridge.database() as db:
         review_buddy = {stream for stream, in db.execute(manager_reviews.STREAMS)}
         viewer = manager_store.setting(db, workflow_data.VIEWER, "")
