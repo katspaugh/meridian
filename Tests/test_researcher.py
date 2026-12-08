@@ -337,13 +337,16 @@ DENIED = ['sed -i x f', 'echo a > f', 'make', 'npm test', 'swift build', 'git co
           'bd update x --title y', 'bd close x', 'bash -c ls', 'python3 -c 1', 'touch f', 'mkdir d', 'cp a b',
           'mv a b', 'ls "unterminated', '',
           'git diff --outp=f', 'git log --out f', 'git grep -nO x', 'sort --out=f a', 'sort --compress=rm a', 'sort -ro f a',
-          'rg --hostname-bin=./build.sh x']
+          'rg --hostname-bin=./build.sh x',
+          'find . ${X:--delete}', 'find . ${X:=-delete}', "find . $'-delete'", 'find . $"-delete"', 'find . $X', 'find . "${X:--delete}"', 'grep "$HOME" f',
+          'find . -name a -o -{delete,true}', 'rg foo *', 'find * -name x', 'sort -n *', 'git log -- *']
 ALLOWED = ['git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
            'ls 2>/dev/null', 'git log --oneline | head -5', 'grep -n foo a.py | wc -l', "sed -n '1,20p' f",
            "sed -n '/start/,/end/p' f", 'git -C repo status', "find . -name '*.py'", 'cd Sources && rg -n hook',
            'git diff HEAD~1 -- Sources', 'git show HEAD:README.md', 'bd list --parent mx-1 --json', 'pwd',
            'git status --porcelain 2>&1', 'head -n 40 a.py', "grep -E 'a|b' f", 'wc -l < f', 'git log --oneline -3',
-           'sort -rn a', 'sort --reverse a']
+           'sort -rn a', 'sort --reverse a', "grep 'foo$' f", 'ls *.py', "rg foo -g '*.py'", 'cat Sources/*.swift',
+           'git show HEAD@{1}', "grep -n '[a-z]' f", "rg 'a?b' Sources", 'wc -l Tests/*.py', 'grep "a$" f', "grep 'a$|b' f", 'ls \\*', 'find . \\$X -name "a*"']
 
 
 class ToolDecisionTests(unittest.TestCase):

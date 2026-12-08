@@ -114,6 +114,11 @@ DENIED_ARGUMENTS = {"find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-
                     "git": ("--output", "--open-files-in-pager", "-O")}
 SED_READ = re.compile(r"(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?)?[pq]")
 OPERATORS = set("();<>|&")
+# Brace lists, such as -{delete,true}, which the tokenizer cannot see. Quoted ones are denied too.
+BRACES = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
+# Programs without option that runs or writes, so a file named like an option cannot turn a glob into one.
+GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgrep", "diff", "cmp", "comm", "nl",
+                       "stat", "du", "cut", "tr", "echo", "basename", "dirname", "realpath", "readlink", "cd"})
 READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
                     "Answer from what you can read.")
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
@@ -391,12 +396,38 @@ def read_only_program(words):
     return True
 
 
+def shell_expansions(command):
+    """(parameter, glob): whether the shell would expand a $ form, or a *, ? or [ pattern, in this command."""
+    quote, escaped, parameter, glob = None, False, False, False
+    for index, char in enumerate(command):
+        following = command[index + 1:index + 2]
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote == "'":
+            quote = None if char == "'" else quote
+        elif char == "$" and following and (following.isalnum() or following in "_{(@*#?$!-"
+                                            or (quote is None and following in "'\"")):
+            # $X and ${X:-…} expand in and out of double quotes; $'…' and $"…" only outside them.
+            parameter = True
+        elif quote:
+            quote = None if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char in "*?[":
+            glob = True
+    return parameter, glob
+
+
 def read_only_command(command):
     """True for a Bash command made only of allowlisted programs, with no writing redirection or substitution."""
     if not isinstance(command, str):
         return False
     command = command.replace("\\\n", " ")
-    if not command.strip() or any(mark in command for mark in ("\n", "\r", "`", "$(")):
+    parameter, glob = shell_expansions(command)
+    if not command.strip() or any(mark in command for mark in ("\n", "\r", "`", "$(")) or parameter \
+            or BRACES.search(command):
         return False
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
@@ -422,6 +453,8 @@ def read_only_command(command):
         else:
             commands[-1].append(token)
     words = [c for c in commands if c]
+    if glob and any(c[0] not in GLOB_SAFE for c in words):
+        return False
     return target is None and bool(words) and all(read_only_program(c) for c in words)
 
 
