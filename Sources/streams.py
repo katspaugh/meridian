@@ -35,6 +35,7 @@ import manager_reviews
 import bot_profiles
 import soul_bots
 import workstream_review
+import retro
 
 import meridian_paths
 
@@ -588,6 +589,12 @@ def streams():
             links.backfill(db, key, transcript, folders.get(key))
         for issue in parents.values():
             links.collect(db, issue['id'], issue.get('external_ref') or '')
+        try:
+            for issue in issues:
+                if issue.get("parent") in parents and issue.get("status") == "blocked":
+                    retro.observe_blockers(db, issue["parent"], [issue], time.time())
+        except sqlite3.Error as exc:
+            trace.record(f"blocker history failed type={type(exc).__name__}")
         reviews = {key: workstream_review.history(db, key) for key in parents}
         bots_paused = manager_store.paused(db, "reviewer", ROOT)
         primary = linear.cards(db)

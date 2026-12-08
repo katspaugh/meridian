@@ -13,8 +13,10 @@ MAX_NUDGES = 3
 def initialize(db):
     import manager_comments
     import manager_reviews
+    import retro
     import workstream_review
     workstream_review.initialize(db)
+    retro.initialize(db)
     manager_comments.initialize(db)
     manager_reviews.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS manager_events (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL,
