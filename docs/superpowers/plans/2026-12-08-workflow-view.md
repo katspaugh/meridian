@@ -141,7 +141,7 @@ Keep each change in those places small and local.
 - [ ] **Step 1: Write failing tests** against a temporary DB with seeded rows.
   - `test_round_result_mixed`: `["Changes requested","Failed"] → "changes"`, `["Passed","Failed"] → "incomplete"`, `["Passed","Passed"] → "passed"`.
   - `test_stale_delivered_round_counts_as_changes`: a round with `delivered=2` and a Changes-requested reviewer counts in `changes_requested`.
-  - `test_episode_boundaries`: rounds C, C, P, C, P for one `(stream, owner)` give 2 episodes, `first_pass == 0` and `rounds_to_pass == 2.0`.
+  - `test_episode_boundaries`: rounds C, C, P, C, P for one `(stream, owner)` give 2 episodes, `first_pass == 0` and `rounds_to_pass == 2.5` (mean of 3 and 2 complete rounds in the two passed episodes).
   - `test_first_pass_by_provider_and_model`.
   - `test_disagreement_count`: one Passed plus one Changes requested counts as 1.
   - `test_period_and_project_filters`.
