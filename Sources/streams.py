@@ -35,6 +35,7 @@ import manager_reviews
 import bot_profiles
 import soul_bots
 import workstream_review
+import workflow_data
 
 import meridian_paths
 
@@ -74,6 +75,7 @@ def database():
     subagents.initialize(db)
     tracker.initialize(db)
     manager_store.initialize(db)
+    workflow_data.initialize(db)
     trace.record("activity database ready")
     return db
 
@@ -1235,7 +1237,13 @@ def main(action, *args):
         return
     if action == "pulls":
         # Network lookups stay outside bridge.lock so they never delay the list refresh.
-        found = links.pull_details(args)
+        merges = {}
+        found = links.pull_details(args, merges)
+        try:
+            workflow_data.record_pulls(sys.modules[__name__], merges, lambda: links.command_output(
+                ['gh', 'api', '--hostname', 'github.com', 'user', '--jq', '.login'], '/', timeout=10))
+        except Exception as exc:
+            trace.record(f'PR merge recording failed type={type(exc).__name__}')
         try:
             manager.pull_messages(sys.modules[__name__], found)
         except Exception as exc:
