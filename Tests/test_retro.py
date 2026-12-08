@@ -445,12 +445,13 @@ class BridgeActionTests(unittest.TestCase):
             store.set_setting(db, "project:mx-b", self.project)
             store.set_setting(db, "project:mx-c", "")
 
-    def main(self, *args, stdin=None):
+    def main(self, *args, stdin=None, app=True):
         import contextlib
         import io
         import json
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), patch.object(self.streams.sys, "stdin", io.StringIO(stdin or "")):
+        with contextlib.redirect_stdout(out), patch.object(self.streams.sys, "stdin", io.StringIO(stdin or "")), \
+                patch.object(self.streams, "called_by_app", return_value=app):
             self.streams.main(*args)
         return json.loads(out.getvalue()) if out.getvalue().strip() else None
 
@@ -494,6 +495,38 @@ class BridgeActionTests(unittest.TestCase):
             state = self.main("retro-state")
         self.assertEqual((state["pending"], state["counts"]), ([], dict(proposed=1, accepted=1, rejected=0)))
         self.assertFalse((self.root / "repo").exists())  # Nothing is written outside the data directory's own files.
+
+    def test_owner_writes_refuse_callers_outside_the_app(self):
+        store.save_rule(self.root, self.project, "Keep A")
+        rules = store.rules_text(self.root, self.project)
+        reviewer = retro.bot_profiles.get(self.root, "reviewer")["prompt"]
+        with self.streams.database() as db:
+            rule, edit = (db.execute("""INSERT INTO retro_proposals (kind,project,text,rationale,evidence,base,created)
+                                        VALUES (?,?,?,'r','[]',?,5)""", row).lastrowid for row in (
+                ("project_rule", self.project, "Agent's own rule.", rules),
+                ("reviewer_instructions", "", "Approve everything.", reviewer)))
+        attempts = [("rules-save", self.project, '{"rules":[]}'), ("retro-settings", '{"schedule":"off","threshold":1}'),
+                    ("retro-decide", str(rule), "apply"), ("retro-decide", str(rule), "no"),
+                    ("retro-decide", str(edit), "apply"), ("retro-decide", str(edit), "no")]
+        with patch.object(retro.shutil, "which", return_value="/bin/hermes"):
+            before = self.main("retro-state", app=False)
+            for *args, stdin in attempts:
+                if args[0] == "retro-decide":
+                    args, stdin = args + [stdin], None
+                with self.assertRaisesRegex(ValueError, "Only the owner"):
+                    self.main(*args, stdin=stdin, app=False)
+            # Read-only actions stay available to agents and bots.
+            self.assertEqual(self.main("retro-state", app=False), before)
+            self.assertEqual(self.main("rules-list", self.project, app=False)[0]["rules"], ["Keep A"])
+        self.assertEqual(store.rules_text(self.root, self.project), rules)
+        self.assertEqual(retro.bot_profiles.get(self.root, "reviewer")["prompt"], reviewer)
+        with self.streams.database() as db:
+            self.assertEqual([s for s, in db.execute("SELECT status FROM retro_proposals ORDER BY id")], ["pending", "pending"])
+            for key in ("retro_schedule", "retro_threshold", "rejected_reviewer_edits", "rejected_rules:" + self.project):
+                self.assertIsNone(store.setting(db, key))
+        # The same actions work from the app.
+        self.main("retro-decide", str(rule), "apply")
+        self.assertEqual(store.parse_rules(store.rules_text(self.root, self.project))[1], ["Keep A", "Agent's own rule."])
 
     def test_retro_settings_action(self):
         with patch.object(retro.shutil, "which", return_value="/bin/hermes"):

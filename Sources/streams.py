@@ -1083,6 +1083,8 @@ def main(action, *args):
     if action == "hook":
         return hook(*args)
     if action in retro.ACTIONS:
+        if action in retro.OWNER_ACTIONS and not called_by_app():
+            raise ValueError("Only the owner changes standing rules, Reviewer instructions and Retro settings, from the Meridian app.")
         print(json.dumps(retro.command(sys.modules[__name__], action, args, sys.stdin)))
         return
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.

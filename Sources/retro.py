@@ -11,6 +11,8 @@ import manager_brain
 import manager_store as store
 
 ACTIONS = ("rules-list", "rules-save", "retro-state", "retro-settings", "retro-decide")
+# Only an owner click in the app may change rules, Reviewer instructions or Retro's schedule.
+OWNER_ACTIONS = ("rules-save", "retro-settings", "retro-decide")
 INTERVALS = {"weekly": 604800, "daily": 86400}
 SCHEDULES = (*INTERVALS, "off")
 THRESHOLD = 5
