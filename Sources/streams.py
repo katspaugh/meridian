@@ -114,8 +114,6 @@ DENIED_ARGUMENTS = {"find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-
                     "git": ("--output", "--open-files-in-pager", "-O")}
 SED_READ = re.compile(r"(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?)?[pq]")
 OPERATORS = set("();<>|&")
-# Brace lists, such as -{delete,true}, which the tokenizer cannot see. Quoted ones are denied too.
-BRACES = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
 # Programs without option that runs or writes, so a file named like an option cannot turn a glob into one.
 GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgrep", "diff", "cmp", "comm", "nl",
                        "stat", "du", "cut", "tr", "echo", "basename", "dirname", "realpath", "readlink", "cd"})
@@ -403,8 +401,11 @@ def read_only_program(words):
 
 
 def shell_expansions(command):
-    """(parameter, glob): whether the shell would expand a $ form, or a *, ? or [ pattern, in this command."""
-    quote, escaped, parameter, glob = None, False, False, False
+    """(parameter, glob, braces): whether the shell would expand a $ form, a *, ? or [ pattern, or a brace list.
+
+    Braces are not paired: any unquoted { followed anywhere by , or .. counts, so escaped,
+    quoted or nested braces such as {a\\},-delete} cannot hide a list."""
+    quote, escaped, parameter, glob, brace = None, False, False, False, None
     for index, char in enumerate(command):
         following = command[index + 1:index + 2]
         if escaped:
@@ -423,7 +424,10 @@ def shell_expansions(command):
             quote = char
         elif char in "*?[":
             glob = True
-    return parameter, glob
+        elif char == "{" and brace is None:
+            brace = index
+    braces = brace is not None and ("," in command[brace:] or ".." in command[brace:])
+    return parameter, glob, braces
 
 
 def shell_tokens(command):
@@ -482,9 +486,8 @@ def read_only_command(command):
     if not isinstance(command, str):
         return False
     # A newline ends a command, and a backslash-newline joins words the classifier would read apart: deny both.
-    parameter, glob = shell_expansions(command)
-    if not command.strip() or any(mark in command for mark in ("\n", "\r", "`", "$(")) or parameter \
-            or BRACES.search(command):
+    parameter, glob, braces = shell_expansions(command)
+    if not command.strip() or any(mark in command for mark in ("\n", "\r", "`", "$(")) or parameter or braces:
         return False
     try:
         tokens = shell_tokens(command)

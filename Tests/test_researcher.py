@@ -351,14 +351,15 @@ DENIED = ['sed -i x f', 'echo a > f', 'make', 'npm test', 'swift build', 'git co
           'ls \\\nrm -rf .', 'find . -del\\\nete', 'sort -\\\no out in', 'ls \\\r\nrm f',
           "find . '<' -delete", "rg foo . '<' --pre=rm", "find . ';' cat -delete", 'find . \\; cat -delete',
           "find . '&&' cat -delete", 'find . "|" cat -delete', "find . '>' -delete", "ls 'unterminated",
-          'find . -name a -o -{delete,true}', 'rg foo *', 'find * -name x', 'sort -n *', 'git log -- *']
+          'find . -name a -o -{delete,true}', 'find . {a\\},-delete}', 'find . {a"}",-delete}', 'find . {{x},-delete}',
+          'sort {a\\},-o,out} in', 'find . {a,b\\}-delete}', 'find . -{x..y}', 'rg foo *', 'find * -name x', 'sort -n *', 'git log -- *']
 ALLOWED = ['git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
            'ls 2>/dev/null', 'git log --oneline | head -5', 'grep -n foo a.py | wc -l', "sed -n '1,20p' f",
            "sed -n '/start/,/end/p' f", 'git -C repo status', "find . -name '*.py'", 'cd Sources && rg -n hook',
            'git diff HEAD~1 -- Sources', 'git show HEAD:README.md', 'bd list --parent mx-1 --json', 'pwd',
            'git status --porcelain 2>&1', 'head -n 40 a.py', "grep -E 'a|b' f", 'wc -l < f', 'git log --oneline -3',
            'sort -rn a', 'sort --reverse a', "grep 'foo$' f", 'ls *.py', "rg foo -g '*.py'", 'cat Sources/*.swift',
-           'git show HEAD@{1}', "grep -n '[a-z]' f", "rg 'a?b' Sources", 'wc -l Tests/*.py', 'grep "a$" f', "grep 'a$|b' f", 'ls \\*', 'find . \\$X -name "a*"', "grep -E 'a|b;c&&d' f", 'grep "<tag>" f',
+           'git show HEAD@{1}', "grep -n '[a-z]' f", "rg 'a?b' Sources", 'wc -l Tests/*.py', 'grep "a$" f', "grep 'a$|b' f", 'ls \\*', 'find . \\$X -name "a*"', "grep -E 'a{1,3}' f", 'find . -name a{b}', "grep -E 'a|b;c&&d' f", 'grep "<tag>" f',
            "git log --format='%h %s' -3", "cat 'file with spaces.txt'", "grep '' f"]
 
 
