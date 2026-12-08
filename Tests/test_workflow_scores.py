@@ -182,6 +182,34 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(result["questions"], dict(asked=2, answered=1, built=1))
         self.assertEqual(result["intake"], dict(manual=0, scout=1, review_buddy=0, question=2))
 
+    def test_summary_matches_contract_keys(self):
+        # The example document from the plan's Task 3, verbatim.
+        contract = json.loads("""{"period":"30d","project":"all","projects":[{"key":"…","label":"meridian"}],
+ "headline":"62% pass first review",
+ "intake":{"manual":14,"scout":9,"review_buddy":3,"question":6},
+ "implement":{"handoffs":26,"by_provider":{"claude":{"episodes":15,"first_pass":10}},"by_model":{"claude-opus-5-5":{"episodes":9,"first_pass":7}}},
+ "review":{"rounds":40,"incomplete":2,"episodes":26,"first_pass":16,"first_pass_rate":0.62,"rounds_to_pass":1.5,"disagreements":4,"changes_requested":10},
+ "merged":19,
+ "questions":{"asked":6,"answered":5,"built":2}}""")
+        self.stream("mx-a")
+        self.round("mx-a", [P, P], NOW - DAY)
+
+        def shape(value):
+            if isinstance(value, dict):
+                return {key: shape(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [shape(item) for item in value[:1]]
+            return type(value).__name__.replace("int", "number").replace("float", "number")
+
+        self.assertEqual(shape(self.summary()), shape(contract))
+
+    def test_empty_bd_output_counts_as_no_streams(self):
+        for output in ("", "null", "[]"):
+            with self.subTest(output=output), patch.object(self.bridge, "bd", return_value=output):
+                result = self.summary()
+                self.assertEqual((result["headline"], result["projects"], result["intake"]["manual"]),
+                                 ("No reviews yet", [], 0))
+
     def test_empty_install_summary(self):
         output = io.StringIO()
         with patch.object(streams, "ROOT", self.root), patch.object(streams, "bd", return_value="[]"), \

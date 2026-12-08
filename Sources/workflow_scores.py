@@ -38,7 +38,8 @@ def summary(bridge, period, project, now=None):
     since = None if PERIODS[period] is None else now - PERIODS[period]
     in_period = lambda moment: since is None or moment >= since
 
-    issues = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []
+    # bd prints nothing, or null, when the tracker has no issues yet.
+    issues = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json") or "null") or []
     parents = {i["id"]: i for i in issues if not i.get("parent") and (i.get("metadata") or {}).get("folder")}
     with bridge.database() as db:
         review_buddy = {stream for stream, in db.execute(manager_reviews.STREAMS)}
