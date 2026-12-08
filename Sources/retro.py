@@ -25,7 +25,8 @@ ROLE = ("You are Retro, Meridian's retrospective bot. Read the review findings, 
         "complete revised text of the Reviewer instructions (kind reviewer_instructions). Propose nothing when the "
         "evidence is weak or the issue appears in only one workstream. Never repeat a current rule, a pending "
         "proposal, or a rule or Reviewer edit the owner rejected. Cite each workstream and review id you rely on "
-        "as evidence; use review 0 for a blocker. Your proposals are suggestions: the owner applies or rejects "
+        "as evidence; use review 0 for a blocker. Omit the fields that do not apply to a proposal's kind; never "
+        "send null. Your proposals are suggestions: the owner applies or rejects "
         "each one.")
 
 
@@ -185,6 +186,31 @@ def accept(data, proposal):
                 evidence=[dict(stream=s, review=r) for s, r in evidence])
 
 
+def refresh_pending(bridge):
+    """Running Retro again re-checks proposals whose base text changed since they were made.
+
+    A rule that still adds something is moved onto the current file; one the owner already wrote or
+    rejected, and a Reviewer instructions text written against older instructions, become stale."""
+    import manager
+    with manager.transaction(bridge) as db:
+        rows = db.execute("SELECT id,kind,project,text,base FROM retro_proposals WHERE status='pending'").fetchall()
+        rejected = {key: {normal(r) for r in store.loads(store.setting(db, key), [])} for key in
+                    {"rejected_rules:" + p for _, k, p, _, _ in rows if k == "project_rule"} | {"rejected_reviewer_edits"}}
+    instructions = bot_profiles.get(bridge.ROOT, "reviewer")["prompt"]
+    changes = []
+    for proposal, kind, project, text, base in rows:
+        if kind == "project_rule":
+            current = store.rules_text(bridge.ROOT, project)
+            if current == base:
+                continue
+            known = {normal(r) for r in store.parse_rules(current)[1]} | rejected["rejected_rules:" + project]
+            changes.append(("stale", base, proposal) if normal(text) in known else ("pending", current, proposal))
+        elif base != instructions:
+            changes.append(("stale", base, proposal))
+    with manager.transaction(bridge) as db:
+        db.executemany("UPDATE retro_proposals SET status=?, base=? WHERE id=? AND status='pending'", changes)
+
+
 def run(bridge, manual=False):
     """Assess the rounds since the last run. Proposals wait for the owner; nothing is applied here."""
     import manager
@@ -194,6 +220,7 @@ def run(bridge, manual=False):
             return dict(proposals=0, error="")
         store.set_setting(db, "retro_attempt", str(now))
         since = number(store.setting(db, "retro_last_run"))
+    refresh_pending(bridge)
     data = build_input(bridge, since)
     count, dropped, error, accepted = 0, 0, "", []
     if data["findings"] or data["blockers"]:

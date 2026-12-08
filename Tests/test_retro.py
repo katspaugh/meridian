@@ -355,6 +355,21 @@ class DecisionTests(RetroFixture):
         retro.decide(self.bridge, edit, "no")
         self.assertEqual(self.status(edit), "rejected")
 
+    def test_run_again_rebases_or_retires_refused_proposals(self):
+        rule = self.propose("project_rule", "Test every migration.")
+        duplicate = self.propose("project_rule", "Owner wrote this one.")
+        edit = self.propose("reviewer_instructions", "New instructions.")
+        store.save_rule(self.root, self.project, "Owner wrote this one.")
+        retro.bot_profiles.save(self.bridge, dict(prompt="The owner's own instructions."), "reviewer")
+        with self.assertRaisesRegex(ValueError, "Run Retro again"):
+            retro.decide(self.bridge, rule, "apply")
+        self.run_with({"proposals": []}, now=WEEK * 3)  # No new rounds: Hermes is not consulted.
+        self.consult.assert_not_called()
+        self.assertEqual((self.status(duplicate), self.status(edit)), ("stale", "stale"))
+        retro.decide(self.bridge, rule, "apply")
+        self.assertEqual(self.rules(), ["Owner wrote this one.", "Test every migration."])
+        self.assertEqual(retro.bot_profiles.get(self.root, "reviewer")["prompt"], "The owner's own instructions.")
+
     def test_decide_works_when_manager_paused(self):
         with self.db() as db:
             store.set_setting(db, "paused", "1")
