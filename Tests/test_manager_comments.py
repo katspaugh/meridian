@@ -40,6 +40,20 @@ class CommentTests(Fixture):
     def linked(self):
         self.rows[0]['links'] = [dict(url='https://github.com/o/r/pull/12')]
 
+    def test_classification_sends_only_linked_workstreams_in_brief(self):
+        self.seed(); self.linked(); self.plan()
+        self.rows[0]['terminals'][0]['detail'] = 'Terminal scrollback ' * 50
+        self.rows[0]['tasks'].append(dict(id='w1.2', title='Old finished step', status='closed'))
+        self.rows.append(self.stream('w2', state='Done', title='Unrelated finished stream'))
+        self.follow()
+        context = self.consult.call_args.args[2]
+        self.assertIn('Checkout flow', context)
+        self.assertIn('https://github.com/o/r/pull/12', context)
+        self.assertIn('w1.1', context)
+        self.assertNotIn('Old finished step', context)
+        self.assertNotIn('Unrelated finished stream', context)
+        self.assertNotIn('Terminal scrollback', context)
+
     def test_new_feedback_bypasses_old_nudge_cap_and_clears_only_cap_question(self):
         self.seed(); self.linked(); self.plan()
         with self.db() as db:
