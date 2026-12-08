@@ -890,6 +890,8 @@ def planned_reminder(bridge, key, sid):
         age = store.user_prompt_age(db, key)
         if age is None or age < 300 or store.setting(db, 'planned_reminder:' + key) == '1':
             return False
+        if store.is_question(db, key):
+            return False  # A question keeps no task list.
         if not db.execute("SELECT 1 FROM activity WHERE id=? AND session=? AND state='Working'", (key, sid)).fetchone():
             return False
     with bridge.bridge_lock():

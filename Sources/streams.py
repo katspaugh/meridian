@@ -110,7 +110,7 @@ READ_ONLY_COMMANDS = {
 }
 GIT_OPTIONS = ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects")
 DENIED_ARGUMENTS = {"find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"),
-                    "rg": ("--pre",), "sort": ("--output", "--compress-program", "-o"),
+                    "rg": ("--pre", "--hostname-bin"), "sort": ("--output", "--compress-program", "-o"),
                     "git": ("--output", "--open-files-in-pager", "-O")}
 SED_READ = re.compile(r"(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?)?[pq]")
 OPERATORS = set("();<>|&")
@@ -665,6 +665,10 @@ def hook(key, sid, mode=""):
     event = json.load(sys.stdin)
     # The read-only and Linear gates hold in every session this process starts, including one after /clear.
     held = question_gate(key, event, mode == "question")
+    if held is not None and held.output is not None:
+        # A question's denial is printed before any database work, so no later failure can lose it.
+        print(json.dumps(held.output))
+        return
     try:
         held = held if held is not None else manager.held_for_owner(event)
     except Exception as error:

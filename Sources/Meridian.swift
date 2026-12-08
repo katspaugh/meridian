@@ -351,9 +351,8 @@ struct MainWindowView: View {
     @State private var collapsedProjects: Set<String> = []
     @State private var showingIdle: Set<String> = []
     @State private var workstreamQuery = ""
-    @State private var adding = false
-    @State private var askingQuestion = false
-    @State private var buildDraft: BuildDraft?
+    /// The open New workstream sheet: a plain workstream, a question, or Build this.
+    @State private var newRequest: NewStreamRequest?
     @State private var botID = "manager"
     @State private var addingBot = false
     @State private var pane = Pane.meridian
@@ -899,9 +898,9 @@ struct MainWindowView: View {
                 Task { await manager.refresh() }
             }
         }
-        .sheet(isPresented: $adding) {
-            NewStream(store: store, folder: buildDraft?.folder ?? recentFolders.first ?? "", recentFolders: recentFolders,
-                      question: askingQuestion, draft: buildDraft) { id, folder, terminal in
+        .sheet(item: $newRequest) { request in
+            NewStream(store: store, folder: request.draft?.folder ?? recentFolders.first ?? "", recentFolders: recentFolders,
+                      question: request.question, draft: request.draft) { id, folder, terminal in
                 if let terminal, let stream = store.rows.first(where: { $0.id == id }) {
                     rememberTerminal(terminal, in: stream)
                 }
@@ -915,18 +914,16 @@ struct MainWindowView: View {
                 agentSelection = nil
                 archivedAgent = nil
                 if let selected { revealProject(of: selected) }
-                adding = false
+                newRequest = nil
             }
         }
-        .alert("Workstream error", isPresented: Binding(get: { !store.error.isEmpty && !adding }, set: { if !$0 { store.error = "" } })) {
+        .alert("Workstream error", isPresented: Binding(get: { !store.error.isEmpty && newRequest == nil }, set: { if !$0 { store.error = "" } })) {
             Button("OK") { store.error = "" }
         } message: { Text(store.error) }
     }
 
     private func newWorkstream(question: Bool = false, draft: BuildDraft? = nil) {
-        askingQuestion = question
-        buildDraft = draft
-        adding = true
+        newRequest = NewStreamRequest(question: question, draft: draft)
     }
 
     /// Build this: a new workstream prefilled from the question's answer.
@@ -1069,6 +1066,12 @@ struct TerminalCommands: Commands {
                 .disabled(closeTerminal == nil)
         }
     }
+}
+
+struct NewStreamRequest: Identifiable {
+    let id = UUID()
+    var question = false
+    var draft: BuildDraft? = nil
 }
 
 /// The New workstream sheet's prefill for Build this, from `build-from-question`.

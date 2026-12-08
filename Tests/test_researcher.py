@@ -336,7 +336,8 @@ DENIED = ['sed -i x f', 'echo a > f', 'make', 'npm test', 'swift build', 'git co
           'sed', 'sed -n 1p -i f', "sed 's/a/b/w out' f", 'sed -e 1p f', 'awk 1 f', 'xargs rm', 'env rm f', 'tee f',
           'bd update x --title y', 'bd close x', 'bash -c ls', 'python3 -c 1', 'touch f', 'mkdir d', 'cp a b',
           'mv a b', 'ls "unterminated', '',
-          'git diff --outp=f', 'git log --out f', 'git grep -nO x', 'sort --out=f a', 'sort --compress=rm a', 'sort -ro f a']
+          'git diff --outp=f', 'git log --out f', 'git grep -nO x', 'sort --out=f a', 'sort --compress=rm a', 'sort -ro f a',
+          'rg --hostname-bin=./build.sh x']
 ALLOWED = ['git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
            'ls 2>/dev/null', 'git log --oneline | head -5', 'grep -n foo a.py | wc -l', "sed -n '1,20p' f",
            "sed -n '/start/,/end/p' f", 'git -C repo status', "find . -name '*.py'", 'cd Sources && rg -n hook',
@@ -420,6 +421,10 @@ class QuestionHookTests(unittest.TestCase):
                           tool_input={'command': 'ls'}, permission_mode='auto')
         self.env.review.assert_not_called()
 
+    def test_deny_is_printed_before_any_database_work(self):
+        with patch.object(streams, 'database', side_effect=streams.sqlite3.OperationalError('locked')):
+            self.assertEqual(self.decision('question', **self.write()), ['deny'])
+
     def test_a_failing_decision_denies(self):
         with patch.object(streams, 'question_tool_decision', side_effect=RuntimeError):
             self.assertEqual(self.decision('question', tool_name='Read', tool_input={}), ['deny'])
@@ -451,6 +456,19 @@ class ManagerQuestionTests(test_manager.Fixture):
         self.mark()
         test_manager.manager.review(self.bridge, 't1', 's', self.event('Stop', last_assistant_message='Answer.'))
         self.consult.assert_called_once()
+
+
+class QuestionReminderTests(unittest.TestCase):
+    def test_no_beads_reminder_in_question_stream(self):
+        import test_manager_actions
+        env = test_manager_actions.Fixture()
+        env.setUp()
+        self.addCleanup(env.doCleanups)
+        env.set_activity('t1', 'Working')
+        with env.db() as db:
+            test_manager.store.note_user_prompt(db, 't1', 'Explain the cache', now=streams.time.time() - 301)
+            test_manager.store.mark_question(db, 't1')
+        self.assertFalse(test_manager.manager.planned_reminder(env.bridge, 't1', 's'))
 
 
 class BuildStreamTests(unittest.TestCase):
