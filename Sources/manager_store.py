@@ -348,7 +348,59 @@ def save_rule(root, project, rule):
     path = rules_path(root, project)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a', encoding='utf-8') as file:
-        file.write('\n## Standing rule\n\n' + rule.strip() + '\n')
+        file.write(RULE_HEADING + rule.strip() + '\n')
+
+
+RULES_LIMIT = 8000
+RULE_HEADING = '\n## Standing rule\n\n'
+
+
+def rules_text(root, project):
+    """The whole rules file. Only injection is capped, so edits never truncate it."""
+    if not project:
+        return ''
+    try:
+        return rules_path(root, project).read_text(encoding='utf-8')
+    except OSError:
+        return ''
+
+
+def parse_rules(text):
+    """Split a save_rule file into the hand-written text before the first rule and the rules."""
+    import re
+    parts = re.split(r'^## Standing rule[ \t]*(?:\n|$)', text, flags=re.M)
+    preamble = parts[0]
+    if len(parts) > 1 and preamble.endswith('\n'):
+        preamble = preamble[:-1]  # save_rule writes the newline before each heading.
+    return preamble, [part.strip() for part in parts[1:] if part.strip()]
+
+
+def render_rules(preamble, rules):
+    return preamble + ''.join(RULE_HEADING + rule + '\n' for rule in rules)
+
+
+def save_rules(root, project, rules, previous=None):
+    import os
+    import tempfile
+    if not project:
+        raise ValueError('Choose a project.')
+    if not isinstance(rules, list) or not all(isinstance(r, str) and '\0' not in r for r in rules):
+        raise ValueError('Expected a list of rule texts.')
+    preamble, current = parse_rules(rules_text(root, project))
+    if previous is not None and previous != current:
+        raise ValueError('These rules have changed. Reopen the panel to load the latest version.')
+    path = rules_path(root, project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as out:
+        out.write(render_rules(preamble, [r.strip() for r in rules if r.strip()]))
+    os.replace(out.name, path)
+
+
+def rules_summary(root, project):
+    from pathlib import Path
+    text = rules_text(root, project)
+    return dict(project=project, label=Path(project).name, rules=parse_rules(text)[1], chars=len(text),
+                over_limit=len(text) > RULES_LIMIT)
 
 
 def tool_phrase(event):

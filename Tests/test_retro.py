@@ -3,6 +3,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -58,6 +59,45 @@ class StreamListTests(unittest.TestCase):
         with fixture.streams.database() as db:
             self.assertEqual([(b["stream"], b["task"], b["reason"], b["action"]) for b in retro.blockers_since(db, 0)],
                              [("mx-example", "mx-example.1", "No staging access", "Grant access")])
+
+
+class BridgeActionTests(unittest.TestCase):
+    """The app's bridge actions, run through streams.main with a disposable data directory."""
+    def setUp(self):
+        import test_workstream_terminals as fixture
+        self.env = fixture.WorkstreamTerminalsTests()
+        self.env.setUp()
+        self.addCleanup(self.env.doCleanups)
+        self.streams = fixture.streams
+        self.root = self.streams.ROOT
+        self.project = str((self.root / "repo").resolve())
+        with self.streams.database() as db:
+            store.set_setting(db, "project:mx-a", self.project)
+            store.set_setting(db, "project:mx-b", self.project)
+            store.set_setting(db, "project:mx-c", "")
+
+    def main(self, *args, stdin=None):
+        import contextlib
+        import io
+        import json
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(self.streams.sys, "stdin", io.StringIO(stdin or "")):
+            self.streams.main(*args)
+        return json.loads(out.getvalue()) if out.getvalue().strip() else None
+
+    def test_rules_list_and_save_actions(self):
+        store.save_rule(self.root, self.project, "Keep A")
+        store.save_rule(self.root, self.project, "Drop B")
+        listed = self.main("rules-list", "all")
+        self.assertEqual(listed, [dict(project=self.project, label="repo", rules=["Keep A", "Drop B"],
+                                       chars=len(store.rules_text(self.root, self.project)), over_limit=False)])
+        self.assertEqual(self.main("rules-list", self.project), listed)
+        self.main("rules-save", self.project, stdin='{"rules":["Keep A"]}')
+        self.assertEqual(self.main("rules-list", self.project)[0]["rules"], ["Keep A"])
+        with self.assertRaises(ValueError):
+            self.main("rules-save", self.project, stdin='{"rules":"Keep A"}')
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.main("rules-save", self.project, stdin='{"rules":[], "previousRules":["Other"]}')
 
 
 if __name__ == "__main__":

@@ -83,6 +83,18 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(set(r["terminal"] for r in new["reviewers"]).intersection(
                          r["terminal"] for r in old["reviewers"]), set())
 
+    def test_handoff_rules_include_project_rules(self):
+        prompt = bridge.bot_profiles.get(bridge.ROOT, "reviewer")["prompt"]
+        self.queue()
+        self.assertEqual(self.history()[0]["rules"], prompt + "\n\n" + review.FORMAT)
+        project = bridge.manager_store.project_key(self.env.parent["metadata"])
+        bridge.manager_store.save_rule(bridge.ROOT, project, "Never skip the migration test.")
+        self.queue()
+        rules = bridge.manager_store.project_rules(bridge.ROOT, project)
+        self.assertEqual(self.history()[0]["rules"], prompt + "\n\nProject standing rules the change must follow:\n"
+                         + rules + "\n\n" + review.FORMAT)
+        self.assertEqual(len(self.history()), 2)  # A rule change makes the same snapshot a new review.
+
     def test_dispatch_pause_and_automatic_finding_delivery(self):
         self.queue()
         review.tick(bridge)

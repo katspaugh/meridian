@@ -2,6 +2,11 @@
 
 All state lives in the Meridian data directory. Nothing here writes into a repository or worktree.
 """
+import json
+
+import manager_store as store
+
+ACTIONS = ("rules-list", "rules-save")
 
 
 def initialize(db):
@@ -28,3 +33,29 @@ def blockers_since(db, since):
             for s, t, r, a, f, l in db.execute(
                 """SELECT stream,task,reason,action,first_seen,last_seen FROM blocker_history
                    WHERE last_seen>=? ORDER BY last_seen DESC""", (since,))]
+
+
+def projects(db):
+    """Every project key Meridian has seen on a workstream."""
+    return sorted({value for value, in db.execute(
+        "SELECT value FROM manager_settings WHERE key LIKE 'project:%' AND value<>''")})
+
+
+def command(bridge, action, args, stdin):
+    """The app's Retro and standing-rules actions. They run outside bridge.lock."""
+    if action == "rules-list":
+        key, = args
+        if key == "all":
+            with bridge.database() as db:
+                keys = projects(db)
+        else:
+            keys = [key]
+        return [store.rules_summary(bridge.ROOT, project) for project in keys]
+    if action == "rules-save":
+        key, = args
+        payload = json.loads(stdin.read(1_000_000) or "{}")
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a rules object.")
+        store.save_rules(bridge.ROOT, key, payload.get("rules"), payload.get("previousRules"))
+        return store.rules_summary(bridge.ROOT, key)
+    raise ValueError("Unknown action")

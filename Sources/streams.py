@@ -1082,6 +1082,9 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action in retro.ACTIONS:
+        print(json.dumps(retro.command(sys.modules[__name__], action, args, sys.stdin)))
+        return
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
         message_id, revision, verb, *index = args
