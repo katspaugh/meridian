@@ -151,6 +151,11 @@ def review(bridge, key, sid, event):
                     store.set_setting(db, 'project:' + row['id'], store.project_key(row))
                 store.set_setting(db, 'planned_reminder:' + key, '0')
         return NOTHING
+    if name in ("PreToolUse", "PermissionRequest", "PermissionDenied"):
+        with transaction(bridge) as db:
+            # Launch marks every terminal of a question, so no owner lookup runs before a decision.
+            if store.is_question(db, key):
+                return NOTHING  # A question stays read-only: the manager never approves anything there.
     tool, tool_input = event.get("tool_name") or "", event.get("tool_input") or {}
     subagent = bool(event.get("agent_id"))
     if name in ("PostToolUse", "PostToolUseFailure"):

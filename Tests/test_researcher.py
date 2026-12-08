@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_workstream_terminals as fixture
+import test_manager
 
 streams = fixture.streams
 MARKER = '<!-- meridian-review {"request":"Answer the question","evidence":"Read the code"} -->'
@@ -200,6 +201,193 @@ class QuestionStreamTests(unittest.TestCase):
                          streams.RESEARCHER_GUIDE)
         with self.assertRaises(ValueError):
             streams.researcher_settings(dict(question_provider='shell'))
+
+
+class ReadOnlyLaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.env = fixture.WorkstreamTerminalsTests()
+        self.env.setUp()
+        self.addCleanup(self.env.doCleanups)
+        self.env.parent['metadata']['kind'] = 'question'
+        self.env.parent['description'] = 'Where does the app cache pull requests?'
+        self.stream = self.env.parent['id']
+
+    def launch(self, key):
+        with patch.object(streams.shutil, 'which', side_effect=lambda name: '/bin/' + name), \
+             patch.object(streams.shutil, 'copyfile'), patch.object(streams, 'run') as run:
+            streams.launch(key)
+        return run.call_args.args[0], run.call_args.kwargs['env']
+
+    def test_claude_question_launch_args(self):
+        args, env = self.launch(self.stream)
+        self.assertEqual(args[args.index('--permission-mode') + 1], 'plan')
+        self.assertEqual(args[args.index('--disallowedTools') + 1], 'Edit,Write,NotebookEdit,ExitPlanMode')
+        # The hook knows it serves a question without a Beads lookup, even after /clear.
+        hook = json.loads(args[args.index('--settings') + 1])['hooks']['PreToolUse'][0]['hooks'][0]['command']
+        self.assertTrue(hook.endswith(' question'))
+        self.assertEqual(env['GIT_OPTIONAL_LOCKS'], '0')
+        self.assertEqual(args[-1], 'Where does the app cache pull requests?')
+        with streams.database() as db:
+            self.assertTrue(streams.manager_store.is_question(db, self.stream))
+
+    def test_claude_build_launch_has_no_plan_mode(self):
+        self.env.parent['metadata'].pop('kind')
+        args, env = self.launch(self.stream)
+        self.assertNotIn('--permission-mode', args)
+        self.assertNotIn('--disallowedTools', args)
+        self.assertNotIn('GIT_OPTIONAL_LOCKS', env)
+        self.assertNotEqual(args[-1], 'Where does the app cache pull requests?')
+
+    def test_codex_question_launch_read_only(self):
+        server = streams.codex_session.server_command(Path('/s.sock'), 'guide', Path('/beads'), read_only=True)
+        self.assertIn('sandbox_mode="read-only"', server)
+        self.assertIn('approval_policy="never"', server)
+        self.assertFalse(any('writable_roots' in arg for arg in server))
+        build = streams.codex_session.server_command(Path('/s.sock'), 'guide', Path('/beads'))
+        self.assertIn('sandbox_workspace_write.writable_roots=["/beads"]', build)
+        self.assertNotIn('sandbox_mode="read-only"', build)
+        # The TUI starts the threads, so it carries the same policy.
+        tui = streams.codex_session.tui_command(Path('/s.sock'), 'thread-1', None, read_only=True)
+        self.assertEqual(tui, ['codex', '--remote', 'unix:///s.sock', '-s', 'read-only', '-a', 'never', 'resume', 'thread-1'])
+        self.assertEqual(streams.codex_session.tui_command(Path('/s.sock'), None, 'Ask'),
+                         ['codex', '--remote', 'unix:///s.sock', 'Ask'])
+
+    def test_codex_run_passes_read_only_and_the_question(self):
+        self.env.parent['metadata']['provider'] = 'codex'
+        with streams.database() as db:
+            db.execute("UPDATE workstream_terminals SET provider='codex' WHERE id=?", (self.stream,))
+        streams.streams()
+        with patch.object(streams.codex_session, 'run') as run:
+            streams.main('codex-run', self.stream)
+        self.assertTrue(run.call_args.kwargs['read_only'])
+        self.assertEqual(run.call_args.kwargs['prompt'], 'Where does the app cache pull requests?')
+        self.assertIn(streams.READ_ONLY_NOTE, run.call_args.args[4])
+
+
+DENIED = ['sed -i x f', 'echo a > f', 'make', 'npm test', 'swift build', 'git commit', 'find . -delete', 'rm f',
+          'cat a | tee b', 'cd x && rm y',
+          'echo a>f', 'ls >> f', 'ls\nrm f', 'ls; rm f', 'ls & rm f', 'ls || rm f', 'echo $(rm f)', 'echo `rm f`',
+          'cat <(rm f)', 'cat <<EOF\nx\nEOF', 'ls >& f', '(rm f)', '{ rm f; }', '! rm f',
+          "git -c alias.x='!rm f' x", 'git diff --output=f', 'git log --output f', 'git grep -Orm x',
+          'git branch -D main', 'git checkout .', 'git stash', 'git -C . commit -m x',
+          'find . -exec rm {} ;', 'find . -execdir rm {} +', 'find . -ok rm {} ;', 'find . -fprint f',
+          'rg --pre cat x', 'rg --pre=cat x', './ls', '/bin/rm f', 'FOO=1 rm f', 'FOO=1 ls', 'sort -o f a', 'sort -uo f a',
+          'sed', 'sed -n 1p -i f', "sed 's/a/b/w out' f", 'sed -e 1p f', 'awk 1 f', 'xargs rm', 'env rm f', 'tee f',
+          'bd update x --title y', 'bd close x', 'bash -c ls', 'python3 -c 1', 'touch f', 'mkdir d', 'cp a b',
+          'mv a b', 'ls "unterminated', '']
+ALLOWED = ['git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
+           'ls 2>/dev/null', 'git log --oneline | head -5', 'grep -n foo a.py | wc -l', "sed -n '1,20p' f",
+           "sed -n '/start/,/end/p' f", 'git -C repo status', "find . -name '*.py'", 'cd Sources && rg -n hook',
+           'git diff HEAD~1 -- Sources', 'git show HEAD:README.md', 'bd list --parent mx-1 --json', 'pwd',
+           'git status --porcelain 2>&1', 'head -n 40 a.py', "grep -E 'a|b' f", 'wc -l < f']
+
+
+class ToolDecisionTests(unittest.TestCase):
+    def test_decision_denies_writes(self):
+        for tool in ('ExitPlanMode', 'Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Monitor', 'SomeNewTool',
+                     'mcp__github__create_pull_request', 'mcp__playwright__browser_click'):
+            with self.subTest(tool=tool):
+                self.assertEqual(streams.question_tool_decision(tool, {}), 'deny')
+        for command in DENIED:
+            with self.subTest(command=command):
+                self.assertEqual(streams.question_tool_decision('Bash', {'command': command}), 'deny')
+        self.assertEqual(streams.question_tool_decision('Bash', {}), 'deny')
+        self.assertEqual(streams.question_tool_decision('Bash', 'ls'), 'deny')
+
+    def test_decision_allows_reads(self):
+        for tool in ('Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'Task', 'AskUserQuestion',
+                     'mcp__linear__get_issue', 'mcp__github__list_pull_requests'):
+            with self.subTest(tool=tool):
+                self.assertEqual(streams.question_tool_decision(tool, {'file_path': 'a'}), 'allow')
+        for command in ALLOWED:
+            with self.subTest(command=command):
+                self.assertEqual(streams.question_tool_decision('Bash', {'command': command}), 'allow')
+
+    def test_allowlist_names_the_spec_commands(self):
+        for program in ('rg', 'grep', 'cat', 'ls', 'find'):
+            self.assertIn(program, streams.READ_ONLY_COMMANDS)
+        self.assertTrue({'log', 'show', 'diff', 'status', 'grep'} <= streams.READ_ONLY_COMMANDS['git'])
+        self.assertEqual(streams.READ_ONLY_COMMANDS['bd'], {'show', 'list', 'children'})
+
+
+class QuestionHookTests(unittest.TestCase):
+    def setUp(self):
+        self.env = fixture.WorkstreamTerminalsTests()
+        self.env.setUp()
+        self.addCleanup(self.env.doCleanups)
+        self.stream = self.env.parent['id']
+        self.owner = self.env.register(self.stream, 'claude', 'Working', 'Working', 'sid')
+
+    def decision(self, mode='', **event):
+        output = self.env.run_hook(self.owner, 'sid', **dict(dict(hook_event_name='PreToolUse'), **event)) \
+            if not mode else self.run_marked(mode, **event)
+        lines = [json.loads(line) for line in output.splitlines() if line.strip()]
+        return [line['hookSpecificOutput'].get('permissionDecision') for line in lines if 'hookSpecificOutput' in line]
+
+    def run_marked(self, mode, **event):
+        out = io.StringIO()
+        payload = dict(dict(session_id='sid', hook_event_name='PreToolUse'), **event)
+        with patch.object(streams.sys, 'stdin', io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(out):
+            streams.hook(self.owner, 'sid', mode)
+        return out.getvalue()
+
+    def write(self, **extra):
+        return dict(tool_name='Write', tool_input={'file_path': 'x', 'content': 'y'}, **extra)
+
+    def test_hook_denies_in_question_stream_only(self):
+        self.assertEqual(self.decision(**self.write()), [])
+        self.env.review.reset_mock()
+        self.env.parent['metadata']['kind'] = 'question'
+        streams.streams()
+        self.assertEqual(self.decision(**self.write()), ['deny'])
+        self.assertEqual(self.decision(tool_name='Bash', tool_input={'command': 'sed -i x f'}), ['deny'])
+        self.assertEqual(self.decision(tool_name='Read', tool_input={'file_path': 'x'}), [])
+        # After /clear the session changes; a subagent's call is denied too.
+        self.assertEqual(self.decision(**self.write(session_id='new-session')), ['deny'])
+        self.assertEqual(self.decision(**self.write(agent_id='a1')), ['deny'])
+        self.env.review.assert_not_called()
+
+    def test_hook_marker_denies_without_the_database_flag(self):
+        self.assertEqual(self.decision('question', **self.write()), ['deny'])
+
+    def test_hook_leaves_permission_prompts_to_the_owner(self):
+        self.env.parent['metadata']['kind'] = 'question'
+        streams.streams()
+        self.env.run_hook(self.owner, 'sid', hook_event_name='PermissionRequest', tool_name='Bash',
+                          tool_input={'command': 'ls'}, permission_mode='auto')
+        self.env.review.assert_not_called()
+
+    def test_a_failing_decision_denies(self):
+        with patch.object(streams, 'question_tool_decision', side_effect=RuntimeError):
+            self.assertEqual(self.decision('question', tool_name='Read', tool_input={}), ['deny'])
+
+
+class ManagerQuestionTests(test_manager.Fixture):
+    def mark(self):
+        with self.db() as db:
+            test_manager.store.mark_question(db, 't1')
+
+    def test_manager_never_approves_in_question_stream(self):
+        with self.db() as db:
+            test_manager.store.approve(db, 't1', 'Bash', {'command': 'make'})
+        bash = dict(tool_name='Bash', tool_input={'command': 'make'})
+        # A build stream lets the approved retry through, so the check below is meaningful.
+        self.assertIsNotNone(test_manager.manager.review(self.bridge, 't1', 's', self.event('PreToolUse', **bash)).output)
+        self.mark()
+        self.consult.return_value = {'verdict': 'approve', 'summary': 'Fine.', 'message': ''}
+        events = [self.event('PreToolUse', **bash), self.event('PermissionDenied', **bash),
+                  self.event('PermissionRequest', permission_mode='auto', **bash),
+                  self.event('PreToolUse', tool_name='ExitPlanMode', tool_input={'plan': 'Edit everything.'})]
+        for event in events:
+            with self.subTest(event=event['hook_event_name'], tool=event['tool_name']):
+                outcome = test_manager.manager.review(self.bridge, 't1', 's', event)
+                self.assertIsNone(outcome.output)
+        self.consult.assert_not_called()
+
+    def test_manager_still_reviews_stops_in_question_stream(self):
+        self.mark()
+        test_manager.manager.review(self.bridge, 't1', 's', self.event('Stop', last_assistant_message='Answer.'))
+        self.consult.assert_called_once()
 
 
 class BuildStreamTests(unittest.TestCase):

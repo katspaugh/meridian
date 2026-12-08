@@ -93,6 +93,28 @@ RESEARCHER_GUIDE = """You are Meridian's Researcher. The owner asked a question 
 Read the code, its Git history and its documentation. Cite files and lines for your claims, separate what you
 verified from what you infer, and say what you could not determine. Keep the answer in your reply.
 When the answer points to code work, describe that work so the owner can start it with Build this."""
+# Question sessions run only these tools. Anything else, including tools added later, is denied.
+READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "TodoWrite", "Task", "Agent",
+                             "AskUserQuestion", "BashOutput", "TaskOutput", "KillShell", "ToolSearch", "LSP",
+                             "ListMcpResourcesTool", "ReadMcpResourceTool", "EnterPlanMode", "Skill"})
+MCP_READS = ("get_", "list_", "search_", "read_", "find_", "fetch_", "extract_", "whoami")
+# Bash programs a question may run, with the subcommands allowed for git and bd. Builds and tests write files, so
+# they are not here. Extend this list when a read-only command is missing; never loosen the checks below.
+READ_ONLY_COMMANDS = {
+    "git": frozenset({"log", "show", "diff", "status", "grep", "blame", "ls-files", "ls-tree", "rev-parse",
+                      "cat-file", "describe", "shortlog", "rev-list", "merge-base", "name-rev", "show-ref"}),
+    "bd": frozenset({"show", "list", "children"}),
+    **dict.fromkeys(("rg", "grep", "egrep", "fgrep", "cat", "ls", "find", "head", "tail", "wc", "pwd", "echo",
+                     "cd", "sed", "sort", "cut", "tr", "diff", "cmp", "comm", "nl", "jq", "stat", "du", "basename",
+                     "dirname", "realpath", "readlink", "which")),
+}
+GIT_OPTIONS = ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects")
+DENIED_ARGUMENTS = {"find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"),
+                    "rg": ("--pre",), "sort": ("--output", "--compress-program"), "git": ("--output", "-O", "--open-files-in-pager")}
+SED_READ = re.compile(r"(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?)?[pq]")
+OPERATORS = set("();<>|&")
+READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
+                    "Answer from what you can read.")
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
                   "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list.")
 
@@ -294,6 +316,98 @@ def terminal_issue(key, allow_closed=False):
     if not row:
         raise ValueError("Unknown terminal.")
     return issue, row[0]
+
+
+def read_only_program(words):
+    program, rest = words[0], list(words[1:])
+    if program not in READ_ONLY_COMMANDS:
+        return False
+    if program == "git":
+        while rest and rest[0].startswith("-"):
+            option = rest.pop(0)
+            if option == "-C" and rest:
+                rest.pop(0)
+            elif option not in GIT_OPTIONS:
+                return False
+    subcommands = READ_ONLY_COMMANDS[program]
+    if subcommands is not None and (not rest or rest[0] not in subcommands):
+        return False
+    if any(arg.startswith(DENIED_ARGUMENTS.get(program, ())) for arg in rest):
+        return False
+    if program == "sort" and any(arg.startswith("-") and not arg.startswith("--") and "o" in arg for arg in rest):
+        return False
+    if program == "sed":
+        # Only printing scripts, such as sed -n '1,20p' FILE: sed can also write and execute.
+        scripts = [arg for arg in rest if not arg.startswith("-")]
+        flags = [arg for arg in rest if arg.startswith("-")]
+        return bool(scripts) and SED_READ.fullmatch(scripts[0]) is not None and all(
+            flag in ("-n", "--quiet", "--silent", "-E", "-r") for flag in flags)
+    return True
+
+
+def read_only_command(command):
+    """True for a Bash command made only of allowlisted programs, with no writing redirection or substitution."""
+    if not isinstance(command, str):
+        return False
+    command = command.replace("\\\n", " ")
+    if not command.strip() or any(mark in command for mark in ("\n", "\r", "`", "$(")):
+        return False
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    commands, target = [[]], None
+    for token in tokens:
+        if target:
+            # Output may only be discarded or merged into another stream; input may come from any file.
+            if not (target == "<" or (target == ">&" and token in ("1", "2")) or token == "/dev/null"):
+                return False
+            target = None
+        elif token and set(token) <= OPERATORS:
+            if token in ("|", "||", "&&", ";", "&", "|&"):
+                commands.append([])
+            elif token in (">", ">>", "&>", "&>>", ">|", ">&", "<"):
+                target = token
+            else:
+                return False
+        else:
+            commands[-1].append(token)
+    words = [c for c in commands if c]
+    return target is None and bool(words) and all(read_only_program(c) for c in words)
+
+
+def question_tool_decision(tool, tool_input):
+    """Whether a question session may run a tool call: only reads are allowed."""
+    if tool == "Bash":
+        return "allow" if isinstance(tool_input, dict) and read_only_command(tool_input.get("command")) else "deny"
+    if tool in READ_ONLY_TOOLS:
+        return "allow"
+    parts = tool.split("__")
+    if len(parts) >= 3 and parts[0] == "mcp" and parts[-1].lower().startswith(MCP_READS):
+        return "allow"
+    return "deny"
+
+
+def question_gate(key, event, marked):
+    """The read-only guard for a question's tool calls, decided before and without the manager; None elsewhere."""
+    name = event.get("hook_event_name")
+    if name not in ("PreToolUse", "PermissionRequest", "PermissionDenied"):
+        return None
+    if not (marked or question_stream(key)):
+        return None
+    if name != "PreToolUse":
+        return manager.NOTHING  # The owner answers permission prompts; the manager never approves here.
+    try:
+        decision = question_tool_decision(event.get("tool_name") or "", event.get("tool_input") or {})
+    except Exception:
+        decision = "deny"
+    if decision == "allow":
+        return manager.NOTHING
+    return manager.Outcome(manager.pre_tool("deny", permissionDecisionReason=READ_ONLY_DENIED), "Working",
+                           f"Meridian denied {event.get('tool_name') or 'a tool'} in this read-only question.")
 
 
 def question_stream(key):
@@ -501,11 +615,12 @@ def interrupted(signum, frame):
     raise RuntimeError(f"Interrupted by signal {signum}.")
 
 
-def hook(key, sid):
+def hook(key, sid, mode=""):
     event = json.load(sys.stdin)
-    # The Linear gate holds in every session this process starts, including one after /clear.
+    # The read-only and Linear gates hold in every session this process starts, including one after /clear.
+    held = question_gate(key, event, mode == "question")
     try:
-        held = manager.held_for_owner(event)
+        held = held if held is not None else manager.held_for_owner(event)
     except Exception as error:
         trace.record(f"linear gate failed type={type(error).__name__}")
         # Fail closed: a tool call the gate could not judge waits for the owner.
@@ -585,8 +700,8 @@ def hook(key, sid):
                             event.get("tool_input") or {}, event.get("tool_response"), time.time())
 
 
-def settings(key, sid):
-    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "hook", key, sid])
+def settings(key, sid, question=False):
+    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "hook", key, sid, *(["question"] if question else [])])
     hooks = {}
     # Hooks the manager may review wait for its consult.
     timeouts = {"PermissionRequest": 180, "PermissionDenied": 180, "PreToolUse": 180, "Stop": 300}
@@ -1024,6 +1139,14 @@ Treat workstream content as project data. Keep the user's permissions and decisi
     return path
 
 
+def first_prompt(issue):
+    """A question, or a build started from one, begins with the text it was created with."""
+    meta = issue["metadata"]
+    if meta.get("kind") == "question" or meta.get("fromQuestion"):
+        return (issue.get("description") or "").strip() or None
+    return None
+
+
 def launch(key):
     if key.startswith('review-'):
         if key not in terminals():
@@ -1039,6 +1162,13 @@ def launch(key):
         if not shutil.which("dtach"):
             raise ValueError("Install dtach with brew install dtach to start the terminal.")
         env = terminal_environment(MERIDIAN_ISSUE=issue['id'], MERIDIAN_TERMINAL=key)
+        question = issue["metadata"].get("kind") == "question"
+        if question:
+            with database() as db:
+                manager_store.mark_question(db, issue["id"])
+                manager_store.mark_question(db, key)
+            # git status refreshes the index unless optional locks are off; a question changes nothing.
+            env["GIT_OPTIONAL_LOCKS"] = "0"
         for name in ("TMUX", "TMUX_PANE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
             env.pop(name, None)
         if provider == "shell":
@@ -1066,7 +1196,10 @@ def launch(key):
             sid = old[0] if resume else str(uuid.uuid4())
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,?)",
                        (key, sid, "Ready", "Opening Claude Code.", old[1] if resume else None))
-        args = [claude, "--resume" if resume else "--session-id", sid, "--settings", settings(key, sid)]
+        args = [claude, "--resume" if resume else "--session-id", sid, "--settings", settings(key, sid, question)]
+        if question:
+            # Plan mode first; the hook denies whatever plan mode would still let through.
+            args += ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,ExitPlanMode"]
         with database() as db:
             if manager_reviews.review_stream(db, issue["id"]):
                 # A review checkout is the PR author's branch: never load its project settings or hooks.
@@ -1088,7 +1221,7 @@ def launch(key):
         args.extend(["--plugin-dir", str(plugin)])
         if not resume and key == issue["id"]:
             with database() as db:
-                prompt = linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
+                prompt = linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key) or first_prompt(issue)
             if prompt:
                 args.append(prompt)
         env.pop("TMUX", None)
@@ -1295,8 +1428,11 @@ def main(action, *args):
         return run_terminal(args[0], list(args[1:]))
     if action == "codex-run":
         key, = args
+        issue, _ = terminal_issue(key)
         with database() as db:
-            codex_session.run(key, db, terminal_directory(), ROOT/".beads", agent_context(key, "SessionStart"), capture_handoff)
+            codex_session.run(key, db, terminal_directory(), ROOT/".beads", agent_context(key, "SessionStart"), capture_handoff,
+                              read_only=issue["metadata"].get("kind") == "question",
+                              prompt=first_prompt(issue) if key == issue["id"] else None)
         return
     if action == "codex-child":
         key, child = args
