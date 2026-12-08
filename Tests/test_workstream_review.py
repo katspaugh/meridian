@@ -4,9 +4,11 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_workstream_terminals as fixture
 import workstream_review as review
 
@@ -38,6 +40,10 @@ class ReviewerTests(unittest.TestCase):
         launcher = patch.object(bridge, "run", side_effect=start)
         launcher.start()
         self.addCleanup(launcher.stop)
+        # Implementer lookups read Codex sessions; keep them away from the real ~/.codex.
+        codex_home = patch.dict(review.os.environ, CODEX_HOME=str(self.env.root / "codex"))
+        codex_home.start()
+        self.addCleanup(codex_home.stop)
 
     def git(self, *args):
         return subprocess.check_output(["git","-C", str(self.folder), *args], text=True).strip()
@@ -205,15 +211,14 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(row, ("claude", "claude-opus-5-5"))
 
     def test_implementer_model_unknown_is_null(self):
-        with patch.dict(review.os.environ, CODEX_HOME=str(self.env.root / "codex")):
-            self.assertEqual(review.implementer(bridge, self.owner), ("codex", None))
-            rollout = self.env.root / "codex/sessions/2026/12/08/rollout-2026-12-08T10-00-00-extra-session.jsonl"
-            rollout.parent.mkdir(parents=True)
-            rollout.write_text(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6-astra"))) + "\n"
-                               + json.dumps(dict(type="event_msg", payload=dict(type="agent_message"))) + "\n")
-            self.assertEqual(review.implementer(bridge, self.owner), ("codex", "gpt-6-astra"))
-            rollout.write_text("not json\n")
-            self.assertEqual(review.implementer(bridge, self.owner), ("codex", None))
+        self.assertEqual(review.implementer(bridge, self.owner), ("codex", None))
+        rollout = self.env.root / "codex/sessions/2026/12/08/rollout-2026-12-08T10-00-00-extra-session.jsonl"
+        rollout.parent.mkdir(parents=True)
+        rollout.write_text(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6-astra"))) + "\n"
+                           + json.dumps(dict(type="event_msg", payload=dict(type="agent_message"))) + "\n")
+        self.assertEqual(review.implementer(bridge, self.owner), ("codex", "gpt-6-astra"))
+        rollout.write_text("not json\n")
+        self.assertEqual(review.implementer(bridge, self.owner), ("codex", None))
 
     def test_initialize_twice_is_noop(self):
         import sqlite3

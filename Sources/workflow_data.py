@@ -44,7 +44,10 @@ def record_pulls(bridge, merges, viewer):
         stamp = float(manager_store.setting(db, VIEWER_TIME) or 0)
     login = None
     if not cached or time.time() - stamp > VIEWER_TTL:
-        login = (viewer() or "").strip().casefold()
+        try:
+            login = (viewer() or "").strip().casefold()
+        except Exception:
+            pass  # Merges are kept without the login; the next poll tries again.
     with bridge.database() as db:
         if login:
             manager_store.set_setting(db, VIEWER, login)

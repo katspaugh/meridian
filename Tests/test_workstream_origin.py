@@ -2,11 +2,14 @@
 import contextlib
 import json
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_workstream_terminals as fixture
 import manager_comments as comments
 import manager_reviews as reviews
