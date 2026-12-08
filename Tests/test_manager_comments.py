@@ -54,6 +54,20 @@ class CommentTests(Fixture):
         self.assertNotIn('Unrelated finished stream', context)
         self.assertNotIn('Terminal scrollback', context)
 
+    def test_linked_briefs_cap_open_tasks_and_skip_unlinked_comments(self):
+        self.linked()
+        self.rows[0]['tasks'] = [dict(id=f'w1.{n}', title=f'Step {n}', status='open') for n in range(15)]
+        twice = [dict(target='https://github.com/o/r/pull/12'), dict(target='https://github.com/o/r/pull/12')]
+        briefs = comments.linked_briefs(self.rows, twice)
+        self.assertEqual([b['id'] for b in briefs], ['w1'])
+        self.assertEqual([t['id'] for t in briefs[0]['tasks']], [f'w1.{n}' for n in range(10)])
+        self.assertEqual(comments.linked_briefs(self.rows, [dict(target='https://github.com/o/r/pull/99')]), [])
+
+    def test_unlinked_comment_is_classified_without_workstreams(self):
+        self.seed(target='https://github.com/o/r/pull/99'); self.plan()
+        self.follow()
+        self.assertNotIn('Checkout flow', self.consult.call_args.args[2])
+
     def test_new_feedback_bypasses_old_nudge_cap_and_clears_only_cap_question(self):
         self.seed(); self.linked(); self.plan()
         with self.db() as db:
