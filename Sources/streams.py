@@ -258,6 +258,12 @@ def create_action(args):
         bd("close", source, "--reason", "Build this started " + key + ".")
     except ValueError as error:
         trace.record(f"question {source} link or close failed type={type(error).__name__}")
+    # The answered question's Researcher stops; Start terminal can still resume it.
+    try:
+        if source in terminals():
+            close_terminal(source)
+    except (OSError, ValueError) as error:
+        trace.record(f"question {source} stop failed type={type(error).__name__}")
     return key
 
 
@@ -420,30 +426,78 @@ def shell_expansions(command):
     return parameter, glob
 
 
+def shell_tokens(command):
+    """The command's words and operators as the shell splits them: (text, is_operator) pairs.
+
+    Only unquoted, unescaped operator characters form operators, so '<' or \\; stay arguments.
+    Raises ValueError on an unterminated quote or a trailing backslash."""
+    tokens, word, in_word, quote, index = [], [], False, None, 0
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            else:
+                word.append(char)
+        elif quote == '"':
+            if char == '"':
+                quote = None
+            elif char == "\\" and command[index + 1:index + 2] in ('"', "\\", "$", "`"):
+                index += 1
+                word.append(command[index])
+            else:
+                word.append(char)
+        elif char == "\\":
+            if index + 1 >= len(command):
+                raise ValueError("trailing backslash")
+            index += 1
+            word.append(command[index])
+            in_word = True
+        elif char in "'\"":
+            quote, in_word = char, True
+        elif char.isspace() or char in OPERATORS:
+            if in_word:
+                tokens.append(("".join(word), False))
+                word, in_word = [], False
+            if char in OPERATORS:
+                end = index
+                while end < len(command) and command[end] in OPERATORS:
+                    end += 1
+                tokens.append((command[index:end], True))
+                index = end
+                continue
+        else:
+            word.append(char)
+            in_word = True
+        index += 1
+    if quote:
+        raise ValueError("unterminated quote")
+    if in_word:
+        tokens.append(("".join(word), False))
+    return tokens
+
+
 def read_only_command(command):
     """True for a Bash command made only of allowlisted programs, with no writing redirection or substitution."""
     if not isinstance(command, str):
         return False
-    command = command.replace("\\\n", " ")
+    # A newline ends a command, and a backslash-newline joins words the classifier would read apart: deny both.
     parameter, glob = shell_expansions(command)
     if not command.strip() or any(mark in command for mark in ("\n", "\r", "`", "$(")) or parameter \
             or BRACES.search(command):
         return False
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
     try:
-        tokens = list(lexer)
+        tokens = shell_tokens(command)
     except ValueError:
         return False
     commands, target = [[]], None
-    for token in tokens:
+    for token, operator in tokens:
         if target:
             # Output may only be discarded or merged into another stream; input may come from any file.
             if not (target == "<" or (target == ">&" and token in ("1", "2")) or token == "/dev/null"):
                 return False
             target = None
-        elif token and set(token) <= OPERATORS:
+        elif operator:
             if token in ("|", "||", "&&", ";", "&", "|&"):
                 commands.append([])
             elif token in (">", ">>", "&>", "&>>", ">|", ">&", "<"):
@@ -697,12 +751,12 @@ def interrupted(signum, frame):
 def hook(key, sid, mode=""):
     event = json.load(sys.stdin)
     # The read-only and Linear gates hold in every session this process starts, including one after /clear.
-    held = question_gate(key, event, mode == "question")
-    if held is not None and held.output is not None:
-        # A question's denial is printed before any database work, so no later failure can lose it.
-        print(json.dumps(held.output))
-        return
     try:
+        held = question_gate(key, event, mode == "question")
+        if held is not None and held.output is not None:
+            # A question's denial is printed before any database work, so no later failure can lose it.
+            print(json.dumps(held.output))
+            return
         held = held if held is not None else manager.held_for_owner(event)
     except Exception as error:
         trace.record(f"linear gate failed type={type(error).__name__}")

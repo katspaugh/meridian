@@ -75,6 +75,15 @@ class QuestionCreationTests(unittest.TestCase):
         self.assertEqual(asked['status'], 'closed')
         self.assertEqual(streams.first_prompt(build), 'Build the cache.')
 
+    def test_build_this_stops_the_researcher(self):
+        question = streams.create_stream('Q', str(self.repo), '', 'claude', kind='question')
+        with patch.object(streams, 'terminals', return_value=[question]), \
+                patch.object(streams, 'close_terminal', side_effect=ValueError('gone')) as close:
+            key = self.create('', str(self.repo), '', 'claude', '--from-question', question)
+        close.assert_called_once_with(question)
+        self.assertEqual(key, self.created[1]['id'])
+        self.assertEqual(self.created[0]['status'], 'closed')
+
     def test_create_from_question_refuses_a_build_stream(self):
         build = streams.create_stream('Build', str(self.repo), '', 'claude')
         with self.assertRaises(ValueError):
@@ -339,6 +348,9 @@ DENIED = ['sed -i x f', 'echo a > f', 'make', 'npm test', 'swift build', 'git co
           'git diff --outp=f', 'git log --out f', 'git grep -nO x', 'sort --out=f a', 'sort --compress=rm a', 'sort -ro f a',
           'rg --hostname-bin=./build.sh x',
           'find . ${X:--delete}', 'find . ${X:=-delete}', "find . $'-delete'", 'find . $"-delete"', 'find . $X', 'find . "${X:--delete}"', 'grep "$HOME" f',
+          'ls \\\nrm -rf .', 'find . -del\\\nete', 'sort -\\\no out in', 'ls \\\r\nrm f',
+          "find . '<' -delete", "rg foo . '<' --pre=rm", "find . ';' cat -delete", 'find . \\; cat -delete',
+          "find . '&&' cat -delete", 'find . "|" cat -delete', "find . '>' -delete", "ls 'unterminated",
           'find . -name a -o -{delete,true}', 'rg foo *', 'find * -name x', 'sort -n *', 'git log -- *']
 ALLOWED = ['git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
            'ls 2>/dev/null', 'git log --oneline | head -5', 'grep -n foo a.py | wc -l', "sed -n '1,20p' f",
@@ -346,7 +358,8 @@ ALLOWED = ['git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
            'git diff HEAD~1 -- Sources', 'git show HEAD:README.md', 'bd list --parent mx-1 --json', 'pwd',
            'git status --porcelain 2>&1', 'head -n 40 a.py', "grep -E 'a|b' f", 'wc -l < f', 'git log --oneline -3',
            'sort -rn a', 'sort --reverse a', "grep 'foo$' f", 'ls *.py', "rg foo -g '*.py'", 'cat Sources/*.swift',
-           'git show HEAD@{1}', "grep -n '[a-z]' f", "rg 'a?b' Sources", 'wc -l Tests/*.py', 'grep "a$" f', "grep 'a$|b' f", 'ls \\*', 'find . \\$X -name "a*"']
+           'git show HEAD@{1}', "grep -n '[a-z]' f", "rg 'a?b' Sources", 'wc -l Tests/*.py', 'grep "a$" f', "grep 'a$|b' f", 'ls \\*', 'find . \\$X -name "a*"', "grep -E 'a|b;c&&d' f", 'grep "<tag>" f',
+           "git log --format='%h %s' -3", "cat 'file with spaces.txt'", "grep '' f"]
 
 
 class ToolDecisionTests(unittest.TestCase):
@@ -427,6 +440,10 @@ class QuestionHookTests(unittest.TestCase):
     def test_deny_is_printed_before_any_database_work(self):
         with patch.object(streams, 'database', side_effect=streams.sqlite3.OperationalError('locked')):
             self.assertEqual(self.decision('question', **self.write()), ['deny'])
+
+    def test_a_failing_question_check_still_holds_build_streams_for_the_owner(self):
+        with patch.object(streams, 'question_stream', side_effect=streams.sqlite3.OperationalError('locked')):
+            self.assertEqual(self.decision(**self.write()), ['ask'])
 
     def test_a_failing_decision_denies(self):
         with patch.object(streams, 'question_tool_decision', side_effect=RuntimeError):
