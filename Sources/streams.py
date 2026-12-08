@@ -1250,6 +1250,12 @@ def main(action, *args):
             trace.record(f'PR manager message failed type={type(exc).__name__}')
         print(json.dumps(found))
         return
+    if action == "workflow-summary":
+        import workflow_scores
+        if len(args) != 2:
+            raise ValueError("Use workflow-summary 7d|30d|all PROJECT|all.")
+        print(json.dumps(workflow_scores.summary(sys.modules[__name__], *args)))
+        return
     if action == "github-open":
         print(open_github_stream(*args))
         return
