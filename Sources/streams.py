@@ -110,7 +110,8 @@ READ_ONLY_COMMANDS = {
 }
 GIT_OPTIONS = ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects")
 DENIED_ARGUMENTS = {"find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"),
-                    "rg": ("--pre",), "sort": ("--output", "--compress-program"), "git": ("--output", "-O", "--open-files-in-pager")}
+                    "rg": ("--pre",), "sort": ("--output", "--compress-program", "-o"),
+                    "git": ("--output", "--open-files-in-pager", "-O")}
 SED_READ = re.compile(r"(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?)?[pq]")
 OPERATORS = set("();<>|&")
 READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
@@ -182,7 +183,7 @@ def question_folder(folder):
 
 
 def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
-                  kind="build"):
+                  kind="build", from_question=None):
     if provider not in ("claude", "codex"):
         raise ValueError("Unknown agent.")
     if kind not in KINDS:
@@ -194,6 +195,8 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
     metadata["provider"] = provider
     if linear_id:
         metadata["linearIssueID"] = linear_id
+    if from_question:
+        metadata["fromQuestion"] = from_question
     try:
         key = bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
                  "--metadata", json.dumps(metadata), "--silent",
@@ -219,7 +222,7 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
 
 
 def create_action(args):
-    """create TITLE FOLDER REFERENCE [PROVIDER [LINEAR_ID]] [--question] [--brief TEXT]"""
+    """create TITLE FOLDER REFERENCE [PROVIDER [LINEAR_ID]] [--question] [--brief TEXT] [--from-question ID]"""
     positional, options = [], {}
     items = iter(args)
     for arg in items:
@@ -227,13 +230,45 @@ def create_action(args):
             options["kind"] = "question"
         elif arg == "--brief":
             options["brief"] = next(items, "")
+        elif arg == "--from-question":
+            options["from_question"] = next(items, "")
         else:
             positional.append(arg)
     if options.get("kind") == "question":
         # A question without a chosen agent uses the default question agent.
         positional += [""] * (4 - len(positional))
         positional[3] = positional[3] or researcher_settings()["question_provider"]
-    return create_stream(*positional, **options)
+    source = options.get("from_question")
+    if source is None:
+        return create_stream(*positional, **options)
+    question = json.loads(bd("show", source, "--json"))[0]
+    if options.get("kind") or (question.get("metadata") or {}).get("kind") != "question":
+        raise ValueError("Build this starts a workstream from a question.")
+    if positional and not positional[0].strip():
+        positional[0] = question["title"]
+    key = create_stream(*positional, **options)
+    # The new workstream exists from here on; a failed link or close must not lose it.
+    try:
+        bd("update", source, "--set-metadata", "builtAs=" + key)
+        bd("close", source, "--reason", "Build this started " + key + ".")
+    except ValueError as error:
+        trace.record(f"question {source} link or close failed type={type(error).__name__}")
+    return key
+
+
+def build_from_question(key):
+    """The New workstream draft for Build this: the question's folder and agent, and a brief from its answer."""
+    issue, _ = terminal_issue(key, allow_closed=True)
+    meta = issue["metadata"]
+    if meta.get("kind") != "question":
+        raise ValueError("Build this starts a workstream from a question.")
+    with database() as db:
+        row = db.execute("SELECT state,detail FROM activity WHERE id=?", (issue["id"],)).fetchone()
+    if not row or row[0] != "Review" or not (row[1] or "").strip():
+        raise ValueError("Wait for the Researcher to finish its answer.")
+    brief = (f"Build this, based on the Researcher's answer to: {issue['title']}\n\n{row[1].strip()}\n\n"
+             f"From Meridian question {issue['id']}.")
+    return dict(folder=meta.get("sourceFolder") or meta["folder"], provider=meta.get("provider", "claude"), brief=brief)
 
 
 def linked_stream(url):
@@ -318,6 +353,19 @@ def terminal_issue(key, allow_closed=False):
     return issue, row[0]
 
 
+def denied_argument(arg, denied):
+    """Matches options as the programs parse them: abbreviated long options and clustered short flags too."""
+    name = arg.split("=", 1)[0]
+    for option in denied:
+        if arg.startswith(option):
+            return True
+        if option.startswith("--") and name.startswith("--") and len(name) > 2 and option.startswith(name):
+            return True
+        if len(option) == 2 and name.startswith("-") and not name.startswith("--") and option[1] in name[1:]:
+            return True
+    return False
+
+
 def read_only_program(words):
     program, rest = words[0], list(words[1:])
     if program not in READ_ONLY_COMMANDS:
@@ -332,9 +380,7 @@ def read_only_program(words):
     subcommands = READ_ONLY_COMMANDS[program]
     if subcommands is not None and (not rest or rest[0] not in subcommands):
         return False
-    if any(arg.startswith(DENIED_ARGUMENTS.get(program, ())) for arg in rest):
-        return False
-    if program == "sort" and any(arg.startswith("-") and not arg.startswith("--") and "o" in arg for arg in rest):
+    if any(denied_argument(arg, DENIED_ARGUMENTS.get(program, ())) for arg in rest):
         return False
     if program == "sed":
         # Only printing scripts, such as sed -n '1,20p' FILE: sed can also write and execute.
@@ -869,7 +915,8 @@ def streams():
                          primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
                          reference=issue.get("external_ref") or "", state=state, detail=detail, live=any(t['live'] for t in entries), tasks=children.get(key, []), links=artifacts.get(key, []),
                          reviewHistory=reviews[key], agents=stream_agents, terminals=entries, pipeline=pipeline_view, documents=documents,
-                         kind=issue["metadata"].get("kind") or "build",
+                         kind=issue["metadata"].get("kind") or "build", fromQuestion=issue["metadata"].get("fromQuestion"),
+                         builtAs=issue["metadata"].get("builtAs"),
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir())))
     return rows
 
@@ -1311,6 +1358,9 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action == "build-from-question":
+        print(json.dumps(build_from_question(*args)))
+        return
     if action == "researcher-settings":
         payload = sys.stdin.read(65536) if not sys.stdin.isatty() else ""
         print(json.dumps(researcher_settings(json.loads(payload) if payload.strip() else None)))

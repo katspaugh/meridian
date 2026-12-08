@@ -51,7 +51,47 @@ class QuestionCreationTests(unittest.TestCase):
             return key
         if args[0] == 'show':
             return json.dumps([next(i for i in self.created if i['id'] == args[1])])
+        if args[0] == 'update':
+            issue = next(i for i in self.created if i['id'] == args[1])
+            name, value = args[args.index('--set-metadata') + 1].split('=', 1)
+            issue['metadata'][name] = value
+            return ''
+        if args[0] == 'close':
+            next(i for i in self.created if i['id'] == args[1])['status'] = 'closed'
+            return ''
         return json.dumps(self.created)
+
+    def test_create_from_question_links_and_closes(self):
+        question = streams.create_stream('Where is the cache?', str(self.repo), '', 'claude', kind='question')
+        key = self.create('', str(self.repo), '', 'codex', '--from-question', question, '--brief', 'Build the cache.')
+        build, asked = self.created[1], self.created[0]
+        self.assertEqual(key, build['id'])
+        self.assertEqual(build['metadata']['fromQuestion'], question)
+        self.assertNotIn('kind', build['metadata'])
+        self.assertIn('worktreeRoot', build['metadata'])
+        self.assertEqual(build['title'], 'Where is the cache?')
+        self.assertEqual(build['description'], 'Build the cache.')
+        self.assertEqual(asked['metadata']['builtAs'], key)
+        self.assertEqual(asked['status'], 'closed')
+        self.assertEqual(streams.first_prompt(build), 'Build the cache.')
+
+    def test_create_from_question_refuses_a_build_stream(self):
+        build = streams.create_stream('Build', str(self.repo), '', 'claude')
+        with self.assertRaises(ValueError):
+            self.create('', str(self.repo), '', 'claude', '--from-question', build)
+        self.assertEqual(len(self.created), 1)
+
+    def test_a_failed_close_keeps_the_new_stream(self):
+        question = streams.create_stream('Q', str(self.repo), '', 'claude', kind='question')
+        fake = self.bd
+        def failing(*args):
+            if args[0] == 'close':
+                raise ValueError('Beads is busy.')
+            return fake(*args)
+        with patch.object(streams, 'bd', side_effect=failing):
+            key = self.create('', str(self.repo), '', 'claude', '--from-question', question)
+        self.assertEqual(key, self.created[1]['id'])
+        self.assertEqual(self.created[0]['status'], 'open')
 
     def test_question_stream_has_no_worktree_and_records_repository(self):
         streams.create_stream('', str(self.repo / 'app'), '', 'claude', kind='question')
@@ -182,6 +222,27 @@ class QuestionStreamTests(unittest.TestCase):
             streams.terminal_exited(self.owner)
         launch.assert_not_called()
 
+    def test_build_from_question_draft(self):
+        self.env.parent['title'] = 'Where is the cache?'
+        with streams.database() as db:
+            db.execute("UPDATE activity SET state='Review',detail=? WHERE id=?",
+                       ('The cache lives in Sources/cache.py:12.', self.stream))
+        draft = streams.build_from_question(self.stream)
+        self.assertEqual(draft['folder'], str(self.env.folder))
+        self.assertEqual(draft['provider'], 'claude')
+        for text in ('Where is the cache?', 'The cache lives in Sources/cache.py:12.', 'Meridian question ' + self.stream):
+            self.assertIn(text, draft['brief'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            streams.main('build-from-question', self.stream)
+        self.assertEqual(json.loads(out.getvalue()), draft)
+
+    def test_build_from_question_waits_for_the_answer(self):
+        with streams.database() as db:
+            db.execute("UPDATE activity SET state='Working' WHERE id=?", (self.stream,))
+        with self.assertRaises(ValueError):
+            streams.build_from_question(self.stream)
+
     def test_closing_a_question_terminal_keeps_it_restartable(self):
         streams.close_terminal(self.owner)
         with streams.database() as db:
@@ -274,12 +335,14 @@ DENIED = ['sed -i x f', 'echo a > f', 'make', 'npm test', 'swift build', 'git co
           'rg --pre cat x', 'rg --pre=cat x', './ls', '/bin/rm f', 'FOO=1 rm f', 'FOO=1 ls', 'sort -o f a', 'sort -uo f a',
           'sed', 'sed -n 1p -i f', "sed 's/a/b/w out' f", 'sed -e 1p f', 'awk 1 f', 'xargs rm', 'env rm f', 'tee f',
           'bd update x --title y', 'bd close x', 'bash -c ls', 'python3 -c 1', 'touch f', 'mkdir d', 'cp a b',
-          'mv a b', 'ls "unterminated', '']
+          'mv a b', 'ls "unterminated', '',
+          'git diff --outp=f', 'git log --out f', 'git grep -nO x', 'sort --out=f a', 'sort --compress=rm a', 'sort -ro f a']
 ALLOWED = ['git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
            'ls 2>/dev/null', 'git log --oneline | head -5', 'grep -n foo a.py | wc -l', "sed -n '1,20p' f",
            "sed -n '/start/,/end/p' f", 'git -C repo status', "find . -name '*.py'", 'cd Sources && rg -n hook',
            'git diff HEAD~1 -- Sources', 'git show HEAD:README.md', 'bd list --parent mx-1 --json', 'pwd',
-           'git status --porcelain 2>&1', 'head -n 40 a.py', "grep -E 'a|b' f", 'wc -l < f']
+           'git status --porcelain 2>&1', 'head -n 40 a.py', "grep -E 'a|b' f", 'wc -l < f', 'git log --oneline -3',
+           'sort -rn a', 'sort --reverse a']
 
 
 class ToolDecisionTests(unittest.TestCase):
