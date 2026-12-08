@@ -21,6 +21,12 @@ MAX_FINDING = 4000  # Characters of each reviewer's findings.
 MAX_BLOCKERS = 100
 MAX_RULE = 2000
 MAX_PROPOSALS = 5
+EARLY_GAP = 3600  # Threshold-triggered runs, including retries after a failure, are at least an hour apart.
+# A finished Changes-requested round Retro has not assessed yet. Rounds with a reviewer still at
+# work wait, so a verdict that arrives after a run is read by the next one.
+OPEN_ROUNDS = """FROM workstream_reviews r WHERE r.id NOT IN (SELECT review FROM retro_assessed)
+    AND EXISTS (SELECT 1 FROM workstream_reviewers w WHERE w.review=r.id AND w.status='Changes requested')
+    AND NOT EXISTS (SELECT 1 FROM workstream_reviewers w WHERE w.review=r.id AND w.status IN ('Queued','Reviewing'))"""
 ROLE = ("You are Retro, Meridian's retrospective bot. Read the review findings, reviewer disagreements and blockers "
         "from recent workstreams. Find issues that repeat in at least two separate workstreams and propose a change "
         "that would prevent them: either a short, specific standing rule for one project (kind project_rule), or a "
@@ -37,6 +43,7 @@ def initialize(db):
         first_seen REAL, last_seen REAL, PRIMARY KEY(stream,task,reason))""")
     db.execute("""CREATE TABLE IF NOT EXISTS retro_proposals (id INTEGER PRIMARY KEY, kind TEXT, project TEXT,
         text TEXT, rationale TEXT, evidence TEXT, base TEXT, status TEXT DEFAULT 'pending', created REAL)""")
+    db.execute("CREATE TABLE IF NOT EXISTS retro_assessed (review INTEGER PRIMARY KEY, time REAL)")
 
 
 def observe_blockers(db, stream, children, now):
@@ -77,10 +84,8 @@ def threshold(db):
     return int(value) if value >= 1 else THRESHOLD
 
 
-def changes_since(db, since):
-    return db.execute("""SELECT count(*) FROM workstream_reviews r WHERE r.created>? AND EXISTS
-        (SELECT 1 FROM workstream_reviewers w WHERE w.review=r.id AND w.status='Changes requested')""",
-                      (since,)).fetchone()[0]
+def unassessed(db):
+    return db.execute("SELECT count(*) " + OPEN_ROUNDS).fetchone()[0]
 
 
 def due(db, now):
@@ -88,7 +93,8 @@ def due(db, now):
     if store.paused(db, "retro") or schedule(db) == "off":
         return False
     anchor = max(number(store.setting(db, "retro_last_run")), number(store.setting(db, "retro_attempt")))
-    return now - anchor >= INTERVALS[schedule(db)] or changes_since(db, anchor) >= threshold(db)
+    elapsed = now - anchor
+    return elapsed >= INTERVALS[schedule(db)] or (elapsed >= EARLY_GAP and unassessed(db) >= threshold(db))
 
 
 def normal(text):
@@ -96,18 +102,19 @@ def normal(text):
 
 
 def build_input(bridge, since):
-    """Rounds and blockers since the last successful run, with every free text marked as untrusted data."""
+    """Finished rounds no run has assessed and blockers seen since the last successful run.
+
+    Every free text is marked as untrusted data."""
     import manager
     wrap = manager.untrusted
     with manager.transaction(bridge) as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(workstream_reviews)")}
         recorded = ("r.implementer_provider, r.implementer_model" if {"implementer_provider", "implementer_model"} <= columns
                     else "NULL, NULL")
-        rounds = db.execute(f"""SELECT r.id, r.stream, {recorded}, t.provider FROM workstream_reviews r
-            LEFT JOIN workstream_terminals t ON t.id=r.owner
-            WHERE r.created>=? AND EXISTS (SELECT 1 FROM workstream_reviewers w WHERE w.review=r.id
-                                           AND w.status='Changes requested')
-            ORDER BY r.created DESC, r.id DESC LIMIT ?""", (since, MAX_ROUNDS)).fetchall()
+        ready = [review for review, in db.execute("SELECT r.id " + OPEN_ROUNDS)]
+        rounds = db.execute(f"""SELECT r.id, r.stream, {recorded}, t.provider
+            FROM (SELECT r.* {OPEN_ROUNDS}) r LEFT JOIN workstream_terminals t ON t.id=r.owner
+            ORDER BY r.created DESC, r.id DESC LIMIT ?""", (MAX_ROUNDS,)).fetchall()
         project_of = {}
 
         def project(stream):
@@ -149,7 +156,9 @@ def build_input(bridge, since):
         _bases=dict(rules=bases, reviewer=instructions),
         _rejected=dict(rules={key: {normal(r) for r in items} for key, items in rejected.items()},
                        reviewer={normal(r) for r in rejected_edits}),
-        _pending={(k, p, normal(t)) for k, p, t in pending})
+        _pending={(k, p, normal(t)) for k, p, t in pending},
+        # Rounds beyond the size cap are older than those sent; they are retired with them.
+        _assessed=ready)
 
 
 def accept(data, proposal):
@@ -245,6 +254,8 @@ def run(bridge, manual=False):
             dropped = len(reply["proposals"]) - len(accepted)
             count = len(accepted)
     with manager.transaction(bridge) as db:
+        if not error:
+            db.executemany("INSERT OR IGNORE INTO retro_assessed VALUES (?,?)", [(r, now) for r in data["_assessed"]])
         for row in accepted:
             db.execute("""INSERT INTO retro_proposals (kind,project,text,rationale,evidence,base,created)
                           VALUES (?,?,?,?,?,?,?)""", (row["kind"], row["project"], row["text"], row["rationale"],
