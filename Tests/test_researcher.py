@@ -78,7 +78,7 @@ class QuestionCreationTests(unittest.TestCase):
     def test_build_this_stops_the_researcher(self):
         question = streams.create_stream('Q', str(self.repo), '', 'claude', kind='question')
         with patch.object(streams, 'terminals', return_value=[question]), \
-                patch.object(streams, 'close_terminal', side_effect=ValueError('gone')) as close:
+                patch.object(streams, 'close_terminal', side_effect=streams.sqlite3.OperationalError('locked')) as close:
             key = self.create('', str(self.repo), '', 'claude', '--from-question', question)
         close.assert_called_once_with(question)
         self.assertEqual(key, self.created[1]['id'])

@@ -262,7 +262,7 @@ def create_action(args):
     try:
         if source in terminals():
             close_terminal(source)
-    except (OSError, ValueError) as error:
+    except Exception as error:  # A busy database or a vanished terminal must not fail the new workstream.
         trace.record(f"question {source} stop failed type={type(error).__name__}")
     return key
 
