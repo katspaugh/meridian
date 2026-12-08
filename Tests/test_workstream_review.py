@@ -188,6 +188,49 @@ class ReviewerTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT session FROM workstream_reviews").fetchall(), [("thread",)])
             self.assertEqual(db.execute("SELECT detail FROM activity WHERE id=?", (self.owner,)).fetchone()[0], "Done.")
 
+    def test_handoff_records_implementer_model(self):
+        self.env.register(key=self.owner, provider="claude", state="Review")
+        transcript = self.env.root / "session.jsonl"
+        lines = [dict(type="assistant", message=dict(model="claude-fable-5-2")),
+                 dict(type="assistant", message=dict(model="claude-opus-5-5")),
+                 dict(type="assistant", message=dict(model="<synthetic>")),
+                 dict(type="user", message=dict(role="user", content="Thanks"))]
+        transcript.write_text("\n".join(map(json.dumps, lines)) + "\n")
+        with bridge.database() as db:
+            db.execute("UPDATE activity SET transcript=? WHERE id=?", (str(transcript), self.owner))
+        review_id = self.queue()
+        with bridge.database() as db:
+            row = db.execute("SELECT implementer_provider,implementer_model FROM workstream_reviews WHERE id=?",
+                             (review_id,)).fetchone()
+        self.assertEqual(row, ("claude", "claude-opus-5-5"))
+
+    def test_implementer_model_unknown_is_null(self):
+        with patch.dict(review.os.environ, CODEX_HOME=str(self.env.root / "codex")):
+            self.assertEqual(review.implementer(bridge, self.owner), ("codex", None))
+            rollout = self.env.root / "codex/sessions/2026/12/08/rollout-2026-12-08T10-00-00-extra-session.jsonl"
+            rollout.parent.mkdir(parents=True)
+            rollout.write_text(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6-astra"))) + "\n"
+                               + json.dumps(dict(type="event_msg", payload=dict(type="agent_message"))) + "\n")
+            self.assertEqual(review.implementer(bridge, self.owner), ("codex", "gpt-6-astra"))
+            rollout.write_text("not json\n")
+            self.assertEqual(review.implementer(bridge, self.owner), ("codex", None))
+
+    def test_initialize_twice_is_noop(self):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        db.execute("""CREATE TABLE workstream_reviews (
+            id INTEGER PRIMARY KEY, stream TEXT NOT NULL, owner TEXT NOT NULL, session TEXT,
+            revision TEXT NOT NULL, packet TEXT NOT NULL, rules TEXT NOT NULL, created REAL NOT NULL,
+            delivered INTEGER DEFAULT 0)""")
+        db.execute("INSERT INTO workstream_reviews(stream,owner,revision,packet,rules,created) VALUES ('s','o','r','p','x',1)")
+        review.initialize(db)
+        review.initialize(db)
+        columns = [row[1] for row in db.execute("PRAGMA table_info(workstream_reviews)")]
+        self.assertEqual(columns.count("implementer_provider"), 1)
+        self.assertEqual(columns.count("implementer_model"), 1)
+        self.assertEqual(db.execute("SELECT stream,implementer_provider,implementer_model FROM workstream_reviews").fetchall(),
+                         [("s", None, None)])
+
     def test_non_git_snapshot_rejects_files_outside_workstream(self):
         self.env.parent["metadata"].pop("worktreeRoot")
         self.packet["files"] = ["src"]

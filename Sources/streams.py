@@ -142,7 +142,8 @@ def initial_stream_title(folder, reference):
     return folder.name or str(folder)
 
 
-def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None):
+def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
+                  origin="manual"):
     if provider not in ("claude", "codex"):
         raise ValueError("Unknown agent.")
     folder = Path(folder).expanduser().resolve()
@@ -150,6 +151,7 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
         raise ValueError("Choose an existing folder.")
     metadata = workstream_folder(folder, start_commit)
     metadata["provider"] = provider
+    metadata["origin"] = origin
     if linear_id:
         metadata["linearIssueID"] = linear_id
     try:
@@ -172,6 +174,15 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
         raise
 
 
+def stream_origin(metadata, review_buddy):
+    """How a workstream started. Streams from before origins were recorded count as manual or review_buddy."""
+    if metadata.get("kind") == "question":
+        return "question"
+    if metadata.get("fromQuestion"):
+        return "from_question"
+    return metadata.get("origin") or ("review_buddy" if review_buddy else "manual")
+
+
 def linked_stream(url):
     matches = [row for row in streams()
                if any((links.github_item(value) or '').casefold() == url.casefold()
@@ -180,7 +191,7 @@ def linked_stream(url):
         return min(matches, key=lambda row: row['state'] == 'Done')['id']
 
 
-def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_create=None):
+def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_create=None, origin="manual"):
     """Return the workstream for a PR or issue, creating it if none is linked. With new_only, return None
     instead of an existing workstream, so a caller never mistakes it for one it created."""
     url = links.github_item(url)
@@ -220,7 +231,7 @@ def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_
         existing = linked_stream(url)
         if existing:
             return None if new_only else existing
-        key = create_stream(item['title'], folder, url, provider, start_commit=commit, brief=brief)
+        key = create_stream(item['title'], folder, url, provider, start_commit=commit, brief=brief, origin=origin)
         if on_create:
             on_create(key)
         return key
