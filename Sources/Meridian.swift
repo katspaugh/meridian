@@ -489,7 +489,7 @@ struct MainWindowView: View {
     }
 
     @ViewBuilder private func streamBranch(_ stream: Stream) -> some View {
-        let children = store.rows.children(of: stream.id)
+        let children = store.rows.listedChildren(of: stream.id, selection: selection)
         if stream.agents.isEmpty && children.isEmpty {
             sidebarRow(stream)
         } else {
@@ -635,9 +635,11 @@ struct MainWindowView: View {
             $0.title.localizedStandardContains(query) || $0.id.localizedStandardContains(query)
                 || $0.projectPath.localizedStandardContains(query)
         }
-        // Sub-workstreams appear only under their parent; a match on one reveals its parent.
+        // Sub-workstreams appear only under their parent; a match on a listed one reveals its parent.
+        let hitIDs = Set(hits.map(\.id))
         let matches = query.isEmpty ? store.rows.topLevel : store.rows.topLevel.filter { stream in
-            hits.contains { $0.id == stream.id || $0.parentStream == stream.id }
+            hitIDs.contains(stream.id)
+                || store.rows.listedChildren(of: stream.id, selection: selection).contains { hitIDs.contains($0.id) }
         }
         ForEach(Inbox.allCases, id: \.self) { box in
             let streams = matches.filter(box.includes)

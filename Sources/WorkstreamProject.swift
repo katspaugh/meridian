@@ -15,6 +15,11 @@ extension Array where Element == Stream {
     func children(of id: String) -> [Stream] {
         filter { $0.parentStream == id }.sorted { $0.created < $1.created }
     }
+
+    /// The sub-workstreams the sidebar lists under `id`: completed ones drop out unless `selection` is one.
+    func listedChildren(of id: String, selection: String?) -> [Stream] {
+        children(of: id).filter { $0.state != "Done" || $0.id == selection }
+    }
 }
 
 struct WorkstreamProject: Identifiable {
