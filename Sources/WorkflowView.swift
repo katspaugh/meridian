@@ -360,7 +360,7 @@ struct WorkflowNodeCard: View {
             return "\(Int((rate * 100).rounded()))% first pass"
         case .merged: return "\(s?.merged ?? 0)"
         case .askQuestion: return "⌘⇧N · \(s?.questions.asked ?? 0)"
-        case .researcher: return "Read-only · no review"
+        case .researcher: return "\(s?.questions.answered ?? 0) answered · \(s?.questions.built ?? 0) built"
         case .answered: return "\(s?.questions.answered ?? 0)"
         case .retro:
             guard let retro = store.retro else { return "" }
@@ -401,6 +401,7 @@ struct WorkflowActions {
     var openStream: (Stream) -> Void = { _ in }
     var openBot: (String) -> Void = { _ in }
     var newWorkstream: () -> Void = {}
+    var newQuestion: () -> Void = {}
 }
 
 extension Notification.Name {

@@ -170,6 +170,19 @@ struct ReviewRequestSettings: Codable, Equatable {
     }
 }
 
+/// `researcher-settings`: the default question agent and the Researcher instructions.
+struct ResearcherSettings: Decodable, Equatable {
+    let questionProvider, researcherPrompt: String
+    enum CodingKeys: String, CodingKey { case questionProvider = "question_provider", researcherPrompt = "researcher_prompt" }
+}
+
+/// Saves only the fields it names. An empty prompt restores the default instructions.
+struct ResearcherSettingsPayload: Encodable, Equatable {
+    var questionProvider: String? = nil
+    var researcherPrompt: String? = nil
+    enum CodingKeys: String, CodingKey { case questionProvider = "question_provider", researcherPrompt = "researcher_prompt" }
+}
+
 struct RetroSettingsPayload: Encodable, Equatable {
     var schedule: String? = nil
     var threshold: Int? = nil
@@ -221,6 +234,7 @@ struct LineDiff: Equatable {
     @Published private(set) var rules: [ProjectRules] = []
     @Published private(set) var reviewer: ReviewerSettings?
     @Published private(set) var requests: ReviewRequestSettings?
+    @Published private(set) var researcher: ResearcherSettings?
     /// The sidebar subtitle: the last 30 days across every project.
     @Published private(set) var headline: String?
     @Published private(set) var loadError: String?
@@ -257,13 +271,15 @@ struct LineDiff: Equatable {
             async let rules = read([ProjectRules].self, ["rules-list", project])
             async let reviewer = read(ReviewerSettings.self, ["reviewer-settings"])
             async let requests = read(ReviewRequestSettings.self, ["review-requests"])
-            let loaded = try await (summary, retro, rules, reviewer, requests)
+            async let researcher = read(ResearcherSettings.self, ["researcher-settings"])
+            let loaded = try await (summary, retro, rules, reviewer, requests, researcher)
             guard id == loadID else { return }
             self.summary = loaded.0
             self.retro = loaded.1
             self.rules = loaded.2
             self.reviewer = loaded.3
             self.requests = loaded.4
+            self.researcher = loaded.5
             if period == WorkflowPeriod.month.rawValue && project == "all" {
                 headline = loaded.0.headline
                 lastHeadline = Date()
@@ -315,6 +331,11 @@ struct LineDiff: Equatable {
     func saveRequests(_ settings: ReviewRequestSettings) async throws {
         let data = try await Bridge.run(["review-requests"], input: try JSONEncoder().encode(settings))
         requests = try Self.decode(ReviewRequestSettings.self, data)
+    }
+
+    func saveResearcher(_ payload: ResearcherSettingsPayload) async throws {
+        let data = try await Bridge.run(["researcher-settings"], input: try JSONEncoder().encode(payload))
+        researcher = try Self.decode(ResearcherSettings.self, data)
     }
 
     func saveRetro(_ payload: RetroSettingsPayload) async throws {

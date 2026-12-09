@@ -824,7 +824,8 @@ struct MainWindowView: View {
                         WorkflowView(store: workflow, manager: manager, selected: $workflowNode,
                                      panelVisible: workflowPanelVisible, streams: store.rows,
                                      actions: WorkflowActions(openStream: openFromOverview, openBot: openBot,
-                                                              newWorkstream: { adding = true }))
+                                                              newWorkstream: { newWorkstream() },
+                                                              newQuestion: { newWorkstream(question: true) }))
                     } else if pane == .meridian {
                         if selectedBot?.id == "reviewer" {
                             ReviewerOverview(streams: store.rows) { stream in

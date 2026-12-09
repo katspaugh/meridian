@@ -92,16 +92,22 @@ struct WorkflowPanel: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         case .askQuestion:
-            QuestionSettingsPlaceholder()
+            Button("Ask a question…", action: actions.newQuestion)
+            QuestionAgentPicker(store: store)
             numbers { WorkflowStat("Questions asked", s?.questions.asked) }
         case .researcher:
-            QuestionSettingsPlaceholder()
+            ResearcherInstructionsEditor(store: store)
             numbers {
                 WorkflowStat("Questions answered", s?.questions.answered)
                 WorkflowStat("Built from an answer", s?.questions.built)
             }
         case .answered:
-            numbers { WorkflowStat("Questions completed", s?.questions.answered) }
+            Text("Build this, in a question's details, starts a linked workstream from the answer and completes the question.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            numbers {
+                WorkflowStat("Questions completed", s?.questions.answered)
+                WorkflowStat("Built from an answer", s?.questions.built)
+            }
         case .retro:
             RetroSettingsEditor(store: store, manager: manager, showProposals: { select(.standingRules) })
         case .standingRules:
@@ -186,10 +192,81 @@ struct PanelError: View {
     }
 }
 
-/// Shown until the Researcher settings are wired to the bridge.
-private struct QuestionSettingsPlaceholder: View {
+// MARK: Questions
+
+/// The agent a new question starts with, unless the owner picks another in the sheet.
+private struct QuestionAgentPicker: View {
+    @ObservedObject var store: WorkflowStore
+    @State private var saving = false
+    @State private var error: String?
+
     var body: some View {
-        Text("No settings in this version.").font(.callout).foregroundStyle(.secondary)
+        if let settings = store.researcher {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Default agent", selection: Binding(get: { settings.questionProvider }, set: { value in
+                    Task {
+                        saving = true
+                        defer { saving = false }
+                        do { try await store.saveResearcher(.init(questionProvider: value)); error = nil }
+                        catch { self.error = WorkflowStore.message(error) }
+                    }
+                })) {
+                    Text("Claude").tag("claude")
+                    Text("Codex").tag("codex")
+                }
+                .disabled(saving)
+                Text("Questions run read-only in the folder itself, with no worktree and no review.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if let error { PanelError(error) }
+            }
+        }
+    }
+}
+
+private struct ResearcherInstructionsEditor: View {
+    @ObservedObject var store: WorkflowStore
+    @State private var draft: String?
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        if let settings = store.researcher {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionLabel("Instructions")
+                TextEditor(text: Binding(get: { draft ?? settings.researcherPrompt }, set: { draft = $0 }))
+                    .font(.callout)
+                    .frame(minHeight: 140, maxHeight: 260)
+                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
+                    .accessibilityLabel("Researcher instructions")
+                Text("New questions start with these instructions and the project's standing rules.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    if let draft, draft != settings.researcherPrompt {
+                        Button("Revert") { self.draft = nil }
+                        Button("Save instructions") { save(draft) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    } else {
+                        // An empty prompt is the bridge's way back to the built-in instructions.
+                        Button("Restore default") { save("") }
+                    }
+                }
+                .controlSize(.small).disabled(saving)
+                if let error { PanelError(error) }
+            }
+        }
+    }
+
+    private func save(_ text: String) {
+        Task {
+            saving = true
+            defer { saving = false }
+            do {
+                try await store.saveResearcher(.init(researcherPrompt: text))
+                draft = nil
+                error = nil
+            } catch { self.error = WorkflowStore.message(error) }
+        }
     }
 }
 
@@ -575,7 +652,7 @@ private struct ReviewerChangeSheet: View {
             EvidenceLinks(evidence: proposal.evidence, streams: streams,
                           actions: WorkflowActions(openStream: { stream in close(); actions.openStream(stream) },
                                                    openBot: { bot in close(); actions.openBot(bot) },
-                                                   newWorkstream: actions.newWorkstream))
+                                                   newWorkstream: actions.newWorkstream, newQuestion: actions.newQuestion))
             if let error { PanelError(error) }
             HStack {
                 Button("Cancel", action: close).keyboardShortcut(.cancelAction)

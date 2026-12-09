@@ -113,3 +113,10 @@ private func object(_ value: some Encodable) throws -> NSDictionary {
     #expect(diff.lines.map(\.kind) == [.same, .removed, .added, .same, .added])
     #expect(diff.lines.map(\.text) == ["Review.", "Cite lines.", "Cite file and line.", "Be brief.", "Test errors."])
 }
+
+@Test func researcherSettingsRoundTrip() throws {
+    let settings = try decode(ResearcherSettings.self, #"{"question_provider": "codex", "researcher_prompt": "Answer it."}"#)
+    #expect(settings == ResearcherSettings(questionProvider: "codex", researcherPrompt: "Answer it."))
+    #expect(try object(ResearcherSettingsPayload(questionProvider: "claude")) == ["question_provider": "claude"])
+    #expect(try object(ResearcherSettingsPayload(researcherPrompt: "")) == ["researcher_prompt": ""])
+}
