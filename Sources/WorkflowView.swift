@@ -406,8 +406,24 @@ struct WorkflowActions {
 }
 
 extension Notification.Name {
-    /// Opens the Workflow pane; the object is a `WorkflowNode` raw value whose panel to show, or nil.
+    /// Asks the main window to show `WorkflowLink.pending`.
     static let openWorkflowNode = Notification.Name("MeridianOpenWorkflowNode")
+}
+
+/// Opens a Workflow node from elsewhere, such as Settings. The node waits here until a main window takes it,
+/// so it still opens when the window had to be created first and missed the notification.
+@MainActor enum WorkflowLink {
+    private(set) static var pending: WorkflowNode?
+
+    static func open(_ node: WorkflowNode) {
+        pending = node
+        NotificationCenter.default.post(name: .openWorkflowNode, object: nil)
+    }
+
+    static func take() -> WorkflowNode? {
+        defer { pending = nil }
+        return pending
+    }
 }
 
 /// The sidebar's Workflow row, above Bots, with the headline score as its subtitle.

@@ -120,3 +120,12 @@ private func object(_ value: some Encodable) throws -> NSDictionary {
     #expect(try object(ResearcherSettingsPayload(questionProvider: "claude")) == ["question_provider": "claude"])
     #expect(try object(ResearcherSettingsPayload(researcherPrompt: "")) == ["researcher_prompt": ""])
 }
+
+@Test func managerCardPagesShowRetroOnlyWhenItHasProposals() {
+    // An empty workstream card is Manager's "Nothing from Meridian", never a Retro page.
+    #expect(ManagerSlot.page(0, asks: 0, messages: 0, retro: false) == .nothing)
+    #expect(ManagerSlot.page(0, asks: 1, messages: 1, retro: false) == .ask(0))
+    #expect(ManagerSlot.page(1, asks: 1, messages: 1, retro: false) == .message(0))
+    #expect(ManagerSlot.page(2, asks: 1, messages: 1, retro: true) == .retro)
+    #expect(ManagerSlot.page(0, asks: 0, messages: 0, retro: true) == .retro)
+}

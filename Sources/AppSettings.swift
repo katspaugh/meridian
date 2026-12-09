@@ -63,8 +63,8 @@ struct AppSettingsView: View {
                         if profile.id == "reviewer" {
                             // Reviewer instructions and switches live in the Workflow screen's Review panel.
                             Button("Edit in Workflow") {
+                                WorkflowLink.open(.review)
                                 openWindow(id: "dashboard")
-                                NotificationCenter.default.post(name: .openWorkflowNode, object: WorkflowNode.review.rawValue)
                             }
                             .buttonStyle(.link)
                         } else {

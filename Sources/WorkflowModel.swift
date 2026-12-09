@@ -247,6 +247,13 @@ struct LineDiff: Equatable {
     private var lastHeadline = Date.distantPast
     private var lastRetro = Date.distantPast
     private var headlineRunning = false
+    /// Owner saves in progress and finished. A read that overlapped a save may predate it, so it is dropped.
+    private var savesInFlight = 0
+    private var savesDone = 0
+    private var reloadAfterSaves = false
+    /// Where a read starts: nil while a save runs, so that read is never shown.
+    private var readMark: Int? { savesInFlight == 0 ? savesDone : nil }
+    private func fresh(_ mark: Int?) -> Bool { mark != nil && mark == savesDone && savesInFlight == 0 }
 
     nonisolated static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
         try JSONDecoder().decode(type, from: data)
@@ -265,6 +272,7 @@ struct LineDiff: Equatable {
         loading = summary == nil
         defer { if id == loadID { inFlight = false; loading = false } }
         let period = period.rawValue, project = project
+        let mark = readMark
         do {
             async let summary = read(WorkflowSummary.self, ["workflow-summary", period, project])
             async let retro = read(RetroState.self, ["retro-state"])
@@ -274,6 +282,11 @@ struct LineDiff: Equatable {
             async let researcher = read(ResearcherSettings.self, ["researcher-settings"])
             let loaded = try await (summary, retro, rules, reviewer, requests, researcher)
             guard id == loadID else { return }
+            guard fresh(mark) else {
+                // A toggle or decision landed meanwhile; these reads may show it undone, so read again after it.
+                if savesInFlight > 0 { reloadAfterSaves = true } else { await load() }
+                return
+            }
             self.summary = loaded.0
             self.retro = loaded.1
             self.rules = loaded.2
@@ -314,53 +327,83 @@ struct LineDiff: Equatable {
 
     func refreshRetro() async {
         lastRetro = Date()
-        if let state = try? await read(RetroState.self, ["retro-state"]) { retro = state }
+        let mark = readMark
+        if let state = try? await read(RetroState.self, ["retro-state"]), fresh(mark) { retro = state }
     }
 
     func refreshRules() async throws {
-        rules = try await read([ProjectRules].self, ["rules-list", project])
+        let mark = readMark
+        let loaded = try await read([ProjectRules].self, ["rules-list", project])
+        if fresh(mark) { rules = loaded }
+    }
+
+    /// Runs an owner save. Reads made inside it come after the write, so they are always shown.
+    private func change<T>(_ body: () async throws -> T) async rethrows -> T {
+        savesInFlight += 1
+        defer {
+            savesInFlight -= 1
+            savesDone += 1
+            if savesInFlight == 0 && reloadAfterSaves {
+                reloadAfterSaves = false
+                Task { await load() }
+            }
+        }
+        return try await body()
     }
 
     // MARK: Owner changes
 
     func saveReviewer(_ payload: ReviewerSettingsPayload) async throws {
-        let data = try await Bridge.run(["reviewer-settings"], input: try JSONEncoder().encode(payload))
-        reviewer = try Self.decode(ReviewerSettings.self, data)
+        try await change {
+            let data = try await Bridge.run(["reviewer-settings"], input: try JSONEncoder().encode(payload))
+            reviewer = try Self.decode(ReviewerSettings.self, data)
+        }
     }
 
     func saveRequests(_ settings: ReviewRequestSettings) async throws {
-        let data = try await Bridge.run(["review-requests"], input: try JSONEncoder().encode(settings))
-        requests = try Self.decode(ReviewRequestSettings.self, data)
+        try await change {
+            let data = try await Bridge.run(["review-requests"], input: try JSONEncoder().encode(settings))
+            requests = try Self.decode(ReviewRequestSettings.self, data)
+        }
     }
 
     func saveResearcher(_ payload: ResearcherSettingsPayload) async throws {
-        let data = try await Bridge.run(["researcher-settings"], input: try JSONEncoder().encode(payload))
-        researcher = try Self.decode(ResearcherSettings.self, data)
+        try await change {
+            let data = try await Bridge.run(["researcher-settings"], input: try JSONEncoder().encode(payload))
+            researcher = try Self.decode(ResearcherSettings.self, data)
+        }
     }
 
     func saveRetro(_ payload: RetroSettingsPayload) async throws {
-        let data = try await Bridge.run(["retro-settings"], input: try JSONEncoder().encode(payload))
-        retro = try Self.decode(RetroState.self, data)
+        try await change {
+            let data = try await Bridge.run(["retro-settings"], input: try JSONEncoder().encode(payload))
+            retro = try Self.decode(RetroState.self, data)
+        }
     }
 
     func saveRules(_ project: String, rules: [String], previous: [String]) async throws {
-        let payload = RulesSavePayload(rules: rules, previousRules: previous)
-        _ = try await Bridge.run(["rules-save", project], input: try JSONEncoder().encode(payload))
-        try await refreshRules()
+        try await change {
+            let payload = RulesSavePayload(rules: rules, previousRules: previous)
+            _ = try await Bridge.run(["rules-save", project], input: try JSONEncoder().encode(payload))
+            self.rules = try await read([ProjectRules].self, ["rules-list", self.project])
+        }
     }
 
     func decide(_ proposal: RetroProposal, apply: Bool) async throws {
-        do {
-            let data = try await Bridge.run(["retro-decide", String(proposal.id), apply ? "apply" : "no"], input: Data())
-            retro = try Self.decode(RetroState.self, data)
-        } catch {
-            // A refused Apply leaves the proposal pending; show the latest state with the message.
-            await refreshRetro()
-            throw error
-        }
-        try? await refreshRules()
-        if proposal.kind == "reviewer_instructions" {
-            reviewer = try? await read(ReviewerSettings.self, ["reviewer-settings"])
+        try await change {
+            do {
+                let data = try await Bridge.run(["retro-decide", String(proposal.id), apply ? "apply" : "no"], input: Data())
+                retro = try Self.decode(RetroState.self, data)
+            } catch {
+                // A refused Apply leaves the proposal pending; show the latest state with the message.
+                if let state = try? await read(RetroState.self, ["retro-state"]) { retro = state }
+                throw error
+            }
+            if let loaded = try? await read([ProjectRules].self, ["rules-list", project]) { rules = loaded }
+            if proposal.kind == "reviewer_instructions",
+               let loaded = try? await read(ReviewerSettings.self, ["reviewer-settings"]) {
+                reviewer = loaded
+            }
         }
     }
 

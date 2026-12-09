@@ -946,9 +946,10 @@ struct MainWindowView: View {
 
         }
         .onChange(of: notifications.destination, initial: true) { _, _ in selectNotification() }
-        .onReceive(NotificationCenter.default.publisher(for: .openWorkflowNode)) { note in
-            openWorkflow((note.object as? String).flatMap(WorkflowNode.init(rawValue:)))
+        .onReceive(NotificationCenter.default.publisher(for: .openWorkflowNode)) { _ in
+            if let node = WorkflowLink.take() { openWorkflow(node) }
         }
+        .onAppear { if let node = WorkflowLink.take() { openWorkflow(node) } }
         #if DEBUG
         // Debug builds only, for screenshots: `-MeridianOpenWorkflow review` opens the Workflow pane at a node,
         // and `-MeridianAppearance dark` forces dark mode.

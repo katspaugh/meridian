@@ -303,10 +303,6 @@ class ReviewTests(Fixture):
         self.assertIn('rate limit', manager.state(self.bridge)['commentErrors'][0])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class ReviewRequestSettingsTests(unittest.TestCase):
     def setUp(self):
         import tempfile
@@ -347,3 +343,7 @@ class ReviewRequestSettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'config.json'):
             reviews.save_request_settings(self.root, dict(github_repositories=None, review_requests={}))
         self.assertEqual(self.config.read_text(), '{broken')
+
+
+if __name__ == '__main__':
+    unittest.main()

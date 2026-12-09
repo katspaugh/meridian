@@ -650,6 +650,28 @@ class PullTests(PullCase):
                 streams.main(*click)
             self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
 
+    def test_cleared_terminal_environment_is_not_the_owner(self):
+        url = "https://github.com/o/r/pull/40"
+        item = self.merge_message(url)
+        click = ["manager-message", str(item["id"]), str(item["revision"]), "tell", "0"]
+        environment = {k: v for k, v in os.environ.items() if k not in ("MERIDIAN_TERMINAL", "MERIDIAN_ISSUE")}
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
+                patch.object(substreams.links, "repository", return_value="o/r"), \
+                patch.dict(os.environ, environment, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(streams, "called_by_app", return_value=False):
+                streams.main(*click)
+            self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
+
+    def test_app_click_through_the_bridge_approves_the_merge(self):
+        url = "https://github.com/o/r/pull/40"
+        item = self.merge_message(url)
+        click = ["manager-message", str(item["id"]), str(item["revision"]), "tell", "0"]
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
+                patch.object(substreams.links, "repository", return_value="o/r"), \
+                patch.object(streams, "called_by_app", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+            streams.main(*click)
+            self.assertIsNone(self.guard(self.epic, "gh pr merge 40 --squash"))
+
     def test_owner_approval_expires_and_binds_repository(self):
         url = "https://github.com/o/r/pull/40"
         item = self.merge_message(url)

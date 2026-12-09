@@ -333,6 +333,22 @@ Local evidence: run.log
         self.queue()
         self.assertEqual([r["name"] for r in self.history()[0]["reviewers"]], ["Codex reviewer"])
 
+    def test_single_reviewer_round_completes_and_scores(self):
+        with bridge.database() as db:
+            review.save_reviewers(db, ["codex"])
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.assertEqual(len(self.started), 1)
+        self.complete_pair(code="PASS\nVerified.")
+        with patch.object(review.manager, "tell", return_value=True):
+            review.tick(bridge)
+            review.tick(bridge)
+        self.assertEqual(self.history()[0]["status"], "Passed")
+        import workflow_scores
+        scores = workflow_scores.summary(bridge, "30d", "all")["review"]
+        self.assertEqual((scores["rounds"], scores["episodes"], scores["first_pass"], scores["incomplete"]), (1, 1, 1, 0))
+
     def test_reviewers_cannot_all_be_off(self):
         with bridge.database() as db:
             with self.assertRaisesRegex(ValueError, "Keep at least one reviewer on."):

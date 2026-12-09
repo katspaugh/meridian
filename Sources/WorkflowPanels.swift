@@ -275,6 +275,8 @@ private struct ResearcherInstructionsEditor: View {
 private struct ReviewSettingsEditor: View {
     @ObservedObject var store: WorkflowStore
     @State private var draft: String?
+    /// The instructions the draft started from. A save against a newer version is refused by the bridge.
+    @State private var base: String?
     @State private var saving = false
     @State private var error: String?
 
@@ -298,18 +300,21 @@ private struct ReviewSettingsEditor: View {
                     .help(on && settings.enabled.count == 1 ? "Keep at least one reviewer on." : name)
                 }
                 SectionLabel("Instructions").padding(.top, 6)
-                TextEditor(text: Binding(get: { draft ?? settings.instructions }, set: { draft = $0 }))
+                TextEditor(text: Binding(get: { draft ?? settings.instructions }, set: { value in
+                    if draft == nil { base = settings.instructions }
+                    draft = value
+                }))
                     .font(.callout)
                     .frame(minHeight: 140, maxHeight: 260)
                     .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
                     .accessibilityLabel("Reviewer instructions")
                 Text("Both reviewers receive these instructions, then the project's standing rules, on the next handoff.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if let draft, draft != settings.instructions {
+                if let draft, draft != (base ?? settings.instructions) {
                     HStack {
-                        Button("Revert") { self.draft = nil }
+                        Button("Revert") { self.draft = nil; base = nil }
                         Button("Save instructions") {
-                            save(ReviewerSettingsPayload(instructions: draft, previousInstructions: settings.instructions),
+                            save(ReviewerSettingsPayload(instructions: draft, previousInstructions: base ?? settings.instructions),
                                  clearDraft: true)
                         }
                         .buttonStyle(.borderedProminent)
@@ -329,7 +334,7 @@ private struct ReviewSettingsEditor: View {
             do {
                 try await store.saveReviewer(payload)
                 error = nil
-                if clearDraft { draft = nil }
+                if clearDraft { draft = nil; base = nil }
             } catch { self.error = WorkflowStore.message(error) }
         }
     }
@@ -681,6 +686,9 @@ private struct ProjectRulesEditor: View {
     @State private var editing: Int?
     @State private var draft = ""
     @State private var deleting: Int?
+    /// The rules as they were when the edit or delete began. The bridge refuses a save against newer rules,
+    /// so a reload under an open editor can't overwrite a different rule at the same index.
+    @State private var base: [String] = []
     @State private var busy = false
     @State private var error: String?
 
@@ -707,8 +715,8 @@ private struct ProjectRulesEditor: View {
                     HStack {
                         Button("Cancel") { editing = nil }
                         Button("Save") {
-                            var rules = project.rules
-                            rules[index] = draft
+                            var rules = base
+                            if rules.indices.contains(index) { rules[index] = draft }
                             save(rules)
                         }
                         .buttonStyle(.borderedProminent)
@@ -719,9 +727,9 @@ private struct ProjectRulesEditor: View {
                     HStack(alignment: .top, spacing: 6) {
                         Text(rule).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
-                        Button { draft = rule; editing = index } label: { Image(systemName: "pencil") }
+                        Button { draft = rule; base = project.rules; editing = index } label: { Image(systemName: "pencil") }
                             .accessibilityLabel("Edit rule").help("Edit")
-                        Button { deleting = index } label: { Image(systemName: "trash") }
+                        Button { base = project.rules; deleting = index } label: { Image(systemName: "trash") }
                             .accessibilityLabel("Delete rule").help("Delete")
                     }
                     .buttonStyle(.borderless)
@@ -734,7 +742,7 @@ private struct ProjectRulesEditor: View {
         .disabled(busy)
         .confirmationDialog("Delete this rule?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("Delete", role: .destructive) {
-                if let index = deleting { save(project.rules.enumerated().filter { $0.offset != index }.map(\.element)) }
+                if let index = deleting { save(base.enumerated().filter { $0.offset != index }.map(\.element)) }
                 deleting = nil
             }
         } message: {
@@ -747,7 +755,7 @@ private struct ProjectRulesEditor: View {
             busy = true
             defer { busy = false }
             do {
-                try await store.saveRules(project.project, rules: rules, previous: project.rules)
+                try await store.saveRules(project.project, rules: rules, previous: base)
                 editing = nil
                 error = nil
             } catch { self.error = WorkflowStore.message(error) }

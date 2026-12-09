@@ -1550,8 +1550,9 @@ def main(action, *args):
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
         message_id, revision, verb, *index = args
-        # The app presses buttons for the owner; an agent terminal that runs this is not the owner.
-        owner = not (os.environ.get("MERIDIAN_TERMINAL") or os.environ.get("MERIDIAN_ISSUE"))
+        # Only a click in this bundle's app is the owner's. Agents control their own environment, so clearing
+        # MERIDIAN_TERMINAL must not turn a terminal's call into an owner approval.
+        owner = called_by_app()
         print(json.dumps({'ok': manager.message_action(sys.modules[__name__], int(message_id), int(revision), verb,
                                                        int(index[0]) if index else None, owner=owner)}))
         return
