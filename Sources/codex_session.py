@@ -259,7 +259,8 @@ def run(key, db, directory, beads, guide, capture_handoff=None):
             args += ["resume",previous]
         else:
             import linear_workstreams
-            prompt = linear_workstreams.initial_prompt(db, key)
+            import substreams
+            prompt = linear_workstreams.initial_prompt(db, key) or substreams.initial_prompt(db, key)
             if prompt:
                 args.append(prompt)
         trace.record("Codex socket ready, starting TUI")

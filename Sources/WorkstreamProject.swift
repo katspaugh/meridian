@@ -7,6 +7,16 @@ extension Stream {
     }
 }
 
+extension Array where Element == Stream {
+    /// Workstreams that are not sub-workstreams of another.
+    var topLevel: [Stream] { filter { $0.parentStream == nil } }
+
+    /// The sub-workstreams of `id`, oldest first.
+    func children(of id: String) -> [Stream] {
+        filter { $0.parentStream == id }.sorted { $0.created < $1.created }
+    }
+}
+
 struct WorkstreamProject: Identifiable {
     let id: String
     let name: String

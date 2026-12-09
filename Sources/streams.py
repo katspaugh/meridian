@@ -37,6 +37,7 @@ import soul_bots
 import workstream_review
 import workflow_data
 import retro
+import substreams
 
 import meridian_paths
 
@@ -77,6 +78,7 @@ def database():
     tracker.initialize(db)
     manager_store.initialize(db)
     workflow_data.initialize(db)
+    substreams.initialize(db)
     trace.record("activity database ready")
     return db
 
@@ -146,7 +148,7 @@ def initial_stream_title(folder, reference):
 
 
 def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
-                  origin="manual"):
+                  origin="manual", extra_metadata=None):
     if provider not in ("claude", "codex"):
         raise ValueError("Unknown agent.")
     folder = Path(folder).expanduser().resolve()
@@ -157,6 +159,7 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
     metadata["origin"] = origin
     if linear_id:
         metadata["linearIssueID"] = linear_id
+    metadata.update(extra_metadata or {})
     try:
         return bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
                   "--metadata", json.dumps(metadata), "--silent",
@@ -390,6 +393,7 @@ Linear syncs to Slack, so never talk to people on Linear by yourself. Every Line
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
     guide += workstream_review.HANDOFF_GUIDE
+    guide += substreams.guide(sys.modules[__name__], key, event == "SessionStart")
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
         children = json.loads(bd("list", "--parent", key, "--all", "--limit", "0", "--json")) or []
@@ -408,7 +412,12 @@ In these examples, replace bd with the command prefix above."""
 
 
 def capture_handoff(key, session, detail):
-    return workstream_review.capture(sys.modules[__name__], key, session, detail)
+    result = workstream_review.capture(sys.modules[__name__], key, session, detail)
+    try:
+        substreams.turn_ended(sys.modules[__name__], key, str(detail))
+    except Exception as error:
+        trace.record(f"sub-workstream event failed type={type(error).__name__}")
+    return result
 
 
 def interrupted(signum, frame):
@@ -443,7 +452,9 @@ def hook(key, sid):
                 db.execute('DELETE FROM manager_tools WHERE terminal=?', (key,))
     # First, with no connection open here: a review may consult the manager for minutes.
     try:
-        outcome = held if held is not None else manager.review(sys.modules[__name__], key, sid, event)
+        outcome = held if held is not None else substreams.hook_outcome(sys.modules[__name__], key, sid, event)
+        if outcome is None:
+            outcome = manager.review(sys.modules[__name__], key, sid, event)
     except Exception as error:
         trace.record(f"manager review failed type={type(error).__name__}")
         outcome = manager.NOTHING
@@ -672,7 +683,10 @@ def streams():
                          primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
                          reference=issue.get("external_ref") or "", state=state, detail=detail, live=any(t['live'] for t in entries), tasks=children.get(key, []), links=artifacts.get(key, []),
                          reviewHistory=reviews[key], agents=stream_agents, terminals=entries, pipeline=pipeline_view, documents=documents,
-                         session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir())))
+                         session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),
+                         parentStream=meta.get("parentStream"), epicBranch=meta.get("epicBranch"),
+                         queuedUpdates=0, subAttention=False))
+    substreams.annotate(db, rows)
     return rows
 
 
@@ -1005,7 +1019,8 @@ def launch(key):
         args.extend(["--plugin-dir", str(plugin)])
         if not resume and key == issue["id"]:
             with database() as db:
-                prompt = linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
+                prompt = (linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
+                          or substreams.initial_prompt(db, key))
             if prompt:
                 args.append(prompt)
         env.pop("TMUX", None)
@@ -1100,11 +1115,43 @@ def main(action, *args):
             raise ValueError("Only the owner changes standing rules, Reviewer instructions and Retro settings, from the Meridian app.")
         print(json.dumps(retro.command(sys.modules[__name__], action, args, sys.stdin)))
         return
+    if action == "substream":
+        # Takes bridge.lock itself, only around creation: the fetch and push may be slow.
+        parent, title, brief, *provider = args
+        key, warnings = substreams.create(sys.modules[__name__], parent, title, brief,
+                                          next(iter(provider), None) or None, os.environ.get("MERIDIAN_TERMINAL"))
+        print("\n".join([key] + warnings) + substreams.duties(sys.modules[__name__], parent))
+        return
+    if action == "substreams":
+        print(substreams.status(sys.modules[__name__], *args))
+        return
+    if action == "tell":
+        parent, stream, text = args
+        result = substreams.send(sys.modules[__name__], parent, stream, text)
+        print("Sent." if result == "sent" else "Queued until the sub-workstream is idle.")
+        return
+    if action == "substream-merge":
+        parent, stream = args
+        print(substreams.merge(sys.modules[__name__], parent, stream))
+        return
+    if action == "substream-close":
+        parent, stream, reason = args
+        substreams.close(sys.modules[__name__], parent, stream, reason)
+        return
+    if action == "substream-tick":
+        return substreams.tick(sys.modules[__name__])
+    if action == "substream-deliver":
+        parent, = args
+        if not substreams.deliver(sys.modules[__name__], parent, force=True):
+            raise ValueError("The manager terminal is busy or has no updates. Try again when it is idle.")
+        return
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
         message_id, revision, verb, *index = args
+        # The app presses buttons for the owner; an agent terminal that runs this is not the owner.
+        owner = not (os.environ.get("MERIDIAN_TERMINAL") or os.environ.get("MERIDIAN_ISSUE"))
         print(json.dumps({'ok': manager.message_action(sys.modules[__name__], int(message_id), int(revision), verb,
-                                                       int(index[0]) if index else None)}))
+                                                       int(index[0]) if index else None, owner=owner)}))
         return
     if action == 'manager-ask-action':
         ask_id, verb = args

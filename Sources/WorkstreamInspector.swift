@@ -9,6 +9,10 @@ struct WorkstreamInspector: View {
     let clearPipeline: () -> Void
     let pulls: [String: PullRequest]
     let viewingParent: Bool
+    let parentTitle: String?
+    let children: [Stream]
+    let openStream: (String) -> Void
+    let deliverUpdates: () -> Void
     let toggleCompletion: (_ keepTasksOpen: Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -20,6 +24,7 @@ struct WorkstreamInspector: View {
 
     @State private var confirmingCompletion = false
     private var unfinishedTasks: [BeadsTask] { stream.tasks.filter { $0.status != "closed" } }
+    private var openChildren: [Stream] { children.filter { $0.state != "Done" } }
     /// Most recently linked first, so the newest work stays above "Show more".
     private var changes: [WorkstreamLink] { stream.links.filter { $0.kind == "pr" }.reversed() }
 
@@ -119,6 +124,22 @@ struct WorkstreamInspector: View {
                 }
                 .font(.caption)
                 if stream.primary == nil && !stream.reference.isEmpty { Text(stream.reference).font(.callout).textSelection(.enabled) }
+                if let parent = stream.parentStream {
+                    Button { openStream(parent) } label: {
+                        Label("Part of \(parentTitle ?? parent)", systemImage: "arrow.turn.left.up")
+                    }
+                    .buttonStyle(.link).font(.caption)
+                    .help("Open the workstream that manages this sub-workstream")
+                }
+                if stream.queuedUpdates > 0 {
+                    HStack {
+                        Text("\(stream.queuedUpdates) \(stream.queuedUpdates == 1 ? "update" : "updates") for the manager")
+                        Spacer(minLength: 4)
+                        Button("Deliver") { deliverUpdates() }.disabled(busy)
+                            .help("Type the waiting sub-workstream updates into this workstream's agent now")
+                    }
+                    .font(.caption)
+                }
                 completionButton
                     .controlSize(.large)
                     .padding(.top, 4)
@@ -130,7 +151,9 @@ struct WorkstreamInspector: View {
                         let count = unfinishedTasks.count
                         let titles = unfinishedTasks.prefix(3).map(\.title).joined(separator: "\n")
                         let remaining = count > 3 ? "\n…and \(count - 3) more" : ""
-                        Text("\(count) \(count == 1 ? "task will" : "tasks will") stay open in this workstream.\n\n\(titles)\(remaining)")
+                        let tasks = count == 0 ? "" : "\(count) \(count == 1 ? "task will" : "tasks will") stay open in this workstream.\n\n\(titles)\(remaining)"
+                        let subs = openChildren.isEmpty ? "" : "\(openChildren.count) \(openChildren.count == 1 ? "sub-workstream stays" : "sub-workstreams stay") open:\n" + openChildren.map(\.title).joined(separator: "\n")
+                        Text([tasks, subs].filter { !$0.isEmpty }.joined(separator: "\n\n"))
                     }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
                 .background(.bar)
@@ -145,7 +168,8 @@ struct WorkstreamInspector: View {
 
     @ViewBuilder private var completionButton: some View {
         if case .complete = stream.nextCue(pulls: pulls) {
-            Button { toggleCompletion(false) } label: {
+            // Tasks being done says nothing about sub-workstreams; open ones still need confirming.
+            Button { if openChildren.isEmpty { toggleCompletion(false) } else { confirmingCompletion = true } } label: {
                 Label {
                     Text("Mark complete")
                 } icon: {
@@ -159,7 +183,7 @@ struct WorkstreamInspector: View {
             .accessibilityHint("All tasks are done.")
         } else {
             Button {
-                if stream.state != "Done" && !unfinishedTasks.isEmpty {
+                if stream.state != "Done" && (!unfinishedTasks.isEmpty || !openChildren.isEmpty) {
                     confirmingCompletion = true
                 } else {
                     toggleCompletion(false)
