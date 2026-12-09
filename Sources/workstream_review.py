@@ -403,6 +403,12 @@ def finish(db, key, status, detail):
     db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,))
 
 
+def verdict(detail):
+    """The first line's verdict, allowing the Markdown emphasis or heading a model may wrap around it."""
+    line = detail.strip().partition("\n")[0].strip().strip("*_`#").strip().rstrip(".").upper()
+    return line if line in ("PASS", "CHANGES REQUESTED") else None
+
+
 def worker(bridge, key):
     with bridge.database() as db:
         provider, model, packet, rules = db.execute("""SELECT w.provider,w.model,r.packet,r.rules FROM
@@ -423,8 +429,7 @@ def worker(bridge, key):
             db.execute("UPDATE workstream_reviewers SET model=? WHERE terminal=?", (model,key))
         print(f"Reviewing the captured change with {model}…", flush=True)
         detail, model = run_model(provider, model, Path(packet), rules)
-        verdict = detail.strip().partition("\n")[0].strip().upper()
-        status = {"PASS": "Passed", "CHANGES REQUESTED": "Changes requested"}.get(verdict)
+        status = {"PASS": "Passed", "CHANGES REQUESTED": "Changes requested"}.get(verdict(detail))
         if not status:
             raise ValueError("Reviewer returned an unrecognized verdict.\n" + detail)
     except Exception as error:
