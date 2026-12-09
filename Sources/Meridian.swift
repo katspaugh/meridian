@@ -950,11 +950,14 @@ struct MainWindowView: View {
             openWorkflow((note.object as? String).flatMap(WorkflowNode.init(rawValue:)))
         }
         #if DEBUG
-        // Debug builds only, for screenshots: `-MeridianOpenWorkflow review` opens the Workflow pane at a node.
+        // Debug builds only, for screenshots: `-MeridianOpenWorkflow review` opens the Workflow pane at a node,
+        // and `-MeridianAppearance dark` forces dark mode.
         .onAppear {
-            if let node = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["MeridianOpenWorkflow"] as? String {
+            let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+            if let node = arguments["MeridianOpenWorkflow"] as? String {
                 openWorkflow(WorkflowNode(rawValue: node))
             }
+            if arguments["MeridianAppearance"] as? String == "dark" { NSApp.appearance = NSAppearance(named: .darkAqua) }
         }
         #endif
         .onChange(of: pane == .workstream ? selectedTerminalID : nil, initial: true) { _, id in

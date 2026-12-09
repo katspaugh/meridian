@@ -2,22 +2,22 @@ import SwiftUI
 
 /// Where each node and edge sits. Cards and edges share these coordinates, and the whole graph scales to the pane.
 enum WorkflowLayout {
-    static let size = CGSize(width: 730, height: 500)
+    static let size = CGSize(width: 668, height: 500)
     static let cardHeight: CGFloat = 64
 
     static func frame(_ node: WorkflowNode) -> CGRect {
         let (x, y, width): (CGFloat, CGFloat, CGFloat) = switch node {
-        case .newWorkstream: (12, 20, 150)
-        case .scout: (12, 104, 150)
-        case .reviewBuddy: (12, 188, 150)
-        case .implement: (222, 104, 150)
-        case .review: (432, 104, 150)
-        case .merged: (622, 104, 96)
-        case .askQuestion: (12, 300, 150)
-        case .researcher: (222, 300, 150)
-        case .answered: (432, 300, 120)
-        case .retro: (432, 416, 150)
-        case .standingRules: (222, 416, 150)
+        case .newWorkstream: (12, 20, 136)
+        case .scout: (12, 104, 136)
+        case .reviewBuddy: (12, 188, 136)
+        case .implement: (196, 104, 136)
+        case .review: (380, 104, 136)
+        case .merged: (564, 104, 92)
+        case .askQuestion: (12, 300, 136)
+        case .researcher: (196, 300, 136)
+        case .answered: (380, 300, 120)
+        case .retro: (380, 416, 136)
+        case .standingRules: (196, 416, 136)
         }
         return CGRect(x: x, y: y, width: width, height: cardHeight)
     }
@@ -127,7 +127,7 @@ struct WorkflowView: View {
                 WorkflowPanel(node: node, store: store, manager: manager, streams: streams, actions: actions,
                               select: { selected = $0 })
                     .id(node)
-                    .frame(minWidth: 250, idealWidth: 300, maxWidth: 420, maxHeight: .infinity)
+                    .frame(minWidth: 250, idealWidth: 290, maxWidth: 340, maxHeight: .infinity)
             }
         }
         .task(id: "\(store.period.rawValue) \(store.project)") { await store.load() }
@@ -308,6 +308,7 @@ struct WorkflowNodeCard: View {
                             .background(Color.purple, in: Capsule())
                     }
                     Text(numbers).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
