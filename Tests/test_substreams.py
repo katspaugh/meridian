@@ -365,6 +365,33 @@ class EventTests(EventCase):
         substreams.tick(streams)
         self.assertEqual(self.told, [(self.child, "Use the folder icon.")])
 
+    def test_tell_reaches_the_sub_in_its_open_terminal_after_the_first_closes(self):
+        second = "term-second"
+        with streams.database() as db:
+            db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,?)", (second, self.child, "claude", "Claude 2"))
+            db.execute("INSERT INTO activity VALUES (?,?,?,?,NULL)", (second, "sid-2", "Ready", ""))
+            db.execute("INSERT INTO closed_terminals VALUES (?)", (self.child,))
+        self.live.add(second)
+        self.assertEqual(substreams.send(streams, self.epic, self.child, "Resend the handoff."), "sent")
+        self.assertEqual(self.told, [(second, "Resend the handoff.")])
+        # A message queued while the owner types in that terminal goes there once they look away.
+        with streams.database() as db:
+            manager_store.set_setting(db, "focus", second)
+        self.assertEqual(substreams.send(streams, self.epic, self.child, "Then rebase."), "queued")
+        substreams.tick(streams)
+        self.assertEqual(len(self.told), 1)
+        with streams.database() as db:
+            manager_store.set_setting(db, "focus", "elsewhere")
+        substreams.tick(streams)
+        self.assertEqual(self.told[1:], [(second, "Then rebase.")])
+
+    def test_tell_waits_while_the_sub_has_no_open_terminal(self):
+        with streams.database() as db:
+            db.execute("INSERT INTO closed_terminals VALUES (?)", (self.child,))
+        self.assertEqual(substreams.send(streams, self.epic, self.child, "Resend."), "queued")
+        substreams.tick(streams)
+        self.assertEqual(self.told, [])
+
     def test_send_rejects_unrelated_stream(self):
         other = self.parent()
         with self.assertRaisesRegex(ValueError, "Not a sub-workstream of this workstream."):

@@ -318,6 +318,18 @@ def deliver(bridge, parent, force=False):
     return delivered
 
 
+def sub_terminal(bridge, db, stream):
+    """The sub-workstream's agent terminal to type into: its first while open, else its newest open one that runs."""
+    open_terminals = [t for t, in db.execute(
+        """SELECT t.id FROM workstream_terminals t WHERE t.stream=? AND t.id NOT LIKE 'review-%'
+           AND t.provider IN ('claude','codex') AND NOT EXISTS (SELECT 1 FROM closed_terminals c WHERE c.id=t.id)
+           ORDER BY t.id=? DESC, t.rowid DESC""", (stream, stream))]
+    if open_terminals[:1] == [stream]:
+        return stream
+    live = bridge.terminals() if open_terminals else set()
+    return next((t for t in open_terminals if t in live), None)
+
+
 def send(bridge, parent, stream, text):
     """The parent's message to one sub-workstream: typed now if it is idle, otherwise when it next is."""
     with bridge.database() as db:
@@ -328,8 +340,9 @@ def send(bridge, parent, stream, text):
         raise ValueError("Write a message for the sub-workstream.")
     with bridge.database() as db:
         waiting = db.execute("SELECT 1 FROM substream_messages WHERE stream=? AND delivered IS NULL", (stream,)).fetchone()
-        busy = waiting or focused(db, stream)  # Never paste into a prompt the owner may be typing.
-    if not busy and manager.tell(bridge, stream, text):
+        terminal = sub_terminal(bridge, db, stream)
+        busy = waiting or not terminal or focused(db, terminal)  # Never paste into a prompt the owner may be typing.
+    if not busy and manager.tell(bridge, terminal, text):
         return "sent"
     with bridge.database() as db:
         db.execute("INSERT INTO substream_messages (parent,stream,text,created) VALUES (?,?,?,?)",
@@ -340,14 +353,17 @@ def send(bridge, parent, stream, text):
 def tick(bridge):
     report_reviews(bridge)
     with bridge.database() as db:
-        pending = [(stream, message_id) for stream, message_id in db.execute(
-            """SELECT stream, min(id) FROM substream_messages WHERE delivered IS NULL
-               GROUP BY stream ORDER BY min(id)""").fetchall() if not focused(db, stream)]
-    for stream, message_id in pending:
+        pending = []
+        for stream, message_id in db.execute("""SELECT stream, min(id) FROM substream_messages WHERE delivered IS NULL
+                                                GROUP BY stream ORDER BY min(id)""").fetchall():
+            terminal = sub_terminal(bridge, db, stream)
+            if terminal and not focused(db, terminal):
+                pending.append((terminal, message_id))
+    for terminal, message_id in pending:
         # One message per tick: the next waits until the agent has taken this one and stopped again.
         with bridge.database() as db:
             text, = db.execute("SELECT text FROM substream_messages WHERE id=?", (message_id,)).fetchone()
-        if manager.tell(bridge, stream, text):
+        if manager.tell(bridge, terminal, text):
             with bridge.database() as db:
                 db.execute("UPDATE substream_messages SET delivered=? WHERE id=?", (time.time(), message_id))
     with bridge.database() as db:
