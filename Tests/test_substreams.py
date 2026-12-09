@@ -857,24 +857,49 @@ class PullTests(PullCase):
             self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
 
     def test_cleared_terminal_environment_is_not_the_owner(self):
+        # The real gate, not a mock: this test process is not the app, and everything an agent controls is forged.
         url = "https://github.com/o/r/pull/40"
         item = self.merge_message(url)
         click = ["manager-message", str(item["id"]), str(item["revision"]), "tell", "0"]
+        app = str(Path(streams.__file__).resolve().parents[1] / "MacOS" / "Meridian")
         environment = {k: v for k, v in os.environ.items() if k not in ("MERIDIAN_TERMINAL", "MERIDIAN_ISSUE")}
+        environment.update(_=app, __CFBundleIdentifier="local.meridian", XPC_SERVICE_NAME="application.local.meridian",
+                           __CF_USER_TEXT_ENCODING=os.environ.get("__CF_USER_TEXT_ENCODING", "0x1F5:0:0"))
+        out = io.StringIO()
         with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
                 patch.object(substreams.links, "repository", return_value="o/r"), \
-                patch.dict(os.environ, environment, clear=True), contextlib.redirect_stdout(io.StringIO()):
-            with patch.object(streams, "called_by_app", return_value=False):
-                streams.main(*click)
+                patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", [app]), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(streams.called_by_app())
+            streams.main(*click)
+            # The click itself ran: the prompt reached the terminal and the card closed, just without an approval.
+            self.assertEqual(json.loads(out.getvalue()), {"ok": True})
+            with streams.database() as db:
+                self.assertIsNone(manager_store.setting(db, "merge_approval:" + self.epic))
             self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
 
-    def test_app_click_through_the_bridge_approves_the_merge(self):
+    def test_bridge_started_under_a_forged_app_name_is_not_the_app(self):
+        # A real process tree: the bridge's parent is a shell started with argv[0] set to the app's path,
+        # with MERIDIAN_TERMINAL and MERIDIAN_ISSUE cleared. The kernel still reports /bin/sh as the parent.
+        app = str(Path(streams.__file__).resolve().parents[1] / "MacOS" / "Meridian")
+        code = ("import sys; sys.path.insert(0, %r); import streams; print(streams.called_by_app())"
+                % str(Path(streams.__file__).parent))
+        environment = {k: v for k, v in os.environ.items() if k not in ("MERIDIAN_TERMINAL", "MERIDIAN_ISSUE")}
+        environment.update(_=app, __CFBundleIdentifier="local.meridian", MERIDIAN_HOME=str(self.root / "home"))
+        # The trailing ":" keeps the shell from exec-ing Python in its place.
+        shell = subprocess.run([app, "-c", '"$0" -I -c "$1"; :', sys.executable, code], executable="/bin/sh",
+                               env=environment, capture_output=True, text=True, timeout=60)
+        self.assertEqual((shell.returncode, shell.stdout.strip()), (0, "False"), shell.stderr)
+
+    def test_click_whose_parent_is_the_app_approves_the_merge(self):
+        # Only the kernel's answer for the parent is stood in for: the app's own executable.
         url = "https://github.com/o/r/pull/40"
         item = self.merge_message(url)
         click = ["manager-message", str(item["id"]), str(item["revision"]), "tell", "0"]
+        app = str(Path(streams.__file__).resolve().parents[1] / "MacOS" / "Meridian")
         with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
                 patch.object(substreams.links, "repository", return_value="o/r"), \
-                patch.object(streams, "called_by_app", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+                patch.object(streams, "executable_path", return_value=app), contextlib.redirect_stdout(io.StringIO()):
             streams.main(*click)
             self.assertIsNone(self.guard(self.epic, "gh pr merge 40 --squash"))
 

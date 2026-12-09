@@ -224,6 +224,47 @@ struct LineDiff: Equatable {
     }
 }
 
+/// One edit or delete of a project's standing rules. Each keeps the rules it began from: the bridge refuses a save
+/// against newer rules, so a reload underneath can't overwrite a different rule at the same index. Only one runs
+/// at a time, so starting a delete can neither replace an open edit's base nor discard its draft.
+struct RulesEdit: Equatable {
+    private(set) var editing: Int?
+    private(set) var deleting: Int?
+    private(set) var editBase: [String] = []
+    private(set) var deleteBase: [String] = []
+
+    var idle: Bool { editing == nil && deleting == nil }
+
+    mutating func beginEdit(_ index: Int, rules: [String]) {
+        guard idle, rules.indices.contains(index) else { return }
+        editing = index
+        editBase = rules
+    }
+
+    mutating func beginDelete(_ index: Int, rules: [String]) {
+        guard idle, rules.indices.contains(index) else { return }
+        deleting = index
+        deleteBase = rules
+    }
+
+    /// The rules to save for the open edit, and the rules it began from.
+    func edited(_ draft: String) -> (rules: [String], previous: [String])? {
+        guard let editing, editBase.indices.contains(editing) else { return nil }
+        var rules = editBase
+        rules[editing] = draft
+        return (rules, editBase)
+    }
+
+    /// The rules to save for the pending delete, and the rules it began from.
+    func deleted() -> (rules: [String], previous: [String])? {
+        guard let deleting, deleteBase.indices.contains(deleting) else { return nil }
+        return (deleteBase.enumerated().filter { $0.offset != deleting }.map(\.element), deleteBase)
+    }
+
+    mutating func endEdit() { editing = nil; editBase = [] }
+    mutating func endDelete() { deleting = nil; deleteBase = [] }
+}
+
 /// Loads the Workflow documents through the bridge. Owner changes go through the same bridge from the app,
 /// which is the only caller Python accepts them from.
 @MainActor final class WorkflowStore: ObservableObject {
@@ -255,13 +296,20 @@ struct LineDiff: Equatable {
     private var readMark: Int? { savesInFlight == 0 ? savesDone : nil }
     private func fresh(_ mark: Int?) -> Bool { mark != nil && mark == savesDone && savesInFlight == 0 }
 
+    /// Runs a bridge action. Tests stand in for the bridge here.
+    private let bridge: (_ args: [String], _ input: Data) async throws -> Data
+
+    init(bridge: @escaping (_ args: [String], _ input: Data) async throws -> Data = { try await Bridge.run($0, input: $1) }) {
+        self.bridge = bridge
+    }
+
     nonisolated static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
         try JSONDecoder().decode(type, from: data)
     }
 
     /// Reads with an empty stdin, so a bridge action that saves on JSON input only ever reads here.
     private func read<T: Decodable>(_ type: T.Type, _ args: [String]) async throws -> T {
-        try Self.decode(type, try await Bridge.run(args, input: Data()))
+        try Self.decode(type, try await bridge(args, Data()))
     }
 
     /// Reloads everything the pane shows. A newer load wins over an older one still running.
@@ -301,7 +349,8 @@ struct LineDiff: Equatable {
             lastRetro = Date()
             loadError = nil
         } catch {
-            if id == loadID { loadError = Self.message(error) }
+            // A failing read waits for the regular interval too, rather than retrying the full load every tick.
+            if id == loadID { loadError = Self.message(error); lastLoad = Date() }
         }
     }
 
@@ -355,28 +404,28 @@ struct LineDiff: Equatable {
 
     func saveReviewer(_ payload: ReviewerSettingsPayload) async throws {
         try await change {
-            let data = try await Bridge.run(["reviewer-settings"], input: try JSONEncoder().encode(payload))
+            let data = try await bridge(["reviewer-settings"], try JSONEncoder().encode(payload))
             reviewer = try Self.decode(ReviewerSettings.self, data)
         }
     }
 
     func saveRequests(_ settings: ReviewRequestSettings) async throws {
         try await change {
-            let data = try await Bridge.run(["review-requests"], input: try JSONEncoder().encode(settings))
+            let data = try await bridge(["review-requests"], try JSONEncoder().encode(settings))
             requests = try Self.decode(ReviewRequestSettings.self, data)
         }
     }
 
     func saveResearcher(_ payload: ResearcherSettingsPayload) async throws {
         try await change {
-            let data = try await Bridge.run(["researcher-settings"], input: try JSONEncoder().encode(payload))
+            let data = try await bridge(["researcher-settings"], try JSONEncoder().encode(payload))
             researcher = try Self.decode(ResearcherSettings.self, data)
         }
     }
 
     func saveRetro(_ payload: RetroSettingsPayload) async throws {
         try await change {
-            let data = try await Bridge.run(["retro-settings"], input: try JSONEncoder().encode(payload))
+            let data = try await bridge(["retro-settings"], try JSONEncoder().encode(payload))
             retro = try Self.decode(RetroState.self, data)
         }
     }
@@ -384,7 +433,7 @@ struct LineDiff: Equatable {
     func saveRules(_ project: String, rules: [String], previous: [String]) async throws {
         try await change {
             let payload = RulesSavePayload(rules: rules, previousRules: previous)
-            _ = try await Bridge.run(["rules-save", project], input: try JSONEncoder().encode(payload))
+            _ = try await bridge(["rules-save", project], try JSONEncoder().encode(payload))
             self.rules = try await read([ProjectRules].self, ["rules-list", self.project])
         }
     }
@@ -392,7 +441,7 @@ struct LineDiff: Equatable {
     func decide(_ proposal: RetroProposal, apply: Bool) async throws {
         try await change {
             do {
-                let data = try await Bridge.run(["retro-decide", String(proposal.id), apply ? "apply" : "no"], input: Data())
+                let data = try await bridge(["retro-decide", String(proposal.id), apply ? "apply" : "no"], Data())
                 retro = try Self.decode(RetroState.self, data)
             } catch {
                 // A refused Apply leaves the proposal pending; show the latest state with the message.

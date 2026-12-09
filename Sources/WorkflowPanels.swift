@@ -477,6 +477,9 @@ private struct RetroSettingsEditor: View {
                 .help("Retro runs before its schedule once this many review rounds requested changes.")
                 HStack {
                     let running = manager.running.contains("retro")
+                    // The switch above writes through ManagerStore, so read it there rather than wait for retro-state.
+                    let enabled = manager.pendingEnabled["retro"] == nil
+                        && (manager.state?.bots.first(where: { $0.id == "retro" })?.enabled ?? retro.enabled)
                     Button(running ? "Running…" : "Run now") {
                         Task {
                             await manager.runBot("retro", manual: true)
@@ -484,8 +487,8 @@ private struct RetroSettingsEditor: View {
                             try? await store.refreshRules()
                         }
                     }
-                    .disabled(running || !retro.enabled)
-                    .help(retro.enabled ? "Run Retro now" : "Turn Retro on to run it")
+                    .disabled(running || !enabled)
+                    .help(enabled ? "Run Retro now" : "Turn Retro on to run it")
                     if running { ProgressView().controlSize(.small) }
                 }
                 if !retro.error.isEmpty { PanelError(retro.error) }
@@ -690,12 +693,8 @@ private struct ReviewerChangeSheet: View {
 private struct ProjectRulesEditor: View {
     let project: ProjectRules
     @ObservedObject var store: WorkflowStore
-    @State private var editing: Int?
+    @State private var edit = RulesEdit()
     @State private var draft = ""
-    @State private var deleting: Int?
-    /// The rules as they were when the edit or delete began. The bridge refuses a save against newer rules,
-    /// so a reload under an open editor can't overwrite a different rule at the same index.
-    @State private var base: [String] = []
     @State private var busy = false
     @State private var error: String?
 
@@ -715,16 +714,14 @@ private struct ProjectRulesEditor: View {
                 Text("No rules yet.").font(.caption).foregroundStyle(.secondary)
             }
             ForEach(Array(project.rules.enumerated()), id: \.offset) { index, rule in
-                if editing == index {
+                if edit.editing == index {
                     TextEditor(text: $draft).font(.callout).frame(minHeight: 70, maxHeight: 180)
                         .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
                         .accessibilityLabel("Rule text")
                     HStack {
-                        Button("Cancel") { editing = nil }
+                        Button("Cancel") { edit.endEdit() }
                         Button("Save") {
-                            var rules = base
-                            if rules.indices.contains(index) { rules[index] = draft }
-                            save(rules)
+                            if let change = edit.edited(draft) { save(change) { edit.endEdit() } }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -734,11 +731,13 @@ private struct ProjectRulesEditor: View {
                     HStack(alignment: .top, spacing: 6) {
                         Text(rule).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
-                        Button { draft = rule; base = project.rules; editing = index } label: { Image(systemName: "pencil") }
+                        Button { draft = rule; edit.beginEdit(index, rules: project.rules) } label: { Image(systemName: "pencil") }
                             .accessibilityLabel("Edit rule").help("Edit")
-                        Button { base = project.rules; deleting = index } label: { Image(systemName: "trash") }
+                        Button { edit.beginDelete(index, rules: project.rules) } label: { Image(systemName: "trash") }
                             .accessibilityLabel("Delete rule").help("Delete")
                     }
+                    // One change at a time: finish or cancel the open edit first.
+                    .disabled(!edit.idle)
                     .buttonStyle(.borderless)
                     .padding(8)
                     .card(radius: 7)
@@ -747,23 +746,24 @@ private struct ProjectRulesEditor: View {
             if let error { PanelError(error) }
         }
         .disabled(busy)
-        .confirmationDialog("Delete this rule?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+        .confirmationDialog("Delete this rule?", isPresented: Binding(get: { edit.deleting != nil },
+                                                                      set: { if !$0 { edit.endDelete() } })) {
             Button("Delete", role: .destructive) {
-                if let index = deleting { save(base.enumerated().filter { $0.offset != index }.map(\.element)) }
-                deleting = nil
+                if let change = edit.deleted() { save(change) {} }
+                edit.endDelete()
             }
         } message: {
             Text("Agents and reviewers in \(project.label) stop receiving it.")
         }
     }
 
-    private func save(_ rules: [String]) {
+    private func save(_ change: (rules: [String], previous: [String]), done: @escaping () -> Void) {
         Task {
             busy = true
             defer { busy = false }
             do {
-                try await store.saveRules(project.project, rules: rules, previous: base)
-                editing = nil
+                try await store.saveRules(project.project, rules: change.rules, previous: change.previous)
+                done()
                 error = nil
             } catch { self.error = WorkflowStore.message(error) }
         }
