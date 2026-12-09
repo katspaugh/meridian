@@ -329,6 +329,15 @@ class RetroRunTests(RetroFixture):
         with patch.object(retro.manager_brain, "consult_error", return_value="Hermes reached its provider usage limit."):
             self.assertEqual(self.run_with(None, now=WEEK * 5)["error"], "Hermes reached its provider usage limit.")
 
+    def test_failed_run_keeps_the_last_successful_run_time(self):
+        self.set("retro_last_run", "1000")
+        self.consult.side_effect = FileNotFoundError("hermes")
+        with patch.object(retro.time, "time", return_value=WEEK * 3):
+            self.assertEqual(retro.run(self.bridge, True)["error"], retro.manager_brain.INSTALL)
+        self.consult.assert_called_once()  # It got as far as asking Hermes.
+        self.assertEqual(float(self.setting("retro_last_run")), 1000)
+        self.assertEqual(retro.state(self.bridge)["last_run"], 1000)
+
     def test_run_records_event_and_last_run(self):
         evidence = [dict(stream="w1", review=self.r1), dict(stream="w2", review=self.r2)]
         self.set("retro_error", "old failure")

@@ -736,7 +736,11 @@ struct MainWindowView: View {
             // Scoped to the open workstream; in bot chats it covers every workstream.
             let scope = pane == .workstream ? selected : nil
             ManagerSlot(stream: scope, streams: store.rows,
-                        retro: scope == nil ? workflow.retro?.pending ?? [] : [], openRetro: { openWorkflow(.standingRules) },
+                        retro: scope == nil ? workflow.retro?.pending ?? [] : [], openRetro: {
+                            // The card counts every project's proposals, so show them all.
+                            workflow.project = "all"
+                            openWorkflow(.standingRules)
+                        },
                         asks: manager.state?.asks.filter { scope == nil ? !$0.stream.isEmpty : $0.stream == scope?.id } ?? [],
                         store: manager, openTerminal: { streamID, terminalID in
                 guard let stream = store.rows.first(where: { $0.id == streamID }) else { return }

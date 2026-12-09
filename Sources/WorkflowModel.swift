@@ -116,6 +116,9 @@ struct RetroProposal: Decodable, Identifiable, Equatable {
     let evidence: [RetroEvidence]
     let created: Double
     var isRule: Bool { kind == "project_rule" }
+
+    /// Whether the Standing rules panel shows it under a project filter. Reviewer proposals belong to every project.
+    func shown(in project: String) -> Bool { project == "all" || self.project.isEmpty || self.project == project }
 }
 
 /// The `retro-state` document.
@@ -265,6 +268,71 @@ struct RulesEdit: Equatable {
     mutating func endDelete() { deleting = nil; deleteBase = [] }
 }
 
+/// Edited instructions not yet saved. `base` is the text the edit started from, which the Reviewer save sends
+/// so the bridge refuses it when the instructions changed meanwhile.
+struct InstructionsDraft: Equatable {
+    private(set) var text: String?
+    private(set) var base: String?
+
+    func shown(_ current: String) -> String { text ?? current }
+
+    mutating func type(_ value: String, current: String) {
+        if text == nil { base = current }
+        text = value
+    }
+
+    /// The text to save and the text it started from, when it differs from that start.
+    func change(_ current: String) -> (text: String, previous: String)? {
+        guard let text, text != (base ?? current) else { return nil }
+        return (text, base ?? current)
+    }
+
+    mutating func clear() { text = nil; base = nil }
+}
+
+/// One repository → checkout row in the Review buddy panel.
+struct ReviewRequestRow: Identifiable, Equatable {
+    /// Saved rows are named by their repository, so the first keystroke keeps the field focused.
+    var id = UUID().uuidString
+    var repo: String
+    var folder: String
+}
+
+/// Unsaved Review buddy settings.
+struct ReviewRequestsDraft: Equatable {
+    var rows: [ReviewRequestRow]
+    var limit: Bool
+    var scope: String
+
+    init(_ settings: ReviewRequestSettings) {
+        rows = settings.reviewRequests.sorted { $0.key.lowercased() < $1.key.lowercased() }
+            .map { ReviewRequestRow(id: "saved " + $0.key, repo: $0.key, folder: $0.value) }
+        limit = settings.githubRepositories != nil
+        scope = (settings.githubRepositories ?? []).joined(separator: "\n")
+    }
+}
+
+/// An open rule edit or delete, with the text typed so far.
+struct RuleDraft: Equatable {
+    var edit = RulesEdit()
+    var text = ""
+}
+
+/// Unsaved panel edits. The panel is rebuilt whenever it closes or shows another node, so its edits live here,
+/// for as long as the app runs, and a background click never throws typed text away.
+@MainActor final class WorkflowDrafts: ObservableObject {
+    @Published var reviewer = InstructionsDraft()
+    @Published var researcher = InstructionsDraft()
+    @Published var requests: ReviewRequestsDraft?
+    @Published var rules: [String: RuleDraft] = [:]
+}
+
+/// Whether Retro's Run now button can be pressed. The switch writes through ManagerStore, so its state comes
+/// from there; retro-state only fills in before the bot list has loaded.
+func retroRunNowEnabled(running: Bool, switchPending: Bool, botEnabled: Bool?, retroEnabled: Bool) -> Bool {
+    !running && !switchPending && (botEnabled ?? retroEnabled)
+}
+
 /// Loads the Workflow documents through the bridge. Owner changes go through the same bridge from the app,
 /// which is the only caller Python accepts them from.
 @MainActor final class WorkflowStore: ObservableObject {
@@ -282,6 +350,7 @@ struct RulesEdit: Equatable {
     @Published private(set) var loading = false
     /// Whether the Workflow pane is on screen, so the regular tick keeps its numbers fresh.
     var visible = false
+    let drafts = WorkflowDrafts()
     private var loadID = 0
     private var inFlight = false
     private var lastLoad = Date.distantPast

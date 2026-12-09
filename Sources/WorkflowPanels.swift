@@ -57,7 +57,7 @@ struct WorkflowPanel: View {
             }
         case .reviewBuddy:
             BotSwitchRow(node: node, manager: manager, label: "Watch review requests")
-            ReviewRequestsEditor(store: store)
+            ReviewRequestsEditor(store: store, drafts: store.drafts)
             numbers { WorkflowStat("Review workstreams started", s?.intake.reviewBuddy) }
         case .implement:
             Text("No settings in this version.").font(.callout).foregroundStyle(.secondary)
@@ -67,7 +67,7 @@ struct WorkflowPanel: View {
                 BucketRows(title: "By model", buckets: s?.implement.byModel ?? [:], name: { $0 == "unknown" ? "Unknown model" : $0 })
             }
         case .review:
-            ReviewSettingsEditor(store: store)
+            ReviewSettingsEditor(store: store, drafts: store.drafts)
             numbers {
                 if let review = s?.review {
                     WorkflowStat("Reviews", review.rounds)
@@ -96,7 +96,7 @@ struct WorkflowPanel: View {
             QuestionAgentPicker(store: store)
             numbers { WorkflowStat("Questions asked", s?.questions.asked) }
         case .researcher:
-            ResearcherInstructionsEditor(store: store)
+            ResearcherInstructionsEditor(store: store, drafts: store.drafts)
             numbers {
                 WorkflowStat("Questions answered", s?.questions.answered)
                 WorkflowStat("Built from an answer", s?.questions.built)
@@ -225,7 +225,7 @@ private struct QuestionAgentPicker: View {
 
 private struct ResearcherInstructionsEditor: View {
     @ObservedObject var store: WorkflowStore
-    @State private var draft: String?
+    @ObservedObject var drafts: WorkflowDrafts
     @State private var saving = false
     @State private var error: String?
     @State private var restoring = false
@@ -234,7 +234,8 @@ private struct ResearcherInstructionsEditor: View {
         if let settings = store.researcher {
             VStack(alignment: .leading, spacing: 8) {
                 SectionLabel("Instructions")
-                TextEditor(text: Binding(get: { draft ?? settings.researcherPrompt }, set: { draft = $0 }))
+                TextEditor(text: Binding(get: { drafts.researcher.shown(settings.researcherPrompt) },
+                                         set: { drafts.researcher.type($0, current: settings.researcherPrompt) }))
                     .font(.callout)
                     .frame(minHeight: 140, maxHeight: 260)
                     .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
@@ -242,11 +243,11 @@ private struct ResearcherInstructionsEditor: View {
                 Text("New questions start with these instructions and the project's standing rules.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    if let draft, draft != settings.researcherPrompt {
-                        Button("Revert") { self.draft = nil }
-                        Button("Save instructions") { save(draft) }
+                    if let change = drafts.researcher.change(settings.researcherPrompt) {
+                        Button("Revert") { drafts.researcher.clear() }
+                        Button("Save instructions") { save(change.text) }
                             .buttonStyle(.borderedProminent)
-                            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(change.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } else {
                         // An empty prompt is the bridge's way back to the built-in instructions.
                         Button("Restore default…") { restoring = true }
@@ -269,7 +270,7 @@ private struct ResearcherInstructionsEditor: View {
             defer { saving = false }
             do {
                 try await store.saveResearcher(.init(researcherPrompt: text))
-                draft = nil
+                drafts.researcher.clear()
                 error = nil
             } catch { self.error = WorkflowStore.message(error) }
         }
@@ -280,9 +281,7 @@ private struct ResearcherInstructionsEditor: View {
 
 private struct ReviewSettingsEditor: View {
     @ObservedObject var store: WorkflowStore
-    @State private var draft: String?
-    /// The instructions the draft started from. A save against a newer version is refused by the bridge.
-    @State private var base: String?
+    @ObservedObject var drafts: WorkflowDrafts
     @State private var saving = false
     @State private var error: String?
 
@@ -306,25 +305,23 @@ private struct ReviewSettingsEditor: View {
                     .help(on && settings.enabled.count == 1 ? "Keep at least one reviewer on." : name)
                 }
                 SectionLabel("Instructions").padding(.top, 6)
-                TextEditor(text: Binding(get: { draft ?? settings.instructions }, set: { value in
-                    if draft == nil { base = settings.instructions }
-                    draft = value
-                }))
+                TextEditor(text: Binding(get: { drafts.reviewer.shown(settings.instructions) },
+                                         set: { drafts.reviewer.type($0, current: settings.instructions) }))
                     .font(.callout)
                     .frame(minHeight: 140, maxHeight: 260)
                     .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
                     .accessibilityLabel("Reviewer instructions")
                 Text("Both reviewers receive these instructions, then the project's standing rules, on the next handoff.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if let draft, draft != (base ?? settings.instructions) {
+                if let change = drafts.reviewer.change(settings.instructions) {
                     HStack {
-                        Button("Revert") { self.draft = nil; base = nil }
+                        Button("Revert") { drafts.reviewer.clear() }
                         Button("Save instructions") {
-                            save(ReviewerSettingsPayload(instructions: draft, previousInstructions: base ?? settings.instructions),
+                            save(ReviewerSettingsPayload(instructions: change.text, previousInstructions: change.previous),
                                  clearDraft: true)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(change.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     .controlSize(.small).disabled(saving)
                 }
@@ -340,7 +337,7 @@ private struct ReviewSettingsEditor: View {
             do {
                 try await store.saveReviewer(payload)
                 error = nil
-                if clearDraft { draft = nil; base = nil }
+                if clearDraft { drafts.reviewer.clear() }
             } catch { self.error = WorkflowStore.message(error) }
         }
     }
@@ -350,102 +347,100 @@ private struct ReviewSettingsEditor: View {
 
 private struct ReviewRequestsEditor: View {
     @ObservedObject var store: WorkflowStore
-    @State private var rows: [Row]?
-    @State private var limit = false
-    @State private var scope = ""
+    @ObservedObject var drafts: WorkflowDrafts
     @State private var saving = false
     @State private var error: String?
     @State private var saved = false
 
-    struct Row: Identifiable, Equatable {
-        let id = UUID()
-        var repo: String
-        var folder: String
-    }
-
     var body: some View {
         if let settings = store.requests {
-            let rows = self.rows ?? Self.rows(settings)
+            let draft = drafts.requests ?? ReviewRequestsDraft(settings)
             VStack(alignment: .leading, spacing: 8) {
                 SectionLabel("Repositories and checkouts")
                 Text("A review request in a repository starts a workstream in its local checkout.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                ForEach(rows) { row in
+                ForEach(draft.rows) { row in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            TextField("owner/name", text: binding(row, \.repo, rows)).textFieldStyle(.roundedBorder)
-                            Button { self.rows = rows.filter { $0.id != row.id } } label: { Image(systemName: "minus.circle") }
+                            TextField("owner/name", text: binding(row, \.repo, draft)).textFieldStyle(.roundedBorder)
+                            Button { update(draft) { $0.rows.removeAll { $0.id == row.id } } } label: { Image(systemName: "minus.circle") }
                                 .buttonStyle(.borderless).accessibilityLabel("Remove \(row.repo)").help("Remove")
                         }
                         HStack {
-                            TextField("Checkout folder", text: binding(row, \.folder, rows)).textFieldStyle(.roundedBorder)
-                            Button("Choose…") { choose(row, rows) }.controlSize(.small)
+                            TextField("Checkout folder", text: binding(row, \.folder, draft)).textFieldStyle(.roundedBorder)
+                            Button("Choose…") { choose(row, draft) }.controlSize(.small)
                         }
                     }
                     .padding(.bottom, 4)
                 }
-                Button { self.rows = rows + [Row(repo: "", folder: "")] } label: { Label("Add repository", systemImage: "plus") }
-                    .buttonStyle(.borderless)
-                Toggle("Watch only these GitHub repositories", isOn: $limit).toggleStyle(.checkbox)
-                if limit {
-                    TextField("owner/name, one per line", text: $scope, axis: .vertical)
+                Button { update(draft) { $0.rows.append(ReviewRequestRow(repo: "", folder: "")) } } label: {
+                    Label("Add repository", systemImage: "plus")
+                }
+                .buttonStyle(.borderless)
+                Toggle("Watch only these GitHub repositories",
+                       isOn: Binding(get: { draft.limit }, set: { value in update(draft) { $0.limit = value } }))
+                    .toggleStyle(.checkbox)
+                if draft.limit {
+                    TextField("owner/name, one per line",
+                              text: Binding(get: { draft.scope }, set: { value in update(draft) { $0.scope = value } }),
+                              axis: .vertical)
                         .lineLimit(2...6).textFieldStyle(.roundedBorder)
                     Text("Scout and Review buddy ignore other repositories.").font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
-                    Button("Save") { save(rows) }.buttonStyle(.borderedProminent).disabled(saving)
+                    if drafts.requests != nil {
+                        Button("Revert") { drafts.requests = nil }
+                    }
+                    Button("Save") { save(draft) }.buttonStyle(.borderedProminent).disabled(saving)
                     if saved { Text("Saved").font(.caption).foregroundStyle(.secondary) }
                 }
                 .controlSize(.small)
                 if let error { PanelError(error) }
             }
-            .onAppear { load(settings) }
         }
     }
 
-    static func rows(_ settings: ReviewRequestSettings) -> [Row] {
-        settings.reviewRequests.sorted { $0.key.lowercased() < $1.key.lowercased() }.map { Row(repo: $0.key, folder: $0.value) }
+    /// Edits start a draft from what is on screen, so the panel can close and reopen without losing them.
+    private func update(_ draft: ReviewRequestsDraft, _ change: (inout ReviewRequestsDraft) -> Void) {
+        var updated = draft
+        change(&updated)
+        drafts.requests = updated
+        saved = false
     }
 
-    private func load(_ settings: ReviewRequestSettings) {
-        rows = Self.rows(settings)
-        limit = settings.githubRepositories != nil
-        scope = (settings.githubRepositories ?? []).joined(separator: "\n")
-    }
-
-    private func binding(_ row: Row, _ field: WritableKeyPath<Row, String>, _ rows: [Row]) -> Binding<String> {
+    private func binding(_ row: ReviewRequestRow, _ field: WritableKeyPath<ReviewRequestRow, String>,
+                         _ draft: ReviewRequestsDraft) -> Binding<String> {
         Binding(get: { row[keyPath: field] }, set: { value in
-            var updated = rows
-            if let index = updated.firstIndex(where: { $0.id == row.id }) { updated[index][keyPath: field] = value }
-            self.rows = updated
-            saved = false
+            update(draft) { updated in
+                if let index = updated.rows.firstIndex(where: { $0.id == row.id }) { updated.rows[index][keyPath: field] = value }
+            }
         })
     }
 
-    private func choose(_ row: Row, _ rows: [Row]) {
+    private func choose(_ row: ReviewRequestRow, _ draft: ReviewRequestsDraft) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.prompt = "Choose checkout"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        binding(row, \.folder, rows).wrappedValue = url.path
+        binding(row, \.folder, draft).wrappedValue = url.path
     }
 
-    private func save(_ rows: [Row]) {
-        let map = Dictionary(rows.filter { !$0.repo.trimmingCharacters(in: .whitespaces).isEmpty }
+    private func save(_ draft: ReviewRequestsDraft) {
+        let map = Dictionary(draft.rows.filter { !$0.repo.trimmingCharacters(in: .whitespaces).isEmpty }
             .map { ($0.repo.trimmingCharacters(in: .whitespaces), $0.folder.trimmingCharacters(in: .whitespaces)) },
                              uniquingKeysWith: { _, last in last })
-        let repositories = scope.split(whereSeparator: { $0.isNewline || $0 == "," })
+        let repositories = draft.scope.split(whereSeparator: { $0.isNewline || $0 == "," })
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         Task {
             saving = true
             defer { saving = false }
             do {
-                try await store.saveRequests(ReviewRequestSettings(githubRepositories: limit ? repositories : nil,
+                try await store.saveRequests(ReviewRequestSettings(githubRepositories: draft.limit ? repositories : nil,
                                                                    reviewRequests: map))
                 error = nil
                 saved = true
-                if let settings = store.requests { load(settings) }
+                drafts.requests = nil
             } catch { self.error = WorkflowStore.message(error) }
         }
     }
@@ -478,8 +473,9 @@ private struct RetroSettingsEditor: View {
                 HStack {
                     let running = manager.running.contains("retro")
                     // The switch above writes through ManagerStore, so read it there rather than wait for retro-state.
-                    let enabled = manager.pendingEnabled["retro"] == nil
-                        && (manager.state?.bots.first(where: { $0.id == "retro" })?.enabled ?? retro.enabled)
+                    let canRun = retroRunNowEnabled(running: running, switchPending: manager.pendingEnabled["retro"] != nil,
+                                                    botEnabled: manager.state?.bots.first(where: { $0.id == "retro" })?.enabled,
+                                                    retroEnabled: retro.enabled)
                     Button(running ? "Running…" : "Run now") {
                         Task {
                             await manager.runBot("retro", manual: true)
@@ -487,8 +483,8 @@ private struct RetroSettingsEditor: View {
                             try? await store.refreshRules()
                         }
                     }
-                    .disabled(running || !enabled)
-                    .help(enabled ? "Run Retro now" : "Turn Retro on to run it")
+                    .disabled(!canRun)
+                    .help(canRun || running ? "Run Retro now" : "Turn Retro on to run it")
                     if running { ProgressView().controlSize(.small) }
                 }
                 if !retro.error.isEmpty { PanelError(retro.error) }
@@ -527,8 +523,19 @@ private struct StandingRulesPanel: View {
     let actions: WorkflowActions
 
     var body: some View {
-        let pending = store.retro?.pending.filter { store.project == "all" || $0.project.isEmpty || $0.project == store.project } ?? []
+        let all = store.retro?.pending ?? []
+        let pending = all.filter { $0.shown(in: store.project) }
         VStack(alignment: .leading, spacing: 16) {
+            if pending.count < all.count {
+                // The Manager card and the node badge count every project's proposals.
+                let hidden = all.count - pending.count
+                HStack {
+                    Text("\(hidden) proposal\(hidden == 1 ? "" : "s") for other projects")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Show all projects") { store.project = "all" }.controlSize(.small)
+                }
+            }
             if !pending.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionLabel("Proposed by Retro", count: pending.count)
@@ -543,7 +550,7 @@ private struct StandingRulesPanel: View {
                 Text("No project has standing rules yet.").font(.callout).foregroundStyle(.secondary)
             }
             ForEach(store.rules) { project in
-                ProjectRulesEditor(project: project, store: store)
+                ProjectRulesEditor(project: project, store: store, drafts: store.drafts)
             }
         }
     }
@@ -693,9 +700,18 @@ private struct ReviewerChangeSheet: View {
 private struct ProjectRulesEditor: View {
     let project: ProjectRules
     @ObservedObject var store: WorkflowStore
-    @State private var edit = RulesEdit()
-    @State private var draft = ""
+    @ObservedObject var drafts: WorkflowDrafts
     @State private var busy = false
+
+    /// The open edit or delete and its text, kept outside the view so closing the panel doesn't lose them.
+    private var edit: RulesEdit {
+        get { drafts.rules[project.project]?.edit ?? RulesEdit() }
+        nonmutating set { drafts.rules[project.project, default: RuleDraft()].edit = newValue }
+    }
+    private var draft: Binding<String> {
+        Binding(get: { drafts.rules[project.project]?.text ?? "" },
+                set: { drafts.rules[project.project, default: RuleDraft()].text = $0 })
+    }
     @State private var error: String?
 
     var body: some View {
@@ -715,23 +731,23 @@ private struct ProjectRulesEditor: View {
             }
             ForEach(Array(project.rules.enumerated()), id: \.offset) { index, rule in
                 if edit.editing == index {
-                    TextEditor(text: $draft).font(.callout).frame(minHeight: 70, maxHeight: 180)
+                    TextEditor(text: draft).font(.callout).frame(minHeight: 70, maxHeight: 180)
                         .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
                         .accessibilityLabel("Rule text")
                     HStack {
                         Button("Cancel") { edit.endEdit() }
                         Button("Save") {
-                            if let change = edit.edited(draft) { save(change) { edit.endEdit() } }
+                            if let change = edit.edited(draft.wrappedValue) { save(change) { edit.endEdit() } }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     .controlSize(.small)
                 } else {
                     HStack(alignment: .top, spacing: 6) {
                         Text(rule).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
-                        Button { draft = rule; edit.beginEdit(index, rules: project.rules) } label: { Image(systemName: "pencil") }
+                        Button { draft.wrappedValue = rule; edit.beginEdit(index, rules: project.rules) } label: { Image(systemName: "pencil") }
                             .accessibilityLabel("Edit rule").help("Edit")
                         Button { edit.beginDelete(index, rules: project.rules) } label: { Image(systemName: "trash") }
                             .accessibilityLabel("Delete rule").help("Delete")

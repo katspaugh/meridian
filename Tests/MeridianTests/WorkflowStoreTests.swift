@@ -147,3 +147,58 @@ private actor FakeBridge {
     edit.beginDelete(5, rules: ["A"])
     #expect(edit.idle)
 }
+
+@Test func reviewerDraftKeepsTheInstructionsItStartedFrom() {
+    var draft = InstructionsDraft()
+    #expect(draft.shown("Review the change.") == "Review the change.")
+    #expect(draft.change("Review the change.") == nil)
+    draft.type("Review the change.\nCheck tests.", current: "Review the change.")
+    // The instructions reload underneath with Retro's edit; the save still names the text the edit began from.
+    let change = draft.change("Review the change carefully.")
+    #expect(change?.text == "Review the change.\nCheck tests.")
+    #expect(change?.previous == "Review the change.")
+    draft.type("Review the change.", current: "Review the change carefully.")
+    #expect(draft.change("Review the change carefully.") == nil)  // Typed back to where it began.
+    draft.clear()
+    #expect(draft.shown("Review the change carefully.") == "Review the change carefully.")
+}
+
+@MainActor @Test func panelDraftsOutliveThePanel() {
+    // Panels read and write their edits here; the store outlives every panel, so closing one keeps them.
+    let store = WorkflowStore(bridge: { _, _ in Data() })
+    store.drafts.reviewer.type("Typed", current: "Saved")
+    store.drafts.rules["/p", default: RuleDraft()].edit.beginEdit(0, rules: ["Rule"])
+    store.drafts.rules["/p", default: RuleDraft()].text = "Rule, edited"
+    #expect(store.drafts.reviewer.shown("Saved") == "Typed")
+    #expect(store.drafts.rules["/p"]?.edit.edited("Rule, edited")?.rules == ["Rule, edited"])
+}
+
+@Test func savedRequestRowsKeepTheirIdentityAcrossRenders() {
+    let settings = ReviewRequestSettings(githubRepositories: ["o/a"], reviewRequests: ["o/b": "/b", "o/a": "/a"])
+    let first = ReviewRequestsDraft(settings), second = ReviewRequestsDraft(settings)
+    #expect(first == second)
+    #expect(first.rows.map(\.repo) == ["o/a", "o/b"])
+    #expect(first.limit && first.scope == "o/a")
+}
+
+@Test(arguments: [
+    (false, false, true as Bool?, false, true),   // The switch is on in ManagerStore before retro-state catches up.
+    (false, false, false as Bool?, true, false),  // Turned off: retro-state still says on.
+    (true, false, true as Bool?, true, false),    // Already running.
+    (false, true, true as Bool?, true, false),    // The switch is saving.
+    (false, false, nil as Bool?, true, true),     // Bots not loaded yet: retro-state decides.
+])
+func retroRunNowFollowsTheBotSwitch(running: Bool, pending: Bool, bot: Bool?, retro: Bool, expected: Bool) {
+    #expect(retroRunNowEnabled(running: running, switchPending: pending, botEnabled: bot, retroEnabled: retro) == expected)
+}
+
+@Test func proposalsOutsideTheProjectFilterAreHidden() throws {
+    let json = #"""
+    [{"id": 1, "kind": "project_rule", "project": "/a", "label": "a", "text": "t", "rationale": "", "evidence": [], "base": "", "status": "pending", "created": 0},
+     {"id": 2, "kind": "project_rule", "project": "/b", "label": "b", "text": "t", "rationale": "", "evidence": [], "base": "", "status": "pending", "created": 0},
+     {"id": 3, "kind": "reviewer_instructions", "project": "", "label": "", "text": "t", "rationale": "", "evidence": [], "base": "", "status": "pending", "created": 0}]
+    """#
+    let proposals = try WorkflowStore.decode([RetroProposal].self, Data(json.utf8))
+    #expect(proposals.filter { $0.shown(in: "all") }.map(\.id) == [1, 2, 3])
+    #expect(proposals.filter { $0.shown(in: "/a") }.map(\.id) == [1, 3])
+}

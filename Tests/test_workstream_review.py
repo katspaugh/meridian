@@ -382,3 +382,12 @@ Local evidence: run.log
         with self.assertRaisesRegex(ValueError, "Keep at least one reviewer on."):
             self.bridge_main("reviewer-settings", stdin='{"enabled":[]}')
         self.assertEqual(self.bridge_main("reviewer-settings")["enabled"], ["codex"])
+
+    def test_review_requests_action_is_owner_only(self):
+        payload = json.dumps(dict(github_repositories=["o/r"], review_requests={"o/r": str(bridge.ROOT)}))
+        with self.assertRaisesRegex(ValueError, "Only the owner"):
+            self.bridge_main("review-requests", stdin=payload, app=False)
+        self.assertEqual(self.bridge_main("review-requests", app=False)["review_requests"], {})
+        saved = self.bridge_main("review-requests", stdin=payload)
+        self.assertEqual(saved["review_requests"], {"o/r": str(bridge.ROOT)})
+        self.assertEqual(self.bridge_main("review-requests", app=False), saved)
