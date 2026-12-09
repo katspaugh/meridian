@@ -274,7 +274,8 @@ def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=Fal
             raise ValueError("Timed out starting the Codex app-server.")
         if not previous:
             import linear_workstreams
-            prompt = linear_workstreams.initial_prompt(db, key) or prompt
+            import substreams
+            prompt = linear_workstreams.initial_prompt(db, key) or substreams.initial_prompt(db, key) or prompt
         args = tui_command(path, previous, prompt, read_only)
         trace.record("Codex socket ready, starting TUI")
         tui = subprocess.Popen(args)

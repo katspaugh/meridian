@@ -1,6 +1,7 @@
 """SQLite storage and guards for the workstream manager."""
 import hashlib
 import json
+import sqlite3
 import time
 from typing import Optional
 
@@ -179,11 +180,21 @@ def note_tell(db, terminal, text, now=None):
                (text.strip(), clock(now), terminal))
 
 
+def launch_brief(db, terminal, text):
+    try:
+        row = db.execute("SELECT prompt FROM substream_briefs WHERE stream=?", (terminal,)).fetchone()
+    except sqlite3.OperationalError:
+        return False  # A store without sub-workstreams.
+    return bool(row and row[0].strip() == text)
+
+
 def record_user_prompt_time(db, terminal, prompt, now=None):
     now = clock(now)
-    row = db.execute("SELECT tell_text, tell_time FROM manager_terminals WHERE terminal=?", (terminal,)).fetchone()
+    row = db.execute("SELECT tell_text, tell_time, user_prompt_time FROM manager_terminals WHERE terminal=?",
+                     (terminal,)).fetchone()
     if row and row[0] is not None and row[1] is not None and (prompt or "").strip() == row[0] \
-            and now - row[1] < TELL_WINDOW:
+            and (now - row[1] < TELL_WINDOW or row[2] is None and launch_brief(db, terminal, row[0])):
+        # A sub-workstream's brief is its parent's, however slowly the agent started.
         return False
     terminal_row(db, terminal)
     db.execute("UPDATE manager_terminals SET user_prompt_time=? WHERE terminal=? AND (user_prompt_time IS NULL OR user_prompt_time<?)",

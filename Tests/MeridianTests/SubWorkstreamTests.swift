@@ -1,0 +1,30 @@
+import Foundation
+import Testing
+@testable import Meridian
+
+private func row(_ id: String, parent: String? = nil, state: String = "Working", created: String = "",
+                 subAttention: Bool = false) -> Meridian.Stream {
+    Meridian.Stream(terminals: [], agents: [], tasks: [], links: [], pipeline: nil,
+                    documents: [], provider: "claude", session: nil, terminalSocket: nil,
+                    sourceFolder: nil, worktreeBranch: nil, primary: nil, linearQuestions: nil,
+                    live: false, nativeView: false, id: id, title: id, folder: "/tmp",
+                    reference: "", state: state, detail: "", created: created,
+                    parentStream: parent, subAttention: subAttention)
+}
+
+@Test func topLevelExcludesChildren() {
+    let rows = [row("epic"), row("part", parent: "epic")]
+    #expect(rows.topLevel.map(\.id) == ["epic"])
+}
+
+@Test func childrenKeepCreationOrder() {
+    let rows = [row("second", parent: "epic", created: "2026-12-07T10:00:02Z"), row("epic"),
+                row("first", parent: "epic", created: "2026-12-07T10:00:01Z"), row("other", parent: "else")]
+    #expect(rows.children(of: "epic").map(\.id) == ["first", "second"])
+}
+
+@Test func parentNeedsAttentionWhenChildDoes() {
+    #expect(row("epic", subAttention: true).needsAttention)
+    #expect(!row("epic").needsAttention)
+    #expect(!row("epic", state: "Done", subAttention: true).needsAttention)
+}

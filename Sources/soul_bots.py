@@ -155,8 +155,9 @@ def run(bridge, bot, manual=False, exclude=None):
             if not manual and time.time() - last < comments.INTERVAL:
                 return
             store.set_setting(db, key, str(time.time()))
+        import substreams
         with bridge.bridge_lock():
-            rows = bridge.streams()
+            rows = substreams.managed(bridge.streams())
         args = (bridge, rows, manager.transaction, manager.brain, manager.untrusted, manager._act_one, exclude)
         if bot == "scout":
             comments.watch(*args)

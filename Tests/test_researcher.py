@@ -208,6 +208,8 @@ class QuestionStreamTests(unittest.TestCase):
     def test_question_handoff_never_dispatches_review(self):
         state, detail = streams.capture_handoff(self.owner, 'sid', 'The answer is in src.\n' + MARKER)
         self.assertEqual((state, detail), ('Review', 'The answer is in src.'))
+        labeled = 'The answer is in src.\n<!-- meridian-review\nRequest: Answer\nEvidence: Read the code\n-->'
+        self.assertEqual(streams.capture_handoff(self.owner, 'sid', labeled), ('Review', 'The answer is in src.'))
         with self.assertRaises(ValueError):
             streams.workstream_review.handoff(streams, self.owner, dict(request='r', evidence='e', files=['x']))
         with streams.database() as db:
