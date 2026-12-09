@@ -489,14 +489,14 @@ struct MainWindowView: View {
     }
 
     @ViewBuilder private func streamBranch(_ stream: Stream) -> some View {
-        let children = store.rows.listedChildren(of: stream.id, selection: selection)
+        let children = store.rows.listedChildren(of: stream.id)
         if stream.agents.isEmpty && children.isEmpty {
             sidebarRow(stream)
         } else {
             DisclosureGroup(isExpanded: Binding(
                 get: {
                     expandedStreams.contains(stream.id) || children.contains { $0.id == selection }
-                        || (!workstreamQuery.isEmpty && !children.isEmpty)
+                        || (!workstreamQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !children.isEmpty)
                 },
                 set: { if $0 { expandedStreams.insert(stream.id) } else { expandedStreams.remove(stream.id) } }
             )) {
@@ -519,21 +519,16 @@ struct MainWindowView: View {
         }
     }
 
-    /// A sub-workstream nested under the workstream that manages it.
+    /// An unfinished sub-workstream nested under the workstream that manages it.
     private func subStreamRow(_ child: Stream) -> some View {
-        let done = child.state == "Done"
-        return Button {
+        Button {
             selectTerminal(child, agent: nil)
         } label: {
             HStack(spacing: 8) {
                 AgentIcon(provider: child.provider).frame(width: 14, height: 14)
-                Text(child.title).lineLimit(1).foregroundStyle(done ? .secondary : .primary)
+                Text(child.title).lineLimit(1)
                 Spacer(minLength: 4)
-                if done {
-                    Image(systemName: "checkmark").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    StatusDot(color: stateColor(child.displayState), size: 6)
-                }
+                StatusDot(color: stateColor(child.displayState), size: 6)
             }
             .padding(.vertical, 2).contentShape(Rectangle())
         }
@@ -635,11 +630,10 @@ struct MainWindowView: View {
             $0.title.localizedStandardContains(query) || $0.id.localizedStandardContains(query)
                 || $0.projectPath.localizedStandardContains(query)
         }
-        // Sub-workstreams appear only under their parent; a match on a listed one reveals its parent.
+        // Unfinished sub-workstreams appear only under their parent; a match on one reveals its parent.
         let hitIDs = Set(hits.map(\.id))
-        let matches = query.isEmpty ? store.rows.topLevel : store.rows.topLevel.filter { stream in
-            hitIDs.contains(stream.id)
-                || store.rows.listedChildren(of: stream.id, selection: selection).contains { hitIDs.contains($0.id) }
+        let matches = query.isEmpty ? store.rows.sidebarRoots : store.rows.sidebarRoots.filter { stream in
+            hitIDs.contains(stream.id) || store.rows.listedChildren(of: stream.id).contains { hitIDs.contains($0.id) }
         }
         ForEach(Inbox.allCases, id: \.self) { box in
             let streams = matches.filter(box.includes)

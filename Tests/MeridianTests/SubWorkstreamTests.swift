@@ -23,11 +23,13 @@ private func row(_ id: String, parent: String? = nil, state: String = "Working",
     #expect(rows.children(of: "epic").map(\.id) == ["first", "second"])
 }
 
-@Test func submenuHidesCompletedChildrenUnlessSelected() {
+@Test func completedChildrenMoveFromSubmenuToCompleted() {
     let rows = [row("epic"), row("open", parent: "epic", created: "1"),
                 row("merged", parent: "epic", state: "Done", created: "2")]
-    #expect(rows.listedChildren(of: "epic", selection: nil).map(\.id) == ["open"])
-    #expect(rows.listedChildren(of: "epic", selection: "merged").map(\.id) == ["open", "merged"])
+    #expect(rows.listedChildren(of: "epic").map(\.id) == ["open"])
+    #expect(rows.sidebarRoots.map(\.id) == ["epic", "merged"])
+    #expect(rows.sidebarRoots.filter(Inbox.done.includes).map(\.id) == ["merged"])
+    #expect(rows.sidebarRoots.filter(Inbox.active.includes).map(\.id) == ["epic"])
 }
 
 @Test func parentNeedsAttentionWhenChildDoes() {
