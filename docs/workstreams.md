@@ -61,7 +61,7 @@ When an implementation is ready, its agent submits the request, change, and veri
 
 Open **Review** in the inspector to read the evidence, open screenshots, inspect the captured change, and expand each verdict. Reviewer returns actionable findings to the originating agent when it is idle. After a fix, a fresh pair reviews the new handoff. Earlier reviews remain in the inspector when their terminals finish. An interrupted or unavailable reviewer leaves a visible incomplete result. Reviewers receive the captured diff, verification summary, and attached screenshots. Recordings and log files attached under **For owner review** stay on your Mac and are excluded from the review inputs. The current limit is 2 MB of diff text and four screenshots per handoff.
 
-Open **Bots → Reviewer** for reviewed workstreams. Edit the shared instructions in **Settings → Bots → Reviewer**. The switch beside Reviewer holds queued reviews until the bot resumes.
+Open **Bots → Reviewer** for reviewed workstreams. Edit the shared instructions and turn either reviewer off in **Workflow → Review**. [See and tune the workflow](bots.md#see-and-tune-the-workflow) The switch beside Reviewer holds queued reviews until the bot resumes.
 
 ## Follow a Superpowers plan
 

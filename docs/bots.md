@@ -32,7 +32,7 @@ For an unlinked conflict, Scout can start a PR workstream using a checkout and a
 ## Route direct review requests to Review buddy
 
 1. Connect the GitHub CLI account that receives the requests. Turn on **Review buddy** in the sidebar.
-2. In `~/Library/Application Support/Meridian/manager/config.json`, add the repository and the absolute path to its existing local checkout under `review_requests`. If you already have settings in this file, keep them and add the keys you need. Replace the example repository and path below with yours.
+2. Open **Workflow**, select **Review buddy**, and add the repository with its existing local checkout under **Repositories and checkouts**, then click **Save**. The panel writes `review_requests` in `~/Library/Application Support/Meridian/manager/config.json` and keeps your other settings there. You can also edit the file by hand. Replace the example repository and path below with yours.
 
    ```json
    {
@@ -43,11 +43,31 @@ For an unlinked conflict, Scout can start a PR workstream using a checkout and a
 
 3. After the baseline check, a new review request addressed directly to you can open a Claude workstream at the PR head. Automatic reviews require a same-repository branch from an owner, member, or collaborator. Other direct requests appear as questions in Review buddy’s overview. Requests to a team are skipped.
 
-The optional `github_repositories` list limits GitHub monitoring to the named repositories. Omit it to watch all repositories, or use an empty list to watch none. A repository mapped in `review_requests` must also be in scope.
+The optional `github_repositories` list, **Watch only these GitHub repositories** in the panel, limits GitHub monitoring to the named repositories. Omit it to watch all repositories, or use an empty list to watch none. A repository mapped in `review_requests` must also be in scope.
 
 The review agent loads your user Claude settings and skips project settings and hooks from the PR branch. Its prompt calls for a single **comment** review with inline feedback and excludes approving, requesting changes, merging, and pushing. The review posts with your GitHub CLI account. Read the permission prompt if Claude asks before posting.
 
 If you already opened a workstream for the PR, Review buddy asks before starting a review there. It keeps general comment follow-ups out of its own review stream. Once the review is posted or the PR closes and the agent finishes its turn, Meridian closes the review stream. A repeat request can reopen it for the latest head.
+
+## See and tune the workflow
+
+![The Workflow screen with the Review panel open, using example data.](images/workflow.png)
+
+Select **Workflow** above **Bots** in the sidebar. Its subtitle shows the share of implementations that passed their first review in the last 30 days, or **No reviews yet**. The graph shows how work moves through Meridian: intake from **⌘N**, Scout, and Review buddy, then **Implement**, **Review**, and **Merged**. The red arc counts rounds where reviewers requested changes. Questions from **⌘⇧N** go to the read-only **Researcher**, and **Build this** counts workstreams started from an answer. The dashed purple loop is **Retro**: it reads review findings and blockers and proposes **Standing rules**, which agents and reviewers both receive.
+
+Choose **7 days**, **30 days**, or **All**, and a project, at the top. Click a node to open its settings and numbers on the right. Press **⌥⌘I** to hide or show the panel. A paused bot's node is dimmed.
+
+| Node | What you can change |
+| --- | --- |
+| **Scout**, **Review buddy** | The bot's switch. Review buddy also edits its repositories and checkouts. |
+| **Review** | The Fable and Codex reviewer switches, at least one on, and the Reviewer instructions. **Settings → Bots → Reviewer** links here. |
+| **Ask a question**, **Researcher** | The default agent for questions and the Researcher instructions. **Restore default** brings back the built-in text. |
+| **Retro** | The switch, the schedule (Weekly, Daily, or Off), how many change requests trigger an early run, and **Run now**. Retro runs in Hermes. |
+| **Standing rules** | Each project's rules, which you can edit or delete, and Retro's pending proposals. |
+
+Retro never changes anything on its own. A proposed rule shows its full text, rationale, and the reviews behind it. Click **Save** to add it or **No** to reject it. A proposed change to the Reviewer instructions opens a line diff with **Apply** and **No**. The **From Manager** card and the purple badge on **Workflow** show pending proposals. If you edited the rules or instructions after Retro made a proposal, **Apply** is refused; run Retro again. Retro proposes only issues seen in at least two workstreams and doesn't repeat a proposal you rejected.
+
+Merged counts workstreams whose pull requests you authored, since Meridian began recording merges. All settings stay in the Meridian data directory. Nothing is written into your repositories.
 
 ## Customize a bot
 
