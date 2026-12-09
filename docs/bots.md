@@ -61,7 +61,7 @@ Choose **7 days**, **30 days**, or **All**, and a project, at the top. Click a n
 | --- | --- |
 | **Scout**, **Review buddy** | The bot's switch. Review buddy also edits its repositories and checkouts. |
 | **Review** | The Fable and Codex reviewer switches, at least one on, and the Reviewer instructions. **Settings → Bots → Reviewer** links here. |
-| **Ask a question**, **Researcher** | The default agent for questions and the Researcher instructions. **Restore default** brings back the built-in text. |
+| **Ask a question**, **Researcher** | The default agent for questions and the Researcher instructions. **Restore default…** brings back the built-in text after you confirm. |
 | **Retro** | The switch, the schedule (Weekly, Daily, or Off), how many change requests trigger an early run, and **Run now**. Retro runs in Hermes. |
 | **Standing rules** | Each project's rules, which you can edit or delete, and Retro's pending proposals. |
 

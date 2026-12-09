@@ -228,6 +228,7 @@ private struct ResearcherInstructionsEditor: View {
     @State private var draft: String?
     @State private var saving = false
     @State private var error: String?
+    @State private var restoring = false
 
     var body: some View {
         if let settings = store.researcher {
@@ -248,11 +249,16 @@ private struct ResearcherInstructionsEditor: View {
                             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } else {
                         // An empty prompt is the bridge's way back to the built-in instructions.
-                        Button("Restore default") { save("") }
+                        Button("Restore default…") { restoring = true }
                     }
                 }
                 .controlSize(.small).disabled(saving)
                 if let error { PanelError(error) }
+            }
+            .confirmationDialog("Restore the default Researcher instructions?", isPresented: $restoring) {
+                Button("Restore Default", role: .destructive) { save("") }
+            } message: {
+                Text("Your edited instructions are replaced. New questions start with the built-in text.")
             }
         }
     }
@@ -663,7 +669,8 @@ private struct ReviewerChangeSheet: View {
                 Button("Cancel", action: close).keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("No") { run(false) }
-                Button("Apply") { run(true) }.keyboardShortcut(.defaultAction)
+                // No default action: a stray Return must not rewrite the Reviewer instructions.
+                Button("Apply") { run(true) }.buttonStyle(.borderedProminent)
             }
             .disabled(busy)
         }
