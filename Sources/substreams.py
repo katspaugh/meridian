@@ -77,23 +77,30 @@ def create(bridge, parent, title, brief, provider=None, terminal=None):
         raise ValueError("Give the sub-workstream a title and a brief.")
     check_cap(bridge, parent)
     meta = issue["metadata"]
-    root, branch = meta.get("worktreeRoot"), meta.get("worktreeBranch")
-    if not root or not branch or not meta.get("worktreeBase") or not links.repository(root, "origin"):
+    root, own = meta.get("worktreeRoot"), meta.get("worktreeBranch")
+    if not root or not own or not meta.get("worktreeBase") or not links.repository(root, "origin"):
         raise ValueError("Sub-workstreams need a Git workstream with a GitHub remote.")
-    default = default_branch(root)
-    git(root, "fetch", "--quiet", "--no-tags", "origin", default)
-    if git(root, "merge-base", "--is-ancestor", meta["worktreeBase"], "refs/remotes/origin/" + default,
-           check=False).returncode:
-        raise ValueError(f"This workstream did not start from {default}, so it cannot be an epic. "
-                         f"Start a new workstream from {default}.")
+    with bridge.database() as db:
+        branch = configured_epic(db, parent) or own
     warnings = []
-    if git(root, "status", "--porcelain").stdout.strip():
-        warnings.append("Uncommitted changes in this workstream are not included in the sub-workstream.")
-    pushed = git(root, "push", "--quiet", "origin", f"{branch}:refs/heads/{branch}", check=False)
-    if pushed.returncode:
-        raise ValueError("Could not push the epic branch to origin. Pull it from origin if it moved, then try again.\n"
-                         + pushed.stderr.strip()[-500:])
-    git(root, "fetch", "--quiet", "--no-tags", "origin", f"{branch}:refs/remotes/origin/{branch}")
+    if branch == own:
+        default = default_branch(root)
+        git(root, "fetch", "--quiet", "--no-tags", "origin", default)
+        if git(root, "merge-base", "--is-ancestor", meta["worktreeBase"], "refs/remotes/origin/" + default,
+               check=False).returncode:
+            raise ValueError(f"This workstream did not start from {default}, so it cannot be an epic. "
+                             f"Start a new workstream from {default}, or use an existing branch with "
+                             f"{command(bridge, 'substream-epic', parent)} BRANCH.")
+        if git(root, "status", "--porcelain").stdout.strip():
+            warnings.append("Uncommitted changes in this workstream are not included in the sub-workstream.")
+        pushed = git(root, "push", "--quiet", "origin", f"{branch}:refs/heads/{branch}", check=False)
+        if pushed.returncode:
+            raise ValueError("Could not push the epic branch to origin. Pull it from origin if it moved, then try again.\n"
+                             + pushed.stderr.strip()[-500:])
+    # A configured epic branch lives on origin; the parent's own branch is not part of it.
+    fetched = git(root, "fetch", "--quiet", "--no-tags", "origin", f"+{branch}:refs/remotes/origin/{branch}", check=False)
+    if fetched.returncode:
+        raise ValueError(f"Cannot fetch the epic branch {branch} from origin.\n" + fetched.stderr.strip()[-500:])
     tip = git(root, "rev-parse", "refs/remotes/origin/" + branch).stdout.strip()
     prompt = (brief.strip() + f"\n\nYou are a sub-workstream of {parent} ({issue['title']}), which manages you. "
               f"Your PR base is {branch}.")
@@ -146,8 +153,8 @@ def guide(bridge, key, session_start):
     text = (f"\nPrefer sub-workstreams over Task-tool subagents for parallel work that changes code. "
             "Each gets its own worktree, terminal and pull request that the owner can watch. Start one with "
             f"{command(bridge, 'substream', key)} \"Title\" \"Brief with the acceptance criteria\" [claude|codex]. "
-            f"Up to {LIMIT} can be active at once. They branch from this workstream's branch, which becomes the epic "
-            "branch, and their pull requests target it. Keep using subagents for short searches and reading.")
+            f"Up to {LIMIT} can be active at once. " + epic_text(bridge, key)
+            + " Keep using subagents for short searches and reading.")
     if not children_keys:
         return text
     text += duties(bridge, key)
@@ -163,6 +170,56 @@ def guide(bridge, key, session_start):
 def link(db, stream):
     """(parent, epic, terminal, title) when `stream` is a sub-workstream."""
     return db.execute("SELECT parent,epic,terminal,title FROM substream_links WHERE stream=?", (stream,)).fetchone()
+
+
+def configured_epic(db, parent):
+    """An existing branch chosen as the parent's epic branch, or None when the parent's own branch is the epic."""
+    return manager_store.setting(db, "epic_branch:" + parent) or None
+
+
+def set_epic(bridge, parent, branch):
+    """Use an existing branch on origin, instead of the parent's own branch, as the epic branch.
+
+    New sub-workstreams branch from it and target it, and the epic pull request is the one from it."""
+    branch = branch.strip()
+    issue_ = issue(bridge, parent)
+    if issue_["id"] != parent or issue_["status"] == "closed":
+        raise ValueError("Reopen this workstream before choosing its epic branch.")
+    if parent_of(issue_):
+        raise ValueError("A sub-workstream cannot have its own epic branch.")
+    meta = issue_.get("metadata") or {}
+    root = meta.get("worktreeRoot")
+    if not root or not meta.get("worktreeBranch") or not links.repository(root, "origin"):
+        raise ValueError("Epic branches need a Git workstream with a GitHub remote.")
+    if not branch or branch.startswith("-") or git(root, "check-ref-format", "--branch", branch, check=False).returncode:
+        raise ValueError(f"{branch!r} is not a branch name.")
+    default = default_branch(root)
+    if branch == default:
+        raise ValueError(f"The default branch {default} cannot be an epic branch.")
+    if git(root, "fetch", "--quiet", "--no-tags", "origin", f"+{branch}:refs/remotes/origin/{branch}",
+           check=False).returncode:
+        raise ValueError(f"Cannot find {branch} on origin. Push it first.")
+    issues = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []
+    open_keys = {c["id"] for c in children(issues, parent) if c["status"] != "closed"}
+    with bridge.database() as db:
+        others = sorted(s for s, epic in db.execute("SELECT stream,epic FROM substream_links WHERE parent=?", (parent,))
+                        if s in open_keys and epic != branch)
+        if others:
+            raise ValueError(f"Open sub-workstreams target another epic branch: {', '.join(others)}. "
+                             "Merge or close them first.")
+        if branch == meta["worktreeBranch"]:
+            db.execute("DELETE FROM manager_settings WHERE key=?", ("epic_branch:" + parent,))
+        else:
+            manager_store.set_setting(db, "epic_branch:" + parent, branch)
+        # The epic pull request is the one from the new branch; Meridian adopts or opens it.
+        db.execute("DELETE FROM manager_settings WHERE key=?", ("epic_pr:" + parent,))
+        manager_store.set_setting(db, "substream_offer:" + parent, "1")
+    try:
+        # Choosing a branch only adopts its pull request; a draft is opened after the first sub-workstream merge.
+        url = ensure_epic_pr(bridge, parent, create=False)
+    except Exception as error:
+        return f"Epic branch: {branch}. Its pull request could not be adopted ({str(error)[:300]})."
+    return f"Epic branch: {branch}." + (f" Epic pull request: {url}" if url else "")
 
 
 def kids(db, parent):
@@ -333,15 +390,21 @@ def issue(bridge, key):
     return json.loads(bridge.bd("show", key, "--json"))[0]
 
 
-def ensure_epic_pr(bridge, parent):
-    """Adopt or open the parent's draft pull request into the default branch, once the epic branch is ahead."""
+def ensure_epic_pr(bridge, parent, create=True):
+    """Adopt or open the parent's draft pull request into the default branch, once the epic branch is ahead.
+
+    With create=False it only adopts an open pull request, and returns None when there is none."""
     meta = issue(bridge, parent)["metadata"]
-    root, branch = meta["worktreeRoot"], meta["worktreeBranch"]
+    root = meta["worktreeRoot"]
+    with bridge.database() as db:
+        branch = configured_epic(db, parent) or meta["worktreeBranch"]
     default = default_branch(root)
     existing = branch_pull(root, branch, "open")
+    if not existing and not create:
+        return None
     if not existing:
-        git(root, "fetch", "--quiet", "--no-tags", "origin", f"{default}:refs/remotes/origin/{default}",
-            f"{branch}:refs/remotes/origin/{branch}")
+        git(root, "fetch", "--quiet", "--no-tags", "origin", f"+{default}:refs/remotes/origin/{default}",
+            f"+{branch}:refs/remotes/origin/{branch}")
         ahead = git(root, "rev-list", "--count", f"refs/remotes/origin/{default}..refs/remotes/origin/{branch}").stdout
         if not int(ahead.strip() or 0):
             return None
@@ -458,14 +521,21 @@ def close(bridge, parent, stream, reason):
 def guard(bridge, key, stream, sub, event):
     """Deny merges, wrong-base pull requests and pushes to the default branch outside the epic's rules."""
     tool, tool_input = event.get("tool_name") or "", event.get("tool_input") or {}
-    merging, pushes, bases, clicking = None, [], [], False
+    merges, pushes, bases, clicking = [], [], [], False
     if MCP_MERGE.search(tool):
-        merging = [str(tool_input.get(name)) for name in ("pullNumber", "pull_number", "number") if tool_input.get(name)]
+        owner, repo = tool_input.get("owner"), tool_input.get("repo")
+        merges.append(([str(tool_input.get(name)) for name in ("pullNumber", "pull_number", "number")
+                        if tool_input.get(name)], f"{owner}/{repo}" if owner or repo else None))
     else:
-        for tokens in segments(str(tool_input.get("command") or "")):
+        line = str(tool_input.get("command") or "")
+        # GH_REPO, or a cd before the merge, points gh at a repository the hook's cwd does not show.
+        moved = "GH_REPO" in line
+        for tokens in segments(line):
+            moved = moved or Path(tokens[0]).name in ("cd", "pushd")
             found = merge_args(tokens)
-            if found is not None and merging is None:
-                merging = found
+            if found is not None:
+                repo = explicit_repo(tokens)
+                merges.append((found, "" if repo is None and moved else repo))
             pushes += push_targets(tokens) or []
             base = pull_base(tokens)
             if base:
@@ -475,15 +545,17 @@ def guard(bridge, key, stream, sub, event):
     reason = None
     if clicking:
         reason = "Only the owner presses Meridian Manager's buttons."
-    if reason is None and merging is not None:
+    if reason is None and merges:
         if sub:
             reason = "Sub-workstreams do not merge pull requests. Your manager workstream merges them."
-        else:
-            with bridge.database() as db:
-                url = manager_store.setting(db, "epic_pr:" + stream)
-            if not approved(bridge, key, url, merging, event.get("cwd")):
-                reason = (f"Merge sub-workstream pull requests with {command(bridge, 'substream-merge', stream)} SUB. "
-                          "The epic pull request is the owner's to merge.")
+        elif any(not approved(bridge, key, merging, event.get("cwd"), repo) for merging, repo in merges):
+            reoffered = [url for merging, repo in merges if not approved(bridge, key, merging, event.get("cwd"), repo)
+                         for url in reoffer(bridge, stream, merging, event.get("cwd"), repo)]
+            reason = (f"Merge sub-workstream pull requests with {command(bridge, 'substream-merge', stream)} SUB. "
+                      "Any other pull request, such as the epic pull request, is merged only after the owner "
+                      "presses Merge on it in Meridian Manager."
+                      + (" Meridian Manager offers it to the owner again while its checks are green."
+                         if reoffered else ""))
     if reason is None and sub:
         epic = sub[1]
         for subcommand, base in bases:
@@ -603,15 +675,30 @@ def check_cap(bridge, parent):
         raise ValueError(f"This workstream already has {LIMIT} active sub-workstreams. Merge or close one first.")
 
 
+def epic_text(bridge, key):
+    with bridge.database() as db:
+        epic = configured_epic(db, key)
+    if epic:
+        return f"They branch from the epic branch {epic} and their pull requests target it."
+    return ("They branch from this workstream's branch, which becomes the epic branch, and their pull requests "
+            "target it. To make an existing branch on origin the epic branch instead, run "
+            f"{command(bridge, 'substream-epic', key)} BRANCH before starting them.")
+
+
 def duties(bridge, key):
+    with bridge.database() as db:
+        epic = configured_epic(db, key)
+    after = f"then fetch origin {epic}" if epic else "then git pull"
     return ("\nYou manage this workstream's sub-workstreams. Meridian types their updates into this terminal. "
             f"Check them with {command(bridge, 'substreams', key)}. Answer one with "
             f"{command(bridge, 'tell', key)} SUB \"message\". Once a sub-workstream's review passed and its CI is "
-            f"green, merge its pull request into the epic branch with {command(bridge, 'substream-merge', key)} SUB, "
-            "then git pull. If two conflict, tell the right one to merge the epic branch. Abandon one with "
+            f"green, merge its pull request into the epic branch{' ' + epic if epic else ''} with "
+            f"{command(bridge, 'substream-merge', key)} SUB, {after}. If two conflict, tell the right one to merge "
+            "the epic branch. Abandon one with "
             f"{command(bridge, 'substream-close', key)} SUB \"reason\". Never merge the epic pull request or "
             "anything into the default branch: that is the owner's decision. Do not open another pull request from "
-            "this branch; Meridian opens the epic draft pull request. Escalate to the owner only what you cannot decide.")
+            "the epic branch; Meridian opens or adopts the epic draft pull request. Pull requests that are not a "
+            "sub-workstream's are merged after the owner presses Merge. Escalate to the owner only what you cannot decide.")
 
 
 def offer(bridge, key, refresh=False):
@@ -862,21 +949,71 @@ def pull_base(tokens):
     return rest[1], base
 
 
-def approved(bridge, key, url, merging, cwd):
-    """Whether the owner clicked Merge on this epic pull request for this terminal; consumes the approval."""
+def explicit_repo(tokens):
+    """The repository a gh command names with -R or --repo, anywhere on its line, or None."""
+    repo = None
+    for i, token in enumerate(tokens):
+        short = re.fullmatch(r"-([A-Za-z]*)R(.*)", token)
+        if token == "--repo" and i + 1 < len(tokens):
+            repo = tokens[i + 1]
+        elif token.startswith("--repo="):
+            repo = token.split("=", 1)[1]
+        elif short:  # -R, -Rowner/repo and combined short flags such as -sR.
+            repo = short.group(2) or (tokens[i + 1] if i + 1 < len(tokens) else "")
+    return repo
+
+
+def same_repo(name, repo):
+    """Whether gh's OWNER/REPO, HOST/OWNER/REPO or repository URL `name` is `repo` (OWNER/REPO) on github.com."""
+    name = name.strip().lower().removesuffix(".git").rstrip("/")
+    for prefix in ("https://", "http://"):
+        name = name.removeprefix(prefix)
+    parts = name.split("/")
+    if len(parts) == 3 and parts[0] == "github.com":
+        parts = parts[1:]
+    return "/".join(parts) == repo.lower()
+
+
+def target(url, merging, cwd, repo):
+    """Whether the merge arguments name the pull request at `url`, in its repository."""
+    if url in merging:
+        return True
+    number = url.rstrip("/").rsplit("/", 1)[-1]
+    url_repo = "/".join(url.split("github.com/", 1)[-1].split("/")[:2])
+    if not {number, "#" + number} & set(merging):
+        return False
+    if repo is not None:
+        return same_repo(repo, url_repo)
+    return bool(cwd) and links.repository(cwd, "origin").lower() == url_repo.lower()
+
+
+def reoffer(bridge, stream, merging, cwd, repo):
+    """After a denied merge, let Meridian Manager post the Merge button again for the parent's pull request.
+
+    The button appears only when checks turn green, so a lost or expired approval would otherwise be final."""
+    with bridge.database() as db:
+        sub_urls = {u for u, in db.execute("""SELECT url FROM links WHERE stream IN
+                   (SELECT stream FROM substream_links WHERE parent=?)""", (stream,))}
+        urls = [u for u, in db.execute("SELECT url FROM links WHERE stream=? AND kind='pr'", (stream,))
+                if u not in sub_urls and target(u, merging, cwd, repo)]
+        for url in urls:
+            manager_store.set_setting(db, f"pr_green:{stream}:{url}", "0")
+    return urls
+
+
+def approved(bridge, key, merging, cwd, repo=None):
+    """Whether the owner clicked Merge on the pull request being merged, for this terminal, in the last 30 minutes.
+
+    The approval stays until it expires, so a merge that gh refuses, such as one with conflicts, can be retried.
+    It names one pull request, which merges only once.
+
+    Meridian Manager posts the Merge button for pull requests linked to the parent, and leaves out any that a
+    sub-workstream has linked."""
     with bridge.database() as db:
         stored = manager_store.setting(db, "merge_approval:" + key)
     try:
-        approved_url, when = json.loads(stored) if stored else ("", 0)
+        url, when = json.loads(stored) if stored else ("", 0)
     except (ValueError, TypeError):
         return False
-    if not url or approved_url != url or time.time() - when > 1800:
-        return False
-    number = url.rstrip("/").rsplit("/", 1)[-1]
-    if url not in merging:
-        repo = "/".join(url.split("github.com/", 1)[-1].split("/")[:2])
-        if not ({number, "#" + number} & set(merging)) or not cwd or links.repository(cwd, "origin").lower() != repo.lower():
-            return False
-    with bridge.database() as db:
-        db.execute("DELETE FROM manager_settings WHERE key=?", ("merge_approval:" + key,))
-    return True
+    return bool(url) and time.time() - when <= 1800 and target(url, merging, cwd, repo)
+
