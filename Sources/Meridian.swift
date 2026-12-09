@@ -153,6 +153,16 @@ enum Inbox: String, CaseIterable {
 }
 
 enum Bridge {
+    /// The bridge acts for the owner. An app relaunched from an agent's terminal inherits that terminal's
+    /// variables, which would make the owner's own clicks, such as Merge, look like an agent's.
+    static func environment(_ base: [String: String], traced: Bool) -> [String: String] {
+        var env = base
+        env["MERIDIAN_TERMINAL"] = nil
+        env["MERIDIAN_ISSUE"] = nil
+        if traced { env["MERIDIAN_TRACE_REFRESH"] = "1" }
+        return env
+    }
+
     static func run(_ args: [String], traceRefresh: Bool = false, input: Data? = nil) async throws -> Data {
         try await Task.detached {
             let p = Process(), output = Pipe(), stdin = Pipe()
@@ -162,10 +172,8 @@ enum Bridge {
             let traced = traceRefresh || ["create", "open", "view-agent"].contains(action)
             let stream = ["open", "view-agent"].contains(action) ? args[1] : "-"
             let context = "action=\(action) stream=\(stream)"
-            if traced {
-                WorkstreamLog.record("\(context) spawning bridge")
-                p.environment = ProcessInfo.processInfo.environment.merging(["MERIDIAN_TRACE_REFRESH": "1"]) { _, new in new }
-            }
+            if traced { WorkstreamLog.record("\(context) spawning bridge") }
+            p.environment = environment(ProcessInfo.processInfo.environment, traced: traced)
             p.standardOutput = output
             if input != nil { p.standardInput = stdin }
             let errors = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

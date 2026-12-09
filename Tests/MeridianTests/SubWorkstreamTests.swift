@@ -28,3 +28,9 @@ private func row(_ id: String, parent: String? = nil, state: String = "Working",
     #expect(!row("epic").needsAttention)
     #expect(!row("epic", state: "Done", subAttention: true).needsAttention)
 }
+
+@Test func bridgeRunsAsTheOwnerEvenWhenLaunchedFromAnAgentTerminal() {
+    let base = ["MERIDIAN_TERMINAL": "term-1", "MERIDIAN_ISSUE": "mx-1", "PATH": "/usr/bin"]
+    #expect(Bridge.environment(base, traced: false) == ["PATH": "/usr/bin"])
+    #expect(Bridge.environment(base, traced: true) == ["PATH": "/usr/bin", "MERIDIAN_TRACE_REFRESH": "1"])
+}

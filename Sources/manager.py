@@ -849,7 +849,7 @@ def message_action(bridge, message_id, revision, action, index=None, owner=True)
         return False
     with transaction(bridge) as db:
         if owner and button['label'] == 'Merge' and button['value'].startswith(MERGE_PROMPT):
-            # The owner's click is the only approval the merge guard accepts, once, for this pull request.
+            # The owner's click is the only approval the merge guard accepts: for this pull request, for 30 minutes.
             store.set_setting(db, 'merge_approval:' + button['terminal'],
                               json.dumps([button['value'][len(MERGE_PROMPT):].strip(), time.time()]))
         db.execute('UPDATE manager_messages SET seen=1,hidden=1 WHERE id=? AND revision=?', (message_id, revision))

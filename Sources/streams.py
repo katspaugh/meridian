@@ -1098,6 +1098,10 @@ def main(action, *args):
                                           next(iter(provider), None) or None, os.environ.get("MERIDIAN_TERMINAL"))
         print("\n".join([key] + warnings) + substreams.duties(sys.modules[__name__], parent))
         return
+    if action == "substream-epic":
+        parent, branch = args
+        print(substreams.set_epic(sys.modules[__name__], parent, branch))
+        return
     if action == "substreams":
         print(substreams.status(sys.modules[__name__], *args))
         return
