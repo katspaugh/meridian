@@ -182,6 +182,20 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(result["questions"], dict(asked=2, answered=1, built=1))
         self.assertEqual(result["intake"], dict(manual=0, scout=1, review_buddy=0, question=2))
 
+    def test_scout_feedback_counts(self):
+        self.stream("mx-a")
+        self.stream("mx-b", project=self.other)
+        with self.bridge.database() as db:
+            for time, stream, verdict in ((NOW - DAY, "mx-a", "tell"), (NOW - DAY, "mx-a", "tell"),
+                                          (NOW - DAY, "mx-a", "reopen"), (NOW - 2 * DAY, "mx-a", "restart"),
+                                          (NOW - DAY, "mx-b", "tell"), (NOW - 60 * DAY, "mx-b", "reopen"),
+                                          (NOW - DAY, "mx-a", "unavailable")):
+                manager_store.record_event(db, stream, "", "comments", verdict, "x", now=time)
+            manager_store.record_event(db, "mx-a", "", "manager", "tell", "x", now=NOW - DAY)
+        self.assertEqual(self.summary()["scout"], dict(resumed=1, delivered=3))
+        self.assertEqual(self.summary("all")["scout"], dict(resumed=2, delivered=3))
+        self.assertEqual(self.summary(project=self.other)["scout"], dict(resumed=0, delivered=1))
+
     def test_summary_matches_contract_keys(self):
         # The example document from the plan's Task 3, verbatim.
         contract = json.loads("""{"period":"30d","project":"all","projects":[{"key":"…","label":"meridian"}],
@@ -190,7 +204,8 @@ class ScoreTests(unittest.TestCase):
  "implement":{"handoffs":26,"by_provider":{"claude":{"episodes":15,"first_pass":10}},"by_model":{"claude-opus-5-5":{"episodes":9,"first_pass":7}}},
  "review":{"rounds":40,"incomplete":2,"episodes":26,"first_pass":16,"first_pass_rate":0.62,"rounds_to_pass":1.5,"disagreements":4,"changes_requested":10},
  "merged":19,
- "questions":{"asked":6,"answered":5,"built":2}}""")
+ "questions":{"asked":6,"answered":5,"built":2},
+ "scout":{"resumed":2,"delivered":11}}""")
         self.stream("mx-a")
         self.round("mx-a", [P, P], NOW - DAY)
 
@@ -232,7 +247,8 @@ class ScoreTests(unittest.TestCase):
             "review": {"rounds": 0, "incomplete": 0, "episodes": 0, "first_pass": 0, "first_pass_rate": None,
                        "rounds_to_pass": 0.0, "disagreements": 0, "changes_requested": 0},
             "merged": 0,
-            "questions": {"asked": 0, "answered": 0, "built": 0}})
+            "questions": {"asked": 0, "answered": 0, "built": 0},
+            "scout": {"resumed": 0, "delivered": 0}})
 
 
 if __name__ == "__main__":
