@@ -229,7 +229,27 @@ def observe(client, db, key, previous, cache, capture_handoff=None):
     return previous
 
 
-def run(key, db, directory, beads, guide, capture_handoff=None):
+def server_command(path, guide, beads, read_only=False):
+    # A question's sandbox cannot write anywhere, and a denied write fails instead of asking.
+    sandbox = (["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"'] if read_only
+               else ["-c", "sandbox_workspace_write.writable_roots=" + json.dumps([str(beads)])])
+    return ["codex", "-c", "developer_instructions=" + json.dumps(guide), *sandbox, "app-server",
+            "--listen", "unix://" + str(path)]
+
+
+def tui_command(path, previous, prompt, read_only=False):
+    args = ["codex", "--remote", "unix://" + str(path)]
+    if read_only:
+        # The TUI starts the threads, so it carries the same policy as the server.
+        args += ["-s", "read-only", "-a", "never"]
+    if previous:
+        args += ["resume", previous]
+    elif prompt:
+        args.append(prompt)
+    return args
+
+
+def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=False, prompt=None):
     path = endpoint(directory,key)
     started = time.time()
     path.unlink(missing_ok=True)
@@ -240,9 +260,7 @@ def run(key, db, directory, beads, guide, capture_handoff=None):
     signal.signal(signal.SIGHUP, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
     trace.record("starting Codex app-server")
-    server = subprocess.Popen(["codex", "-c", "developer_instructions="+json.dumps(guide),
-                               "-c", "sandbox_workspace_write.writable_roots="+json.dumps([str(beads)]), "app-server",
-                               "--listen", "unix://"+str(path)], stdin=subprocess.DEVNULL,
+    server = subprocess.Popen(server_command(path, guide, beads, read_only), stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         trace.record(f"waiting for Codex socket server_pid={server.pid}")
@@ -254,14 +272,11 @@ def run(key, db, directory, beads, guide, capture_handoff=None):
             time.sleep(.05)
         else:
             raise ValueError("Timed out starting the Codex app-server.")
-        args = ["codex", "--remote", "unix://"+str(path)]
-        if previous:
-            args += ["resume",previous]
-        else:
+        if not previous:
             import linear_workstreams
-            prompt = linear_workstreams.initial_prompt(db, key)
-            if prompt:
-                args.append(prompt)
+            import substreams
+            prompt = linear_workstreams.initial_prompt(db, key) or substreams.initial_prompt(db, key) or prompt
+        args = tui_command(path, previous, prompt, read_only)
         trace.record("Codex socket ready, starting TUI")
         tui = subprocess.Popen(args)
         trace.record(f"Codex TUI started pid={tui.pid}")

@@ -73,6 +73,8 @@ def summary(bridge, period, project, now=None):
     for key, issue in parents.items():
         if not wanted(key) or not in_period(tracker.timestamp(issue.get("created_at") or "")):
             continue
+        if issue["metadata"].get("parentStream"):
+            continue  # A sub-workstream splits up its parent's work; it is not new intake.
         origin = bridge.stream_origin(issue["metadata"], key in review_buddy)
         if origin == "from_question":
             questions["built"] += 1

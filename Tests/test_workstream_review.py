@@ -170,11 +170,17 @@ class ReviewerTests(unittest.TestCase):
                 verdict, _ = review.run_model(provider, "model", Path(item["diff"]).parent, item["rules"])
                 self.assertEqual(verdict, "PASS")
 
+    def test_json_handoff_keeps_arrows_in_text(self):
+        self.packet["evidence"] = "Clicked Save --> the file was written."
+        reply = "Done.\n" + review.MARKER + " " + json.dumps(self.packet) + " -->"
+        self.assertEqual(review.capture(bridge, self.owner, None, reply), ("Review", "Done."))
+        self.assertEqual(self.history()[0]["evidence"], self.packet["evidence"])
+
     def test_stop_handoff_captures_only_the_implementing_agent(self):
         def stop(text, **extra):
             return self.env.run_hook(self.owner, "extra-session", hook_event_name="Stop",
                                      last_assistant_message=text, **extra)
-        reply = "The change is ready.\n" + review.MARKER + json.dumps(self.packet) + " -->"
+        reply = "The change is ready.\n" + review.MARKER + " " + json.dumps(self.packet) + " -->"
         stop("Which option do you want?")
         stop(reply, agent_id="child")
         self.assertEqual(self.history(), [])
@@ -188,7 +194,7 @@ class ReviewerTests(unittest.TestCase):
         from unittest.mock import Mock
         client = Mock()
         active = True
-        reply = "Done.\n" + review.MARKER + json.dumps(self.packet) + " -->"
+        reply = "Done.\n" + review.MARKER + " " + json.dumps(self.packet) + " -->"
         def rpc(method, args):
             if method == "thread/loaded/list":
                 return {"data":["thread","child"]}
@@ -247,6 +253,63 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(columns.count("implementer_model"), 1)
         self.assertEqual(db.execute("SELECT stream,implementer_provider,implementer_model FROM workstream_reviews").fetchall(),
                          [("s", None, None)])
+
+    def stop(self, text):
+        self.env.run_hook(self.owner, "extra-session", hook_event_name="Stop", last_assistant_message=text)
+        with bridge.database() as db:
+            return db.execute("SELECT state,detail FROM activity WHERE id=?", (self.owner,)).fetchone()
+
+    def test_labeled_handoff_reads_multiline_text_and_path_lists(self):
+        (self.folder / "after.png").write_bytes(b"fixture")
+        (self.folder / "run.log").write_text("ok\n")
+        reply = """The change is ready.
+
+<!-- meridian-review
+Request: Update src.
+  Keep the old behavior: yes.
+Evidence: Ran the tests --> 83 passed.
+  - Checked the app
+    by hand
+
+  Files: none outside src
+attachments:
+- after.png
+Local evidence: run.log
+-->
+"""
+        self.assertEqual(self.stop(reply), ("Review", "The change is ready."))
+        item = self.history()[0]
+        self.assertEqual(item["request"], "Update src.\nKeep the old behavior: yes.")
+        self.assertEqual(item["evidence"], "Ran the tests --> 83 passed.\n- Checked the app\n  by hand\n\nFiles: none outside src")
+        self.assertEqual(json.loads((Path(item["diff"]).parent / "handoff.json").read_text())["files"], [])
+        self.assertEqual(Path(item["images"][0]).read_bytes(), b"fixture")
+        self.assertEqual(Path(item["localEvidence"][0]).read_text(), "ok\n")
+        self.assertNotIn("run.log", Path(item["diff"]).read_text())
+
+    def test_malformed_labeled_handoff_asks_for_the_owner(self):
+        for content in ("Request: Update src.", "Update src.\nEvidence: Ran it.", "Request: a\nRequest: b\nEvidence: c",
+                        "Request:\nEvidence: Ran it.", "Request: a\nEvidence:", "Request: a\nEvidence:\nAttachments:\n- after.png"):
+            state, detail = self.stop("Done.\n<!-- meridian-review\n" + content + "\n-->")
+            self.assertEqual(state, "Needs you")
+            self.assertIn("Reviewer could not capture this change", detail)
+        self.assertEqual(self.history(), [])
+
+    def test_quoted_handoff_example_is_not_a_handoff(self):
+        for reply in ("Use this:\n<!-- meridian-review\nRequest: a\nEvidence: b\n-->\nThen stop.",
+                      "Use this:\n```\n<!-- meridian-review\nRequest: a\nEvidence: b\n-->\n```",
+                      "See <!-- meridian-review\nRequest: a\nEvidence: b\n-->",
+                      "<!-- meridian-reviewer\nRequest: a\nEvidence: b\n-->",
+                      "Example:\n<!-- meridian-review\nRequest: a\nEvidence: b\n-->\nThat is all.\n<!-- note -->"):
+            self.assertEqual(self.stop(reply), ("Review", reply))
+        self.assertEqual(self.history(), [])
+
+    def test_indented_labeled_handoff_lists_files_for_a_plain_folder(self):
+        self.env.parent["metadata"].pop("worktreeRoot")
+        reply = "Done.\n<!-- meridian-review\n    Request: Update src.\n    Evidence: Ran it --> fine.\n    Files:\n    - src\n-->"
+        self.assertEqual(self.stop(reply), ("Review", "Done."))
+        item = self.history()[0]
+        self.assertEqual((item["request"], item["evidence"]), ("Update src.", "Ran it --> fine."))
+        self.assertEqual(Path(item["diff"]).read_text(), "File src\nafter\n")
 
     def test_non_git_snapshot_rejects_files_outside_workstream(self):
         self.env.parent["metadata"].pop("worktreeRoot")

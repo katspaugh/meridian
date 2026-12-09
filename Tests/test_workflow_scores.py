@@ -196,6 +196,11 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(self.summary("all")["scout"], dict(resumed=2, delivered=3))
         self.assertEqual(self.summary(project=self.other)["scout"], dict(resumed=0, delivered=1))
 
+    def test_sub_workstreams_are_not_intake(self):
+        self.stream("mx-epic")
+        self.stream("mx-sub", parentStream="mx-epic", epicBranch="meridian/epic", origin="manual")
+        self.assertEqual(self.summary()["intake"], dict(manual=1, scout=0, review_buddy=0, question=0))
+
     def test_summary_matches_contract_keys(self):
         # The example document from the plan's Task 3, verbatim.
         contract = json.loads("""{"period":"30d","project":"all","projects":[{"key":"…","label":"meridian"}],

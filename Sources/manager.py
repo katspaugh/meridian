@@ -151,6 +151,11 @@ def review(bridge, key, sid, event):
                     store.set_setting(db, 'project:' + row['id'], store.project_key(row))
                 store.set_setting(db, 'planned_reminder:' + key, '0')
         return NOTHING
+    if name in ("PreToolUse", "PermissionRequest", "PermissionDenied"):
+        with transaction(bridge) as db:
+            # Launch marks every terminal of a question, so no owner lookup runs before a decision.
+            if store.is_question(db, key):
+                return NOTHING  # A question stays read-only: the manager never approves anything there.
     tool, tool_input = event.get("tool_name") or "", event.get("tool_input") or {}
     subagent = bool(event.get("agent_id"))
     if name in ("PostToolUse", "PostToolUseFailure"):
@@ -354,6 +359,8 @@ def _stream_lines(row):
         if task.get("status") == "blocked":
             lines.append(f"  Blocked because: {task.get('blockedReason') or 'not given'}")
             lines.append(f"  To unblock: {task.get('unblockAction') or 'not given'}")
+    for sub in row.get("subStreams") or []:
+        lines.append(f"Sub-workstream {sub['id']} [{sub['state']}] {sub['title']}: {sub['detail']}")
     return lines
 
 
@@ -425,9 +432,12 @@ def watch_comments(bridge):
 
 
 def state(bridge):
+    import substreams
     with bridge.bridge_lock():
         rows = bridge.streams()
-    due = signature(rows)
+    # Signatures match what sweep() stores: sub-workstreams folded into their parents.
+    folded = substreams.managed(rows)
+    due = signature(folded)
     with transaction(bridge) as db:
         result = store.state(db)
         swept, sweep_time, briefed = (store.setting(db, key) for key in
@@ -447,7 +457,7 @@ def state(bridge):
     with transaction(bridge) as db:
         result["bots"] = soul_bots.statuses(bridge, db, rows, result)
     result["commentErrors"] = list(dict.fromkeys(error for bot in result["bots"] for error in bot["errors"]))
-    result["briefingStale"] = briefed != overall_signature(rows)
+    result["briefingStale"] = briefed != overall_signature(folded)
     return result
 
 
@@ -520,8 +530,9 @@ def restart(bridge, terminal):
 
 
 def _snapshot(bridge):
+    import substreams
     with bridge.bridge_lock():
-        rows = bridge.streams()
+        rows = substreams.managed(bridge.streams())
     known = {t.get("id"): row.get("id") for row in rows if row.get("state") != "Done"
              for t in row.get("terminals") or [] if isinstance(t.get("id"), str)}
     folders = list(dict.fromkeys(row["folder"] for row in rows if row.get("folder")))
@@ -803,7 +814,7 @@ def accept_messages(db, reply, rows, trigger, stream=None):
                                   project=project, rule=rule if kind == 'rule' else ''))
 
 
-def message_action(bridge, message_id, revision, action, index=None):
+def message_action(bridge, message_id, revision, action, index=None, owner=True):
     # Read the exact displayed revision; a stale click must never act on a replacement.
     with bridge.bridge_lock():
         rows = bridge.streams()
@@ -842,9 +853,16 @@ def message_action(bridge, message_id, revision, action, index=None):
     if not tell(bridge, button['terminal'], button['value']):
         return False
     with transaction(bridge) as db:
+        if owner and button['label'] == 'Merge' and button['value'].startswith(MERGE_PROMPT):
+            # The owner's click is the only approval the merge guard accepts, once, for this pull request.
+            store.set_setting(db, 'merge_approval:' + button['terminal'],
+                              json.dumps([button['value'][len(MERGE_PROMPT):].strip(), time.time()]))
         db.execute('UPDATE manager_messages SET seen=1,hidden=1 WHERE id=? AND revision=?', (message_id, revision))
         store.record_event(db, item['stream'], button['terminal'], 'button', 'tell', item['text'], {'message': button['value']})
     return True
+
+
+MERGE_PROMPT = 'The PR checks passed. Merge it: '
 
 
 def pull_messages(bridge, found):
@@ -854,11 +872,16 @@ def pull_messages(bridge, found):
     with transaction(bridge) as db:
         if store.paused(db):
             return
+        # The parent agent merges its sub-workstreams' pull requests; the owner gets no Merge button for them,
+        # even where a parent has also collected the link.
+        sub_urls = {link.get('url') for row in rows if row.get('parentStream') for link in row.get('links', [])}
         for row in rows:
-            if row.get('state') == 'Done':
+            if row.get('state') == 'Done' or row.get('parentStream'):
                 continue
             for link in row.get('links', []):
                 url = link.get('url')
+                if url in sub_urls:
+                    continue
                 pull = found.get(url)
                 if not isinstance(pull, dict):
                     continue
@@ -874,7 +897,7 @@ def pull_messages(bridge, found):
                            dict(label='Later', action='later', terminal='', value='')]
                 if terminal:
                     buttons.insert(0, dict(label='Merge', action='tell', terminal=terminal,
-                                           value='The PR checks passed. Merge it: ' + url))
+                                           value=MERGE_PROMPT + url))
                 text = 'PR #' + url.rstrip('/').split('/')[-1] + ' checks passed. Merge it?'
                 accept_messages(db, {'messages': [dict(stream=row['id'], terminal=terminal, kind='next', text=text,
                                                        buttons=buttons, newSubject=True)]}, rows, 'sweep')
@@ -885,6 +908,8 @@ def planned_reminder(bridge, key, sid):
         age = store.user_prompt_age(db, key)
         if age is None or age < 300 or store.setting(db, 'planned_reminder:' + key) == '1':
             return False
+        if store.is_question(db, key):
+            return False  # A question keeps no task list.
         if not db.execute("SELECT 1 FROM activity WHERE id=? AND session=? AND state='Working'", (key, sid)).fetchone():
             return False
     with bridge.bridge_lock():

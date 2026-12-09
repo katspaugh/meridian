@@ -69,6 +69,19 @@ struct Stream: Decodable, Identifiable {
     let live, nativeView: Bool
     let id, title, folder, reference, state, detail, created: String
     var lastUserMessage: Double? = nil
+    /// "question" for a read-only Researcher stream; the linked streams for Build this.
+    var kind: String? = nil
+    var fromQuestion: String? = nil
+    var builtAs: String? = nil
+
+    var isQuestion: Bool { kind == "question" }
+    /// Set on a sub-workstream: the workstream that manages it.
+    var parentStream: String? = nil
+    var epicBranch: String? = nil
+    /// Sub-workstream updates waiting for this workstream's agent.
+    var queuedUpdates = 0
+    /// A sub-workstream of this one needs the owner.
+    var subAttention = false
 
     var sidebarProviders: [String] {
         let providers = Set(terminals.filter { $0.live && $0.provider != "shell" }.map(\.provider))
@@ -76,16 +89,17 @@ struct Stream: Decodable, Identifiable {
     }
 
     var needsAttention: Bool {
-        state != "Done" && (state == "Needs you" || tasks.contains { $0.status == "blocked" })
+        state != "Done" && (state == "Needs you" || subAttention || tasks.contains { $0.status == "blocked" })
     }
     var displayState: String { needsAttention ? "Needs you" : state }
 }
 
 extension Stream {
     private enum CodingKeys: String, CodingKey {
-        case primary, linearQuestions, lastUserMessage, reviewHistory
+        case primary, linearQuestions, lastUserMessage, reviewHistory, kind, fromQuestion, builtAs
         case terminals, agents, tasks, links, pipeline, documents, provider, session, terminalSocket
         case sourceFolder, worktreeBranch, live, nativeView, id, title, folder, reference, state, detail, created
+        case parentStream, epicBranch, queuedUpdates, subAttention
     }
 
     /// A pipeline or document list the app cannot read is dropped, so it never fails the stream or the list.
@@ -115,6 +129,13 @@ extension Stream {
         detail = try container.decode(String.self, forKey: .detail)
         created = try container.decode(String.self, forKey: .created)
         lastUserMessage = try container.decodeIfPresent(Double.self, forKey: .lastUserMessage)
+        kind = try container.decodeIfPresent(String.self, forKey: .kind)
+        fromQuestion = try container.decodeIfPresent(String.self, forKey: .fromQuestion)
+        builtAs = try container.decodeIfPresent(String.self, forKey: .builtAs)
+        parentStream = try container.decodeIfPresent(String.self, forKey: .parentStream)
+        epicBranch = try container.decodeIfPresent(String.self, forKey: .epicBranch)
+        queuedUpdates = try container.decodeIfPresent(Int.self, forKey: .queuedUpdates) ?? 0
+        subAttention = try container.decodeIfPresent(Bool.self, forKey: .subAttention) ?? false
     }
 }
 
@@ -343,7 +364,8 @@ struct MainWindowView: View {
     @State private var collapsedProjects: Set<String> = []
     @State private var showingIdle: Set<String> = []
     @State private var workstreamQuery = ""
-    @State private var adding = false
+    /// The open New workstream sheet: a plain workstream, a question, or Build this.
+    @State private var newRequest: NewStreamRequest?
     @State private var botID = "manager"
     @State private var addingBot = false
     @State private var pane = Pane.meridian
@@ -392,12 +414,18 @@ struct MainWindowView: View {
     private func sidebarRow(_ stream: Stream) -> some View {
         let providers = stream.sidebarProviders
         let cue = stream.nextCue(pulls: store.pulls)
-        let summary = "\(stream.title) · \(stream.agentNames) · \(cue?.label ?? stream.stateLabel)"
+        let summary = "\(stream.title) · \(stream.isQuestion ? "Question · " : "")\(stream.agentNames) · \(cue?.label ?? stream.stateLabel)"
         return VStack(alignment: .leading, spacing: 3) {
             Button {
                 selectTerminal(stream, agent: nil)
             } label: {
                 HStack(spacing: 8) {
+                    if stream.isQuestion {
+                        Image(systemName: "questionmark.bubble")
+                            .frame(width: 16, height: 16)
+                            .help("Question · read-only")
+                            .accessibilityHidden(true)
+                    } else {
                     ZStack(alignment: .leading) {
                         ForEach(Array(providers.enumerated()), id: \.element) { index, provider in
                             AgentIcon(provider: provider)
@@ -419,6 +447,7 @@ struct MainWindowView: View {
                         }
                     }
                     .frame(width: 16, height: 16, alignment: .leading)
+                    }
                     Text(stream.title).lineLimit(1)
                     Spacer(minLength: 0)
                 }
@@ -472,13 +501,18 @@ struct MainWindowView: View {
     }
 
     @ViewBuilder private func streamBranch(_ stream: Stream) -> some View {
-        if stream.agents.isEmpty {
+        let children = store.rows.children(of: stream.id)
+        if stream.agents.isEmpty && children.isEmpty {
             sidebarRow(stream)
         } else {
             DisclosureGroup(isExpanded: Binding(
-                get: { expandedStreams.contains(stream.id) },
+                get: {
+                    expandedStreams.contains(stream.id) || children.contains { $0.id == selection }
+                        || (!workstreamQuery.isEmpty && !children.isEmpty)
+                },
                 set: { if $0 { expandedStreams.insert(stream.id) } else { expandedStreams.remove(stream.id) } }
             )) {
+                ForEach(children) { child in subStreamRow(child) }
                 ForEach(stream.agents) { agent in
                     Button {
                         selectTerminal(stream, agent: agent)
@@ -495,6 +529,30 @@ struct MainWindowView: View {
                 }
             } label: { sidebarRow(stream) }
         }
+    }
+
+    /// A sub-workstream nested under the workstream that manages it.
+    private func subStreamRow(_ child: Stream) -> some View {
+        let done = child.state == "Done"
+        return Button {
+            selectTerminal(child, agent: nil)
+        } label: {
+            HStack(spacing: 8) {
+                AgentIcon(provider: child.provider).frame(width: 14, height: 14)
+                Text(child.title).lineLimit(1).foregroundStyle(done ? .secondary : .primary)
+                Spacer(minLength: 4)
+                if done {
+                    Image(systemName: "checkmark").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    StatusDot(color: stateColor(child.displayState), size: 6)
+                }
+            }
+            .padding(.vertical, 2).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(switching)
+        .help(child.title + " · sub-workstream · " + child.stateLabel)
+        .accessibilityLabel(child.title + ", sub-workstream, " + child.stateLabel)
+        .listRowBackground(selectionFill(pane == .workstream && selection == child.id && agentSelection == nil))
     }
 
     private func selectTerminal(_ stream: Stream, agent: Subagent?) {
@@ -541,6 +599,7 @@ struct MainWindowView: View {
     private func terminalBar(_ stream: Stream) -> some View {
         WorkstreamTerminalBar(terminals: stream.terminals, selectedID: selectedTerminal(stream)?.id ?? "",
                               switching: switching, canAdd: !store.busy && !switching && stream.state != "Done",
+                              allowsAdd: !stream.isQuestion,
                               select: { terminal in
             rememberTerminal(terminal.id, in: stream)
             agentSelection = nil
@@ -585,9 +644,13 @@ struct MainWindowView: View {
 
     @ViewBuilder private var workstreamList: some View {
         let query = workstreamQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = query.isEmpty ? store.rows : store.rows.filter {
+        let hits = query.isEmpty ? store.rows : store.rows.filter {
             $0.title.localizedStandardContains(query) || $0.id.localizedStandardContains(query)
                 || $0.projectPath.localizedStandardContains(query)
+        }
+        // Sub-workstreams appear only under their parent; a match on one reveals its parent.
+        let matches = query.isEmpty ? store.rows.topLevel : store.rows.topLevel.filter { stream in
+            hits.contains { $0.id == stream.id || $0.parentStream == stream.id }
         }
         ForEach(Inbox.allCases, id: \.self) { box in
             let streams = matches.filter(box.includes)
@@ -729,7 +792,7 @@ struct MainWindowView: View {
                 .help(panelToggleTitle)
                 .keyboardShortcut("i", modifiers: [.command, .option])
             }
-            Button("New workstream") { adding = true }
+            Button("New workstream") { newWorkstream() }
                 .buttonStyle(HeaderButtonStyle(prominent: true))
                 .keyboardShortcut("n")
                 .help("New workstream (⌘N)")
@@ -846,7 +909,7 @@ struct MainWindowView: View {
                             }.frame(maxWidth: .infinity, alignment: .leading).background(.bar)
                         }
                     } else {
-                        Button("New workstream…") { adding = true }
+                        Button("New workstream…") { newWorkstream() }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
@@ -873,6 +936,7 @@ struct MainWindowView: View {
             }
         }
         .focusedSceneValue(\.closeWorkstreamTerminal, closeTerminalAction)
+        .focusedSceneValue(\.newQuestion, { newWorkstream(question: true) })
         .focusedSceneValue(\.openManagerChat, manager.state?.bots.contains { $0.id == "manager" } == true ? { openBot("manager") } : nil)
         .task {
             WorkstreamLog.record("terminal appearance load begin")
@@ -911,8 +975,9 @@ struct MainWindowView: View {
                 Task { await manager.refresh() }
             }
         }
-        .sheet(isPresented: $adding) {
-            NewStream(store: store, folder: recentFolders.first ?? "", recentFolders: recentFolders) { id, folder, terminal in
+        .sheet(item: $newRequest) { request in
+            NewStream(store: store, folder: request.draft?.folder ?? recentFolders.first ?? "", recentFolders: recentFolders,
+                      question: request.question, draft: request.draft) { id, folder, terminal in
                 if let terminal, let stream = store.rows.first(where: { $0.id == id }) {
                     rememberTerminal(terminal, in: stream)
                 }
@@ -926,12 +991,28 @@ struct MainWindowView: View {
                 agentSelection = nil
                 archivedAgent = nil
                 if let selected { revealProject(of: selected) }
-                adding = false
+                newRequest = nil
             }
         }
-        .alert("Workstream error", isPresented: Binding(get: { !store.error.isEmpty && !adding }, set: { if !$0 { store.error = "" } })) {
+        .alert("Workstream error", isPresented: Binding(get: { !store.error.isEmpty && newRequest == nil }, set: { if !$0 { store.error = "" } })) {
             Button("OK") { store.error = "" }
         } message: { Text(store.error) }
+    }
+
+    private func newWorkstream(question: Bool = false, draft: BuildDraft? = nil) {
+        newRequest = NewStreamRequest(question: question, draft: draft)
+    }
+
+    /// Build this: a new workstream prefilled from the question's answer.
+    private func buildFromQuestion(_ stream: Stream) {
+        Task {
+            do {
+                let data = try await Bridge.run(["build-from-question", stream.id])
+                let draft = try JSONDecoder().decode(BuildDraft.self, from: data)
+                newWorkstream(draft: BuildDraft(folder: draft.folder, provider: draft.provider, brief: draft.brief,
+                                                question: stream.id))
+            } catch { store.error = error.localizedDescription }
+        }
     }
 
     private var closeTerminalAction: (() -> Void)? {
@@ -993,8 +1074,17 @@ struct MainWindowView: View {
     private func inspector(_ stream: Stream) -> some View {
         WorkstreamInspector(stream: stream,
                             terminal: selectedTerminal(stream), busy: store.busy, blockerDestination: $blockerDestination,
+                            linked: store.rows.filter { $0.id == stream.fromQuestion || $0.id == stream.builtAs
+                                || ($0.fromQuestion != nil && $0.fromQuestion == stream.id) },
+                            buildThis: stream.isQuestion ? { buildFromQuestion(stream) } : nil,
                             clearPipeline: { Task { _ = await store.perform(["pipeline-reset", stream.id]) } },
-                            pulls: store.pulls, viewingParent: agentSelection == nil && !switching) { keepTasksOpen in
+                            pulls: store.pulls, viewingParent: agentSelection == nil && !switching,
+                            parentTitle: stream.parentStream.flatMap { id in store.rows.first { $0.id == id }?.title },
+                            children: store.rows.children(of: stream.id),
+                            openStream: { id in
+                                if let target = store.rows.first(where: { $0.id == id }) { selectTerminal(target, agent: nil) }
+                            },
+                            deliverUpdates: { Task { _ = await store.perform(["substream-deliver", stream.id]) } }) { keepTasksOpen in
             let reopening = stream.state == "Done"
             let args = [reopening ? "reopen" : "close", stream.id] + (keepTasksOpen && !reopening ? ["--force"] : [])
             Task {
@@ -1015,6 +1105,10 @@ private struct OpenManagerChatKey: FocusedValueKey {
     typealias Value = () -> Void
 }
 
+private struct NewQuestionKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 private struct CloseCommandTitleKey: FocusedValueKey {
     typealias Value = String
 }
@@ -1023,6 +1117,11 @@ extension FocusedValues {
     var openManagerChat: (() -> Void)? {
         get { self[OpenManagerChatKey.self] }
         set { self[OpenManagerChatKey.self] = newValue }
+    }
+
+    var newQuestion: (() -> Void)? {
+        get { self[NewQuestionKey.self] }
+        set { self[NewQuestionKey.self] = newValue }
     }
 
     var closeWorkstreamTerminal: (() -> Void)? {
@@ -1040,6 +1139,7 @@ extension FocusedValues {
 struct TerminalCommands: Commands {
     @FocusedValue(\.closeWorkstreamTerminal) private var closeTerminal
     @FocusedValue(\.openManagerChat) private var openManagerChat
+    @FocusedValue(\.newQuestion) private var newQuestion
     @FocusedValue(\.closeCommandTitle) private var closeTitle
 
     var body: some Commands {
@@ -1048,6 +1148,9 @@ struct TerminalCommands: Commands {
                 .keyboardShortcut("q", modifiers: .command)
         }
         CommandGroup(after: .newItem) {
+            Button("New Question") { newQuestion?() }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(newQuestion == nil)
             Button("Manager Home Chat") { openManagerChat?() }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(openManagerChat == nil)
@@ -1058,13 +1161,32 @@ struct TerminalCommands: Commands {
     }
 }
 
+struct NewStreamRequest: Identifiable {
+    let id = UUID()
+    var question = false
+    var draft: BuildDraft? = nil
+}
+
+/// The New workstream sheet's prefill for Build this, from `build-from-question`.
+struct BuildDraft: Decodable {
+    let folder, provider, brief: String
+    var question: String? = nil
+}
+
 struct NewStream: View {
     @ObservedObject var store: Store
     @Environment(\.dismiss) var dismiss
     @State var folder: String
     var recentFolders: [String]
+    /// A read-only Researcher question instead of a workstream that changes files.
+    @State var question = false
+    var draft: BuildDraft? = nil
     var created: (String, String, String?) -> Void
     @State private var reference = ""
+    @State private var questionText = ""
+    @State private var questionProvider = "claude"
+    @State private var brief = ""
+    @State private var draftProvider = "claude"
     private var githubURL: String? {
         let value = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         return value.range(of: #"(?i)^https?://github\.com/[\w.-]+/[\w.-]+/(pull|issues)/[1-9]\d*(?:[/?#].*)?$"#,
@@ -1077,6 +1199,7 @@ struct NewStream: View {
 
     private var validPreview: LinearPreview? { previewed == reference ? preview : nil }
     private var primaryAction: String {
+        if question { return "Ask" }
         if githubURL != nil { return "Open workstream" }
         if let result = validPreview, result.existing != nil {
             return result.closed ? "Reopen workstream" : "Resume workstream"
@@ -1084,13 +1207,39 @@ struct NewStream: View {
         return "Create"
     }
     @AppStorage("newStreamProvider") private var provider = "claude"
+    /// The question agent and the Build this agent never change the remembered workstream agent.
+    private var agent: Binding<String> {
+        draft != nil ? $draftProvider : question ? $questionProvider : $provider
+    }
+    private var title: String {
+        draft != nil ? "Build this" : question ? "New question" : "New workstream"
+    }
+    private var questionTitle: String {
+        let line = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+        return line.count > 80 ? String(line.prefix(79)) + "…" : line
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("New workstream").font(.title2.bold())
-            Picker("Agent", selection: $provider) {
+            HStack {
+                Text(title).font(.title2.bold())
+                Spacer()
+                if draft == nil {
+                    Toggle("Question", isOn: $question)
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help("Ask about the code without changing it (⇧⌘N)")
+                }
+            }
+            Picker("Agent", selection: agent) {
                 Text("Claude Code").tag("claude")
                 Text("Codex CLI").tag("codex")
             }.pickerStyle(.segmented)
+            if question {
+                TextField("Question", text: $questionText, prompt: Text("What do you want to know about this code?"),
+                          axis: .vertical)
+                    .lineLimit(3...8)
+            }
             HStack {
                 TextField("Working directory", text: $folder)
                 Button("Choose…") {
@@ -1136,8 +1285,21 @@ struct NewStream: View {
                     .frame(height: CGFloat(min(recentFolders.count, 4)) * 48)
                 }
             }
-            Text("Git repositories get a new branch and worktree shared by all terminals. Other folders are used directly.")
+            Text(question
+                 ? "The Researcher reads this folder in place and answers. It cannot edit files, build or run tests, and its answer is not reviewed."
+                 : "Git repositories get a new branch and worktree shared by all terminals. Other folders are used directly.")
                 .font(.caption).foregroundStyle(.secondary)
+            if let draft {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Brief").font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: $brief)
+                        .font(.callout).frame(height: 150)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.15)))
+                    Text("Creating this workstream completes the question \(draft.question ?? "") and links the two.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !question && draft == nil {
             TextField("GitHub issue, pull request, or Linear reference (optional)", text: $reference)
                 .task(id: "\(reference)|\(retry)") {
                     let value = reference
@@ -1170,20 +1332,39 @@ struct NewStream: View {
                         .disabled(store.busy || folder.isEmpty)
                 }
             } else if githubURL == nil && !reference.isEmpty { ProgressView().controlSize(.small) }
+            }
             if !store.error.isEmpty { Text(store.error).foregroundStyle(.red) }
             HStack {
                 Spacer()
                 Button("Cancel") { store.error = ""; dismiss() }.keyboardShortcut(.cancelAction)
                 if store.busy { ProgressView().controlSize(.small) }
                 Button(primaryAction) { start() }.keyboardShortcut(.defaultAction)
-                    .disabled(githubURL == nil && ((!reference.isEmpty && validPreview == nil) ||
+                    .disabled(question || draft != nil
+                              ? folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || (question ? questionTitle.isEmpty : brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                              : githubURL == nil && ((!reference.isEmpty && validPreview == nil) ||
                               (validPreview?.existing == nil && folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)))
             }.disabled(store.busy)
         }.padding(24).frame(width: 450)
+        .task {
+            if let draft {
+                brief = draft.brief
+                draftProvider = draft.provider
+            }
+            // Questions use the default question agent unless the owner picks another.
+            if let data = try? await Bridge.run(["researcher-settings"], input: Data()),
+               let settings = try? JSONDecoder().decode([String: String].self, from: data),
+               let value = settings["question_provider"] {
+                questionProvider = value
+            }
+        }
     }
 
     private func start(linkOnly: Bool = false) {
-        let args = githubURL.map { ["github-open", $0, folder, provider] } ?? (!linkOnly && validPreview != nil
+        let text = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let args = question ? ["create", questionTitle, folder, "", questionProvider, "--question", "--brief", text]
+            : draft.map { ["create", "", folder, "", draftProvider, "--from-question", $0.question ?? "", "--brief", brief] }
+            ?? githubURL.map { ["github-open", $0, folder, provider] } ?? (!linkOnly && validPreview != nil
             ? ["linear-start", reference, folder, provider, validPreview?.existing ?? "", validPreview?.issue.id ?? "",
                validPreview?.closed == true ? "1" : "0"]
             : ["create", "", folder, reference, provider])
@@ -1198,7 +1379,7 @@ struct NewStream: View {
             let terminal = agents.first(where: \.live) ?? agents.first
             var terminalID = terminal?.id ?? id
             if row != nil && agents.isEmpty {
-                terminalID = await store.perform(["add-terminal", id, provider]) ?? id
+                terminalID = await store.perform(["add-terminal", id, agent.wrappedValue]) ?? id
             } else if terminal?.live != true {
                 _ = await store.perform(["open", terminalID])
             }
