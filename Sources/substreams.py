@@ -176,7 +176,7 @@ def owner_turn(db, terminal):
 
 
 def handed_off(reply):
-    return reply.rstrip().rpartition("\n")[2].strip().startswith(workstream_review.MARKER)
+    return workstream_review.split_handoff(reply) is not None
 
 
 def turn_ended(bridge, key, reply):

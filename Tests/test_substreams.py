@@ -281,9 +281,12 @@ class EventTests(EventCase):
         streams.capture_handoff(self.epic, "sid-" + self.epic, "Parent turn.")
         self.assertEqual(len(self.events()), 1)
 
+    LABELED = "Done.\n\n<!-- meridian-review\nRequest: Nest the rows.\nEvidence: Ran the tests.\n  All passed.\n-->"
+
     def test_handoff_waits_for_review_verdict(self):
         with patch.object(streams.workstream_review, "capture", return_value=("Review", "Done")):
             streams.capture_handoff(self.child, "sid", 'Done\n<!-- meridian-review {"request":"a","evidence":"b"} -->')
+            streams.capture_handoff(self.child, "sid", self.LABELED)
         self.assertEqual(self.events(), [])
         self.finish_review(["Reviewing", "Passed"])
         substreams.report_reviews(streams)
@@ -341,6 +344,13 @@ class EventTests(EventCase):
         with streams.database() as db:
             self.assertEqual(manager_store.nudges(db, self.epic), 0)
             self.assertEqual(db.execute("SELECT state FROM activity WHERE id=?", (self.epic,)).fetchone()[0], "Working")
+
+    def test_parent_handoff_stop_is_left_to_the_normal_path(self):
+        streams.capture_handoff(self.child, "sid", "Done with the rows.")
+        self.live.add(self.child)
+        event = dict(hook_event_name="Stop", last_assistant_message=self.LABELED)
+        self.assertIsNone(substreams.hook_outcome(streams, self.epic, "sid-" + self.epic, event))
+        self.assertIsNone(self.events()[0][2])
 
     def test_parent_stop_holds_queue_during_owner_conversation(self):
         streams.capture_handoff(self.child, "sid", "Done with the rows.")
