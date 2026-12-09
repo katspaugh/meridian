@@ -162,6 +162,16 @@ enum Inbox: String, CaseIterable {
 }
 
 enum Bridge {
+    /// The bridge acts for the owner. An app relaunched from an agent's terminal inherits that terminal's
+    /// variables, which would make the owner's own clicks, such as Merge, look like an agent's.
+    static func environment(_ base: [String: String], traced: Bool) -> [String: String] {
+        var env = base
+        env["MERIDIAN_TERMINAL"] = nil
+        env["MERIDIAN_ISSUE"] = nil
+        if traced { env["MERIDIAN_TRACE_REFRESH"] = "1" }
+        return env
+    }
+
     static func run(_ args: [String], traceRefresh: Bool = false, input: Data? = nil) async throws -> Data {
         try await Task.detached {
             let p = Process(), output = Pipe(), stdin = Pipe()
@@ -171,10 +181,8 @@ enum Bridge {
             let traced = traceRefresh || ["create", "open", "view-agent"].contains(action)
             let stream = ["open", "view-agent"].contains(action) ? args[1] : "-"
             let context = "action=\(action) stream=\(stream)"
-            if traced {
-                WorkstreamLog.record("\(context) spawning bridge")
-                p.environment = ProcessInfo.processInfo.environment.merging(["MERIDIAN_TRACE_REFRESH": "1"]) { _, new in new }
-            }
+            if traced { WorkstreamLog.record("\(context) spawning bridge") }
+            p.environment = environment(ProcessInfo.processInfo.environment, traced: traced)
             p.standardOutput = output
             if input != nil { p.standardInput = stdin }
             let errors = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -501,14 +509,14 @@ struct MainWindowView: View {
     }
 
     @ViewBuilder private func streamBranch(_ stream: Stream) -> some View {
-        let children = store.rows.children(of: stream.id)
+        let children = store.rows.listedChildren(of: stream.id)
         if stream.agents.isEmpty && children.isEmpty {
             sidebarRow(stream)
         } else {
             DisclosureGroup(isExpanded: Binding(
                 get: {
                     expandedStreams.contains(stream.id) || children.contains { $0.id == selection }
-                        || (!workstreamQuery.isEmpty && !children.isEmpty)
+                        || (!workstreamQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !children.isEmpty)
                 },
                 set: { if $0 { expandedStreams.insert(stream.id) } else { expandedStreams.remove(stream.id) } }
             )) {
@@ -531,21 +539,16 @@ struct MainWindowView: View {
         }
     }
 
-    /// A sub-workstream nested under the workstream that manages it.
+    /// An unfinished sub-workstream nested under the workstream that manages it.
     private func subStreamRow(_ child: Stream) -> some View {
-        let done = child.state == "Done"
-        return Button {
+        Button {
             selectTerminal(child, agent: nil)
         } label: {
             HStack(spacing: 8) {
                 AgentIcon(provider: child.provider).frame(width: 14, height: 14)
-                Text(child.title).lineLimit(1).foregroundStyle(done ? .secondary : .primary)
+                Text(child.title).lineLimit(1)
                 Spacer(minLength: 4)
-                if done {
-                    Image(systemName: "checkmark").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    StatusDot(color: stateColor(child.displayState), size: 6)
-                }
+                StatusDot(color: stateColor(child.displayState), size: 6)
             }
             .padding(.vertical, 2).contentShape(Rectangle())
         }
@@ -648,9 +651,10 @@ struct MainWindowView: View {
             $0.title.localizedStandardContains(query) || $0.id.localizedStandardContains(query)
                 || $0.projectPath.localizedStandardContains(query)
         }
-        // Sub-workstreams appear only under their parent; a match on one reveals its parent.
-        let matches = query.isEmpty ? store.rows.topLevel : store.rows.topLevel.filter { stream in
-            hits.contains { $0.id == stream.id || $0.parentStream == stream.id }
+        // Unfinished sub-workstreams appear only under their parent; a match on one reveals its parent.
+        let hitIDs = Set(hits.map(\.id))
+        let matches = query.isEmpty ? store.rows.sidebarRoots : store.rows.sidebarRoots.filter { stream in
+            hitIDs.contains(stream.id) || store.rows.listedChildren(of: stream.id).contains { hitIDs.contains($0.id) }
         }
         ForEach(Inbox.allCases, id: \.self) { box in
             let streams = matches.filter(box.includes)

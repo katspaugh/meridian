@@ -151,6 +151,15 @@ class ReviewerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "closed"):
             bridge.terminal_issue(self.started[0])
 
+    def test_markdown_emphasis_around_the_verdict_is_accepted(self):
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.complete_pair("**CHANGES REQUESTED**\n\nsrc:1 breaks the request.")
+        self.assertEqual(self.history()[0]["status"], "Changes requested")
+        self.assertEqual([review.verdict(text) for text in ("## PASS", "`PASS`", "Pass.", "PASSED", "**PASS** with notes")],
+                         ["PASS", "PASS", "PASS", None, None])
+
     def test_owner_log_is_archived_locally_and_excluded_from_both_model_inputs(self):
         log = self.folder / "result.log"
         log.write_text("owner-only fixture detail")

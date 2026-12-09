@@ -11,9 +11,18 @@ extension Array where Element == Stream {
     /// Workstreams that are not sub-workstreams of another.
     var topLevel: [Stream] { filter { $0.parentStream == nil } }
 
+    /// The sidebar's own rows: top-level workstreams, plus completed sub-workstreams, which leave
+    /// their parent's list for **Completed**.
+    var sidebarRoots: [Stream] { filter { $0.parentStream == nil || $0.state == "Done" } }
+
     /// The sub-workstreams of `id`, oldest first.
     func children(of id: String) -> [Stream] {
         filter { $0.parentStream == id }.sorted { $0.created < $1.created }
+    }
+
+    /// The sub-workstreams the sidebar lists under `id`; completed ones show under **Completed** instead.
+    func listedChildren(of id: String) -> [Stream] {
+        children(of: id).filter { $0.state != "Done" }
     }
 }
 
