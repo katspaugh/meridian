@@ -35,6 +35,7 @@ import manager_reviews
 import bot_profiles
 import soul_bots
 import workstream_review
+import retro
 
 import meridian_paths
 
@@ -588,6 +589,12 @@ def streams():
             links.backfill(db, key, transcript, folders.get(key))
         for issue in parents.values():
             links.collect(db, issue['id'], issue.get('external_ref') or '')
+        try:
+            for issue in issues:
+                if issue.get("parent") in parents and issue.get("status") == "blocked":
+                    retro.observe_blockers(db, issue["parent"], [issue], time.time())
+        except sqlite3.Error as exc:
+            trace.record(f"blocker history failed type={type(exc).__name__}")
         reviews = {key: workstream_review.history(db, key) for key in parents}
         bots_paused = manager_store.paused(db, "reviewer", ROOT)
         primary = linear.cards(db)
@@ -1075,6 +1082,11 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action in retro.ACTIONS:
+        if action in retro.OWNER_ACTIONS and not called_by_app():
+            raise ValueError("Only the owner changes standing rules, Reviewer instructions and Retro settings, from the Meridian app.")
+        print(json.dumps(retro.command(sys.modules[__name__], action, args, sys.stdin)))
+        return
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
         message_id, revision, verb, *index = args
