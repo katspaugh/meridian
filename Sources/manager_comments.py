@@ -431,7 +431,7 @@ def open_stream(bridge, rows, transaction, item):
     if not found:
         return False
     try:
-        stream = bridge.open_github_stream(item['target'], *found, brief=CONFLICT_MESSAGE)
+        stream = bridge.open_github_stream(item['target'], *found, brief=CONFLICT_MESSAGE, origin='scout')
     except Exception:
         # Never store the error: git and gh output can contain sensitive data.
         with transaction(bridge) as db:

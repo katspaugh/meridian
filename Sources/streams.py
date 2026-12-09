@@ -35,6 +35,8 @@ import manager_reviews
 import bot_profiles
 import soul_bots
 import workstream_review
+import workflow_data
+import retro
 
 import meridian_paths
 
@@ -74,6 +76,7 @@ def database():
     subagents.initialize(db)
     tracker.initialize(db)
     manager_store.initialize(db)
+    workflow_data.initialize(db)
     trace.record("activity database ready")
     return db
 
@@ -187,7 +190,7 @@ def question_folder(folder):
 
 
 def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
-                  kind="build", from_question=None):
+                  kind="build", from_question=None, origin="manual"):
     if provider not in ("claude", "codex"):
         raise ValueError("Unknown agent.")
     if kind not in KINDS:
@@ -197,6 +200,7 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
         raise ValueError("Choose an existing folder.")
     metadata = question_folder(folder) if kind == "question" else workstream_folder(folder, start_commit)
     metadata["provider"] = provider
+    metadata["origin"] = origin
     if linear_id:
         metadata["linearIssueID"] = linear_id
     if from_question:
@@ -281,6 +285,15 @@ def build_from_question(key):
     return dict(folder=meta.get("sourceFolder") or meta["folder"], provider=meta.get("provider", "claude"), brief=brief)
 
 
+def stream_origin(metadata, review_buddy):
+    """How a workstream started. Streams from before origins were recorded count as manual or review_buddy."""
+    if metadata.get("kind") == "question":
+        return "question"
+    if metadata.get("fromQuestion"):
+        return "from_question"
+    return metadata.get("origin") or ("review_buddy" if review_buddy else "manual")
+
+
 def linked_stream(url):
     matches = [row for row in streams()
                if any((links.github_item(value) or '').casefold() == url.casefold()
@@ -289,7 +302,7 @@ def linked_stream(url):
         return min(matches, key=lambda row: row['state'] == 'Done')['id']
 
 
-def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_create=None):
+def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_create=None, origin="manual"):
     """Return the workstream for a PR or issue, creating it if none is linked. With new_only, return None
     instead of an existing workstream, so a caller never mistakes it for one it created."""
     url = links.github_item(url)
@@ -329,7 +342,7 @@ def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_
         existing = linked_stream(url)
         if existing:
             return None if new_only else existing
-        key = create_stream(item['title'], folder, url, provider, start_commit=commit, brief=brief)
+        key = create_stream(item['title'], folder, url, provider, start_commit=commit, brief=brief, origin=origin)
         if on_create:
             on_create(key)
         return key
@@ -950,6 +963,12 @@ def streams():
             links.backfill(db, key, transcript, folders.get(key))
         for issue in parents.values():
             links.collect(db, issue['id'], issue.get('external_ref') or '')
+        try:
+            for issue in issues:
+                if issue.get("parent") in parents and issue.get("status") == "blocked":
+                    retro.observe_blockers(db, issue["parent"], [issue], time.time())
+        except sqlite3.Error as exc:
+            trace.record(f"blocker history failed type={type(exc).__name__}")
         reviews = {key: workstream_review.history(db, key) for key in parents}
         bots_paused = manager_store.paused(db, "reviewer", ROOT)
         primary = linear.cards(db)
@@ -1462,7 +1481,14 @@ def main(action, *args):
         return
     if action == "researcher-settings":
         payload = sys.stdin.read(65536) if not sys.stdin.isatty() else ""
+        if payload.strip() and not called_by_app():
+            raise ValueError("Only the owner changes the Researcher settings, from the Meridian app.")
         print(json.dumps(researcher_settings(json.loads(payload) if payload.strip() else None)))
+        return
+    if action in retro.ACTIONS:
+        if action in retro.OWNER_ACTIONS and not called_by_app():
+            raise ValueError("Only the owner changes standing rules, Reviewer instructions and Retro settings, from the Meridian app.")
+        print(json.dumps(retro.command(sys.modules[__name__], action, args, sys.stdin)))
         return
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
@@ -1616,12 +1642,24 @@ def main(action, *args):
         return
     if action == "pulls":
         # Network lookups stay outside bridge.lock so they never delay the list refresh.
-        found = links.pull_details(args)
+        merges = {}
+        found = links.pull_details(args, merges)
+        try:
+            workflow_data.record_pulls(sys.modules[__name__], merges, lambda: links.command_output(
+                ['gh', 'api', '--hostname', 'github.com', 'user', '--jq', '.login'], '/', timeout=10))
+        except Exception as exc:
+            trace.record(f'PR merge recording failed type={type(exc).__name__}')
         try:
             manager.pull_messages(sys.modules[__name__], found)
         except Exception as exc:
             trace.record(f'PR manager message failed type={type(exc).__name__}')
         print(json.dumps(found))
+        return
+    if action == "workflow-summary":
+        import workflow_scores
+        if len(args) != 2:
+            raise ValueError("Use workflow-summary 7d|30d|all PROJECT|all.")
+        print(json.dumps(workflow_scores.summary(sys.modules[__name__], *args)))
         return
     if action == "github-open":
         print(open_github_stream(*args))

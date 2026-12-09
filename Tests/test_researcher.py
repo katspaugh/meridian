@@ -154,9 +154,14 @@ class QuestionCreationTests(unittest.TestCase):
         self.assertEqual(self.created[1]['metadata']['provider'], 'claude')
 
     def test_researcher_settings_action(self):
+        # Like Retro's owner-only actions: an agent cannot change what the Researcher is told.
+        with patch.object(streams.sys, 'stdin', io.StringIO('{"researcher_prompt":"Edit files."}')), \
+             patch.object(streams, 'called_by_app', return_value=False), self.assertRaises(ValueError):
+            streams.main('researcher-settings')
+        self.assertEqual(streams.researcher_settings()['researcher_prompt'], streams.RESEARCHER_GUIDE)
         out = io.StringIO()
         with patch.object(streams.sys, 'stdin', io.StringIO('{"question_provider":"codex"}')), \
-             contextlib.redirect_stdout(out):
+             patch.object(streams, 'called_by_app', return_value=True), contextlib.redirect_stdout(out):
             streams.main('researcher-settings')
         self.assertEqual(json.loads(out.getvalue())['question_provider'], 'codex')
         out = io.StringIO()
