@@ -156,7 +156,8 @@ def _start(bridge, rows, transaction, url, repo, association, folder, me, now):
             db.execute('INSERT OR IGNORE INTO review_streams VALUES (?)', (key,))
             store.record_event(db, key, '', 'reviews', 'create', 'Started a review workstream for ' + url)
 
-    key = bridge.open_github_stream(url, folder, 'claude', brief=REVIEW_BRIEF, new_only=True, on_create=register)
+    key = bridge.open_github_stream(url, folder, 'claude', brief=REVIEW_BRIEF, new_only=True, on_create=register,
+                                    origin='review_buddy')
     if key is None:
         # Another bot or the user opened it after our snapshot. Recheck it on the next poll.
         return

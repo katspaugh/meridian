@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,80 @@ def initialize(db):
         terminal TEXT PRIMARY KEY, review INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
         status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
         UNIQUE(review,provider))""")
+    # Older databases predate the implementer columns. Concurrent bridges may race to add them.
+    present = {row[1] for row in db.execute("PRAGMA table_info(workstream_reviews)")}
+    for column in ("implementer_provider", "implementer_model"):
+        if column not in present:
+            try:
+                db.execute(f"ALTER TABLE workstream_reviews ADD COLUMN {column} TEXT")
+            except sqlite3.OperationalError as error:
+                if "duplicate column" not in str(error):
+                    raise
+
+
+def tail_lines(path, size=512 * 1024):
+    """The complete lines at the end of a JSONL file, newest first. Splits on newlines only."""
+    with open(path, "rb") as file:
+        file.seek(0, os.SEEK_END)
+        end = file.tell()
+        file.seek(max(0, end - size))
+        lines = file.read().split(b"\n")
+    if end > size:
+        lines = lines[1:]
+    return reversed(lines)
+
+
+def records(lines, marker):
+    for line in lines:
+        if marker in line:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                yield record
+
+
+def claude_model(transcript):
+    for record in records(tail_lines(transcript), b'"assistant"'):
+        model = (record.get("message") or {}).get("model") if record.get("type") == "assistant" else None
+        if isinstance(model, str) and model and model != "<synthetic>":
+            return model
+    return None
+
+
+def codex_model(thread):
+    # Codex writes each thread to $CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<thread>.jsonl,
+    # and records the model of every turn in a turn_context line.
+    if not thread or not re.fullmatch(r"[A-Za-z0-9-]+", thread):
+        return None
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    for rollout in sorted((home / "sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl"), reverse=True):
+        for record in records(tail_lines(rollout, 4 * 1024 * 1024), b'"turn_context"'):
+            model = (record.get("payload") or {}).get("model") if record.get("type") == "turn_context" else None
+            if isinstance(model, str) and model:
+                return model
+    return None
+
+
+def implementer(bridge, owner):
+    """The implementing agent's provider and, when its session shows one, its model."""
+    with bridge.database() as db:
+        row = db.execute("SELECT provider FROM workstream_terminals WHERE id=?", (owner,)).fetchone()
+        activity = db.execute("SELECT session,transcript FROM activity WHERE id=?", (owner,)).fetchone()
+    provider = row[0] if row else None
+    session, transcript = activity or (None, None)
+    try:
+        if not provider:
+            _, provider = bridge.terminal_issue(owner, allow_closed=True)
+        # Reading the model is best effort: an unreadable session never blocks a handoff.
+        if provider == "claude" and transcript:
+            return provider, claude_model(transcript)
+        if provider == "codex":
+            return provider, codex_model(session)
+    except Exception:
+        pass
+    return provider, None
 
 
 def git(folder, *args, env=None):
@@ -144,6 +219,7 @@ def handoff(bridge, owner, payload, expected_session=None):
         raise ValueError("The review diff exceeds 2 MB. Split the change before handing it back.")
     stream = issue["id"]
     rules = review_rules(bridge.ROOT, meta)
+    implementer_provider, implementer_model = implementer(bridge, owner)
     directory = bridge.ROOT / "review-packets"
     directory.mkdir(mode=0o700, exist_ok=True)
     packet = Path(tempfile.mkdtemp(dir=directory))
@@ -185,9 +261,10 @@ def handoff(bridge, owner, payload, expected_session=None):
                     and not db.execute("SELECT 1 FROM workstream_reviewers WHERE review=? AND status='Failed'", (last[0],)).fetchone()):
                 return last[0]
             (packet / "identity").write_text(identity)
-            review = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created)
-                                   VALUES (?,?,?,?,?,?,?)""",
-                                (stream, owner, session, revision, str(packet), rules, time.time())).lastrowid
+            review = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created,
+                                   implementer_provider,implementer_model) VALUES (?,?,?,?,?,?,?,?,?)""",
+                                (stream, owner, session, revision, str(packet), rules, time.time(),
+                                 implementer_provider, implementer_model)).lastrowid
             for provider in NAMES:
                 key = "review-" + uuid.uuid4().hex[:16]
                 db.execute("INSERT INTO workstream_reviewers(terminal,review,provider,model,status) VALUES (?,?,?,?,'Queued')",

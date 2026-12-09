@@ -78,7 +78,7 @@ class ReviewTests(Fixture):
         config = patch.object(manager.brain, 'config', return_value=CONFIG)
         config.start()
         self.addCleanup(config.stop)
-        def create(url, folder, provider, *, brief, new_only, on_create):
+        def create(url, folder, provider, *, brief, new_only, on_create, origin):
             on_create('w9')
             return 'w9'
         self.bridge.open_github_stream = Mock(side_effect=create)
@@ -140,7 +140,8 @@ class ReviewTests(Fixture):
         self.poll()
         self.poll()
         self.bridge.open_github_stream.assert_called_once_with(URL, '/checkouts/via-monorepo', 'claude',
-                                                               brief=reviews.REVIEW_BRIEF, new_only=True, on_create=ANY)
+                                                               brief=reviews.REVIEW_BRIEF, new_only=True, on_create=ANY,
+                                                               origin='review_buddy')
         self.assertEqual(self.bridge.launched, ['w9'])
         self.assertEqual(self.request()[:4], ('w9', 1, 1, 0))
         with self.db() as db:
