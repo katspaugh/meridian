@@ -218,7 +218,7 @@ def handoff(bridge, owner, payload, expected_session=None):
     if len(diff.encode()) > LIMIT:
         raise ValueError("The review diff exceeds 2 MB. Split the change before handing it back.")
     stream = issue["id"]
-    rules = bot_profiles.get(bridge.ROOT, "reviewer")["prompt"] + "\n\n" + FORMAT
+    rules = review_rules(bridge.ROOT, meta)
     implementer_provider, implementer_model = implementer(bridge, owner)
     directory = bridge.ROOT / "review-packets"
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -274,6 +274,15 @@ def handoff(bridge, owner, payload, expected_session=None):
     finally:
         if not keep:
             shutil.rmtree(packet)
+
+
+def review_rules(root, meta):
+    """Reviewer instructions, then the project's standing rules, then the verdict format."""
+    rules = bot_profiles.get(root, "reviewer")["prompt"]
+    project = manager_store.project_rules(root, manager_store.project_key(meta))
+    if project.strip():
+        rules += "\n\nProject standing rules the change must follow:\n" + project
+    return rules + "\n\n" + FORMAT
 
 
 def latest_codex():
