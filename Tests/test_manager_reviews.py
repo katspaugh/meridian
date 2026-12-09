@@ -305,3 +305,45 @@ class ReviewTests(Fixture):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReviewRequestSettingsTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / 'manager').mkdir()
+        self.config = self.root / 'manager' / 'config.json'
+
+    def test_review_requests_roundtrip_keeps_other_config_keys(self):
+        self.assertEqual(reviews.request_settings(self.root), dict(github_repositories=None, review_requests={}))
+        self.config.write_text(json.dumps(dict(CONFIG, model='keep-me')))
+        self.assertEqual(reviews.request_settings(self.root),
+                         dict(github_repositories=CONFIG['github_repositories'], review_requests=CONFIG['review_requests']))
+        saved = reviews.save_request_settings(self.root, dict(
+            github_repositories=['via-pt/via-monorepo', 'katspaugh/meridian'],
+            review_requests={'katspaugh/meridian': '/checkouts/meridian'}))
+        self.assertEqual(saved['review_requests'], {'katspaugh/meridian': '/checkouts/meridian'})
+        written = json.loads(self.config.read_text())
+        self.assertEqual(written['model'], 'keep-me')
+        self.assertEqual(written['github_repositories'], ['via-pt/via-monorepo', 'katspaugh/meridian'])
+        reviews.save_request_settings(self.root, dict(github_repositories=None, review_requests={}))
+        self.assertNotIn('github_repositories', json.loads(self.config.read_text()))
+
+    def test_review_requests_repo_must_be_in_scope(self):
+        with self.assertRaisesRegex(ValueError, 'other/repo'):
+            reviews.save_request_settings(self.root, dict(github_repositories=['via-pt/via-monorepo'],
+                                                          review_requests={'other/repo': '/checkouts/other'}))
+        with self.assertRaises(ValueError):
+            reviews.save_request_settings(self.root, dict(github_repositories=None, review_requests={'not a slug': '/x'}))
+        with self.assertRaises(ValueError):
+            reviews.save_request_settings(self.root, dict(github_repositories=None, review_requests={'a/b': 'relative'}))
+        self.assertFalse(self.config.exists())
+
+    def test_unreadable_config_is_never_overwritten(self):
+        self.config.write_text('{broken')
+        with self.assertRaisesRegex(ValueError, 'config.json'):
+            reviews.save_request_settings(self.root, dict(github_repositories=None, review_requests={}))
+        self.assertEqual(self.config.read_text(), '{broken')

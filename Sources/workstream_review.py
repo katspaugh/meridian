@@ -32,7 +32,7 @@ End your final reply with a single HTML comment on its own line, using this form
 The comment must contain valid JSON. Optionally add "attachments" with worktree-relative PNG/JPEG paths. Use "localEvidence" for a recording
 or test log for the owner to open in Meridian. These files are excluded from the reviewers’ diff and inputs.
 For a folder outside a managed worktree, add "files" with the changed paths. Omit the comment for questions,
-plans, blockers, and review-only work. The app captures the files at turn end and dispatches both reviewers.
+plans, blockers, and review-only work. The app captures the files at turn end and dispatches the reviewers.
 """
 MARKER = "<!-- meridian-review "
 ACTIVE = ("Queued", "Reviewing")
@@ -265,7 +265,7 @@ def handoff(bridge, owner, payload, expected_session=None):
                                    implementer_provider,implementer_model) VALUES (?,?,?,?,?,?,?,?,?)""",
                                 (stream, owner, session, revision, str(packet), rules, time.time(),
                                  implementer_provider, implementer_model)).lastrowid
-            for provider in NAMES:
+            for provider in reviewers_enabled(db):
                 key = "review-" + uuid.uuid4().hex[:16]
                 db.execute("INSERT INTO workstream_reviewers(terminal,review,provider,model,status) VALUES (?,?,?,?,'Queued')",
                            (key, review, provider, "fable" if provider == "claude" else "Latest Codex"))
@@ -274,6 +274,45 @@ def handoff(bridge, owner, payload, expected_session=None):
     finally:
         if not keep:
             shutil.rmtree(packet)
+
+
+def reviewers_enabled(db):
+    """The reviewer providers the owner left on, in NAMES order. Unreadable or empty settings mean both."""
+    try:
+        value = json.loads(manager_store.setting(db, "reviewers_enabled") or "null")
+    except ValueError:
+        value = None
+    enabled = [p for p in NAMES if isinstance(value, list) and p in value]
+    return enabled or list(NAMES)
+
+
+def save_reviewers(db, enabled):
+    if not isinstance(enabled, list) or not all(isinstance(p, str) for p in enabled) or set(enabled) - set(NAMES):
+        raise ValueError("Choose the Fable or Codex reviewer.")
+    if not enabled:
+        raise ValueError("Keep at least one reviewer on.")
+    manager_store.set_setting(db, "reviewers_enabled", json.dumps([p for p in NAMES if p in enabled]))
+
+
+def settings(bridge):
+    with bridge.database() as db:
+        enabled = reviewers_enabled(db)
+    return dict(enabled=enabled, instructions=bot_profiles.get(bridge.ROOT, "reviewer")["prompt"])
+
+
+def save_settings(bridge, payload):
+    """The Review panel's switches and instructions. Instructions save through the reviewer profile."""
+    if not isinstance(payload, dict):
+        raise ValueError("Expected reviewer settings.")
+    if "enabled" in payload:
+        with bridge.database() as db:
+            save_reviewers(db, payload["enabled"])
+    if "instructions" in payload:
+        fields = dict(prompt=payload["instructions"])
+        if "previousInstructions" in payload:
+            fields["previousPrompt"] = payload["previousInstructions"]
+        bot_profiles.save(bridge, fields, "reviewer")
+    return settings(bridge)
 
 
 def review_rules(root, meta):

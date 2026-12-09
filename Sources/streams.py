@@ -1095,6 +1095,21 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action in ("reviewer-settings", "review-requests"):
+        # Empty stdin reads the settings; a JSON object saves them, and only the owner's app may save.
+        text = sys.stdin.read(1_000_000) if not sys.stdin.isatty() else ""
+        payload = json.loads(text) if text.strip() else None
+        if payload is not None and not called_by_app():
+            raise ValueError("Only the owner changes reviewer and review request settings, from the Meridian app.")
+        if action == "reviewer-settings":
+            result = (workstream_review.settings(sys.modules[__name__]) if payload is None
+                      else workstream_review.save_settings(sys.modules[__name__], payload))
+        else:
+            import manager_reviews
+            result = (manager_reviews.request_settings(ROOT) if payload is None
+                      else manager_reviews.save_request_settings(ROOT, payload))
+        print(json.dumps(result))
+        return
     if action in retro.ACTIONS:
         if action in retro.OWNER_ACTIONS and not called_by_app():
             raise ValueError("Only the owner changes standing rules, Reviewer instructions and Retro settings, from the Meridian app.")
