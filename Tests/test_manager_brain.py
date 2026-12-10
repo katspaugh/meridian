@@ -83,7 +83,7 @@ class ManagerBrainTests(unittest.TestCase):
         self.assertIn(json.dumps(brain.schema("permission")), options["input"])
         for key in ("LINEAR_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
             self.assertNotIn(key, options["env"])
-        # As before Hermes: assessments use the CLI's own sign-in, never a key from the app's environment.
+        # Assessments use the CLI's own sign-in, never a key from the app's environment.
         self.assertNotIn("ANTHROPIC_API_KEY", options["env"])
         self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", options["env"])
 
