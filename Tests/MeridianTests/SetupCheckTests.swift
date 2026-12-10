@@ -84,6 +84,68 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
         #expect(!model.presented && model.passed)
     }
 
+    @MainActor @Test func testLaunchOpensTheGateBeforeSignInChecksFinish() async {
+        let previous = SetupCheck.passed
+        defer { SetupCheck.passed = previous }
+        let (release, releaseSignIn) = AsyncStream<Void>.makeStream()
+        let calls = Calls()
+        let model = SetupModel { signIn in
+            calls.all.append(signIn)
+            guard signIn else { return report(agent: .ok("Claude Code found. Checking sign-in…")) }
+            for await _ in release { break }  // Stands in for a slow `gh auth status`.
+            return report(agent: .ok("Claude Code is signed in."), github: .signedOut(""))
+        }
+        let launch = Task { await model.launch() }
+        for _ in 0..<200 where !model.passed { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.passed && SetupCheck.passed && !model.presented)
+        #expect(calls.all == [false, true])
+        #expect(model.report?.items[.agent] == .ok("Claude Code found. Checking sign-in…"))
+        releaseSignIn.yield()
+        await launch.value
+        #expect(model.report?.items[.agent] == .ok("Claude Code is signed in."))
+        #expect(model.report?.items[.github] == .signedOut(""))
+    }
+
+    @MainActor @Test func testLaunchShowsTheSheetWhenLocalChecksFail() async {
+        let previous = SetupCheck.passed
+        defer { SetupCheck.passed = previous }
+        let model = SetupModel { _ in report(agent: .missing("Install Claude Code or Codex, then sign in.")) }
+        await model.launch()
+        #expect(model.presented && !model.passed)
+    }
+
+    @Test func testLocalPassSpawnsOnlyLocalChecks() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("setup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // One agent on the PATH, no second agent and no GitHub CLI: the usual one-agent install.
+        let claude = folder.appendingPathComponent("claude")
+        try Data("#!/bin/sh\n".utf8).write(to: claude)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: claude.path)
+        let ran = Ran()
+        let runner: SetupCheck.Runner = { executable, arguments, _ in
+            await ran.add(([executable] + arguments).joined(separator: " "))
+            return SetupCheck.Output(status: 0, stdout: "", stderr: "")
+        }
+        let local = await SetupCheck.run(signIn: false, path: [folder.path], runner: runner)
+        #expect(local.items[.agent] == .ok("Claude Code found. Checking sign-in…"))
+        #expect(await ran.all.sorted() == ["/usr/bin/git --version", "/usr/bin/python3 -c ", "/usr/bin/xcode-select -p"])
+        _ = await SetupCheck.run(signIn: true, path: [folder.path], runner: runner)
+        let full = await ran.all
+        #expect(full.contains(claude.path + " auth status"))
+        #expect(full.contains("/bin/zsh -lc command -v gh"))
+        #expect(!full.contains("/bin/zsh -lc command -v codex"))  // An agent is on the PATH, so no probe for another.
+    }
+
+    @Test func testSignedOutWordingAgreesWithTheNumberOfAgents() {
+        let claude = SetupAgent(cli: "claude", path: "/bin/claude", signedIn: false)
+        let codex = SetupAgent(cli: "codex", path: "/bin/codex", signedIn: false)
+        #expect(SetupCheck.agentStatus([claude, codex], hidden: nil).detail
+                == "Claude Code and Codex report that they are signed out. Sign in, or continue if you use an API key.")
+        #expect(SetupCheck.agentStatus([codex], hidden: nil).detail
+                == "Codex reports that it is signed out. Sign in, or continue if you use an API key.")
+    }
+
     @Test func testPythonNeverRunsWithoutCommandLineTools() async {
         let ran = Ran()
         let status = await SetupCheck.commandLineTools { executable, _ in
@@ -95,6 +157,10 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
         let ready = await SetupCheck.commandLineTools { _, _ in SetupCheck.Output(status: 0, stdout: "", stderr: "") }
         #expect(ready.isOK)
     }
+}
+
+@MainActor private final class Calls {
+    var all: [Bool] = []
 }
 
 private actor Ran {

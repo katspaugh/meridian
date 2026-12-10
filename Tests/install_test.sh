@@ -106,6 +106,10 @@ cat > "$shims/uname" <<SH
 if [ "\${1:-}" = -m ]; then echo "\${FAKE_ARCH:-arm64}"; else exec /usr/bin/uname "\$@"; fi
 SH
 # Quitting only ends the fake app this test started, never a real Meridian.
+cat > "$shims/sw_vers" <<SH
+#!/bin/sh
+if [ "\${1:-}" = -productVersion ]; then echo "\${FAKE_MACOS:-26.1}"; else exec /usr/bin/sw_vers "\$@"; fi
+SH
 cat > "$shims/osascript" <<SH
 #!/bin/sh
 echo "\$*" >> "$work/osascript.log"
@@ -120,7 +124,7 @@ SH
 chmod +x "$shims"/*
 PATH=$shims:$PATH
 export PATH
-for tool in uname osascript open; do
+for tool in uname sw_vers osascript open; do
     [ "$(command -v "$tool")" = "$shims/$tool" ] || { echo "FAIL $tool shim is not first on PATH"; exit 1; }
 done
 
@@ -175,6 +179,17 @@ elif [ "$(marker)" != "0.2.0 arm64" ]; then
     failed missing-release "previous app changed to '$(marker)'"
 else
     pass missing-release
+fi
+
+# old-macos: macOS before 26 aborts before downloading and leaves the app in place.
+if run_install FAKE_MACOS=15.6 MERIDIAN_VERSION=0.1.0; then
+    failed old-macos "install.sh succeeded"
+elif [ "$(marker)" != "0.2.0 arm64" ]; then
+    failed old-macos "previous app changed to '$(marker)'"
+elif ! grep -q "macOS 26 or later" "$work/out"; then
+    failed old-macos "unexpected message: $(cat "$work/out")"
+else
+    pass old-macos
 fi
 
 # arch: an Intel Mac gets the x86_64 zip.

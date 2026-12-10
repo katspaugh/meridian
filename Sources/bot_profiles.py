@@ -1,10 +1,12 @@
 """Home Chat profiles and the role instructions shared with built-in workers."""
 from contextlib import closing
+import datetime
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+import time
 import uuid
 
 import manager_store
@@ -14,6 +16,7 @@ ROLES = {
     "scout": ("Scout", "Watch GitHub and Linear for actionable feedback and route it to the right workstream."),
     "reviewer": ("Reviewer", "Review implementation handoffs with Fable and Codex, whichever is installed, in separate workstream terminals."),
     "reviews": ("Review buddy", "Track direct PR review requests and the workstreams carrying out those reviews."),
+    "retro": ("Retro", "Finds repeat review findings and proposes rule and reviewer changes."),
 }
 
 FREQUENCIES = {"onDemand": 0, "hourly": 3600, "daily": 86400, "weekly": 604800}
@@ -41,18 +44,40 @@ def chat_transcript(folder, session):
     return next((p for p in projects.glob(f"*/{filename}") if p.is_file()), None)
 
 
-def _codex_rollout(folder, newer_than=0):
+def _first_payload(path):
+    with path.open(encoding="utf-8") as source:
+        return json.loads(source.readline()).get("payload", {})
+
+
+def _rollout_files(since=None):
+    """Codex rollout files, under sessions/YYYY/MM/DD. With since, only the day folders a
+    conversation started after that time can be in, with a day of slack for time zones."""
+    sessions = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    if not since:
+        yield from sessions.glob("**/rollout-*.jsonl")
+        return
+    start = (datetime.datetime.fromtimestamp(since) - datetime.timedelta(days=1)).date()
+    for day in sessions.glob("*/*/*"):
+        try:
+            if datetime.date(int(day.parent.parent.name), int(day.parent.name), int(day.name)) < start:
+                continue
+        except ValueError:
+            continue
+        yield from day.glob("rollout-*.jsonl")
+
+
+def _codex_rollout(folder, newer_than=0, since=None, skip=None):
     """(mtime, path, id) of the newest Codex conversation recorded in this folder and changed after
     newer_than. Codex records the resolved folder. Only the first line of each recent file is read."""
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     folder, found = os.path.realpath(folder), []
-    for path in (home / "sessions").glob("**/rollout-*.jsonl"):
+    for path in _rollout_files(since):
+        if skip and str(path) == skip:
+            continue
         try:
             modified = path.stat().st_mtime
             if modified <= newer_than:
                 continue
-            with path.open(encoding="utf-8") as source:
-                payload = json.loads(source.readline()).get("payload", {})
+            payload = _first_payload(path)
             cwd = payload.get("cwd")
             if isinstance(cwd, str) and (cwd == folder or os.path.realpath(cwd) == folder):
                 found.append((modified, path, payload.get("id")))
@@ -64,6 +89,26 @@ def _codex_rollout(folder, newer_than=0):
 def codex_transcript(folder, newer_than=0):
     rollout = _codex_rollout(folder, newer_than)
     return rollout[1] if rollout else None
+
+
+def codex_activity(folder, scan):
+    """The latest Codex activity time in this bot folder, or None. scan carries what earlier refreshes
+    learned ({"scanned": time, "path": rollout}) and is updated in place. The known conversation is
+    checked directly. Only conversations changed since the last scan are read, and only from day
+    folders they can have started in, so refreshes settle even when the bot has no conversation."""
+    started = time.time()
+    best = None
+    if isinstance(scan.get("path"), str):
+        try:
+            best = Path(scan["path"]).stat().st_mtime
+        except OSError:
+            scan.pop("path")
+    scanned = scan.get("scanned") if isinstance(scan.get("scanned"), (int, float)) else None
+    rollout = _codex_rollout(folder, newer_than=scanned or 0, since=scanned, skip=scan.get("path"))
+    if rollout and (best is None or rollout[0] > best):
+        best, scan["path"] = rollout[0], str(rollout[1])
+    scan["scanned"] = started
+    return best
 
 
 def codex_session(folder):
@@ -86,8 +131,10 @@ def _saved(root):
 def _profiles(saved, deleted=()):
     profiles = {key: dict(id=key, name=name, prompt=description)
                 for key, (name, description) in ROLES.items()}
+    import retro
     import workstream_review
     profiles["reviewer"]["prompt"] = workstream_review.RULES
+    profiles["retro"]["prompt"] = retro.ROLE
     profiles["manager"]["prompt"] = MANAGER_ROLE.read_text(encoding="utf-8").strip()
     for key, entry in saved.items():
         if key in ROLES or CUSTOM_ID.fullmatch(key):

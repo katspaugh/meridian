@@ -1,6 +1,7 @@
 """Worker isolation, scheduling and ownership across upgrades."""
 import json
 import os
+import time
 from unittest.mock import patch
 
 from test_manager_actions import Fixture
@@ -26,7 +27,7 @@ class BotTests(Fixture):
                         dict(name="New bot", prompt=" ")]:
             with self.assertRaises(ValueError):
                 bot_profiles.save(self.bridge, payload)
-        self.assertEqual(len(bot_profiles.catalog(self.root)), 5)
+        self.assertEqual(len(bot_profiles.catalog(self.root)), 6)
 
     def test_daily_schedule_persists_and_runs_once_when_due(self):
         profile = bot_profiles.save(self.bridge, dict(name="Mobile", prompt="Check mobile usage.", frequency="daily"))
@@ -159,9 +160,43 @@ class BotTests(Fixture):
                 # Status refreshes every few seconds: rollouts no newer than the known activity are not read.
                 self.assertIsNone(bot_profiles.codex_transcript(folder, newer_than=700))
                 self.assertEqual(bot_profiles.codex_transcript(folder, newer_than=699).name, "rollout-own.jsonl")
-                with patch.object(bots.bot_profiles, "codex_transcript", wraps=bot_profiles.codex_transcript) as scan:
-                    self.assertEqual(self.states()["scout"]["lastActivity"], 700)
-                self.assertIn(((folder,), {"newer_than": 700.0}), scan.call_args_list)
+                self.assertEqual(self.states()["scout"]["lastActivity"], 700)
+
+    def test_codex_activity_scan_settles_when_a_bot_has_no_conversation(self):
+        folder = bot_profiles.chat_folder(self.root, "scout")
+        folder.mkdir(parents=True)
+        sessions = self.root / "codex" / "sessions"
+        old = sessions / "2020" / "01" / "01"
+        old.mkdir(parents=True)
+        for index in range(3):
+            meta = {"type": "session_meta", "payload": {"id": f"other-{index}", "cwd": str(self.root)}}
+            (old / f"rollout-other-{index}.jsonl").write_text(json.dumps(meta) + "\n", encoding="utf-8")
+            os.utime(old / f"rollout-other-{index}.jsonl", (100, 100))
+        with patch.dict(os.environ, CODEX_HOME=str(self.root / "codex"), CLAUDE_CONFIG_DIR=str(self.root / "claude")), \
+             patch.object(bots.manager.brain, "bot_agent", return_value="codex"), \
+             patch.object(bot_profiles, "_first_payload", wraps=bot_profiles._first_payload) as read:
+            self.assertIsNone(self.states()["scout"]["lastActivity"])
+            self.assertEqual(read.call_count, 3)  # The first refresh looks at the whole history once.
+            read.reset_mock()
+            with patch.object(bot_profiles.Path, "glob", wraps=bot_profiles.Path.glob, autospec=True) as walk:
+                self.assertIsNone(self.states()["scout"]["lastActivity"])
+            read.assert_not_called()  # Later refreshes skip conversations that did not change.
+            self.assertNotIn("**/rollout-*.jsonl", [call.args[1] for call in walk.call_args_list])
+            # A new conversation lands in today's folder and is found without rereading the history.
+            today = sessions / time.strftime("%Y/%m/%d")
+            today.mkdir(parents=True, exist_ok=True)
+            own = today / "rollout-own.jsonl"
+            meta = {"type": "session_meta", "payload": {"id": "own", "cwd": str(folder.resolve())}}
+            own.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+            later = time.time() + 60
+            os.utime(own, (later, later))
+            self.assertEqual(self.states()["scout"]["lastActivity"], later)
+            self.assertEqual([call.args[0].name for call in read.call_args_list], ["rollout-own.jsonl"])
+            # The known conversation is checked directly as it grows, without another scan.
+            read.reset_mock()
+            os.utime(own, (later + 60, later + 60))
+            self.assertEqual(self.states()["scout"]["lastActivity"], later + 60)
+            read.assert_not_called()
 
     def test_prompt_edits_apply_to_workers_and_preserve_other_profiles(self):
         defaults = bot_profiles.catalog(self.root)

@@ -10,7 +10,7 @@ Give each task a **workstream**. In a Git project, that gives the agent its own 
 
 ## Install Meridian
 
-You'll need macOS 15 or later and one agent CLI: [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. Meridian checks the rest on first launch and helps you set it up. Bots run on the agent you choose in **Settings → Bots → Bot agent**.
+You'll need macOS 26 or later and one agent CLI: [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. Meridian checks the rest on first launch and helps you set it up. Bots run on the agent you choose in **Settings → Bots → Bot agent**.
 
 In Terminal, run:
 
@@ -53,6 +53,7 @@ For a second, independent task in the same repository, press **⌘N** again and 
 | Find an agent waiting for you, inspect its plan, or resume a terminal after quitting | [Working with workstreams](docs/workstreams.md) |
 | Start from an issue or PR, investigate a failed check, or share work for review | [Using GitHub and Linear](docs/integrations.md) |
 | Get a project briefing, route review comments, or automate incoming review requests | [Using bots](docs/bots.md) |
+| See how work flows from intake to merge, tune reviewers and standing rules, or approve Retro proposals | [See and tune the workflow](docs/bots.md#see-and-tune-the-workflow) |
 
 ## Support
 

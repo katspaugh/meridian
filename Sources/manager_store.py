@@ -1,6 +1,7 @@
 """SQLite storage and guards for the workstream manager."""
 import hashlib
 import json
+import sqlite3
 import time
 from typing import Optional
 
@@ -13,8 +14,10 @@ MAX_NUDGES = 3
 def initialize(db):
     import manager_comments
     import manager_reviews
+    import retro
     import workstream_review
     workstream_review.initialize(db)
+    retro.initialize(db)
     manager_comments.initialize(db)
     manager_reviews.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS manager_events (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL,
@@ -52,6 +55,15 @@ def setting(db, key, default=None) -> Optional[str]:
 
 def set_setting(db, key, value):
     db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)", (key, value))
+
+
+def mark_question(db, stream):
+    """Record a read-only question stream, so hooks and the manager need no Beads lookup."""
+    set_setting(db, 'question:' + stream, '1')
+
+
+def is_question(db, stream):
+    return setting(db, 'question:' + stream) == '1'
 
 
 def deleted_bots(db):
@@ -168,11 +180,21 @@ def note_tell(db, terminal, text, now=None):
                (text.strip(), clock(now), terminal))
 
 
+def launch_brief(db, terminal, text):
+    try:
+        row = db.execute("SELECT prompt FROM substream_briefs WHERE stream=?", (terminal,)).fetchone()
+    except sqlite3.OperationalError:
+        return False  # A store without sub-workstreams.
+    return bool(row and row[0].strip() == text)
+
+
 def record_user_prompt_time(db, terminal, prompt, now=None):
     now = clock(now)
-    row = db.execute("SELECT tell_text, tell_time FROM manager_terminals WHERE terminal=?", (terminal,)).fetchone()
+    row = db.execute("SELECT tell_text, tell_time, user_prompt_time FROM manager_terminals WHERE terminal=?",
+                     (terminal,)).fetchone()
     if row and row[0] is not None and row[1] is not None and (prompt or "").strip() == row[0] \
-            and now - row[1] < TELL_WINDOW:
+            and (now - row[1] < TELL_WINDOW or row[2] is None and launch_brief(db, terminal, row[0])):
+        # A sub-workstream's brief is its parent's, however slowly the agent started.
         return False
     terminal_row(db, terminal)
     db.execute("UPDATE manager_terminals SET user_prompt_time=? WHERE terminal=? AND (user_prompt_time IS NULL OR user_prompt_time<?)",
@@ -346,7 +368,59 @@ def save_rule(root, project, rule):
     path = rules_path(root, project)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a', encoding='utf-8') as file:
-        file.write('\n## Standing rule\n\n' + rule.strip() + '\n')
+        file.write(RULE_HEADING + rule.strip() + '\n')
+
+
+RULES_LIMIT = 8000
+RULE_HEADING = '\n## Standing rule\n\n'
+
+
+def rules_text(root, project):
+    """The whole rules file. Only injection is capped, so edits never truncate it."""
+    if not project:
+        return ''
+    try:
+        return rules_path(root, project).read_text(encoding='utf-8')
+    except OSError:
+        return ''
+
+
+def parse_rules(text):
+    """Split a save_rule file into the hand-written text before the first rule and the rules."""
+    import re
+    parts = re.split(r'^## Standing rule[ \t]*(?:\n|$)', text, flags=re.M)
+    preamble = parts[0]
+    if len(parts) > 1 and preamble.endswith('\n'):
+        preamble = preamble[:-1]  # save_rule writes the newline before each heading.
+    return preamble, [part.strip() for part in parts[1:] if part.strip()]
+
+
+def render_rules(preamble, rules):
+    return preamble + ''.join(RULE_HEADING + rule + '\n' for rule in rules)
+
+
+def save_rules(root, project, rules, previous=None):
+    import os
+    import tempfile
+    if not project:
+        raise ValueError('Choose a project.')
+    if not isinstance(rules, list) or not all(isinstance(r, str) and '\0' not in r for r in rules):
+        raise ValueError('Expected a list of rule texts.')
+    preamble, current = parse_rules(rules_text(root, project))
+    if previous is not None and previous != current:
+        raise ValueError('These rules have changed. Reopen the panel to load the latest version.')
+    path = rules_path(root, project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as out:
+        out.write(render_rules(preamble, [r.strip() for r in rules if r.strip()]))
+    os.replace(out.name, path)
+
+
+def rules_summary(root, project):
+    from pathlib import Path
+    text = rules_text(root, project)
+    return dict(project=project, label=Path(project).name, rules=parse_rules(text)[1], chars=len(text),
+                over_limit=len(text) > RULES_LIMIT)
 
 
 def tool_phrase(event):

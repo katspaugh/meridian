@@ -21,8 +21,8 @@ for bundle in "$bin"/GhosttyKit_GhosttyTerminal.bundle "$bin"/Meridian_Meridian.
     cp -R "$bundle" "$contents/Resources/"
 done
 # streams.py last: a hook that fires during a rebuild must find every module it imports.
-cp Sources/meridian_paths.py Sources/workstream_log.py Sources/workstream_links.py Sources/linear_workstreams.py Sources/subagents.py Sources/agent_navigation.py Sources/codex_session.py Sources/usage_limits.py \
-    Sources/pipeline.py Sources/pipeline_tracker.py Sources/workstream_review.py \
+cp Sources/meridian_paths.py Sources/workstream_log.py Sources/workstream_links.py Sources/linear_workstreams.py Sources/subagents.py Sources/substreams.py Sources/agent_navigation.py Sources/codex_session.py Sources/usage_limits.py \
+    Sources/pipeline.py Sources/pipeline_tracker.py Sources/workstream_review.py Sources/workflow_data.py Sources/workflow_scores.py Sources/retro.py \
     Sources/app_settings.py Sources/bot_profiles.py Sources/soul_bots.py Sources/manager_comments.py Sources/manager_reviews.py Sources/manager.py Sources/manager_store.py Sources/manager_brain.py Sources/manager_role.md "$contents/Resources/"
 cp Sources/streams.py "$contents/Resources/"
 plugin="$contents/Resources/agent-view"
@@ -41,6 +41,7 @@ cat > "$contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
 </dict></plist>
 PLIST
 # Ad-hoc signatures change on every build, so macOS forgets folder permissions each time.

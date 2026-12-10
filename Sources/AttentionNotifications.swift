@@ -10,6 +10,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     var terminalDestination: String?
     let store = Store()
     let manager = ManagerStore()
+    let workflow = WorkflowStore()
     /// No bridge call runs until setup passes for this launch.
     let setup = SetupModel()
     /// The workstream terminal on screen; sweeps never type into it while the app is active.
@@ -21,6 +22,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     private let log = Logger(subsystem: "local.meridian.app", category: "notifications")
     private var lastPipelinePoll = Date.distantPast
     private var pipelinePollRunning = false
+    private var substreamTickRunning = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         center.delegate = self
@@ -101,7 +103,10 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                 if store.loadError.isEmpty {
                     await update(store.rows)
                     pollPipelines()
+                    tickSubstreams()
                 }
+                // The Workflow numbers read all of Beads, so they refresh beside the loop on their own cadence.
+                Task { await workflow.tick() }
                 // A sweep can take minutes, so it runs beside the loop rather than inside it.
                 if await manager.refresh() {
                     let exclude = NSApp.isActive ? focusedTerminal : nil
@@ -127,6 +132,20 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                 _ = try await Bridge.run(["pipeline-poll"] + ids)
             } catch {
                 log.error("Unable to poll pull requests: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Delivers sub-workstream updates and polls their pull requests; the bridge throttles GitHub to once a minute.
+    private func tickSubstreams() {
+        guard !substreamTickRunning, store.rows.contains(where: { $0.parentStream != nil }) else { return }
+        substreamTickRunning = true
+        Task {
+            defer { substreamTickRunning = false }
+            do {
+                _ = try await Bridge.run(["substream-tick"])
+            } catch {
+                log.error("Unable to update sub-workstreams: \(error.localizedDescription)")
             }
         }
     }

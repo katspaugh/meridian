@@ -40,6 +40,34 @@ class CommentTests(Fixture):
     def linked(self):
         self.rows[0]['links'] = [dict(url='https://github.com/o/r/pull/12')]
 
+    def test_classification_sends_only_linked_workstreams_in_brief(self):
+        self.seed(); self.linked(); self.plan()
+        self.rows[0]['terminals'][0]['detail'] = 'Terminal scrollback ' * 50
+        self.rows[0]['tasks'].append(dict(id='w1.2', title='Old finished step', status='closed'))
+        self.rows.append(self.stream('w2', state='Done', title='Unrelated finished stream'))
+        self.follow()
+        context = self.consult.call_args.args[2]
+        self.assertIn('Checkout flow', context)
+        self.assertIn('https://github.com/o/r/pull/12', context)
+        self.assertIn('w1.1', context)
+        self.assertNotIn('Old finished step', context)
+        self.assertNotIn('Unrelated finished stream', context)
+        self.assertNotIn('Terminal scrollback', context)
+
+    def test_linked_briefs_cap_open_tasks_and_skip_unlinked_comments(self):
+        self.linked()
+        self.rows[0]['tasks'] = [dict(id=f'w1.{n}', title=f'Step {n}', status='open') for n in range(15)]
+        twice = [dict(target='https://github.com/o/r/pull/12'), dict(target='https://github.com/o/r/pull/12')]
+        briefs = comments.linked_briefs(self.rows, twice)
+        self.assertEqual([b['id'] for b in briefs], ['w1'])
+        self.assertEqual([t['id'] for t in briefs[0]['tasks']], [f'w1.{n}' for n in range(10)])
+        self.assertEqual(comments.linked_briefs(self.rows, [dict(target='https://github.com/o/r/pull/99')]), [])
+
+    def test_unlinked_comment_is_classified_without_workstreams(self):
+        self.seed(target='https://github.com/o/r/pull/99'); self.plan()
+        self.follow()
+        self.assertNotIn('Checkout flow', self.consult.call_args.args[2])
+
     def test_new_feedback_bypasses_old_nudge_cap_and_clears_only_cap_question(self):
         self.seed(); self.linked(); self.plan()
         with self.db() as db:
@@ -612,7 +640,7 @@ class ConflictTests(Fixture):
 
     def test_unmatched_conflict_opens_and_starts_a_workstream_from_a_known_checkout(self):
         self.checkout()
-        def open_stream(url, folder, provider, brief=None):
+        def open_stream(url, folder, provider, brief=None, origin=None):
             created = self.stream(id='w2', terminals=[self.terminal('w2', 'codex', 'Offline', stream='w2', live=False)])
             created['links'] = [dict(url=url)]
             self.rows.append(created)
@@ -620,7 +648,8 @@ class ConflictTests(Fixture):
         self.bridge.open_github_stream = Mock(side_effect=open_stream)
         self.poll(page(node()))
         self.follow()
-        self.bridge.open_github_stream.assert_called_once_with(PR, '/checkouts/r', 'codex', brief=comments.CONFLICT_MESSAGE)
+        self.bridge.open_github_stream.assert_called_once_with(PR, '/checkouts/r', 'codex', brief=comments.CONFLICT_MESSAGE,
+                                                               origin='scout')
         self.assertEqual(self.bridge.launched, ['w2'])
         self.assertIn(('w2', 'comments', 'create'), [(e[0], e[2], e[3]) for e in self.events()])
         self.assertEqual(len(self.pending()), 1, 'delivered once the new agent is idle')
@@ -629,7 +658,7 @@ class ConflictTests(Fixture):
     def test_second_watch_pass_neither_recreates_nor_prompts_the_new_workstream(self):
         self.checkout()
         snapshot = list(self.rows)
-        def open_stream(url, folder, provider, brief=None):
+        def open_stream(url, folder, provider, brief=None, origin=None):
             created = self.stream(id='w2', terminals=[self.terminal('w2', 'codex', 'Offline', stream='w2', live=False)])
             created['links'] = [dict(url=url)]
             self.rows.append(created)

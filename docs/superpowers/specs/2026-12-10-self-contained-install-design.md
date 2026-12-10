@@ -133,6 +133,10 @@ Scope (my call, shown to the owner for review): a **Setup** sheet, written in Sw
   - The bridge and agent terminals get `Contents/Helpers` first on `PATH`. Every terminal Meridian starts already exports `BEADS_DIR` pointing at Meridian's database, so a bare `bd` there must be the bundled one.
   - Plain shell tabs run a login shell, which may reorder `PATH`. That is accepted.
 
+## Minimum macOS
+
+The official Beads 1.3.4 binaries require macOS 26 (`LC_BUILD_VERSION minos 26.0`). On 2026-12-10 the owner chose to raise Meridian's minimum from macOS 15 to macOS 26 rather than build `bd` from source. `Package.swift`, the `dtach` build, `LSMinimumSystemVersion`, the README and `install.sh` all state macOS 26. `install.sh` stops on older systems before downloading anything.
+
 ## Migration for existing installs (including the owner's)
 
 - Live `meridian-hermes-*` sessions are stopped on the first Home Chat launch, as described in Phase 1.

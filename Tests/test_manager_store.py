@@ -1,6 +1,7 @@
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
@@ -147,6 +148,62 @@ class ManagerStoreTests(unittest.TestCase):
         self.assertEqual(store.add_nudge(self.db, "t1"), 1)
         self.assertEqual(store.add_nudge(self.db, "t1"), 2)
         self.assertEqual(store.nudges(self.db, "t2"), 0)
+
+
+class StandingRulesTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.project = str(self.root / "repo")
+
+    def test_parse_render_roundtrip(self):
+        for rule in ("Run the full suite before handing back.", "Cite the spec section.\nKeep it short.", "  Trim me  "):
+            store.save_rule(self.root, self.project, rule)
+        text = store.rules_text(self.root, self.project)
+        preamble, rules = store.parse_rules(text)
+        self.assertEqual(preamble, "")
+        self.assertEqual(rules, ["Run the full suite before handing back.", "Cite the spec section.\nKeep it short.", "Trim me"])
+        self.assertEqual(store.render_rules(preamble, rules), text)
+
+    def test_parse_keeps_preamble_and_drops_empty_sections(self):
+        text = ("# Owner notes\nWritten by hand.\n\n## Standing rule\n\nFirst\n"
+                "\n## Standing rule\n\n   \n\n## Standing rule\n\nSecond\n")
+        preamble, rules = store.parse_rules(text)
+        self.assertEqual(preamble, "# Owner notes\nWritten by hand.\n")
+        self.assertEqual(rules, ["First", "Second"])
+        self.assertEqual(store.render_rules(preamble, rules),
+                         "# Owner notes\nWritten by hand.\n\n## Standing rule\n\nFirst\n\n## Standing rule\n\nSecond\n")
+        self.assertEqual(store.parse_rules(""), ("", []))
+        self.assertEqual(store.parse_rules("Only notes\n"), ("Only notes\n", []))
+
+    def test_rules_save_deletes_one_rule(self):
+        path = store.rules_path(self.root, self.project)
+        path.parent.mkdir(parents=True)
+        path.write_text("Hand-written preamble.\n")
+        for rule in ("Keep A", "Drop B", "Keep C"):
+            store.save_rule(self.root, self.project, rule)
+        store.save_rules(self.root, self.project, ["Keep A", "Keep C"])
+        self.assertEqual(path.read_text(), "Hand-written preamble.\n\n## Standing rule\n\nKeep A\n\n## Standing rule\n\nKeep C\n")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            store.save_rules(self.root, self.project, ["Keep A"], previous=["Keep A", "Drop B", "Keep C"])
+        for bad in ("not a list", [1], ["ok", "nul\0"]):
+            with self.assertRaises(ValueError):
+                store.save_rules(self.root, self.project, bad)
+        self.assertEqual(store.parse_rules(path.read_text())[1], ["Keep A", "Keep C"])
+
+    def test_over_limit_flag(self):
+        store.save_rule(self.root, self.project, "Short rule")
+        summary = store.rules_summary(self.root, self.project)
+        self.assertEqual(summary, dict(project=self.project, label="repo", rules=["Short rule"],
+                                       chars=len(store.rules_text(self.root, self.project)), over_limit=False))
+        store.save_rule(self.root, self.project, "x" * 8000)
+        summary = store.rules_summary(self.root, self.project)
+        self.assertGreater(summary["chars"], 8000)
+        self.assertTrue(summary["over_limit"])
+        # Saving keeps the whole file even though injection is capped.
+        store.save_rules(self.root, self.project, summary["rules"])
+        self.assertEqual(store.parse_rules(store.rules_text(self.root, self.project))[1], ["Short rule", "x" * 8000])
 
 
 if __name__ == "__main__":

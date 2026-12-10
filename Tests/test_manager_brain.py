@@ -67,7 +67,7 @@ class ManagerBrainTests(unittest.TestCase):
     def test_claude_runner_builds_a_toolless_command(self):
         with patch.dict(brain.os.environ, {"LINEAR_API_KEY": "private", "CLAUDECODE": "1",
                                            "CLAUDE_CODE_ENTRYPOINT": "cli", "ANTHROPIC_API_KEY": "key",
-                                           "CLAUDE_CODE_USE_BEDROCK": "1"}):
+                                           "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_OAUTH_TOKEN": "token"}):
             result = brain.consult(self.root, "permission", "CONTEXT")
         self.assertEqual(result["verdict"], "allow")
         args, options = self.args(), self.run.call_args.kwargs
@@ -83,9 +83,10 @@ class ManagerBrainTests(unittest.TestCase):
         self.assertIn(json.dumps(brain.schema("permission")), options["input"])
         for key in ("LINEAR_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
             self.assertNotIn(key, options["env"])
-        # Assessments use the CLI's own sign-in, never a key from the app's environment.
-        self.assertNotIn("ANTHROPIC_API_KEY", options["env"])
-        self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", options["env"])
+        # Users who sign in with an API key, Bedrock or Vertex keep that access, as Home Chat does.
+        self.assertEqual(options["env"]["ANTHROPIC_API_KEY"], "key")
+        self.assertEqual(options["env"]["CLAUDE_CODE_USE_BEDROCK"], "1")
+        self.assertEqual(options["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "token")
 
     def test_codex_runner_reads_the_last_message(self):
         self.configure(bot_agent="codex", effort="high")
@@ -153,14 +154,27 @@ class ManagerBrainTests(unittest.TestCase):
             self.assertIsNone(brain.consult(self.root, "permission", "secret context"))
             self.assertTrue(brain.consult_error(self.root))
             self.assertNotIn("secret", brain.consult_error(self.root))
-        self.assertEqual(brain.consult_error(self.root),
-                         "Claude Code could not complete the assessment. Check that it is signed in.")
-        # A key in the app's environment is not used, so say so when Claude cannot run.
-        with patch.dict(brain.os.environ, ANTHROPIC_API_KEY="key"):
-            brain.consult(self.root, "permission", "CONTEXT")
-        self.assertEqual(brain.consult_error(self.root),
-                         "Claude Code could not complete the assessment. Check that it is signed in. "
-                         "Assessments do not use ANTHROPIC_API_KEY.")
+        self.assertIn("Claude Code", brain.consult_error(self.root))
+
+    def test_a_fenced_reply_is_read(self):
+        verdict = {"verdict": "allow", "summary": "Fine.", "message": ""}
+        self.run.return_value = Mock(returncode=0, stdout=json.dumps(
+            {"type": "result", "result": "```json\n" + json.dumps(verdict) + "\n```"}))
+        self.assertEqual(brain.consult(self.root, "permission", "CONTEXT"), verdict)
+        self.assertEqual(self.run.call_count, 1)
+
+    def test_a_reply_outside_the_schema_is_asked_again_once(self):
+        verdict = {"verdict": "allow", "summary": "Fine.", "message": ""}
+        prose = Mock(returncode=0, stdout=json.dumps({"type": "result", "result": "Here it is: " + json.dumps(verdict)}))
+        self.run.side_effect = [prose, reply(verdict)]
+        self.assertEqual(brain.consult(self.root, "permission", "CONTEXT"), verdict)
+        self.assertEqual(self.run.call_count, 2)
+        self.assertIn("did not match the schema", self.run.call_args.kwargs["input"])
+        # A second off-schema reply ends the assessment rather than spending the whole round limit.
+        self.run.reset_mock()
+        self.run.side_effect = [reply({"verdict": "allow"}), prose, reply(verdict)]
+        self.assertIsNone(brain.consult(self.root, "permission", "CONTEXT"))
+        self.assertEqual(self.run.call_count, 2)
 
     def test_unknown_trigger_and_timeout(self):
         self.assertIsNone(brain.consult(self.root, "nonsense", "CONTEXT"))
