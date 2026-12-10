@@ -1525,9 +1525,6 @@ def main(action, *args):
         import usage_limits
         print(json.dumps(usage_limits.report(ROOT)))
         return
-    if action == "review-current":
-        print(json.dumps(workstream_review.current_revision(sys.modules[__name__], *args)))
-        return
     if action == "workstream-diff":
         print(json.dumps(workstream_review.current_changes(sys.modules[__name__], *args)))
         return
