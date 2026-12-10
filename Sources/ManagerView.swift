@@ -291,10 +291,10 @@ struct ManagerView: View {
             } else if let terminalError {
                 VStack(spacing: 8) {
                     Text(terminalError).textSelection(.enabled)
-                    Button("Reconnect to Hermes") { launchID = UUID() }
+                    Button("Reconnect") { launchID = UUID() }
                 }
             } else {
-                ProgressView("Opening Hermes…")
+                ProgressView("Opening Home Chat…")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

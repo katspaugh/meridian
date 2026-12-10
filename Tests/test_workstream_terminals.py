@@ -166,81 +166,167 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                 if provider == 'claude':
                     self.assertIn(key, args[args.index('--settings') + 1])
 
-    def test_manager_starts_hermes_on_upgrade_and_reuses_its_live_socket(self):
-        self.live.add("meridian-soul")  # Pre-upgrade Codex terminal is still running.
+    def guide_of(self, args):
+        if "--append-system-prompt" in args:
+            return args[args.index("--append-system-prompt") + 1]
+        setting = args[args.index("-c") + 1]
+        self.assertTrue(setting.startswith("developer_instructions="))
+        return json.loads(setting[len("developer_instructions="):])
+
+    def test_claude_home_chat_resumes_its_session(self):
         config = self.root / "claude-config"
         env = dict(CLAUDE_CONFIG_DIR=str(config), MERIDIAN_ISSUE="parent", MERIDIAN_TERMINAL="child",
                    CLAUDECODE="1", CLAUDE_CODE_ENTRYPOINT="cli")
+        folder = streams.bot_profiles.chat_folder(self.root, "manager")
+        sid = streams.bot_profiles.chat_session_id(folder)
         with patch.dict(os.environ, env), patch.object(streams.shutil, "which", side_effect=lambda tool: tool), \
              patch.object(streams, "run") as run:
             path = streams.manager_terminal()
-            args = run.call_args.args[0]
-            options = run.call_args.kwargs
-            self.assertNotEqual(path.name, "meridian-soul")
-            self.assertEqual(args[:6], ["dtach", "-n", str(path), "-r", "winch", "hermes"])
-            self.assertIn("manager-tell", (options["cwd"] / "AGENTS.md").read_text())
-            self.assertIn("--continue", args)
-            self.assertEqual(options["cwd"], self.root / "manager" / "terminal" / "hermes-chat")
+            args, options = run.call_args.args[0], run.call_args.kwargs
+            self.assertEqual(path, self.root / "sockets" / "meridian-bot-manager")
+            self.assertEqual(args[:6], ["dtach", "-n", str(path), "-r", "winch", "claude"])
+            self.assertEqual(args[args.index("--session-id") + 1], sid)
+            self.assertNotIn("--resume", args)
+            self.assertIn("manager-tell", self.guide_of(args))
+            self.assertIn(streams.bot_profiles.get(self.root, "manager")["prompt"], self.guide_of(args))
+            self.assertEqual(options["cwd"], folder)
             self.assertEqual(options["env"]["BEADS_DIR"], str(self.root / ".beads"))
             for var in ("MERIDIAN_ISSUE", "MERIDIAN_TERMINAL", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
                 self.assertNotIn(var, options["env"])
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), [])
+            # Once Claude has saved the conversation, the same session resumes.
+            project = config / "projects" / "manager-terminal"
+            project.mkdir(parents=True)
+            (project / (sid + ".jsonl")).touch()
+            streams.manager_terminal()
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("--resume") + 1], sid)
+            self.assertNotIn("--session-id", args)
+            self.assertIn("manager-tell", self.guide_of(args))
             self.live.add(path.name)
+            run.reset_mock()
             self.assertEqual(streams.manager_terminal(), path)
-            run.assert_called_once()
+            run.assert_not_called()
 
-    def test_custom_bot_sends_scheduled_prompt_to_hermes(self):
-        profile = dict(id="custom-" + "0" * 32, name="Review", prompt="List pull requests.")
-        with patch.object(streams.manager.brain, "hermes_reply", return_value="Checked.") as run:
-            self.assertEqual(streams.run_custom_bot(profile), "Checked.")
-        args, prompt, timeout, folder, env = run.call_args.args
-        self.assertEqual(args[:3], ["hermes", "--cli", "chat"])
-        self.assertIn("--oneshot", args)
-        self.assertEqual(prompt, profile["prompt"])
-        self.assertIn(profile["id"], env["HERMES_EPHEMERAL_SYSTEM_PROMPT"])
-        self.assertNotIn("HERMES_YOLO_MODE", env)
+    def test_codex_home_chat_starts_then_resumes(self):
+        (self.root / "manager").mkdir()
+        (self.root / "manager" / "config.json").write_text('{"bot_agent": "codex"}')
+        folder = streams.bot_profiles.chat_folder(self.root, "scout")
+        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool), \
+             patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
+             patch.object(streams.bot_profiles, "codex_session", return_value=None) as has, \
+             patch.object(streams, "run") as run:
+            path = streams.manager_terminal("scout")
+            args = run.call_args.args[0]
+            guide = self.guide_of(args)
+            self.assertIn("bot-context scout", guide)
+            self.assertEqual(args, ["dtach", "-n", str(path), "-r", "winch", "codex",
+                                    "-c", "developer_instructions=" + json.dumps(guide, ensure_ascii=False)])
+            self.assertEqual(run.call_args.kwargs["cwd"], folder)
+            has.assert_called_with(folder)
+            # Resume the exact conversation found for this bot's folder, not Codex's own latest pick.
+            has.return_value = "01a26012-a873-7d40-ad4d-e92f90eee438"
+            streams.manager_terminal("scout")
+            self.assertEqual(run.call_args.args[0], args + ["resume", "01a26012-a873-7d40-ad4d-e92f90eee438"])
 
-    def test_bot_chats_have_independent_sockets_roles_and_resume_ids(self):
-        config = self.root / "claude-config"
-        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(config)), \
-             patch.object(streams.shutil, "which", side_effect=lambda tool: tool), patch.object(streams, "run") as run:
-            sessions = {}
+    def test_bot_chats_have_independent_sockets_and_folders(self):
+        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool), patch.object(streams, "run") as run:
+            chats = {}
             for bot in ("manager", "scout", "reviews"):
                 path = streams.manager_terminal(bot)
                 args = run.call_args.args[0]
-                sid = args[args.index("--continue") + 1]
-                sessions[bot] = (path, sid, run.call_args.kwargs["cwd"])
+                chats[bot] = (path, run.call_args.kwargs["cwd"], args[args.index("--session-id") + 1])
                 if bot != "manager":
-                    self.assertIn("bot-context " + bot, (run.call_args.kwargs["cwd"] / "AGENTS.md").read_text())
+                    self.assertIn("bot-context " + bot, self.guide_of(args))
                 self.live.add(path.name)
-            self.assertTrue(all(len(set(values)) == 3 for values in zip(*sessions.values())))
-            for bot, (path, _, _) in sessions.items():
+            self.assertTrue(all(len(set(values)) == 3 for values in zip(*chats.values())))
+            self.assertEqual([p.name for p, _, _ in chats.values()],
+                             ["meridian-bot-manager", "meridian-bot-scout", "meridian-bot-reviews"])
+            run.reset_mock()
+            for bot, (path, _, _) in chats.items():
                 self.assertEqual(streams.manager_terminal(bot), path)
-            self.assertEqual(run.call_count, 3)
-            self.live.remove(sessions["scout"][0].name)
-            streams.manager_terminal("scout")
-            self.assertIn("--continue", run.call_args.args[0])
-            self.assertIn(sessions["scout"][1], run.call_args.args[0])
+            run.assert_not_called()
             with self.assertRaises(ValueError):
                 streams.manager_terminal("../unknown")
+            with self.assertRaisesRegex(ValueError, "separate workstream terminals"):
+                streams.manager_terminal("reviewer")
 
-    def test_saved_claude_transcript_is_available_to_the_same_bot_on_upgrade(self):
-        config = self.root / "claude-config"
-        project = config / "projects" / "manager-terminal"
-        project.mkdir(parents=True)
-        folder = streams.bot_profiles.chat_folder(self.root, "manager")
-        legacy = project / (streams.bot_profiles.chat_session_id(folder) + ".jsonl")
-        legacy.touch()
-        folder.mkdir(parents=True)
-        (folder / "AGENTS.md").write_text("Existing bot instructions")
-        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(config)), \
-             patch.object(streams.shutil, "which", side_effect=lambda tool: tool), patch.object(streams, "run"):
-            streams.manager_terminal()
-            self.assertIn(str(legacy), (folder / "hermes-chat/AGENTS.md").read_text())
-            self.assertEqual((folder / "AGENTS.md").read_text(), "Existing bot instructions")
+    def test_upgrade_stops_live_retired_chat_once(self):
+        retired = streams.RETIRED_CHAT + "scout"
+        self.live.add(retired)
+        socket = self.root / "sockets" / retired
+        socket.parent.mkdir(parents=True, exist_ok=True)
+        socket.touch()
+        processes = ([41], {41: 0})
+        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool), \
+             patch.object(streams, "session_processes", return_value=processes) as found, \
+             patch.object(streams, "stop_session") as stop, patch.object(streams, "run") as run:
+            path = streams.manager_terminal("scout")
+            found.assert_called_once_with(socket)
+            stop.assert_called_once_with(processes)
+            self.assertFalse(socket.exists())
+            self.assertEqual(path.name, "meridian-bot-scout")
+            run.assert_called_once()
+            self.live.discard(retired)
             streams.manager_terminal("scout")
-            self.assertNotIn(str(legacy), (self.root / "manager/scout/hermes-chat/AGENTS.md").read_text())
-            with self.assertRaises(ValueError):
-                streams.manager_terminal("../unknown")
+            stop.assert_called_once()
+            self.assertEqual(run.call_count, 2)
+
+    def test_no_bot_agent_installed_raises_plain_error(self):
+        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool if tool == "dtach" else None), \
+             patch.object(streams.manager.brain.shutil, "which", return_value=None), patch.object(streams, "run") as run:
+            with self.assertRaisesRegex(ValueError, "^Install Claude Code or Codex to open a Meridian bot chat.$"):
+                streams.manager_terminal()
+            run.assert_not_called()
+
+    def test_custom_bot_runs_prompt_with_tools(self):
+        profile = dict(id="custom-" + "0" * 32, name="Review", prompt="List pull requests.")
+        (self.root / "manager").mkdir()
+        (self.root / "manager" / "config.json").write_text('{"bot_agent": "codex", "codex_model": "m", "effort": "high"}')
+        with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
+             patch.object(streams.manager.brain, "agent_reply", return_value=" Checked. ") as reply:
+            self.assertEqual(streams.run_custom_bot(profile), "Checked.")
+        (provider, prompt), options = reply.call_args.args, reply.call_args.kwargs
+        self.assertEqual((provider, prompt), ("codex", profile["prompt"]))
+        self.assertEqual(options["mode"], "user")
+        self.assertAlmostEqual(options["timeout"], 900, delta=1)
+        self.assertEqual((options["model"], options["effort"]), ("m", "high"))
+        self.assertIn(profile["id"], options["system"])
+        bridge = streams.shlex.join(["env", f"MERIDIAN_HOME={self.root}", f"BEADS_DIR={self.root / '.beads'}",
+                                     sys.executable, str(Path(streams.__file__).resolve())])
+        self.assertIn(bridge + " bot-context " + profile["id"], options["system"])
+        # Only the commands the guide uses run without asking; manager-tell or settings would still ask.
+        self.assertEqual(options["allow"], (f"Bash({bridge} list)", f"Bash({bridge} bot-context {profile['id']})",
+                                            f"Bash({bridge} create *)", f"Bash({bridge} open *)"))
+        # Codex runs sandboxed without network, so it cannot start workstreams and is told so.
+        self.assertNotIn(bridge + " create", options["system"])
+        self.assertNotIn(bridge + " open", options["system"])
+        self.assertIn("cannot start workstreams", options["system"])
+        self.assertIn("Home Chat", options["system"])
+        self.assertEqual(options["writable"], (str(self.root),))
+        self.assertEqual(options["cwd"], streams.bot_profiles.chat_folder(self.root, profile["id"]))
+        self.assertEqual(options["env"]["MERIDIAN_HOME"], str(self.root))
+        self.assertNotIn("LINEAR_API_KEY", options["env"])
+        (self.root / "manager" / "config.json").write_text('{"bot_agent": "claude"}')
+        with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
+             patch.object(streams.manager.brain, "agent_reply", return_value="Checked.") as reply:
+            streams.run_custom_bot(profile)
+        self.assertEqual(reply.call_args.args[0], "claude")
+        self.assertIn(bridge + " create TITLE", reply.call_args.kwargs["system"])
+        self.assertIn(bridge + " open ID", reply.call_args.kwargs["system"])
+        self.assertEqual(reply.call_args.kwargs["allow"], options["allow"])
+        (self.root / "manager" / "config.json").write_text('{"bot_agent": "codex"}')
+        with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
+             patch.object(streams.manager.brain, "agent_reply", side_effect=streams.manager.brain.UsageLimit()):
+            with self.assertRaisesRegex(ValueError, "^Codex could not complete the scheduled check"):
+                streams.run_custom_bot(profile)
+        with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
+             patch.object(streams.manager.brain, "agent_reply", side_effect=subprocess.TimeoutExpired("codex", 900)):
+            with self.assertRaisesRegex(TimeoutError, "15 minutes"):
+                streams.run_custom_bot(profile)
+        with patch.object(streams.manager.brain.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(ValueError, "Install Claude Code or Codex"):
+                streams.run_custom_bot(profile)
 
     def test_terminals_keep_colors_when_the_app_inherited_no_color(self):
         for provider in streams.PROVIDERS:
@@ -404,28 +490,6 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             {"type": "assistant", "message": {"stop_reason": "end_turn"}},
             {"type": "user", "isSidechain": True, "message": {"content": "subagent"}})))
         self.assertFalse(streams.transcript_idle(self.root / "missing.jsonl"))
-
-    def test_home_chats_get_separate_named_hermes_sessions(self):
-        self.live.add("meridian-soul-claude")
-        names = []
-        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool), \
-             patch.object(streams.bot_profiles, "hermes_chat", return_value=None), \
-             patch.object(streams, "run") as run:
-            for bot in ("manager", "scout", "reviews"):
-                path = streams.manager_terminal(bot)
-                args = run.call_args.args[0]
-                self.assertEqual(args[2], str(path))
-                self.assertIn("hermes", args)
-                self.assertIn("--create-if-missing", args)
-                names.append(args[args.index("--continue") + 1])
-                folder = run.call_args.kwargs["cwd"]
-                self.assertIn(streams.bot_profiles.get(self.root, bot)["prompt"],
-                              (folder / "AGENTS.md").read_text())
-                self.live.add(path.name)
-                run.reset_mock()
-                self.assertEqual(streams.manager_terminal(bot), path)
-                run.assert_not_called()
-        self.assertEqual(len(set(names)), 3)
 
     def test_claude_resume_uses_only_its_own_transcript(self):
         key = self.register(provider="claude")

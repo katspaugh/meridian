@@ -1,6 +1,7 @@
 """Settings never return credentials or put them on process command lines."""
 from unittest.mock import Mock, patch
 from test_manager_actions import Fixture
+import json
 import app_settings
 import manager
 import manager_store as store
@@ -24,9 +25,53 @@ class SettingsTests(Fixture):
     def test_state_reports_presence_only(self):
         with patch.object(app_settings, 'keychain', return_value=Mock(returncode=0)), patch.dict(app_settings.os.environ, {}, clear=True):
             result = app_settings.state(self.bridge)
-        self.assertEqual(set(result), {'paused', 'watchComments', 'watchReviews', 'linearStored', 'linearEnvironment'})
+        self.assertEqual(set(result), {'paused', 'watchComments', 'watchReviews', 'linearStored', 'linearEnvironment',
+                                       'botAgent', 'agents'})
         self.assertTrue(result['linearStored'])
         self.assertFalse(result['linearEnvironment'])
+
+    def agents(self, *tools):
+        return patch.object(app_settings.brain.shutil, 'which',
+                            side_effect=lambda tool: f'/usr/local/bin/{tool}' if tool in tools else None)
+
+    def config(self):
+        return json.loads((self.root / 'manager' / 'config.json').read_text(encoding='utf-8'))
+
+    def test_state_reports_installed_agents_and_the_effective_bot_agent(self):
+        with patch.object(app_settings, 'keychain', return_value=Mock(returncode=1)), self.agents('codex'):
+            result = app_settings.state(self.bridge)
+        self.assertEqual(result['agents'], ['codex'])
+        self.assertEqual(result['botAgent'], 'codex')
+        with patch.object(app_settings, 'keychain', return_value=Mock(returncode=1)), self.agents():
+            result = app_settings.state(self.bridge)
+        self.assertEqual((result['agents'], result['botAgent']), ([], None))
+
+    def test_bot_agent_is_saved_without_losing_other_config(self):
+        (self.root / 'manager').mkdir(exist_ok=True)
+        (self.root / 'manager' / 'config.json').write_text('{"model":"x"}', encoding='utf-8')
+        with self.agents('claude', 'codex'):
+            result = app_settings.perform(self.bridge, 'bot-agent', {'agent': 'codex'})
+            self.assertEqual(result, {'ok': True, 'message': 'Bots will use Codex.'})
+            self.assertEqual(self.config()['bot_agent'], 'codex')
+            result = app_settings.perform(self.bridge, 'bot-agent', {'agent': 'claude'})
+        self.assertEqual(result, {'ok': True, 'message': 'Bots will use Claude Code.'})
+        self.assertEqual(self.config(), {'model': 'x', 'bot_agent': 'claude'})
+        self.assertEqual([p.name for p in (self.root / 'manager').iterdir() if p.name.startswith('config')],
+                         ['config.json'])
+
+    def test_bot_agent_rejects_unknown_or_missing_agents(self):
+        with self.agents('claude'):
+            for agent in ('gemini', None, ['claude']):
+                with self.assertRaises(ValueError):
+                    app_settings.perform(self.bridge, 'bot-agent', {'agent': agent})
+            with self.assertRaisesRegex(ValueError, '^Install Codex first.$'):
+                app_settings.perform(self.bridge, 'bot-agent', {'agent': 'codex'})
+        self.assertFalse((self.root / 'manager' / 'config.json').exists())
+        (self.root / 'manager').mkdir()
+        (self.root / 'manager' / 'config.json').write_text('{"model": ', encoding='utf-8')
+        with self.agents('claude'), self.assertRaisesRegex(ValueError, 'config.json'):
+            app_settings.perform(self.bridge, 'bot-agent', {'agent': 'claude'})
+        self.assertEqual((self.root / 'manager' / 'config.json').read_text(encoding='utf-8'), '{"model": ')
 
     def test_save_validates_then_uses_stdin_not_arguments(self):
         key = 'lin_api_TEST_VALUE_ONLY'

@@ -38,6 +38,14 @@ class ReviewerTests(unittest.TestCase):
         launcher = patch.object(bridge, "run", side_effect=start)
         launcher.start()
         self.addCleanup(launcher.stop)
+        # Reviews start only installed reviewers; keep tests independent of this Mac's CLIs.
+        self.agents = {"claude", "codex"}
+        real = review.shutil.which
+        which = patch.object(review.shutil, "which", side_effect=lambda tool, *args, **kwargs:
+                             f"/usr/local/bin/{tool}" if tool in ("claude", "codex") and tool in self.agents
+                             else None if tool in ("claude", "codex") else real(tool, *args, **kwargs))
+        which.start()
+        self.addCleanup(which.stop)
 
     def git(self, *args):
         return subprocess.check_output(["git","-C", str(self.folder), *args], text=True).strip()
@@ -109,6 +117,34 @@ class ReviewerTests(unittest.TestCase):
         self.queue()
         review.tick(bridge)
         self.assertEqual(len(set(self.started)), 4)
+
+    def test_review_queues_only_installed_reviewers(self):
+        self.agents = {"codex"}
+        self.queue()
+        reviewers = self.history()[0]["reviewers"]
+        self.assertEqual([r["name"] for r in reviewers], ["Codex reviewer"])
+        with bridge.database() as db:
+            self.assertEqual(db.execute("SELECT provider FROM workstream_reviewers").fetchall(), [("codex",)])
+
+    def test_single_reviewer_review_is_complete(self):
+        self.agents = {"claude"}
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.assertEqual(len(self.started), 1)
+        self.complete_pair()
+        self.assertEqual(self.history()[0]["status"], "Passed")
+        row = bridge.streams()[0]
+        self.assertNotEqual(row["detail"], "Reviewer could not finish. See the review in the inspector.")
+        self.assertNotEqual(row["state"], "Needs you")
+
+    def test_no_reviewer_installed_skips_review(self):
+        self.agents = set()
+        self.assertIsNone(self.queue())
+        self.assertEqual(self.history(), [])
+        reply = "The change is ready.\n" + review.MARKER + json.dumps(self.packet) + " -->"
+        self.assertEqual(review.capture(bridge, self.owner, "extra-session", reply), ("Review", "The change is ready."))
+        self.assertEqual(self.history(), [])
 
     def test_changed_files_prevent_stale_feedback(self):
         self.queue()

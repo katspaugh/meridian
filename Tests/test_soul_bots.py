@@ -1,7 +1,6 @@
 """Worker isolation, scheduling and ownership across upgrades."""
 import json
 import os
-import sqlite3
 from unittest.mock import patch
 
 from test_manager_actions import Fixture
@@ -132,20 +131,37 @@ class BotTests(Fixture):
             self.assertEqual(state[custom]["lastActivity"], 700)
             self.assertIsNone(state["manager"]["lastActivity"])
 
-    def test_home_chat_activity_follows_the_selected_hermes_profile(self):
+    def test_home_chat_activity_uses_the_transcript_mtime(self):
         folder = bot_profiles.chat_folder(self.root, "scout")
         folder.mkdir(parents=True)
-        home = self.root / "hermes"
-        profile = home / "profiles" / "work"
-        profile.mkdir(parents=True)
-        (home / "active_profile").write_text("work")
-        with sqlite3.connect(profile / "state.db") as db:
-            db.execute("CREATE TABLE sessions (id, title, started_at, last_activity_at)")
-            db.executemany("INSERT INTO sessions VALUES (?,?,?,?)", [
-                ("s1", bot_profiles.hermes_title(folder), 600, 700), ("unrelated", "personal", 800, 900)])
-        with patch.dict(os.environ, HERMES_HOME=str(home)):
-            self.assertEqual(self.states()["scout"]["lastActivity"], 700)
-            self.assertIsNone(self.states()["manager"]["lastActivity"])
+        day = self.root / "codex" / "sessions" / "2026" / "12" / "10"
+        day.mkdir(parents=True)
+        # Codex records the resolved folder, so a data folder reached through a symlink still matches.
+        real = self.root / "real-scout"
+        real.mkdir()
+        folder.rmdir()
+        folder.symlink_to(real)
+        for name, cwd, mtime in (("rollout-own.jsonl", real, 700), ("rollout-other.jsonl", self.root, 900)):
+            meta = {"type": "session_meta", "payload": {"id": name[:-6], "cwd": str(cwd.resolve())}}
+            (day / name).write_text(json.dumps(meta) + "\n" + "{}\n", encoding="utf-8")
+            os.utime(day / name, (mtime, mtime))
+        (day / "rollout-broken.jsonl").write_text("not json\n", encoding="utf-8")
+        with patch.dict(os.environ, CODEX_HOME=str(self.root / "codex"), CLAUDE_CONFIG_DIR=str(self.root / "claude")):
+            self.assertTrue(bot_profiles.codex_has_session(folder))
+            self.assertEqual(bot_profiles.codex_session(folder), "rollout-own")
+            self.assertFalse(bot_profiles.codex_has_session(self.root / "elsewhere"))
+            self.assertIsNone(bot_profiles.codex_session(self.root / "elsewhere"))
+            with patch.object(bots.manager.brain, "bot_agent", return_value="claude"):
+                self.assertIsNone(self.states()["scout"]["lastActivity"])
+            with patch.object(bots.manager.brain, "bot_agent", return_value="codex"):
+                self.assertEqual(self.states()["scout"]["lastActivity"], 700)
+                self.assertIsNone(self.states()["manager"]["lastActivity"])
+                # Status refreshes every few seconds: rollouts no newer than the known activity are not read.
+                self.assertIsNone(bot_profiles.codex_transcript(folder, newer_than=700))
+                self.assertEqual(bot_profiles.codex_transcript(folder, newer_than=699).name, "rollout-own.jsonl")
+                with patch.object(bots.bot_profiles, "codex_transcript", wraps=bot_profiles.codex_transcript) as scan:
+                    self.assertEqual(self.states()["scout"]["lastActivity"], 700)
+                self.assertIn(((folder,), {"newer_than": 700.0}), scan.call_args_list)
 
     def test_prompt_edits_apply_to_workers_and_preserve_other_profiles(self):
         defaults = bot_profiles.catalog(self.root)

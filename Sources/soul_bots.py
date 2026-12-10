@@ -33,20 +33,22 @@ def last_activity(root, db, bot, last_run, state):
         for items in (state["messages"], state["chat"]):
             times.extend(item["time"] for item in items)
     folder = bot_profiles.chat_folder(root, bot)
+    key = bot + "_last_activity"
+    previous = manager._number(store.setting(db, key))
     try:
         if folder.is_dir():
             transcript = bot_profiles.chat_transcript(folder, bot_profiles.chat_session_id(folder))
-            chat = bot_profiles.hermes_chat(folder)
-            if chat and chat[1]:
-                times.append(chat[1])
             if transcript:
                 times.append(transcript.stat().st_mtime)
+            # Codex conversations are found by scanning, so only when Codex runs the bots.
+            if manager.brain.bot_agent(root) == "codex":
+                codex = bot_profiles.codex_transcript(folder, newer_than=previous)
+                if codex:
+                    times.append(codex.stat().st_mtime)
     except OSError:
         pass  # The transcript may have moved or become inaccessible during refresh.
 
     # A dismissed question or an event leaving the recent history is still activity.
-    key = bot + "_last_activity"
-    previous = manager._number(store.setting(db, key))
     latest = max(times)
     if latest <= previous:
         return previous or None
