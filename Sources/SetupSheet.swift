@@ -6,7 +6,9 @@ import AppKit
     @Published private(set) var report: SetupReport?
     @Published var presented = false
     /// True once every required item passed at launch, or the user chose Continue.
-    @Published private(set) var passed = false
+    @Published private(set) var passed = false {
+        didSet { SetupCheck.passed = passed }
+    }
     private var checking = false
 
     /// The sheet appears on its own only when a required item is missing.
@@ -51,6 +53,28 @@ struct SetupGate<Content: View>: View {
             }
         }
         .sheet(isPresented: $setup.presented) { SetupSheet(model: setup) }
+    }
+}
+
+/// Settings call the bridge, so they wait for setup like the main window does.
+struct SetupRequired<Content: View>: View {
+    @ObservedObject var setup: SetupModel
+    @ViewBuilder var content: () -> Content
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        if setup.passed {
+            content()
+        } else {
+            VStack(spacing: 12) {
+                Text("Finish setting up Meridian to change its settings.").foregroundStyle(.secondary)
+                Button("Open Setup…") {
+                    openWindow(id: "dashboard")
+                    setup.show()
+                }
+            }
+            .padding(40)
+        }
     }
 }
 

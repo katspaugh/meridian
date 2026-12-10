@@ -60,4 +60,44 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
         SetupCheck.toolsReady = false
         await #expect(throws: SetupError.toolsMissing) { try await Bridge.run(["list"]) }
     }
+
+    @MainActor @Test func testBridgeWaitsUntilSetupPasses() async {
+        let previous = (SetupCheck.toolsReady, SetupCheck.passed)
+        defer { (SetupCheck.toolsReady, SetupCheck.passed) = previous }
+        SetupCheck.toolsReady = true
+        SetupCheck.passed = false
+        await #expect(throws: SetupError.setupIncomplete) { try await Bridge.run(["list"]) }
+    }
+
+    @MainActor @Test func testSheetOpensFromHelpAndContinueOpensTheGate() {
+        let previous = SetupCheck.passed
+        defer { SetupCheck.passed = previous }
+        let model = SetupModel()
+        model.show()
+        #expect(model.presented && !model.passed && !SetupCheck.passed)
+        model.finish()
+        #expect(!model.presented && model.passed && SetupCheck.passed)
+        // Opened again from Help after setup passed, Continue still just closes it.
+        model.show()
+        #expect(model.presented)
+        model.finish()
+        #expect(!model.presented && model.passed)
+    }
+
+    @Test func testPythonNeverRunsWithoutCommandLineTools() async {
+        let ran = Ran()
+        let status = await SetupCheck.commandLineTools { executable, _ in
+            await ran.add(executable)
+            return SetupCheck.Output(status: executable == "/usr/bin/xcode-select" ? 2 : 0, stdout: "", stderr: "")
+        }
+        #expect(!status.isOK)
+        #expect(await ran.all == ["/usr/bin/xcode-select"])
+        let ready = await SetupCheck.commandLineTools { _, _ in SetupCheck.Output(status: 0, stdout: "", stderr: "") }
+        #expect(ready.isOK)
+    }
+}
+
+private actor Ran {
+    var all: [String] = []
+    func add(_ executable: String) { all.append(executable) }
 }

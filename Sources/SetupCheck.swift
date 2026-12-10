@@ -43,11 +43,12 @@ struct SetupReport {
 }
 
 enum SetupError: LocalizedError, Equatable {
-    case toolsMissing
+    case toolsMissing, setupIncomplete
 
     var errorDescription: String? {
         switch self {
         case .toolsMissing: return "Install Command Line Tools to continue."
+        case .setupIncomplete: return "Finish setting up Meridian to continue."
         }
     }
 }
@@ -59,6 +60,8 @@ enum SetupCheck {
     /// The last known Command Line Tools result. The bridge runs `/usr/bin/python3`, which is a stub
     /// that opens a system install dialog until the tools exist, so nothing spawns it before this is true.
     @MainActor static var toolsReady = false
+    /// True once setup passed for this launch. Until then no bridge call runs, even with the tools present.
+    @MainActor static var passed = false
 
     static func parseClaudeAuth(_ output: String) -> Bool {
         guard let object = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else { return false }
@@ -114,12 +117,14 @@ enum SetupCheck {
         ], agents: agents, hiddenAgent: hidden, githubPath: githubPath)
     }
 
-    private static func commandLineTools() async -> SetupStatus {
+    static func commandLineTools(
+        run: (String, [String]) async -> Output? = { await execute($0, $1) }
+    ) async -> SetupStatus {
         let missing = SetupStatus.missing("Meridian needs Apple's Command Line Tools for Python and Git.")
         // Without the tools, /usr/bin/python3 opens an install dialog, so it only runs once xcode-select finds them.
-        guard await execute("/usr/bin/xcode-select", ["-p"])?.status == 0 else { return missing }
+        guard await run("/usr/bin/xcode-select", ["-p"])?.status == 0 else { return missing }
         for (tool, arguments) in [("/usr/bin/python3", ["-c", ""]), ("/usr/bin/git", ["--version"])] {
-            guard await execute(tool, arguments)?.status == 0 else { return missing }
+            guard await run(tool, arguments)?.status == 0 else { return missing }
         }
         return .ok("Python and Git are installed.")
     }
