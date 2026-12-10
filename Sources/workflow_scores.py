@@ -57,6 +57,9 @@ def summary(bridge, period, project, now=None):
                  db.execute("SELECT key,value FROM manager_settings WHERE key LIKE 'project:%'")}
         rounds = db.execute("""SELECT r.id,r.stream,r.owner,r.created,r.implementer_provider,r.implementer_model,t.provider
             FROM workstream_reviews r LEFT JOIN workstream_terminals t ON t.id=r.owner ORDER BY r.created,r.id""").fetchall()
+        # Scout's follow-ups: "tell" delivers feedback to an agent; "reopen" and "restart" resume a stream.
+        feedback = db.execute("""SELECT stream,verdict,time FROM manager_events WHERE trigger='comments'
+            AND verdict IN ('tell','reopen','restart')""").fetchall()
         statuses = {}
         for review, status in db.execute("SELECT review,status FROM workstream_reviewers ORDER BY rowid"):
             statuses.setdefault(review, []).append(status)
@@ -80,6 +83,10 @@ def summary(bridge, period, project, now=None):
         if origin == "question":
             questions["asked"] += 1
             questions["answered"] += issue.get("status") == "closed"
+
+    follow_ups = [(stream, verdict) for stream, verdict, time in feedback if wanted(stream) and in_period(time or 0)]
+    scout = dict(resumed=len({stream for stream, verdict in follow_ups if verdict != "tell"}),
+                 delivered=sum(verdict == "tell" for _, verdict in follow_ups))
 
     review = dict(rounds=0, incomplete=0, episodes=0, first_pass=0, first_pass_rate=None, rounds_to_pass=0.0,
                   disagreements=0, changes_requested=0)
@@ -136,4 +143,5 @@ def summary(bridge, period, project, now=None):
     return dict(period=period, project=project, projects=[dict(key=k, label=Path(k).name or k) for k in keys],
                 headline=headline, intake=intake,
                 implement=dict(handoffs=review["episodes"], by_provider=by_provider, by_model=by_model),
-                review=review, merged=sum(1 for stream in merged if wanted(stream)), questions=questions)
+                review=review, merged=sum(1 for stream in merged if wanted(stream)), questions=questions,
+                scout=scout)

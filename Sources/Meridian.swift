@@ -365,8 +365,9 @@ struct MainWindowView: View {
     @ObservedObject var store: Store
     @ObservedObject var notifications: AttentionNotifications
     @ObservedObject var manager: ManagerStore
+    @ObservedObject var workflow: WorkflowStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private enum Pane { case workstream, meridian }
+    private enum Pane { case workstream, meridian, workflow }
     @State private var expanded: Set<Inbox> = [.active]
     @State private var collapsedProjects: Set<String> = []
     @State private var showingIdle: Set<String> = []
@@ -387,6 +388,8 @@ struct MainWindowView: View {
     @State private var appearance: String?
     @AppStorage("inspectorVisible") private var inspectorVisible = true
     @AppStorage("botPanelVisible") private var botPanelVisible = true
+    @AppStorage("workflowPanelVisible") private var workflowPanelVisible = true
+    @State private var workflowNode: WorkflowNode? = .review
     @AppStorage("lastWorkstreamFolder") private var lastFolder = ""
     @AppStorage("recentWorkstreamFolders") private var recentFoldersJSON = "[]"
 
@@ -718,6 +721,10 @@ struct MainWindowView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             List {
+                if workstreamQuery.isEmpty || "Workflow".localizedStandardContains(workstreamQuery) {
+                    WorkflowSidebarRow(store: workflow, selected: pane == .workflow) { openWorkflow(nil) }
+                        .disabled(switching)
+                }
                 BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.displayState == "Working" }.map(\.id)),
                            selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot,
                            addBot: { addingBot = true })
@@ -729,6 +736,11 @@ struct MainWindowView: View {
             // Scoped to the open workstream; in bot chats it covers every workstream.
             let scope = pane == .workstream ? selected : nil
             ManagerSlot(stream: scope, streams: store.rows,
+                        retro: scope == nil ? workflow.retro?.pending ?? [] : [], openRetro: {
+                            // The card counts every project's proposals, so show them all.
+                            workflow.project = "all"
+                            openWorkflow(.standingRules)
+                        },
                         asks: manager.state?.asks.filter { scope == nil ? !$0.stream.isEmpty : $0.stream == scope?.id } ?? [],
                         store: manager, openTerminal: { streamID, terminalID in
                 guard let stream = store.rows.first(where: { $0.id == streamID }) else { return }
@@ -751,15 +763,42 @@ struct MainWindowView: View {
         case .workstream:
             guard let stream = selected else { return "" }
             return [stream.projectName, stream.worktreeBranch ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        case .workflow:
+            return workflow.period.caption
         }
     }
 
     private var panelToggleTitle: String {
+        if pane == .workflow { return workflowPanelVisible && workflowNode != nil ? "Hide details" : "Show details" }
         guard pane == .meridian else { return inspectorVisible ? "Hide details" : "Show details" }
         let name = selectedBot?.id == "manager" ? "briefing" : "overview"
         if botPanelVisible { return "Hide " + name }
         let asks = manager.state?.asks.filter { $0.bot == botID }.count ?? 0
         return "Show " + name + (asks > 0 ? " (\(asks))" : "")
+    }
+
+    /// The Workflow node selection. Choosing a node opens its panel, even the node already selected
+    /// after Hide details; a background click sets nil and leaves the panel setting alone.
+    private var workflowSelection: Binding<WorkflowNode?> {
+        Binding(get: { workflowNode }, set: { node in
+            workflowNode = node
+            if node != nil { workflowPanelVisible = true }
+        })
+    }
+
+    private func togglePanel() {
+        switch pane {
+        case .meridian: botPanelVisible.toggle()
+        case .workstream: inspectorVisible.toggle()
+        case .workflow:
+            // After a background click there is no panel to hide: show the Review node's.
+            if workflowNode == nil {
+                workflowNode = .review
+                workflowPanelVisible = true
+            } else {
+                workflowPanelVisible.toggle()
+            }
+        }
     }
 
     private var windowActions: some View {
@@ -773,13 +812,11 @@ struct MainWindowView: View {
                 .help("Run \(bot.name) now")
                 Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1, height: 18)
             }
-            if pane == .workstream || (selectedBot != nil && selectedBot?.id != "reviewer") {
-                Button(panelToggleTitle) {
-                    if pane == .meridian { botPanelVisible.toggle() } else { inspectorVisible.toggle() }
-                }
-                .buttonStyle(HeaderButtonStyle())
-                .help(panelToggleTitle)
-                .keyboardShortcut("i", modifiers: [.command, .option])
+            if pane != .meridian || (selectedBot != nil && selectedBot?.id != "reviewer") {
+                Button(panelToggleTitle, action: togglePanel)
+                    .buttonStyle(HeaderButtonStyle())
+                    .help(panelToggleTitle)
+                    .keyboardShortcut("i", modifiers: [.command, .option])
             }
             Button("New workstream") { newWorkstream() }
                 .buttonStyle(HeaderButtonStyle(prominent: true))
@@ -793,6 +830,7 @@ struct MainWindowView: View {
         switch pane {
         case .meridian: selectedBot?.name ?? "Bots"
         case .workstream: selected?.title ?? "Workstreams"
+        case .workflow: "Workflow"
         }
     }
 
@@ -808,7 +846,13 @@ struct MainWindowView: View {
             } detail: {
                 VStack(spacing: 0) {
                     if !store.loadError.isEmpty { Text(store.loadError).foregroundStyle(.red).padding(8) }
-                    if pane == .meridian {
+                    if pane == .workflow {
+                        WorkflowView(store: workflow, manager: manager, selected: workflowSelection,
+                                     panelVisible: workflowPanelVisible, streams: store.rows,
+                                     actions: WorkflowActions(openStream: openFromOverview, openBot: openBot,
+                                                              newWorkstream: { newWorkstream() },
+                                                              newQuestion: { newWorkstream(question: true) }))
+                    } else if pane == .meridian {
                         if selectedBot?.id == "reviewer" {
                             ReviewerOverview(streams: store.rows) { stream in
                                 inspectorVisible = true
@@ -928,6 +972,25 @@ struct MainWindowView: View {
 
         }
         .onChange(of: notifications.destination, initial: true) { _, _ in selectNotification() }
+        .onReceive(NotificationCenter.default.publisher(for: .openWorkflowNode)) { _ in
+            if let node = WorkflowLink.take() { openWorkflow(node) }
+        }
+        .onAppear { if let node = WorkflowLink.take() { openWorkflow(node) } }
+        #if DEBUG
+        // Debug builds only, for screenshots: `-MeridianOpenWorkflow review` opens the Workflow pane at a node,
+        // and `-MeridianAppearance dark` or `light` forces that appearance.
+        .onAppear {
+            let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+            if let node = arguments["MeridianOpenWorkflow"] as? String {
+                openWorkflow(WorkflowNode(rawValue: node))
+            }
+            switch arguments["MeridianAppearance"] as? String {
+            case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+            case "light": NSApp.appearance = NSAppearance(named: .aqua)
+            default: break
+            }
+        }
+        #endif
         .onChange(of: pane == .workstream ? selectedTerminalID : nil, initial: true) { _, id in
             notifications.focusedTerminal = id
         }
@@ -1005,6 +1068,17 @@ struct MainWindowView: View {
         workstreamQuery = ""
         botID = id
         pane = .meridian
+    }
+
+    /// Shows the Workflow pane, with a node's panel open when one is given.
+    private func openWorkflow(_ node: WorkflowNode?) {
+        guard !switching else { return }
+        workstreamQuery = ""
+        if let node {
+            workflowNode = node
+            workflowPanelVisible = true
+        }
+        pane = .workflow
     }
 
     private func openBlocker(_ stream: Stream, _ task: BeadsTask) {
@@ -1365,7 +1439,8 @@ struct NewStream: View {
     @Environment(\.openWindow) private var openWindow
     var body: some Scene {
         Window("Meridian", id: "dashboard") {
-            MainWindowView(store: notifications.store, notifications: notifications, manager: notifications.manager)
+            MainWindowView(store: notifications.store, notifications: notifications, manager: notifications.manager,
+                           workflow: notifications.workflow)
         }.defaultSize(width: 1080, height: 760)
         .commands { TerminalCommands() }
         .onChange(of: notifications.destination) { _, id in

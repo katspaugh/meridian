@@ -10,6 +10,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     var terminalDestination: String?
     let store = Store()
     let manager = ManagerStore()
+    let workflow = WorkflowStore()
     /// The workstream terminal on screen; sweeps never type into it while the app is active.
     var focusedTerminal: String? { didSet { reportFocus() } }
     private var reportedFocus: String?
@@ -91,6 +92,8 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                     pollPipelines()
                     tickSubstreams()
                 }
+                // The Workflow numbers read all of Beads, so they refresh beside the loop on their own cadence.
+                Task { await workflow.tick() }
                 // A sweep can take minutes, so it runs beside the loop rather than inside it.
                 if await manager.refresh() {
                     let exclude = NSApp.isActive ? focusedTerminal : nil

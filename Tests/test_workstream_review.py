@@ -328,3 +328,66 @@ Local evidence: run.log
         self.packet["files"] = ["../activity.sqlite"]
         with self.assertRaisesRegex(ValueError, "workstream file"):
             self.queue()
+
+    def bridge_main(self, *args, stdin="", app=True):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(bridge.sys, "stdin", io.StringIO(stdin)), \
+                patch.object(bridge, "called_by_app", return_value=app):
+            bridge.main(*args)
+        return json.loads(out.getvalue()) if out.getvalue().strip() else None
+
+    def test_handoff_only_enabled_reviewers(self):
+        with bridge.database() as db:
+            review.save_reviewers(db, ["codex"])
+        self.queue()
+        self.assertEqual([r["name"] for r in self.history()[0]["reviewers"]], ["Codex reviewer"])
+
+    def test_single_reviewer_round_completes_and_scores(self):
+        with bridge.database() as db:
+            review.save_reviewers(db, ["codex"])
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.assertEqual(len(self.started), 1)
+        self.complete_pair(code="PASS\nVerified.")
+        with patch.object(review.manager, "tell", return_value=True):
+            review.tick(bridge)
+            review.tick(bridge)
+        self.assertEqual(self.history()[0]["status"], "Passed")
+        import workflow_scores
+        scores = workflow_scores.summary(bridge, "30d", "all")["review"]
+        self.assertEqual((scores["rounds"], scores["episodes"], scores["first_pass"], scores["incomplete"]), (1, 1, 1, 0))
+
+    def test_reviewers_cannot_all_be_off(self):
+        with bridge.database() as db:
+            with self.assertRaisesRegex(ValueError, "Keep at least one reviewer on."):
+                review.save_reviewers(db, [])
+            with self.assertRaises(ValueError):
+                review.save_reviewers(db, ["claude", "gemini"])
+            self.assertEqual(review.reviewers_enabled(db), ["claude", "codex"])
+            bridge.manager_store.set_setting(db, "reviewers_enabled", "not json")
+            self.assertEqual(review.reviewers_enabled(db), ["claude", "codex"])
+
+    def test_reviewer_settings_action_reads_saves_and_is_owner_only(self):
+        prompt = bridge.bot_profiles.get(bridge.ROOT, "reviewer")["prompt"]
+        self.assertEqual(self.bridge_main("reviewer-settings", app=False), dict(enabled=["claude", "codex"], instructions=prompt))
+        with self.assertRaisesRegex(ValueError, "Only the owner"):
+            self.bridge_main("reviewer-settings", stdin='{"enabled":["codex"]}', app=False)
+        saved = self.bridge_main("reviewer-settings", stdin=json.dumps(dict(enabled=["codex"], instructions="Be strict.",
+                                                                      previousInstructions=prompt)))
+        self.assertEqual(saved, dict(enabled=["codex"], instructions="Be strict."))
+        self.assertEqual(bridge.bot_profiles.get(bridge.ROOT, "reviewer")["prompt"], "Be strict.")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.bridge_main("reviewer-settings", stdin=json.dumps(dict(instructions="Other.", previousInstructions=prompt)))
+        with self.assertRaisesRegex(ValueError, "Keep at least one reviewer on."):
+            self.bridge_main("reviewer-settings", stdin='{"enabled":[]}')
+        self.assertEqual(self.bridge_main("reviewer-settings")["enabled"], ["codex"])
+
+    def test_review_requests_action_is_owner_only(self):
+        payload = json.dumps(dict(github_repositories=["o/r"], review_requests={"o/r": str(bridge.ROOT)}))
+        with self.assertRaisesRegex(ValueError, "Only the owner"):
+            self.bridge_main("review-requests", stdin=payload, app=False)
+        self.assertEqual(self.bridge_main("review-requests", app=False)["review_requests"], {})
+        saved = self.bridge_main("review-requests", stdin=payload)
+        self.assertEqual(saved["review_requests"], {"o/r": str(bridge.ROOT)})
+        self.assertEqual(self.bridge_main("review-requests", app=False), saved)

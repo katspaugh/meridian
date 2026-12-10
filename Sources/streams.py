@@ -1488,6 +1488,21 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action in ("reviewer-settings", "review-requests"):
+        # Empty stdin reads the settings; a JSON object saves them, and only the owner's app may save.
+        text = sys.stdin.read(1_000_000) if not sys.stdin.isatty() else ""
+        payload = json.loads(text) if text.strip() else None
+        if payload is not None and not called_by_app():
+            raise ValueError("Only the owner changes reviewer and review request settings, from the Meridian app.")
+        if action == "reviewer-settings":
+            result = (workstream_review.settings(sys.modules[__name__]) if payload is None
+                      else workstream_review.save_settings(sys.modules[__name__], payload))
+        else:
+            import manager_reviews
+            result = (manager_reviews.request_settings(ROOT) if payload is None
+                      else manager_reviews.save_request_settings(ROOT, payload))
+        print(json.dumps(result))
+        return
     if action == "build-from-question":
         print(json.dumps(build_from_question(*args)))
         return
@@ -1539,8 +1554,9 @@ def main(action, *args):
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
         message_id, revision, verb, *index = args
-        # The app presses buttons for the owner; an agent terminal that runs this is not the owner.
-        owner = not (os.environ.get("MERIDIAN_TERMINAL") or os.environ.get("MERIDIAN_ISSUE"))
+        # Only a click in this bundle's app is the owner's. Agents control their own environment, so clearing
+        # MERIDIAN_TERMINAL must not turn a terminal's call into an owner approval.
+        owner = called_by_app()
         print(json.dumps({'ok': manager.message_action(sys.modules[__name__], int(message_id), int(revision), verb,
                                                        int(index[0]) if index else None, owner=owner)}))
         return
