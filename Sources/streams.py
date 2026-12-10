@@ -1264,7 +1264,7 @@ def run_custom_bot(profile):
     if provider == "codex":
         # Codex runs in a sandbox without network, and workstreams need git and an agent outside it.
         guide += (f"Use {bridge} list to see current workstreams. This run cannot start workstreams. If the prompt "
-                  "asks for one, say which workstream to start, in which source folder, so the user can start it "
+                  "asks for one, name the workstream to start and its source folder so the user can start it "
                   "from Home Chat. ")
     else:
         guide += (f"To dispatch work requested in the prompt, use {bridge} list to find the source folder, "
@@ -1274,10 +1274,8 @@ def run_custom_bot(profile):
     # agent or changing settings, keeps the user's permission settings.
     allow = (f"Bash({bridge} list)", f"Bash({bridge} bot-context {profile['id']})",
              f"Bash({bridge} create *)", f"Bash({bridge} open *)")
-    env = brain.agent_environment()
-    for var in BOT_HIDDEN:
-        env.pop(var, None)
-    env.update(MERIDIAN_HOME=str(ROOT), BEADS_DIR=str(ROOT / ".beads"))
+    # The same environment as a bot's Home Chat, including the user's own sign-in keys.
+    env = bot_environment()
     effort = brain.config(ROOT).get("effort")
     candidates = brain.models(ROOT, provider)
     deadline = time.monotonic() + 900
