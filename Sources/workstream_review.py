@@ -134,6 +134,10 @@ def handoff(bridge, owner, payload, expected_session=None):
     issue, provider = bridge.terminal_issue(owner)
     if owner.startswith("review-") or provider not in NAMES or issue["status"] == "closed":
         raise ValueError("Review handoffs belong to an open implementation terminal.")
+    # Only installed agents review. With none, the handoff goes straight to the owner.
+    reviewers = [name for name in NAMES if shutil.which(name)]
+    if not reviewers:
+        return None
     meta = issue["metadata"]
     root = Path(meta.get("worktreeRoot") or meta["folder"]).resolve()
     local_evidence = [local_file(root, name, 100_000_000) for name in payload.get("localEvidence", [])]
@@ -188,7 +192,7 @@ def handoff(bridge, owner, payload, expected_session=None):
             review = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created)
                                    VALUES (?,?,?,?,?,?,?)""",
                                 (stream, owner, session, revision, str(packet), rules, time.time())).lastrowid
-            for provider in NAMES:
+            for provider in reviewers:
                 key = "review-" + uuid.uuid4().hex[:16]
                 db.execute("INSERT INTO workstream_reviewers(terminal,review,provider,model,status) VALUES (?,?,?,?,'Queued')",
                            (key, review, provider, "fable" if provider == "claude" else "Latest Codex"))
