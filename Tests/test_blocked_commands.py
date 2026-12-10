@@ -15,7 +15,9 @@ with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 
-BD = shutil.which("bd") or "/Applications/Meridian.app/Contents/Helpers/bd"
+# The app puts its bundled bd first on the agents' PATH, so test that one when it is installed.
+BUNDLED = "/Applications/Meridian.app/Contents/Helpers/bd"
+BD = BUNDLED if Path(BUNDLED).exists() else shutil.which("bd") or BUNDLED
 
 
 @unittest.skipUnless(Path(BD).exists(), "bd is not installed")
@@ -75,6 +77,21 @@ class BlockedCommandTests(unittest.TestCase):
         self.assertEqual(self.show(task)["status"], "blocked")
         self.assertEqual(self.run_reminder_command(streams.RESUME_BLOCKED, task).returncode, 0)
         self.assertEqual(self.show(task)["status"], "in_progress")
+
+    def test_closed_prerequisites_are_found_in_real_bd_list_output(self):
+        task, prerequisite, open_one = self.child("Nightly summary"), self.child("Quarantine PR"), self.child("Other")
+        self.bd("dep", "add", task, prerequisite)
+        self.block(task)
+        self.bd("close", prerequisite, "--reason", "merged")
+        # The same reads the app makes: everything for the cache, the parent's children at session start.
+        everything = json.loads(self.bd("list", "--all", "--limit", "0", "--json").stdout)
+        children = json.loads(self.bd("list", "--parent", self.parent, "--all", "--limit", "0", "--json").stdout)
+        for issues in (everything, children):
+            self.assertEqual(streams.blocked_children(issues, issues),
+                             [(task, "Nightly summary", "VPN is off", "Connect the VPN", [prerequisite])])
+        self.bd("dep", "add", task, open_one)
+        children = json.loads(self.bd("list", "--parent", self.parent, "--all", "--limit", "0", "--json").stdout)
+        self.assertEqual(streams.blocked_children(children, children)[0][4], [])
 
     def test_superseded_blocked_task_can_be_closed(self):
         task = self.child("Old capture")
