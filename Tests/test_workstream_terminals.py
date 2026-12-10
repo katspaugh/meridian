@@ -283,7 +283,8 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         profile = dict(id="custom-" + "0" * 32, name="Review", prompt="List pull requests.")
         (self.root / "manager").mkdir()
         (self.root / "manager" / "config.json").write_text('{"bot_agent": "codex", "codex_model": "m", "effort": "high"}')
-        with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
+        with patch.dict(os.environ, LINEAR_API_KEY="private", MERIDIAN_ISSUE="mx-1", CLAUDECODE="1"), \
+             patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
              patch.object(streams.manager.brain, "agent_reply", return_value=" Checked. ") as reply:
             self.assertEqual(streams.run_custom_bot(profile), "Checked.")
         (provider, prompt), options = reply.call_args.args, reply.call_args.kwargs
@@ -298,15 +299,21 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         # Only the commands the guide uses run without asking; manager-tell or settings would still ask.
         self.assertEqual(options["allow"], (f"Bash({bridge} list)", f"Bash({bridge} bot-context {profile['id']})",
                                             f"Bash({bridge} create *)", f"Bash({bridge} open *)"))
-        # Codex runs sandboxed without network, so it cannot start workstreams and is told so.
-        self.assertNotIn(bridge + " create", options["system"])
-        self.assertNotIn(bridge + " open", options["system"])
-        self.assertIn("cannot start workstreams", options["system"])
-        self.assertIn("Home Chat", options["system"])
+        # Codex runs sandboxed without network, so its scheduled runs only report.
+        self.assertEqual(options["system"], (
+            f"You are Review, running a scheduled Meridian task. "
+            f"If needed, read your prior results with {bridge} bot-context {profile['id']}. "
+            f"Use {bridge} list to see current workstreams. This run cannot start workstreams. If the prompt asks "
+            "for one, name the workstream to start and its source folder so the user can start it from Home Chat. "
+            "Keep the user's permissions in effect. Summarize the result and any missing access."))
         self.assertEqual(options["writable"], (str(self.root),))
         self.assertEqual(options["cwd"], streams.bot_profiles.chat_folder(self.root, profile["id"]))
+        # The same terminal environment as before, without the calling session's identity.
         self.assertEqual(options["env"]["MERIDIAN_HOME"], str(self.root))
-        self.assertNotIn("LINEAR_API_KEY", options["env"])
+        self.assertEqual(options["env"]["BEADS_DIR"], str(self.root / ".beads"))
+        self.assertEqual(options["env"]["TERM"], "xterm-256color")
+        for var in ("LINEAR_API_KEY", "MERIDIAN_ISSUE", "CLAUDECODE"):
+            self.assertNotIn(var, options["env"])
         (self.root / "manager" / "config.json").write_text('{"bot_agent": "claude"}')
         with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
              patch.object(streams.manager.brain, "agent_reply", return_value="Checked.") as reply:

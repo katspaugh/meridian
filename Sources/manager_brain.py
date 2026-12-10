@@ -99,9 +99,8 @@ STATUS = "consult_status.json"
 LIMIT = re.compile(r"hit your .{0,40}limit|usage limit|rate.limit|quota exceeded|\b429\b", re.I)
 AGENTS = ("claude", "codex")
 AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex"}
-# Keys that belong to the calling session. Sign-in keys stay, as in Home Chat: API-key, Bedrock
-# and Vertex users need them.
-PRIVATE = ("LINEAR_API_KEY", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT")
+# Keys that belong to the calling session or that would let a run bill a different account.
+PRIVATE = ("LINEAR_API_KEY", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 # Codex runs without the owner's config, as Reviewer does: it can add MCP servers that run outside
 # the sandbox. Features that would give an assessment tools beyond reading its prompt stay off.
 CODEX_HARDENING = ["--ignore-user-config", "-c", "approval_policy=\"never\"", "-c", "project_doc_max_bytes=0",
@@ -137,8 +136,8 @@ def models(root, provider):
 
 
 def agent_environment():
-    return {key: value for key, value in os.environ.items() if key not in PRIVATE
-            and not (key.startswith("CLAUDE_CODE_") and not key.startswith("CLAUDE_CODE_USE_"))}
+    return {key: value for key, value in os.environ.items()
+            if key not in PRIVATE and not key.startswith("CLAUDE_CODE_")}
 
 
 def _matches(value, spec):
@@ -346,6 +345,8 @@ def consult(root, trigger, context, investigate=False, timeout=150, folders=()):
             raise FileNotFoundError("agent")
         name = AGENT_NAMES[provider]
         error = f"{name} could not complete the assessment. Check that it is signed in."
+        if provider == "claude" and any(os.environ.get(key) for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")):
+            error += " Assessments do not use ANTHROPIC_API_KEY."
         spec = schema(trigger)
         deadline = time.monotonic() + timeout
         cwd = _manager(root)

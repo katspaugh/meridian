@@ -83,9 +83,9 @@ class ManagerBrainTests(unittest.TestCase):
         self.assertIn(json.dumps(brain.schema("permission")), options["input"])
         for key in ("LINEAR_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
             self.assertNotIn(key, options["env"])
-        # Users who sign in with an API key, Bedrock or Vertex keep that access, as Home Chat does.
-        self.assertEqual(options["env"]["ANTHROPIC_API_KEY"], "key")
-        self.assertEqual(options["env"]["CLAUDE_CODE_USE_BEDROCK"], "1")
+        # As before Hermes: assessments use the CLI's own sign-in, never a key from the app's environment.
+        self.assertNotIn("ANTHROPIC_API_KEY", options["env"])
+        self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", options["env"])
 
     def test_codex_runner_reads_the_last_message(self):
         self.configure(bot_agent="codex", effort="high")
@@ -153,7 +153,14 @@ class ManagerBrainTests(unittest.TestCase):
             self.assertIsNone(brain.consult(self.root, "permission", "secret context"))
             self.assertTrue(brain.consult_error(self.root))
             self.assertNotIn("secret", brain.consult_error(self.root))
-        self.assertIn("Claude Code", brain.consult_error(self.root))
+        self.assertEqual(brain.consult_error(self.root),
+                         "Claude Code could not complete the assessment. Check that it is signed in.")
+        # A key in the app's environment is not used, so say so when Claude cannot run.
+        with patch.dict(brain.os.environ, ANTHROPIC_API_KEY="key"):
+            brain.consult(self.root, "permission", "CONTEXT")
+        self.assertEqual(brain.consult_error(self.root),
+                         "Claude Code could not complete the assessment. Check that it is signed in. "
+                         "Assessments do not use ANTHROPIC_API_KEY.")
 
     def test_unknown_trigger_and_timeout(self):
         self.assertIsNone(brain.consult(self.root, "nonsense", "CONTEXT"))
