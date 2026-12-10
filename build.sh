@@ -2,8 +2,10 @@
 set -eu
 cd "$(dirname "$0")"
 # ARCH is arm64 or x86_64. OUT is the folder that receives Meridian.app.
+# VERSION becomes CFBundleShortVersionString.
 ARCH=${ARCH:-$(uname -m)}
 OUT=${OUT:-build}
+VERSION=${VERSION:-0.1}
 app=$OUT/Meridian.app
 contents=$app/Contents
 mkdir -p "$contents/MacOS" "$contents/Resources" "$contents/Helpers" "$contents/Resources/ThirdParty"
@@ -28,7 +30,7 @@ mkdir -p "$plugin/.claude-plugin" "$plugin/hooks"
 cp Assets/agent-view/.claude-plugin/plugin.json "$plugin/.claude-plugin/"
 cp Assets/agent-view/hooks/hooks.json Assets/agent-view/hooks/register.js "$plugin/hooks/"
 cp Assets/Meridian.icns "$contents/Resources/"
-cat > "$contents/Info.plist" <<'PLIST'
+cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>local.meridian.app</string>
@@ -37,7 +39,7 @@ cat > "$contents/Info.plist" <<'PLIST'
 <key>CFBundleIconFile</key><string>Meridian.icns</string>
 <key>CFBundleExecutable</key><string>Meridian</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>1</string>
 </dict></plist>
 PLIST
