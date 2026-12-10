@@ -147,6 +147,80 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertIn('--set-metadata unblock_action=', context)
         self.assertIn('--unset-metadata unblock_action', context)
 
+    def test_every_prompt_reminds_the_agent_of_blocked_tasks_until_they_are_cleared(self):
+        key = self.register(provider="claude", sid="sid")
+        self.child.update(status="blocked", metadata={
+            "blocked_reason": "The VPN is disconnected",
+            "unblock_action": "Connect NordLayer, then tell the agent",
+        })
+        streams.streams()
+        for event in ("SessionStart", "UserPromptSubmit"):
+            context = streams.agent_context(key, event)
+            self.assertIn("mx-example.1 Implement change", context)
+            self.assertIn("The VPN is disconnected", context)
+            self.assertIn("Connect NordLayer, then tell the agent", context)
+            self.assertIn("bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action "
+                          "--if-status blocked to resume it", context)
+        self.child.update(status="in_progress", metadata={})
+        streams.streams()
+        context = streams.agent_context(key, "UserPromptSubmit")
+        self.assertNotIn("The VPN is disconnected", context)
+        self.assertNotIn("still marked blocked", context)
+
+    def block_child(self):
+        self.child.update(status="blocked", metadata={"blocked_reason": "The VPN is disconnected"})
+        streams.streams()
+
+    def test_session_start_reads_blockers_from_beads_not_the_cache(self):
+        key = self.register(provider="claude", sid="sid")
+        self.block_child()
+        self.child.update(status="in_progress", metadata={})
+        context = streams.agent_context(key, "SessionStart")
+        self.assertIn("mx-example.1 [in_progress]", context)
+        self.assertNotIn("still marked blocked", context)
+
+    def test_prompt_skips_blockers_the_app_has_not_refreshed_lately(self):
+        key = self.register(provider="claude", sid="sid")
+        self.block_child()
+        with streams.database() as db:
+            db.execute("UPDATE current_blockers SET seen=?", (time.time() - streams.BLOCKERS_FRESH_SECONDS - 1,))
+        self.assertNotIn("still marked blocked", streams.agent_context(key, "UserPromptSubmit"))
+
+    def test_blocker_reminder_survives_a_blocker_history_failure(self):
+        key = self.register(provider="claude", sid="sid")
+        with patch.object(streams.retro, "observe_blockers", side_effect=streams.sqlite3.OperationalError("locked")):
+            self.block_child()
+        self.assertIn("The VPN is disconnected", streams.agent_context(key, "UserPromptSubmit"))
+
+    def test_blocked_task_whose_prerequisites_closed_is_flagged_but_stays_blocked(self):
+        key = self.register(provider="claude", sid="sid")
+        prerequisite = dict(id="mx-example.2", parent="mx-example", title="Merge quarantine PR", status="closed")
+        self.issues.append(prerequisite)
+        self.child.update(dependencies=[{"depends_on_id": "mx-example", "type": "parent-child"},
+                                        {"depends_on_id": "mx-example.2", "type": "blocks"}])
+        self.block_child()
+        task = streams.streams()[0]['tasks'][0]
+        self.assertEqual(task['status'], "blocked")
+        self.assertEqual(task['prerequisitesClosed'], ["mx-example.2"])
+        self.assertIn("Every task it waits on is closed", "\n".join(streams.manager._stream_lines(streams.streams()[0])))
+        self.assertIn("Everything it waits on is closed (mx-example.2)", streams.agent_context(key, "UserPromptSubmit"))
+        prerequisite["status"] = "open"
+        self.assertEqual(streams.streams()[0]['tasks'][0]['prerequisitesClosed'], [])
+        self.assertNotIn("Everything it waits on is closed", streams.agent_context(key, "UserPromptSubmit"))
+
+    def test_blocker_reminder_caps_tasks_and_clips_long_text(self):
+        rows = [(f"mx-x.{n}", "Title", "r" * 500, "", []) for n in range(12)]
+        text = streams.blocked_reminder(rows)
+        self.assertIn("- mx-x.9 Title", text)
+        self.assertNotIn("mx-x.10", text)
+        self.assertIn("- and 2 more", text)
+        self.assertIn("r" * 239 + "…", text)
+        self.assertNotIn("r" * 241, text)
+
+    def test_guide_says_blocked_tasks_stay_blocked_until_the_agent_changes_them(self):
+        context = streams.agent_context(self.parent['id'], "UserPromptSubmit")
+        self.assertIn("stays blocked until you change it", context)
+
     def test_all_launchers_use_shared_folder_and_beads_with_distinct_runtime_ids(self):
         for provider in streams.PROVIDERS:
             with self.subTest(provider=provider):

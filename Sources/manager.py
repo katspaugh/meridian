@@ -359,6 +359,9 @@ def _stream_lines(row):
         if task.get("status") == "blocked":
             lines.append(f"  Blocked because: {task.get('blockedReason') or 'not given'}")
             lines.append(f"  To unblock: {task.get('unblockAction') or 'not given'}")
+            if task.get("prerequisitesClosed"):
+                lines.append(f"  Every task it waits on is closed ({', '.join(task['prerequisitesClosed'])}); "
+                             "the agent may need telling to recheck it")
     for sub in row.get("subStreams") or []:
         lines.append(f"Sub-workstream {sub['id']} [{sub['state']}] {sub['title']}: {sub['detail']}")
     return lines
