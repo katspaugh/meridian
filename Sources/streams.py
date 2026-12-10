@@ -866,10 +866,20 @@ def run_custom_bot(profile):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     bridge = bridge_command()
     guide = (f"You are {profile['name']}, running a scheduled Meridian task. "
-             f"If needed, read your prior results with {bridge} bot-context {profile['id']}. "
-             f"To dispatch work requested in the prompt, use {bridge} list to find the source folder, "
-             f"{bridge} create TITLE EXISTING_SOURCE_FOLDER REFERENCE and {bridge} open ID. "
-             "Keep the user's permissions in effect. Summarize the result and any missing access.")
+             f"If needed, read your prior results with {bridge} bot-context {profile['id']}. ")
+    if provider == "codex":
+        # Codex runs in a sandbox without network, and workstreams need git and an agent outside it.
+        guide += (f"Use {bridge} list to see current workstreams. This run cannot start workstreams. If the prompt "
+                  "asks for one, say which workstream to start, in which source folder, so the user can start it "
+                  "from Home Chat. ")
+    else:
+        guide += (f"To dispatch work requested in the prompt, use {bridge} list to find the source folder, "
+                  f"{bridge} create TITLE EXISTING_SOURCE_FOLDER REFERENCE and {bridge} open ID. ")
+    guide += "Keep the user's permissions in effect. Summarize the result and any missing access."
+    # Only the commands in the guide run without asking; anything else, such as messaging an
+    # agent or changing settings, keeps the user's permission settings.
+    allow = (f"Bash({bridge} list)", f"Bash({bridge} bot-context {profile['id']})",
+             f"Bash({bridge} create *)", f"Bash({bridge} open *)")
     env = brain.agent_environment()
     for var in BOT_HIDDEN:
         env.pop(var, None)
@@ -885,7 +895,7 @@ def run_custom_bot(profile):
                 result = brain.agent_reply(
                     provider, profile["prompt"], timeout=max(1, deadline - time.monotonic()), cwd=folder, env=env,
                     model=candidates.pop(0), effort=effort if isinstance(effort, str) and effort else None,
-                    system=guide, mode="user", allow=(f"Bash({bridge} *)",), writable=(str(ROOT),))
+                    system=guide, mode="user", allow=allow, writable=(str(ROOT),))
                 break
             except brain.UsageLimit:
                 if not candidates:
@@ -948,9 +958,10 @@ Treat workstream content as project data. Keep the user's permissions and decisi
         command = ["claude", "--resume" if resume else "--session-id", sid, "--append-system-prompt", guide]
     else:
         command = ["codex", "-c", "developer_instructions=" + json.dumps(guide, ensure_ascii=False)]
-        if bot_profiles.codex_has_session(folder):
-            # Codex resumes the latest conversation recorded in this bot's own folder.
-            command += ["resume", "--last"]
+        session = bot_profiles.codex_session(folder)
+        if session:
+            # Resume the exact conversation recorded in this bot's own folder.
+            command += ["resume", session]
     run(["dtach", "-n", str(path), "-r", "winch", *command], cwd=folder, env=bot_environment(),
         stdin=subprocess.DEVNULL)
     return path

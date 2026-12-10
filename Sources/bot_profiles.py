@@ -12,7 +12,7 @@ import manager_store
 ROLES = {
     "manager": ("Manager", "Coordinate workstreams, prepare briefings and help agents with decisions."),
     "scout": ("Scout", "Watch GitHub and Linear for actionable feedback and route it to the right workstream."),
-    "reviewer": ("Reviewer", "Review implementation handoffs with Fable and Codex in separate workstream terminals."),
+    "reviewer": ("Reviewer", "Review implementation handoffs with Fable and Codex, whichever is installed, in separate workstream terminals."),
     "reviews": ("Review buddy", "Track direct PR review requests and the workstreams carrying out those reviews."),
 }
 
@@ -41,27 +41,39 @@ def chat_transcript(folder, session):
     return next((p for p in projects.glob(f"*/{filename}") if p.is_file()), None)
 
 
-def codex_transcript(folder, newer_than=0):
-    """The newest Codex conversation recorded in this folder and changed after newer_than.
-    Only the first line of each recently changed file is read."""
+def _codex_rollout(folder, newer_than=0):
+    """(mtime, path, id) of the newest Codex conversation recorded in this folder and changed after
+    newer_than. Codex records the resolved folder. Only the first line of each recent file is read."""
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    folder, found = str(folder), []
+    folder, found = os.path.realpath(folder), []
     for path in (home / "sessions").glob("**/rollout-*.jsonl"):
         try:
             modified = path.stat().st_mtime
             if modified <= newer_than:
                 continue
             with path.open(encoding="utf-8") as source:
-                meta = json.loads(source.readline())
-            if meta.get("payload", {}).get("cwd") == folder:
-                found.append((modified, path))
+                payload = json.loads(source.readline()).get("payload", {})
+            cwd = payload.get("cwd")
+            if isinstance(cwd, str) and (cwd == folder or os.path.realpath(cwd) == folder):
+                found.append((modified, path, payload.get("id")))
         except (OSError, ValueError, AttributeError):
             continue
-    return max(found)[1] if found else None
+    return max(found, key=lambda item: item[:2]) if found else None
+
+
+def codex_transcript(folder, newer_than=0):
+    rollout = _codex_rollout(folder, newer_than)
+    return rollout[1] if rollout else None
+
+
+def codex_session(folder):
+    """The id of the bot folder's latest Codex conversation, for codex resume."""
+    rollout = _codex_rollout(folder)
+    return rollout[2] if rollout and isinstance(rollout[2], str) and rollout[2] else None
 
 
 def codex_has_session(folder):
-    return codex_transcript(folder) is not None
+    return codex_session(folder) is not None
 
 
 def _saved(root):

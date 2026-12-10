@@ -214,7 +214,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         folder = streams.bot_profiles.chat_folder(self.root, "scout")
         with patch.object(streams.shutil, "which", side_effect=lambda tool: tool), \
              patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
-             patch.object(streams.bot_profiles, "codex_has_session", return_value=False) as has, \
+             patch.object(streams.bot_profiles, "codex_session", return_value=None) as has, \
              patch.object(streams, "run") as run:
             path = streams.manager_terminal("scout")
             args = run.call_args.args[0]
@@ -224,9 +224,10 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                                     "-c", "developer_instructions=" + json.dumps(guide, ensure_ascii=False)])
             self.assertEqual(run.call_args.kwargs["cwd"], folder)
             has.assert_called_with(folder)
-            has.return_value = True
+            # Resume the exact conversation found for this bot's folder, not Codex's own latest pick.
+            has.return_value = "01a26012-a873-7d40-ad4d-e92f90eee438"
             streams.manager_terminal("scout")
-            self.assertEqual(run.call_args.args[0], args + ["resume", "--last"])
+            self.assertEqual(run.call_args.args[0], args + ["resume", "01a26012-a873-7d40-ad4d-e92f90eee438"])
 
     def test_bot_chats_have_independent_sockets_and_folders(self):
         with patch.object(streams.shutil, "which", side_effect=lambda tool: tool), patch.object(streams, "run") as run:
@@ -294,11 +295,27 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         bridge = streams.shlex.join(["env", f"MERIDIAN_HOME={self.root}", f"BEADS_DIR={self.root / '.beads'}",
                                      sys.executable, str(Path(streams.__file__).resolve())])
         self.assertIn(bridge + " bot-context " + profile["id"], options["system"])
-        self.assertEqual(options["allow"], (f"Bash({bridge} *)",))
+        # Only the commands the guide uses run without asking; manager-tell or settings would still ask.
+        self.assertEqual(options["allow"], (f"Bash({bridge} list)", f"Bash({bridge} bot-context {profile['id']})",
+                                            f"Bash({bridge} create *)", f"Bash({bridge} open *)"))
+        # Codex runs sandboxed without network, so it cannot start workstreams and is told so.
+        self.assertNotIn(bridge + " create", options["system"])
+        self.assertNotIn(bridge + " open", options["system"])
+        self.assertIn("cannot start workstreams", options["system"])
+        self.assertIn("Home Chat", options["system"])
         self.assertEqual(options["writable"], (str(self.root),))
         self.assertEqual(options["cwd"], streams.bot_profiles.chat_folder(self.root, profile["id"]))
         self.assertEqual(options["env"]["MERIDIAN_HOME"], str(self.root))
         self.assertNotIn("LINEAR_API_KEY", options["env"])
+        (self.root / "manager" / "config.json").write_text('{"bot_agent": "claude"}')
+        with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
+             patch.object(streams.manager.brain, "agent_reply", return_value="Checked.") as reply:
+            streams.run_custom_bot(profile)
+        self.assertEqual(reply.call_args.args[0], "claude")
+        self.assertIn(bridge + " create TITLE", reply.call_args.kwargs["system"])
+        self.assertIn(bridge + " open ID", reply.call_args.kwargs["system"])
+        self.assertEqual(reply.call_args.kwargs["allow"], options["allow"])
+        (self.root / "manager" / "config.json").write_text('{"bot_agent": "codex"}')
         with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
              patch.object(streams.manager.brain, "agent_reply", side_effect=streams.manager.brain.UsageLimit()):
             with self.assertRaisesRegex(ValueError, "^Codex could not complete the scheduled check"):

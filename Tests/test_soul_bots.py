@@ -136,14 +136,21 @@ class BotTests(Fixture):
         folder.mkdir(parents=True)
         day = self.root / "codex" / "sessions" / "2026" / "12" / "10"
         day.mkdir(parents=True)
-        for name, cwd, mtime in (("rollout-own.jsonl", folder, 700), ("rollout-other.jsonl", self.root, 900)):
-            meta = {"type": "session_meta", "payload": {"id": name, "cwd": str(cwd)}}
+        # Codex records the resolved folder, so a data folder reached through a symlink still matches.
+        real = self.root / "real-scout"
+        real.mkdir()
+        folder.rmdir()
+        folder.symlink_to(real)
+        for name, cwd, mtime in (("rollout-own.jsonl", real, 700), ("rollout-other.jsonl", self.root, 900)):
+            meta = {"type": "session_meta", "payload": {"id": name[:-6], "cwd": str(cwd.resolve())}}
             (day / name).write_text(json.dumps(meta) + "\n" + "{}\n", encoding="utf-8")
             os.utime(day / name, (mtime, mtime))
         (day / "rollout-broken.jsonl").write_text("not json\n", encoding="utf-8")
         with patch.dict(os.environ, CODEX_HOME=str(self.root / "codex"), CLAUDE_CONFIG_DIR=str(self.root / "claude")):
             self.assertTrue(bot_profiles.codex_has_session(folder))
+            self.assertEqual(bot_profiles.codex_session(folder), "rollout-own")
             self.assertFalse(bot_profiles.codex_has_session(self.root / "elsewhere"))
+            self.assertIsNone(bot_profiles.codex_session(self.root / "elsewhere"))
             with patch.object(bots.manager.brain, "bot_agent", return_value="claude"):
                 self.assertIsNone(self.states()["scout"]["lastActivity"])
             with patch.object(bots.manager.brain, "bot_agent", return_value="codex"):
