@@ -1,0 +1,63 @@
+import Foundation
+import Testing
+@testable import Meridian
+
+private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
+                    tools: SetupStatus = .ok(""), helpers: SetupStatus = .ok("")) -> SetupReport {
+    SetupReport(items: [.commandLineTools: tools, .agent: agent, .github: github, .helpers: helpers])
+}
+
+@Suite(.serialized) struct SetupCheckTests {
+    @Test func testParsesClaudeAuthStatus() {
+        #expect(SetupCheck.parseClaudeAuth(#"{"loggedIn": true, "authMethod": "claude.ai"}"#))
+        #expect(!SetupCheck.parseClaudeAuth(#"{"loggedIn": false}"#))
+        #expect(!SetupCheck.parseClaudeAuth("Not logged in"))
+        #expect(!SetupCheck.parseClaudeAuth(#"{"loggedIn": "yes"}"#))
+    }
+
+    @Test func testParsesCodexLoginStatus() {
+        #expect(SetupCheck.parseCodexLogin("Logged in using ChatGPT", exitCode: 0))
+        #expect(!SetupCheck.parseCodexLogin("Not logged in", exitCode: 1))
+        #expect(!SetupCheck.parseCodexLogin("Logged in using ChatGPT", exitCode: 1))
+    }
+
+    @Test func testReadinessIgnoresGitHub() {
+        #expect(report(agent: .ok(""), github: .missing("")).ready)
+        #expect(report(agent: .ok(""), github: .signedOut("")).ready)
+    }
+
+    @Test func testSignedOutAgentDoesNotBlock() {
+        #expect(report(agent: .signedOut("")).ready)
+        #expect(!report(agent: .missing("")).ready)
+        #expect(!report(agent: .ok(""), tools: .missing("")).ready)
+        #expect(!report(agent: .ok(""), helpers: .missing("")).ready)
+        #expect(!SetupReport(items: [:]).ready)
+    }
+
+    @Test func testAgentStatusPrefersAnySignedInAgent() {
+        let claude = SetupAgent(cli: "claude", path: "/bin/claude", signedIn: false)
+        let codex = SetupAgent(cli: "codex", path: "/bin/codex", signedIn: true)
+        #expect(SetupCheck.agentStatus([claude, codex], hidden: nil).isOK)
+        guard case .signedOut(let detail) = SetupCheck.agentStatus([claude], hidden: nil) else {
+            Issue.record("A signed-out agent is a warning, not missing"); return
+        }
+        #expect(detail.contains("Claude Code"))
+        guard case .missing(let hidden) = SetupCheck.agentStatus([], hidden: "/Users/me/.npm/bin/codex") else {
+            Issue.record("An agent the bridge cannot see is missing"); return
+        }
+        #expect(hidden == "Found in /Users/me/.npm/bin, which Meridian can't see. Link it into ~/.local/bin.")
+        #expect(SetupCheck.agentStatus([], hidden: nil) == .missing("Install Claude Code or Codex, then sign in."))
+    }
+
+    @Test func testSearchPathMatchesTheBridge() {
+        let path = SetupCheck.bridgePath(["PATH": "/usr/bin:/bin", "HOME": "/tmp/someone"])
+        #expect(path == ["/usr/bin", "/bin", "/tmp/someone/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"])
+    }
+
+    @MainActor @Test func testBridgeIsGatedUntilToolsExist() async {
+        let previous = SetupCheck.toolsReady
+        defer { SetupCheck.toolsReady = previous }
+        SetupCheck.toolsReady = false
+        await #expect(throws: SetupError.toolsMissing) { try await Bridge.run(["list"]) }
+    }
+}

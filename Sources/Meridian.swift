@@ -142,7 +142,8 @@ enum Inbox: String, CaseIterable {
 
 enum Bridge {
     static func run(_ args: [String], traceRefresh: Bool = false, input: Data? = nil) async throws -> Data {
-        try await Task.detached {
+        guard await SetupCheck.toolsReady else { throw SetupError.toolsMissing }
+        return try await Task.detached {
             let p = Process(), output = Pipe(), stdin = Pipe()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             p.arguments = [Bundle.main.url(forResource: "streams", withExtension: "py")!.path] + args
