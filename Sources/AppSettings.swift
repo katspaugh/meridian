@@ -2,7 +2,11 @@ import SwiftUI
 
 private struct AppPreferences: Decodable {
     let linearStored, linearEnvironment: Bool
+    let botAgent: String?
+    let agents: [String]
 }
+
+private let agentNames = ["claude": "Claude Code", "codex": "Codex"]
 private struct SettingsResult: Decodable { let ok: Bool; let message: String }
 
 struct AppSettingsView: View {
@@ -10,6 +14,8 @@ struct AppSettingsView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var linearStored = false
     @State private var linearEnvironment = false
+    @State private var botAgent: String?
+    @State private var agents: [String] = []
     @State private var key = ""
     @State private var busy = false
     @State private var loaded = false
@@ -27,6 +33,8 @@ struct AppSettingsView: View {
         let state = try JSONDecoder().decode(AppPreferences.self, from: data)
         linearStored = state.linearStored
         linearEnvironment = state.linearEnvironment
+        botAgent = state.botAgent
+        agents = state.agents
         loaded = true
     }
 
@@ -51,6 +59,22 @@ struct AppSettingsView: View {
 
     private var botSettings: some View {
         Section("Bots") {
+            if agents.isEmpty {
+                Text("Install Claude Code or Codex to use bots.").foregroundStyle(.secondary)
+            } else {
+                Picker("Bot agent", selection: Binding(
+                    get: { botAgent ?? agents[0] },
+                    set: { value in
+                        guard value != botAgent else { return }
+                        botAgent = value
+                        perform("bot-agent", payload: ["agent": value])
+                    }
+                )) {
+                    ForEach(agents, id: \.self) { agent in
+                        Text(agentNames[agent] ?? agent).tag(agent)
+                    }
+                }
+            }
             if profiles == nil && profileError == nil {
                 ProgressView("Loading bots…").controlSize(.small)
             }

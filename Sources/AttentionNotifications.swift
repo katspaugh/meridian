@@ -11,6 +11,8 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     let store = Store()
     let manager = ManagerStore()
     let workflow = WorkflowStore()
+    /// No bridge call runs until setup passes for this launch.
+    let setup = SetupModel()
     /// The workstream terminal on screen; sweeps never type into it while the app is active.
     var focusedTerminal: String? { didSet { reportFocus() } }
     private var reportedFocus: String?
@@ -32,17 +34,19 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
         .terminateNow
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) {
+    func applicationDidBecomeActive(_ notification: Notification) { reportActivity() }
+    func applicationDidResignActive(_ notification: Notification) { reportActivity() }
+
+    private func reportActivity() {
+        guard setup.passed else { return }
         reportFocus()
-        Task { _ = try? await Bridge.run(["manager-active", "1"]) }
-    }
-    func applicationDidResignActive(_ notification: Notification) {
-        reportFocus()
-        Task { _ = try? await Bridge.run(["manager-active", "0"]) }
+        let active = NSApp.isActive ? "1" : "0"
+        Task { _ = try? await Bridge.run(["manager-active", active]) }
     }
 
     /// A sweep consults for minutes, so the bridge re-reads this just before it types.
     private func reportFocus() {
+        guard setup.passed else { return }
         let id = NSApp.isActive ? focusedTerminal ?? "" : ""
         guard id != reportedFocus else { return }
         reportedFocus = id
@@ -72,6 +76,15 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                 log.error("Unable to request notification permission: \(error.localizedDescription)")
             }
         }
+        Task {
+            await setup.launch()
+            await setup.waitUntilPassed()
+            reportActivity()
+            startPolling()
+        }
+    }
+
+    private func startPolling() {
         Task {
             while !Task.isCancelled {
                 for stream in store.rows where stream.state != "Done" {

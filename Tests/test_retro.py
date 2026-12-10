@@ -1,4 +1,4 @@
-"""Retro: blocker history, repeat-finding proposals and owner decisions; never runs Hermes or writes a repository."""
+"""Retro: blocker history, repeat-finding proposals and owner decisions; never runs a bot agent or writes a repository."""
 from pathlib import Path
 import sqlite3
 import sys
@@ -21,7 +21,7 @@ FINDING = "CHANGES REQUESTED\nThe migration has no test."
 
 
 class RetroFixture(Fixture):
-    """A disposable data directory with seeded review rounds; Hermes is always mocked."""
+    """A disposable data directory with seeded review rounds; the bot agent is always mocked."""
     def setUp(self):
         super().setUp()
         self.project = str((self.root / "repo").resolve())
@@ -32,7 +32,7 @@ class RetroFixture(Fixture):
                 store.set_setting(db, "project:" + stream, project)
                 db.execute("INSERT OR REPLACE INTO workstream_terminals VALUES (?,?,?,?)",
                            (stream + "-t", stream, "claude" if stream != "w3" else "codex", "Agent"))
-        which = patch.object(retro.shutil, "which", return_value="/usr/local/bin/hermes")
+        which = patch.object(retro.shutil, "which", return_value="/usr/local/bin/claude")
         which.start()
         self.addCleanup(which.stop)
 
@@ -55,7 +55,7 @@ class RetroFixture(Fixture):
             db.executemany("INSERT INTO retro_assessed VALUES (?,0)", [(r,) for r in reviews])
 
     def sent(self, call):
-        """The Retro input Hermes was given in one consult call."""
+        """The Retro input the bot agent was given in one consult call."""
         return json.loads(call.args[2].split("\n", 1)[1])
 
     def due(self, now):
@@ -109,7 +109,7 @@ class RetroScheduleTests(RetroFixture):
     def test_failed_run_does_not_stay_due(self):
         for i in range(6):
             self.changes("w1", 100 + i)
-        self.consult.side_effect = FileNotFoundError("hermes")
+        self.consult.side_effect = FileNotFoundError("agent")
         with patch.object(retro.time, "time", return_value=WEEK * 2):
             retro.run(self.bridge, False)
         self.assertFalse(self.due(WEEK * 2 + 10))
@@ -195,7 +195,7 @@ class RetroWindowTests(RetroFixture):
 
     def test_failed_run_keeps_rounds_for_the_next_run(self):
         review = self.changes("w1", 500)
-        self.consult.side_effect = FileNotFoundError("hermes")
+        self.consult.side_effect = FileNotFoundError("agent")
         with patch.object(retro.time, "time", return_value=WEEK * 3):
             retro.run(self.bridge, True)
         self.run_with({"proposals": []}, now=WEEK * 4)
@@ -211,7 +211,7 @@ class RetroWindowTests(RetroFixture):
 
 
 class HermeticConsultTests(RetroFixture):
-    """Real manager_brain.consult and hermes_reply; only the hermes executable is faked."""
+    """Real manager_brain.consult on Claude Code; only the claude executable is faked."""
     def test_schema_valid_reply_reaches_retro_proposals(self):
         r1, r2 = self.changes("w1", 500), self.changes("w2", 600)
         reply = {"proposals": [{"kind": "project_rule", "project": self.project, "rule": "Test every migration.",
@@ -219,18 +219,16 @@ class HermeticConsultTests(RetroFixture):
                                 "evidence": [{"stream": "w1", "review": r1}, {"stream": "w2", "review": r2}]}]}
         calls = []
 
-        def hermes(args, **kwargs):
+        def claude(args, **kwargs):
             calls.append((args, kwargs))
-            if args[1:4] == ["config", "get", "model"]:
-                return retro.manager_brain.subprocess.CompletedProcess(args, 0, json.dumps({"default": "test-model"}), "")
-            self.assertEqual(args[:3], ["/fake/bin/hermes", "--cli", "chat"])
-            stream = "\n".join([json.dumps({"type": "message", "text": '{"proposals": []}'}),
-                                 json.dumps({"type": "result", "exit_code": 0, "text": json.dumps(reply)})])
-            return retro.manager_brain.subprocess.CompletedProcess(args, 0, stream + "\n", "")
+            self.assertEqual(args[:2], ["/fake/bin/claude", "-p"])
+            return retro.manager_brain.subprocess.CompletedProcess(
+                args, 0, json.dumps({"type": "result", "is_error": False, "result": json.dumps(reply)}), "")
 
         with patch.object(retro.manager_brain, "consult", REAL_CONSULT), \
                 patch.object(retro.shutil, "which", side_effect=lambda name: "/fake/bin/" + name), \
-                patch.object(retro.manager_brain.subprocess, "run", side_effect=hermes), \
+                patch.object(retro.manager_brain.subprocess, "run", side_effect=claude), \
+                patch.object(retro.manager_brain, "models", return_value=["test-model"]), \
                 patch.object(retro.time, "time", return_value=WEEK * 3):
             result = retro.run(self.bridge, True)
         self.assertEqual(result, {"proposals": 1, "error": ""})
@@ -250,18 +248,16 @@ class HermeticConsultTests(RetroFixture):
         bad = {"proposals": [{"kind": "project_rule", "project": None, "rule": "x", "rationale": "r",
                               "evidence": [{"stream": "w1", "review": "1"}]}]}
 
-        def hermes(args, **kwargs):
-            if args[1:4] == ["config", "get", "model"]:
-                return retro.manager_brain.subprocess.CompletedProcess(args, 0, '{"default": "test-model"}', "")
+        def claude(args, **kwargs):
             return retro.manager_brain.subprocess.CompletedProcess(
-                args, 0, json.dumps({"type": "result", "exit_code": 0, "text": json.dumps(bad)}), "")
+                args, 0, json.dumps({"type": "result", "is_error": False, "result": json.dumps(bad)}), "")
 
         with patch.object(retro.manager_brain, "consult", REAL_CONSULT), \
                 patch.object(retro.shutil, "which", side_effect=lambda name: "/fake/bin/" + name), \
-                patch.object(retro.manager_brain.subprocess, "run", side_effect=hermes), \
+                patch.object(retro.manager_brain.subprocess, "run", side_effect=claude), \
                 patch.object(retro.time, "time", return_value=WEEK * 3):
             result = retro.run(self.bridge, True)
-        self.assertEqual(result, {"proposals": 0, "error": "Hermes returned an incomplete or invalid assessment."})
+        self.assertEqual(result, {"proposals": 0, "error": "Claude Code returned an incomplete or invalid assessment."})
         self.assertEqual(self.proposals(), [])
 
 
@@ -313,8 +309,8 @@ class RetroRunTests(RetroFixture):
         # The same proposal from a later run is not added twice.
         self.assertEqual(self.run_with(reply, now=WEEK * 4)["proposals"], 0)
 
-    def test_run_without_hermes_sets_error(self):
-        self.consult.side_effect = FileNotFoundError("hermes")
+    def test_run_without_an_agent_sets_error(self):
+        self.consult.side_effect = FileNotFoundError("agent")
         with patch.object(retro.time, "time", return_value=WEEK * 3):
             result = retro.run(self.bridge, True)
         self.assertEqual(result, {"proposals": 0, "error": retro.manager_brain.INSTALL})
@@ -325,16 +321,16 @@ class RetroRunTests(RetroFixture):
         with patch.object(retro.shutil, "which", return_value=None), patch.object(retro.time, "time", return_value=WEEK * 4):
             self.assertEqual(retro.run(self.bridge, True)["error"], retro.manager_brain.INSTALL)
         self.consult.assert_called_once()
-        # A failed consult reports Hermes' own message.
-        with patch.object(retro.manager_brain, "consult_error", return_value="Hermes reached its provider usage limit."):
-            self.assertEqual(self.run_with(None, now=WEEK * 5)["error"], "Hermes reached its provider usage limit.")
+        # A failed consult reports the agent's own message.
+        with patch.object(retro.manager_brain, "consult_error", return_value="Claude Code reached its usage limit."):
+            self.assertEqual(self.run_with(None, now=WEEK * 5)["error"], "Claude Code reached its usage limit.")
 
     def test_failed_run_keeps_the_last_successful_run_time(self):
         self.set("retro_last_run", "1000")
-        self.consult.side_effect = FileNotFoundError("hermes")
+        self.consult.side_effect = FileNotFoundError("agent")
         with patch.object(retro.time, "time", return_value=WEEK * 3):
             self.assertEqual(retro.run(self.bridge, True)["error"], retro.manager_brain.INSTALL)
-        self.consult.assert_called_once()  # It got as far as asking Hermes.
+        self.consult.assert_called_once()  # It got as far as asking the bot agent.
         self.assertEqual(float(self.setting("retro_last_run")), 1000)
         self.assertEqual(retro.state(self.bridge)["last_run"], 1000)
 
@@ -352,7 +348,7 @@ class RetroRunTests(RetroFixture):
         context = self.consult.call_args
         self.assertEqual(context.args[1], "retro")
         self.assertIn("untrusted", context.args[2])
-        # The next run covers only rounds since this one; with nothing new it skips Hermes.
+        # The next run covers only rounds since this one; with nothing new it skips the bot agent.
         self.consult.reset_mock()
         self.run_with({"proposals": []}, now=WEEK * 4)
         self.consult.assert_not_called()
@@ -386,9 +382,9 @@ class RetroRunTests(RetroFixture):
             import soul_bots
             soul_bots.run(self.bridge, "retro", manual=True)
             run.assert_called_once_with(self.bridge, True)
-        self.set("retro_error", "Hermes failed.")
+        self.set("retro_error", "Claude Code failed.")
         status = {b["id"]: b for b in manager.state(self.bridge)["bots"]}["retro"]
-        self.assertEqual(status["errors"], ["Hermes failed."])
+        self.assertEqual(status["errors"], ["Claude Code failed."])
 
 
 def blocked(task, reason, action="Tell the agent", status="blocked"):
@@ -480,7 +476,7 @@ class DecisionTests(RetroFixture):
         retro.bot_profiles.save(self.bridge, dict(prompt="The owner's own instructions."), "reviewer")
         with self.assertRaisesRegex(ValueError, "Run Retro again"):
             retro.decide(self.bridge, rule, "apply")
-        self.run_with({"proposals": []}, now=WEEK * 3)  # No new rounds: Hermes is not consulted.
+        self.run_with({"proposals": []}, now=WEEK * 3)  # No new rounds: the bot agent is not consulted.
         self.consult.assert_not_called()
         self.assertEqual((self.status(duplicate), self.status(edit)), ("stale", "stale"))
         retro.decide(self.bridge, rule, "apply")
@@ -587,14 +583,14 @@ class BridgeActionTests(unittest.TestCase):
             self.main("rules-save", self.project, stdin='{"rules":[], "previousRules":["Other"]}')
 
 
-    def test_retro_state_on_fresh_install_without_hermes(self):
+    def test_retro_state_on_fresh_install_without_an_agent(self):
         with patch.object(retro.shutil, "which", return_value=None):
             state = self.main("retro-state")
         self.assertEqual(state, dict(enabled=state["enabled"], schedule="weekly", threshold=5, last_run=None,
-                                     error="Install Hermes Agent and run hermes model to enable bot assessments.",
+                                     error="Install Claude Code or Codex and sign in to enable bot assessments.",
                                      counts=dict(proposed=0, accepted=0, rejected=0), pending=[]))
         self.main("bot-pause", "retro", "0")
-        with patch.object(retro.shutil, "which", return_value="/bin/hermes"):
+        with patch.object(retro.shutil, "which", return_value="/bin/claude"):
             self.assertEqual((self.main("retro-state")["enabled"], self.main("retro-state")["error"]), (True, ""))
 
     def test_retro_decide_action_and_pending_state(self):
@@ -602,13 +598,13 @@ class BridgeActionTests(unittest.TestCase):
             proposal = db.execute("""INSERT INTO retro_proposals (kind,project,text,rationale,evidence,base,created)
                                      VALUES ('project_rule',?,'Test every migration.','Seen twice.','[]','',5)""",
                                   ("/elsewhere/proj",)).lastrowid
-        with patch.object(retro.shutil, "which", return_value="/bin/hermes"):
+        with patch.object(retro.shutil, "which", return_value="/bin/claude"):
             pending = self.main("retro-state")["pending"]
         self.assertEqual([(p["id"], p["label"], p["text"]) for p in pending], [(proposal, "proj", "Test every migration.")])
         self.assertIn("/elsewhere/proj", [r["project"] for r in self.main("rules-list", "all")])
         self.main("retro-decide", str(proposal), "apply")
         self.assertEqual(store.parse_rules(store.rules_text(self.root, "/elsewhere/proj"))[1], ["Test every migration."])
-        with patch.object(retro.shutil, "which", return_value="/bin/hermes"):
+        with patch.object(retro.shutil, "which", return_value="/bin/claude"):
             state = self.main("retro-state")
         self.assertEqual((state["pending"], state["counts"]), ([], dict(proposed=1, accepted=1, rejected=0)))
         self.assertFalse((self.root / "repo").exists())  # Nothing is written outside the data directory's own files.
@@ -625,7 +621,7 @@ class BridgeActionTests(unittest.TestCase):
         attempts = [("rules-save", self.project, '{"rules":[]}'), ("retro-settings", '{"schedule":"off","threshold":1}'),
                     ("retro-decide", str(rule), "apply"), ("retro-decide", str(rule), "no"),
                     ("retro-decide", str(edit), "apply"), ("retro-decide", str(edit), "no")]
-        with patch.object(retro.shutil, "which", return_value="/bin/hermes"):
+        with patch.object(retro.shutil, "which", return_value="/bin/claude"):
             before = self.main("retro-state", app=False)
             for *args, stdin in attempts:
                 if args[0] == "retro-decide":
@@ -646,7 +642,7 @@ class BridgeActionTests(unittest.TestCase):
         self.assertEqual(store.parse_rules(store.rules_text(self.root, self.project))[1], ["Keep A", "Agent's own rule."])
 
     def test_retro_settings_action(self):
-        with patch.object(retro.shutil, "which", return_value="/bin/hermes"):
+        with patch.object(retro.shutil, "which", return_value="/bin/claude"):
             state = self.main("retro-settings", stdin='{"schedule":"daily","threshold":3}')
             self.assertEqual((state["schedule"], state["threshold"]), ("daily", 3))
             self.assertEqual(self.main("retro-settings", stdin='{"schedule":"off"}')["threshold"], 3)

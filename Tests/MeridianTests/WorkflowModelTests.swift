@@ -27,7 +27,7 @@ private let retroWithProposals = #"""
 """#
 
 private let emptyRetro = #"""
-{"enabled": true, "schedule": "weekly", "threshold": 5, "last_run": null, "error": "Install Hermes Agent and run hermes model to enable bot assessments.", "counts": {"proposed": 0, "accepted": 0, "rejected": 0}, "pending": []}
+{"enabled": true, "schedule": "weekly", "threshold": 5, "last_run": null, "error": "Install Claude Code or Codex and sign in to enable bot assessments.", "counts": {"proposed": 0, "accepted": 0, "rejected": 0}, "pending": []}
 """#
 
 private let rulesList = #"""
@@ -64,7 +64,7 @@ private func object(_ value: some Encodable) throws -> NSDictionary {
     #expect(summary.review.firstPassRate == nil)
     #expect(summary.projects.isEmpty && summary.implement.byProvider.isEmpty)
     let retro = try decode(RetroState.self, emptyRetro)
-    #expect(retro.lastRun == nil && retro.pending.isEmpty && retro.error.hasPrefix("Install Hermes"))
+    #expect(retro.lastRun == nil && retro.pending.isEmpty && retro.error.hasPrefix("Install Claude Code"))
     #expect(try decode([ProjectRules].self, "[]").isEmpty)
 }
 

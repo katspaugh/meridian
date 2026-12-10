@@ -1,11 +1,12 @@
 """Home Chat profiles and the role instructions shared with built-in workers."""
 from contextlib import closing
+import datetime
 import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import tempfile
+import time
 import uuid
 
 import manager_store
@@ -13,7 +14,7 @@ import manager_store
 ROLES = {
     "manager": ("Manager", "Coordinate workstreams, prepare briefings and help agents with decisions."),
     "scout": ("Scout", "Watch GitHub and Linear for actionable feedback and route it to the right workstream."),
-    "reviewer": ("Reviewer", "Review implementation handoffs with Fable and Codex in separate workstream terminals."),
+    "reviewer": ("Reviewer", "Review implementation handoffs with Fable and Codex, whichever is installed, in separate workstream terminals."),
     "reviews": ("Review buddy", "Track direct PR review requests and the workstreams carrying out those reviews."),
     "retro": ("Retro", "Finds repeat review findings and proposes rule and reviewer changes."),
 }
@@ -43,36 +44,81 @@ def chat_transcript(folder, session):
     return next((p for p in projects.glob(f"*/{filename}") if p.is_file()), None)
 
 
-def hermes_home():
-    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser().resolve()
-    if home.parent.name != "profiles":
+def _first_payload(path):
+    with path.open(encoding="utf-8") as source:
+        return json.loads(source.readline()).get("payload", {})
+
+
+def _rollout_files(since=None):
+    """Codex rollout files, under sessions/YYYY/MM/DD. With since, only the day folders a
+    conversation started after that time can be in, with a day of slack for time zones."""
+    sessions = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    if not since:
+        yield from sessions.glob("**/rollout-*.jsonl")
+        return
+    start = (datetime.datetime.fromtimestamp(since) - datetime.timedelta(days=1)).date()
+    for day in sessions.glob("*/*/*"):
         try:
-            active = (home / "active_profile").read_text(encoding="utf-8-sig").strip()
-        except (OSError, UnicodeError):
-            active = ""
-        if active != "default" and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", active):
-            profile = home / "profiles" / active
-            if profile.is_dir():
-                return profile
-    return home
+            if datetime.date(int(day.parent.parent.name), int(day.parent.name), int(day.name)) < start:
+                continue
+        except ValueError:
+            continue
+        yield from day.glob("rollout-*.jsonl")
 
 
-def hermes_title(folder):
-    return "Meridian-" + chat_session_id(folder)
+def _codex_rollout(folder, newer_than=0, since=None, skip=None):
+    """(mtime, path, id) of the newest Codex conversation recorded in this folder and changed after
+    newer_than. Codex records the resolved folder. Only the first line of each recent file is read."""
+    folder, found = os.path.realpath(folder), []
+    for path in _rollout_files(since):
+        if skip and str(path) == skip:
+            continue
+        try:
+            modified = path.stat().st_mtime
+            if modified <= newer_than:
+                continue
+            payload = _first_payload(path)
+            cwd = payload.get("cwd")
+            if isinstance(cwd, str) and (cwd == folder or os.path.realpath(cwd) == folder):
+                found.append((modified, path, payload.get("id")))
+        except (OSError, ValueError, AttributeError):
+            continue
+    return max(found, key=lambda item: item[:2]) if found else None
 
 
-def hermes_chat(folder):
-    """Read only the named bot session from the local Hermes profile."""
-    database = hermes_home() / "state.db"
-    if not database.is_file():
-        return None
-    try:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
-            return db.execute("""SELECT id, COALESCE(last_activity_at, started_at) FROM sessions
-                                 WHERE title=? ORDER BY started_at DESC LIMIT 1""",
-                              (hermes_title(folder),)).fetchone()
-    except sqlite3.Error:
-        return None
+def codex_transcript(folder, newer_than=0):
+    rollout = _codex_rollout(folder, newer_than)
+    return rollout[1] if rollout else None
+
+
+def codex_activity(folder, scan):
+    """The latest Codex activity time in this bot folder, or None. scan carries what earlier refreshes
+    learned ({"scanned": time, "path": rollout}) and is updated in place. The known conversation is
+    checked directly. Only conversations changed since the last scan are read, and only from day
+    folders they can have started in, so refreshes settle even when the bot has no conversation."""
+    started = time.time()
+    best = None
+    if isinstance(scan.get("path"), str):
+        try:
+            best = Path(scan["path"]).stat().st_mtime
+        except OSError:
+            scan.pop("path")
+    scanned = scan.get("scanned") if isinstance(scan.get("scanned"), (int, float)) else None
+    rollout = _codex_rollout(folder, newer_than=scanned or 0, since=scanned, skip=scan.get("path"))
+    if rollout and (best is None or rollout[0] > best):
+        best, scan["path"] = rollout[0], str(rollout[1])
+    scan["scanned"] = started
+    return best
+
+
+def codex_session(folder):
+    """The id of the bot folder's latest Codex conversation, for codex resume."""
+    rollout = _codex_rollout(folder)
+    return rollout[2] if rollout and isinstance(rollout[2], str) and rollout[2] else None
+
+
+def codex_has_session(folder):
+    return codex_session(folder) is not None
 
 
 def _saved(root):

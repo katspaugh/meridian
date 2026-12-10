@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 
-ERROR = "Meridian could not be reached. Check that Hermes has a configured provider, then try again."
+ERROR = "Meridian could not be reached. Check that Claude Code or Codex is installed and signed in, then try again."
 NUDGE_CAP = ("Meridian nudged this agent three times and it is waiting again. "
              "Have a look at where it is stuck.")
 

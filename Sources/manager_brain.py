@@ -1,4 +1,4 @@
-"""Asks Hermes, run headless and read-only, for a structured verdict. Any failure yields None."""
+"""Asks the bot agent (Claude Code or Codex), run headless without tools, for a structured verdict. Any failure yields None."""
 import json
 import os
 import re
@@ -18,8 +18,8 @@ VERDICTS = {"permission": ["allow", "deny", "ask"], "denied": ["approve", "uphol
 STRING = {"type": "string"}
 STRINGS = {"type": "array", "items": STRING}
 INTEGER = {"type": "integer"}
-INSTALL = "Install Hermes Agent and run hermes model to enable bot assessments."
-FAILED = "Hermes could not complete the assessment. Check its provider with hermes model."
+INSTALL = "Install Claude Code or Codex and sign in to enable bot assessments."
+FAILED = "The bot agent could not complete the assessment. Check that it is signed in."
 
 
 def _object(properties, required):
@@ -105,27 +105,53 @@ def schema(trigger):
 
 
 STATUS = "consult_status.json"
-LIMIT = re.compile(r"usage limit|rate.limit|quota exceeded|\b429\b", re.I)
+LIMIT = re.compile(r"hit your .{0,40}limit|usage limit|rate.limit|quota exceeded|\b429\b", re.I)
+AGENTS = ("claude", "codex")
+AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex"}
+# Keys that belong to the calling session. Sign-in keys stay, as in Home Chat: API-key, Bedrock
+# and Vertex users need them.
+PRIVATE = ("LINEAR_API_KEY", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT")
+# Codex runs without the owner's config, as Reviewer does: it can add MCP servers that run outside
+# the sandbox. Features that would give an assessment tools beyond reading its prompt stay off.
+CODEX_HARDENING = ["--ignore-user-config", "-c", "approval_policy=\"never\"", "-c", "project_doc_max_bytes=0",
+                   *[flag for feature in ("shell_tool", "unified_exec", "apps", "plugins", "memories", "multi_agent",
+                                          "browser_use", "computer_use", "in_app_browser", "image_generation")
+                     for flag in ("--disable", feature)]]
 
 
-def _environment():
-    env = os.environ.copy()
-    for key in ("LINEAR_API_KEY", "HERMES_YOLO_MODE", "HERMES_ACCEPT_HOOKS",
-                "HERMES_EPHEMERAL_SYSTEM_PROMPT", "HERMES_PREFILL_MESSAGES_FILE"):
-        env.pop(key, None)
-    env["HERMES_HOME"] = str(bot_profiles.hermes_home())
-    return env
+def bot_agent(root):
+    """The agent CLI that runs bots: the configured one if installed, else the first installed."""
+    chosen = config(root).get("bot_agent")
+    if chosen in AGENTS and shutil.which(chosen):
+        return chosen
+    return next((agent for agent in AGENTS if shutil.which(agent)), None)
 
 
-def _model_route(hermes, cwd, env, timeout):
-    # Safe mode ignores profile instructions and requires an explicit model. Ask Hermes
-    # for its selected route so its config format and secret handling stay Hermes-owned.
-    reply = subprocess.run([hermes, "config", "get", "model", "--json"], cwd=cwd,
-                           capture_output=True, text=True, encoding="utf-8", timeout=min(timeout, 15), env=env)
-    if reply.returncode:
-        raise ValueError("Hermes model unavailable")
-    value = json.loads(reply.stdout)
-    return value if isinstance(value, dict) else {"default": value}
+def models(root, provider):
+    """The primary model and a distinct fallback. None leaves the choice to the CLI."""
+    settings = config(root)
+    if provider == "claude":
+        keys = (("claude_model", "model"), ("claude_fallback_model", "fallback_model"))
+    else:
+        keys = (("codex_model",), ("codex_fallback_model",))
+
+    def pick(names):
+        for name in names:
+            value = settings.get(name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+    primary, fallback = pick(keys[0]), pick(keys[1])
+    return [primary] + ([fallback] if fallback and fallback != primary else [])
+
+
+# Sign-in and provider choices that an assessment needs, among the CLAUDE_CODE_ variables a parent session sets.
+CLAUDE_SIGN_IN = ("CLAUDE_CODE_USE_", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
+def agent_environment():
+    return {key: value for key, value in os.environ.items() if key not in PRIVATE
+            and not (key.startswith("CLAUDE_CODE_") and not key.startswith(CLAUDE_SIGN_IN))}
 
 
 def _matches(value, spec):
@@ -247,72 +273,152 @@ class UsageLimit(Exception):
     """The provider reported a limit that another configured model might avoid."""
 
 
-def hermes_reply(args, context, timeout, cwd, env):
-    p = subprocess.run(args, input=context, capture_output=True, text=True, encoding="utf-8",
-                       timeout=timeout, cwd=cwd, env=env)
-    # Stream fragments and tool output can look like verdicts. Only the terminal
-    # result of a successful run is a candidate for an action.
-    last_line = p.stdout.rstrip().rsplit("\n", 1)[-1]
-    result = json.loads(last_line) if last_line else {}
-    if not isinstance(result, dict) or result.get("type") != "result":
-        raise ValueError("missing final result")
-    if p.returncode or result.get("exit_code") != 0 or result.get("error"):
-        if LIMIT.search(str(result.get("error") or result.get("text") or "")):
+def _claude(executable, query, timeout, cwd, env, model, effort, system, mode, allow):
+    args = [executable, "-p", "--output-format", "json", "--no-session-persistence"]
+    if mode == "user":
+        if allow:
+            args += ["--allowedTools", *allow]
+    else:
+        # The run's folder has no project settings, so the owner's own rules cannot widen its tools.
+        args += ["--safe-mode", "--setting-sources", "project", "--tools", "WebFetch,WebSearch" if mode == "web" else ""]
+        if mode == "web":
+            args += ["--allowedTools", "WebFetch", "WebSearch", "--permission-mode", "dontAsk"]
+    for flag, value in (("--model", model), ("--effort", effort), ("--append-system-prompt", system)):
+        if value:
+            args += [flag, value]
+    p = subprocess.run(args, input=query, capture_output=True, text=True, encoding="utf-8",
+                       timeout=timeout, cwd=str(cwd), env=env)
+    # Claude prints its JSON result even when it exits with an error.
+    try:
+        reply = json.loads(p.stdout)
+    except (TypeError, ValueError):
+        reply = None
+    if not isinstance(reply, dict):
+        raise ValueError("unparsed result")
+    if reply.get("is_error") is True or p.returncode:
+        text = reply.get("result") if isinstance(reply.get("result"), str) else ""
+        if reply.get("api_error") == "usage_limit_reached" or LIMIT.search(text):
             raise UsageLimit()
         raise ValueError("failed run")
-    reply = result.get("text")
-    if not isinstance(reply, str) or not reply.strip():
+    result = reply.get("result")
+    if not isinstance(result, str) or not result.strip():
         raise ValueError("empty result")
-    return reply
+    return result
+
+
+def _codex(executable, query, timeout, cwd, env, model, effort, system, mode, writable):
+    handle, output = tempfile.mkstemp(prefix="meridian-agent-", suffix=".txt")
+    os.close(handle)
+    try:
+        args = [executable, "exec", "--skip-git-repo-check", "--ephemeral", "-o", output]
+        if mode == "user":
+            args += ["--sandbox", "workspace-write",
+                     "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(list(writable))]
+        else:
+            args += ["--sandbox", "read-only", *CODEX_HARDENING,
+                     "-c", 'web_search="live"' if mode == "web" else 'web_search="disabled"']
+        if model:
+            args += ["-m", model]
+        if effort:
+            args += ["-c", "model_reasoning_effort=" + json.dumps(effort)]
+        args.append("-")
+        p = subprocess.run(args, input=system + "\n\n" + query if system else query, capture_output=True,
+                           text=True, encoding="utf-8", timeout=timeout, cwd=str(cwd), env=env)
+        if p.returncode:
+            # Codex echoes the prompt to stderr, so only its own error lines can report a limit.
+            lines = (p.stderr or "").splitlines()
+            errors = [line for line in lines if line.startswith("ERROR")] or lines[-1:]
+            if LIMIT.search("\n".join(errors)):
+                raise UsageLimit()
+            raise ValueError("failed run")
+        result = Path(output).read_text(encoding="utf-8")
+        if not result.strip():
+            raise ValueError("empty result")
+        return result
+    finally:
+        Path(output).unlink(missing_ok=True)
+
+
+def agent_reply(provider, query, *, timeout, cwd, env, model=None, effort=None, system=None, mode="none",
+                allow=(), writable=()):
+    """One headless agent run. mode is none (no tools), web (web fetch and search only) or user
+    (the owner's own permissions, plus Claude allow rules and Codex writable roots)."""
+    if provider not in AGENTS or mode not in ("none", "web", "user"):
+        raise ValueError("Unsupported agent run.")
+    executable = shutil.which(provider)
+    if not executable:
+        raise FileNotFoundError(provider)
+    if provider == "claude":
+        return _claude(executable, query, timeout, cwd, env, model, effort, system, mode, allow)
+    return _codex(executable, query, timeout, cwd, env, model, effort, system, mode, writable)
+
+
+def _json_reply(text):
+    """The agent's final message as JSON. Agents sometimes fence the whole reply in a code block. A reply
+    with any other text around the object is not read: the prompt carries untrusted text that could hold one."""
+    text = text.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S)
+    if fenced:
+        text = fenced.group(1)
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+CORRECTION = ("\nYour last reply did not match the schema above. Reply again with only one JSON object that "
+              "matches it, with no other text.")
 
 
 def consult(root, trigger, context, investigate=False, timeout=150, folders=()):
-    error = FAILED
+    error = INSTALL
     try:
-        hermes = shutil.which("hermes")
-        if not hermes:
-            error = INSTALL
-            raise FileNotFoundError("hermes")
+        provider = bot_agent(root)
+        if not provider:
+            raise FileNotFoundError("agent")
+        name = AGENT_NAMES[provider]
+        error = f"{name} could not complete the assessment. Check that it is signed in."
         spec = schema(trigger)
         deadline = time.monotonic() + timeout
         cwd = _manager(root)
         cwd.mkdir(parents=True, exist_ok=True)
-        env = _environment()
-        route = _model_route(hermes, cwd, env, timeout)
-        settings = config(root)
-        model = settings.get("hermes_model") or route.get("default")
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError("missing Hermes model")
-        args = [hermes, "--cli", "chat", "--query-file", "-", "--format", "stream-json",
-                "--safe-mode", "--toolsets", "web" if investigate else "", "--model", model]
-        for flag, value in (("--provider", route.get("provider")), ("--base-url", route.get("base_url")),
-                            ("--reasoning", settings.get("effort"))):
-            if isinstance(value, str) and value:
-                args.extend([flag, value])
+        env = agent_environment()
+        effort = config(root).get("effort")
+        effort = effort if isinstance(effort, str) and effort.strip() else None
+        candidates = models(root, provider)
+        model = candidates.pop(0)
         folders = [Path(f).resolve() for f in folders if Path(f).is_dir()]
         instructions = _prompt(root, trigger, folders, investigate)
         query = instructions + "\n\n" + context
-        fallback = settings.get("hermes_fallback_model")
+        corrected = False
         for lookup_count in range(5):
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError()
                 try:
-                    output = json.loads(hermes_reply(args, query, remaining, cwd, env))
+                    output = _json_reply(agent_reply(provider, query, timeout=remaining, cwd=cwd, env=env,
+                                                     model=model, effort=effort, mode="web" if investigate else "none"))
                     break
                 except UsageLimit:
-                    if not fallback or fallback == model:
-                        error = "Hermes reached its provider usage limit."
+                    if not candidates:
+                        error = f"{name} reached its usage limit."
                         raise
-                    args[args.index("--model") + 1] = fallback
-                    fallback = None
+                    model = candidates.pop(0)
             if _matches(output, spec):
                 set_consult_error(root, "")
                 return output
-            if not isinstance(output, dict) or not isinstance(output.get("lookup"), dict) or lookup_count == 4:
-                error = "Hermes returned an incomplete or invalid assessment."
+            if lookup_count == 4:
+                error = f"{name} returned an incomplete or invalid assessment."
                 raise ValueError("invalid assessment")
+            if not isinstance(output, dict) or not isinstance(output.get("lookup"), dict):
+                if corrected:
+                    error = f"{name} returned an incomplete or invalid assessment."
+                    raise ValueError("invalid assessment")
+                # Agents occasionally drop a required field or wrap the reply in prose: ask once more.
+                corrected = True
+                query += CORRECTION
+                continue
             try:
                 evidence = _lookup(output["lookup"], root, folders, investigate)
             except (OSError, RuntimeError, subprocess.SubprocessError):
