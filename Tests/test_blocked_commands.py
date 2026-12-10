@@ -15,18 +15,14 @@ with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 
-# An installed app's streams.py puts Contents/Helpers first on PATH, so agents' prefix names the bundled bd.
 HELPERS = Path("/Applications/Meridian.app/Contents/Helpers")
 SOURCES = Path(__file__).resolve().parents[1] / "Sources"
+BD = str(HELPERS / "bd") if (HELPERS / "bd").exists() else None
 
 
-def agents_bd():
-    """The bd in the prefix streams.py gives agents, with PATH as the installed app sets it."""
-    with patch.dict(os.environ, PATH=os.pathsep.join([str(HELPERS), os.environ["PATH"]])):
-        return shlex.split(streams.beads_prefix())[-1]
-
-
-BD = agents_bd() if (HELPERS / "bd").exists() else None
+def without_helpers(path):
+    """PATH with every Meridian Helpers folder removed, so only streams.py's own code can add one."""
+    return os.pathsep.join(p for p in path.split(os.pathsep) if not p.rstrip("/").endswith("Contents/Helpers"))
 
 
 @unittest.skipUnless(BD, "Meridian's bundled bd is not installed; these checks need the bd agents use")
@@ -39,7 +35,7 @@ class BlockedCommandTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
+        root = Path(self.temp.name).resolve()
         self.root = root
         self.path = os.pathsep.join([str(HELPERS), os.environ["PATH"]])
         self.env = dict(os.environ, HOME=str(root), BEADS_DIR=str(root / ".beads"), PATH=self.path)
@@ -109,23 +105,29 @@ class BlockedCommandTests(unittest.TestCase):
         children = json.loads(self.bd("list", "--parent", self.parent, "--all", "--limit", "0", "--json").stdout)
         self.assertEqual(streams.blocked_children(children, children)[0][4], [])
 
-    def test_prefix_names_the_bundled_bd(self):
-        self.assertEqual(BD, str(HELPERS / "bd"))
+    def app_bundle(self):
+        """A copy of this tree laid out as build.sh lays out Meridian.app, with the installed bd as its helper."""
+        contents = self.root / "Meridian.app" / "Contents"
+        shutil.copytree(SOURCES, contents / "Resources", ignore=shutil.ignore_patterns("*.swift", "__pycache__"))
+        (contents / "Helpers").mkdir()
+        (contents / "Helpers" / "bd").symlink_to(BD)
+        return contents
 
     def test_bridge_list_and_prompt_hook_flag_a_task_whose_prerequisite_closed(self):
-        """The calls the app and Claude make: `streams.py list` (Bridge.run(["list"])) and `streams.py hook`."""
+        """The calls the app and Claude make, run as Bridge.run does: /usr/bin/python3 <bundle>/streams.py ARGS."""
         self.bd("update", self.parent, "--metadata", json.dumps({"folder": str(self.root), "provider": "claude"}))
         task, prerequisite = self.child("Nightly summary"), self.child("Quarantine PR")
         self.bd("dep", "add", task, prerequisite)
         self.block(task)
         self.bd("close", prerequisite, "--reason", "merged")
-        env = dict(self.env, MERIDIAN_HOME=str(self.root))
+        env = dict(self.env, MERIDIAN_HOME=str(self.root), PATH=without_helpers(os.environ["PATH"]))
         for name in ("MERIDIAN_ISSUE", "MERIDIAN_TERMINAL", "BEADS_DIR"):
             env.pop(name, None)
         with patch.object(streams, "ROOT", self.root), streams.database() as db:
             for bot in ("manager", "reviewer"):
                 streams.manager_store.set_setting(db, "bot_paused:" + bot, "1")
-        bridge = [sys.executable, str(SOURCES / "streams.py")]
+        contents = self.app_bundle()
+        bridge = ["/usr/bin/python3", str(contents / "Resources" / "streams.py")]
         listed = subprocess.run(bridge + ["list"], env=env, capture_output=True, text=True)
         self.assertEqual(listed.returncode, 0, listed.stderr)
         row = next(r for r in json.loads(listed.stdout) if r["id"] == self.parent)
@@ -137,7 +139,9 @@ class BlockedCommandTests(unittest.TestCase):
         context = json.loads(hooked.stdout.splitlines()[-1])["hookSpecificOutput"]["additionalContext"]
         self.assertIn(f"- {task} Nightly summary | Why: VPN is off", context)
         self.assertIn(f"Everything it waits on is closed ({prerequisite})", context)
-        self.assertIn(shlex.quote(BD), context)
+        # The bundle's own streams.py put its Helpers first on PATH, so agents are told to use that bd.
+        self.assertIn("Run your Beads commands with this prefix: BEADS_DIR=" + shlex.quote(str(self.root / ".beads"))
+                      + " " + shlex.quote(str(contents / "Helpers" / "bd")) + "\n", context)
 
     def test_superseded_blocked_task_can_be_closed(self):
         task = self.child("Old capture")
