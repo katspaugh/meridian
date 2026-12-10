@@ -777,6 +777,15 @@ struct MainWindowView: View {
         return "Show " + name + (asks > 0 ? " (\(asks))" : "")
     }
 
+    /// The Workflow node selection. Choosing a node opens its panel, even the node already selected
+    /// after Hide details; a background click sets nil and leaves the panel setting alone.
+    private var workflowSelection: Binding<WorkflowNode?> {
+        Binding(get: { workflowNode }, set: { node in
+            workflowNode = node
+            if node != nil { workflowPanelVisible = true }
+        })
+    }
+
     private func togglePanel() {
         switch pane {
         case .meridian: botPanelVisible.toggle()
@@ -838,13 +847,11 @@ struct MainWindowView: View {
                 VStack(spacing: 0) {
                     if !store.loadError.isEmpty { Text(store.loadError).foregroundStyle(.red).padding(8) }
                     if pane == .workflow {
-                        WorkflowView(store: workflow, manager: manager, selected: $workflowNode,
+                        WorkflowView(store: workflow, manager: manager, selected: workflowSelection,
                                      panelVisible: workflowPanelVisible, streams: store.rows,
                                      actions: WorkflowActions(openStream: openFromOverview, openBot: openBot,
                                                               newWorkstream: { newWorkstream() },
                                                               newQuestion: { newWorkstream(question: true) }))
-                            // Clicking a node opens its panel, even after Hide details.
-                            .onChange(of: workflowNode) { _, node in if node != nil { workflowPanelVisible = true } }
                     } else if pane == .meridian {
                         if selectedBot?.id == "reviewer" {
                             ReviewerOverview(streams: store.rows) { stream in
