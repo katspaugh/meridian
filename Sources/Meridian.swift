@@ -916,7 +916,11 @@ struct MainWindowView: View {
                                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                             }.frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
                             if inspectorVisible {
-                                inspector(stream).id(stream.id).frame(minWidth: 218, idealWidth: 285, maxWidth: 410)
+                                // The split pane keeps one identity so its width survives a change of workstream;
+                                // only the content inside it resets. An identity change on the pane itself makes
+                                // HSplitView insert a fresh pane at its minimum width.
+                                ZStack { inspector(stream).id(stream.id) }
+                                    .frame(minWidth: 218, idealWidth: 285, maxWidth: 410)
                             }
                         }
                         // Pull requests are listed under Pull request in the inspector.
