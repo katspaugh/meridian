@@ -41,6 +41,7 @@ cat > "$contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
 </dict></plist>
 PLIST
 # Ad-hoc signatures change on every build, so macOS forgets folder permissions each time.

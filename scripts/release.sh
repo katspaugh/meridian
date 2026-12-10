@@ -40,7 +40,7 @@ Install or update Meridian $version:
 curl -fsSL https://raw.githubusercontent.com/katspaugh/meridian/main/install.sh | sh
 \`\`\`
 
-Requires macOS 15 or later, plus Claude Code or Codex.
+Requires macOS 26 or later, plus Claude Code or Codex.
 
 The dtach source code is attached as dtach-0.9.tar.gz, as its license (GPL-2.0-or-later) requires.
 NOTES

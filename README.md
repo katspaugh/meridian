@@ -10,7 +10,7 @@ Give each task a **workstream**. In a Git project, that gives the agent its own 
 
 ## Install Meridian
 
-You'll need macOS 15 or later and one agent CLI: [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. Meridian checks the rest on first launch and helps you set it up. Bots run on the agent you choose in **Settings → Bots → Bot agent**.
+You'll need macOS 26 or later and one agent CLI: [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. Meridian checks the rest on first launch and helps you set it up. Bots run on the agent you choose in **Settings → Bots → Bot agent**.
 
 In Terminal, run:
 

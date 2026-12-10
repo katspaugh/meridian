@@ -23,6 +23,10 @@ main() {
         arm64 | x86_64) ;;
         *) fail "Meridian runs on Apple silicon and Intel Macs, not $arch." ;;
     esac
+    macos=$(sw_vers -productVersion 2>/dev/null || echo 0)
+    if [ "${macos%%.*}" -lt 26 ] 2>/dev/null; then
+        fail "Meridian needs macOS 26 or later. This Mac runs macOS $macos."
+    fi
 
     version=${MERIDIAN_VERSION:-}
     if [ -z "$version" ]; then

@@ -71,7 +71,7 @@ fi
 if [ ! -x "$cache/dtach" ] || [ ! -f "$cache/dtach-COPYING" ] || [ "$cache/$dtach_tarball" -nt "$cache/dtach" ]; then
     work=$(mktemp -d)
     tar -xzf "$cache/$dtach_tarball" -C "$work"
-    flags="-arch $arch -mmacosx-version-min=15.0"
+    flags="-arch $arch -mmacosx-version-min=26.0"
     (
         cd "$work/dtach-$DTACH_VERSION"
         ./configure CFLAGS="-O2 $flags" LDFLAGS="$flags" --host="$arch-apple-darwin" >/dev/null
