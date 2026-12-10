@@ -726,6 +726,11 @@ def researcher_context(db, key):
     return guide
 
 
+def beads_prefix():
+    """The command agents are told to run bd with: the shared task database and the bd that PATH finds first."""
+    return "BEADS_DIR=" + shlex.quote(str(ROOT/".beads")) + " " + shlex.quote(shutil.which("bd") or "bd")
+
+
 def agent_context(key, event):
     key = terminal_owner(key)
     with database() as db:
@@ -733,7 +738,7 @@ def agent_context(key, event):
             return researcher_context(db, key)
     # Always provide an explicit tracker path. Already-running sessions predate the
     # workstream environment below, and a working directory can have its own database.
-    cli = "BEADS_DIR=" + shlex.quote(str(ROOT/".beads")) + " " + shlex.quote(shutil.which("bd") or "bd")
+    cli = beads_prefix()
     link_command = shlex.join([sys.executable, str(Path(__file__).resolve()), "link", key])
     guide = f"""Use Beads proactively as your durable task manager for Meridian workstream {key}.
 Run your Beads commands with this prefix: {cli}

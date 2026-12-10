@@ -15,18 +15,34 @@ with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 
-# The app puts its bundled bd first on the agents' PATH, so test that one when it is installed.
-BUNDLED = "/Applications/Meridian.app/Contents/Helpers/bd"
-BD = BUNDLED if Path(BUNDLED).exists() else shutil.which("bd") or BUNDLED
+# An installed app's streams.py puts Contents/Helpers first on PATH, so agents' prefix names the bundled bd.
+HELPERS = Path("/Applications/Meridian.app/Contents/Helpers")
+SOURCES = Path(__file__).resolve().parents[1] / "Sources"
 
 
-@unittest.skipUnless(Path(BD).exists(), "bd is not installed")
+def agents_bd():
+    """The bd in the prefix streams.py gives agents, with PATH as the installed app sets it."""
+    with patch.dict(os.environ, PATH=os.pathsep.join([str(HELPERS), os.environ["PATH"]])):
+        return shlex.split(streams.beads_prefix())[-1]
+
+
+BD = agents_bd() if (HELPERS / "bd").exists() else None
+
+
+@unittest.skipUnless(BD, "Meridian's bundled bd is not installed; these checks need the bd agents use")
 class BlockedCommandTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        version = subprocess.run([BD, "version"], capture_output=True, text=True).stdout.strip()
+        print(f"\nbd used by agents and these tests: {BD} ({version})", file=sys.stderr)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
-        self.env = dict(os.environ, HOME=str(root), BEADS_DIR=str(root / ".beads"))
+        self.root = root
+        self.path = os.pathsep.join([str(HELPERS), os.environ["PATH"]])
+        self.env = dict(os.environ, HOME=str(root), BEADS_DIR=str(root / ".beads"), PATH=self.path)
         self.cwd = root
         self.bd("init", "--quiet", "--stealth", "--prefix", "tt")
         self.parent = self.bd("create", "--title", "parent", "-t", "task", "--silent").stdout.strip()
@@ -92,6 +108,36 @@ class BlockedCommandTests(unittest.TestCase):
         self.bd("dep", "add", task, open_one)
         children = json.loads(self.bd("list", "--parent", self.parent, "--all", "--limit", "0", "--json").stdout)
         self.assertEqual(streams.blocked_children(children, children)[0][4], [])
+
+    def test_prefix_names_the_bundled_bd(self):
+        self.assertEqual(BD, str(HELPERS / "bd"))
+
+    def test_bridge_list_and_prompt_hook_flag_a_task_whose_prerequisite_closed(self):
+        """The calls the app and Claude make: `streams.py list` (Bridge.run(["list"])) and `streams.py hook`."""
+        self.bd("update", self.parent, "--metadata", json.dumps({"folder": str(self.root), "provider": "claude"}))
+        task, prerequisite = self.child("Nightly summary"), self.child("Quarantine PR")
+        self.bd("dep", "add", task, prerequisite)
+        self.block(task)
+        self.bd("close", prerequisite, "--reason", "merged")
+        env = dict(self.env, MERIDIAN_HOME=str(self.root))
+        for name in ("MERIDIAN_ISSUE", "MERIDIAN_TERMINAL", "BEADS_DIR"):
+            env.pop(name, None)
+        with patch.object(streams, "ROOT", self.root), streams.database() as db:
+            for bot in ("manager", "reviewer"):
+                streams.manager_store.set_setting(db, "bot_paused:" + bot, "1")
+        bridge = [sys.executable, str(SOURCES / "streams.py")]
+        listed = subprocess.run(bridge + ["list"], env=env, capture_output=True, text=True)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        row = next(r for r in json.loads(listed.stdout) if r["id"] == self.parent)
+        flagged = next(t for t in row["tasks"] if t["id"] == task)
+        self.assertEqual((flagged["status"], flagged["prerequisitesClosed"]), ("blocked", [prerequisite]))
+        event = json.dumps(dict(hook_event_name="UserPromptSubmit", session_id="sid", prompt="The PR merged"))
+        hooked = subprocess.run(bridge + ["hook", self.parent, "sid"], env=env, input=event, capture_output=True, text=True)
+        self.assertEqual(hooked.returncode, 0, hooked.stderr)
+        context = json.loads(hooked.stdout.splitlines()[-1])["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(f"- {task} Nightly summary | Why: VPN is off", context)
+        self.assertIn(f"Everything it waits on is closed ({prerequisite})", context)
+        self.assertIn(shlex.quote(BD), context)
 
     def test_superseded_blocked_task_can_be_closed(self):
         task = self.child("Old capture")
