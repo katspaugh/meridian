@@ -31,6 +31,28 @@ struct WorkstreamProject: Identifiable {
     let name: String
     let streams: [Stream]
 
+    /// Folders offered by New workstream. While a workstream is on screen (`showingWorkstream`, with `selection`
+    /// its id) its project comes first; then the last used folder, saved recents and every stream's project.
+    static func newStreamFolders(showingWorkstream: Bool, selection: String?, rows: [Stream],
+                                 lastFolder: String, saved: [String]) -> [String] {
+        let viewed = showingWorkstream ? rows.first { $0.id == selection }?.projectPath ?? "" : ""
+        let projects = rows.sorted { $0.created > $1.created }.map { $0.sourceFolder ?? $0.folder }
+        return recentFolders([viewed, lastFolder] + saved + projects)
+    }
+
+    /// Existing directories among `candidates`, resolved, deduplicated and in order, capped at `limit`.
+    static func recentFolders(_ candidates: [String], limit: Int = 8) -> [String] {
+        var seen = Set<String>()
+        return Array(candidates.compactMap { candidate -> String? in
+            guard !candidate.isEmpty else { return nil }
+            let path = URL(fileURLWithPath: (candidate as NSString).expandingTildeInPath).resolvingSymlinksInPath().standardizedFileURL.path
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+                  isDirectory.boolValue, seen.insert(path).inserted else { return nil }
+            return path
+        }.prefix(limit))
+    }
+
     static func group(_ streams: [Stream]) -> [Self] {
         let groups = Dictionary(grouping: streams, by: \.projectPath)
         let names = groups.keys.map { URL(fileURLWithPath: $0).lastPathComponent }

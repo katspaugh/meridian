@@ -405,18 +405,13 @@ struct MainWindowView: View {
         choices[stream.id] = terminalID
         if let data = try? JSONEncoder().encode(choices) { terminalSelections = String(decoding: data, as: UTF8.self) }
     }
-    private var recentFolders: [String] {
+    private var recentFolders: [String] { newStreamFolders(showingWorkstream: false) }
+
+    /// Folders for the New workstream sheet, led by the viewed workstream's project when one is open.
+    private func newStreamFolders(showingWorkstream: Bool) -> [String] {
         let saved = (try? JSONDecoder().decode([String].self, from: Data(recentFoldersJSON.utf8))) ?? []
-        let candidates = [lastFolder] + saved + store.rows.sorted { $0.created > $1.created }.map { $0.sourceFolder ?? $0.folder }
-        var seen = Set<String>()
-        return Array(candidates.compactMap { candidate -> String? in
-            guard !candidate.isEmpty else { return nil }
-            let path = URL(fileURLWithPath: (candidate as NSString).expandingTildeInPath).resolvingSymlinksInPath().standardizedFileURL.path
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
-                  isDirectory.boolValue, seen.insert(path).inserted else { return nil }
-            return path
-        }.prefix(8))
+        return WorkstreamProject.newStreamFolders(showingWorkstream: showingWorkstream, selection: selection,
+                                                  rows: store.rows, lastFolder: lastFolder, saved: saved)
     }
 
     private func sidebarRow(_ stream: Stream) -> some View {
@@ -1015,7 +1010,8 @@ struct MainWindowView: View {
             }
         }
         .sheet(item: $newRequest) { request in
-            NewStream(store: store, folder: request.draft?.folder ?? recentFolders.first ?? "", recentFolders: recentFolders,
+            let folders = newStreamFolders(showingWorkstream: pane == .workstream)
+            NewStream(store: store, folder: request.draft?.folder ?? folders.first ?? "", recentFolders: folders,
                       question: request.question, draft: request.draft) { id, folder, terminal in
                 if let terminal, let stream = store.rows.first(where: { $0.id == id }) {
                     rememberTerminal(terminal, in: stream)
