@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import tempfile
 import uuid
 
@@ -42,36 +41,23 @@ def chat_transcript(folder, session):
     return next((p for p in projects.glob(f"*/{filename}") if p.is_file()), None)
 
 
-def hermes_home():
-    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser().resolve()
-    if home.parent.name != "profiles":
+def codex_transcript(folder):
+    """The newest Codex conversation recorded in this folder. Only each file's first line is read."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    folder, found = str(folder), []
+    for path in (home / "sessions").glob("**/rollout-*.jsonl"):
         try:
-            active = (home / "active_profile").read_text(encoding="utf-8-sig").strip()
-        except (OSError, UnicodeError):
-            active = ""
-        if active != "default" and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", active):
-            profile = home / "profiles" / active
-            if profile.is_dir():
-                return profile
-    return home
+            with path.open(encoding="utf-8") as source:
+                meta = json.loads(source.readline())
+            if meta.get("payload", {}).get("cwd") == folder:
+                found.append((path.stat().st_mtime, path))
+        except (OSError, ValueError, AttributeError):
+            continue
+    return max(found)[1] if found else None
 
 
-def hermes_title(folder):
-    return "Meridian-" + chat_session_id(folder)
-
-
-def hermes_chat(folder):
-    """Read only the named bot session from the local Hermes profile."""
-    database = hermes_home() / "state.db"
-    if not database.is_file():
-        return None
-    try:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
-            return db.execute("""SELECT id, COALESCE(last_activity_at, started_at) FROM sessions
-                                 WHERE title=? ORDER BY started_at DESC LIMIT 1""",
-                              (hermes_title(folder),)).fetchone()
-    except sqlite3.Error:
-        return None
+def codex_has_session(folder):
+    return codex_transcript(folder) is not None
 
 
 def _saved(root):

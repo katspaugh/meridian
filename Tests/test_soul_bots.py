@@ -1,7 +1,6 @@
 """Worker isolation, scheduling and ownership across upgrades."""
 import json
 import os
-import sqlite3
 from unittest.mock import patch
 
 from test_manager_actions import Fixture
@@ -132,20 +131,24 @@ class BotTests(Fixture):
             self.assertEqual(state[custom]["lastActivity"], 700)
             self.assertIsNone(state["manager"]["lastActivity"])
 
-    def test_home_chat_activity_follows_the_selected_hermes_profile(self):
+    def test_home_chat_activity_uses_the_transcript_mtime(self):
         folder = bot_profiles.chat_folder(self.root, "scout")
         folder.mkdir(parents=True)
-        home = self.root / "hermes"
-        profile = home / "profiles" / "work"
-        profile.mkdir(parents=True)
-        (home / "active_profile").write_text("work")
-        with sqlite3.connect(profile / "state.db") as db:
-            db.execute("CREATE TABLE sessions (id, title, started_at, last_activity_at)")
-            db.executemany("INSERT INTO sessions VALUES (?,?,?,?)", [
-                ("s1", bot_profiles.hermes_title(folder), 600, 700), ("unrelated", "personal", 800, 900)])
-        with patch.dict(os.environ, HERMES_HOME=str(home)):
-            self.assertEqual(self.states()["scout"]["lastActivity"], 700)
-            self.assertIsNone(self.states()["manager"]["lastActivity"])
+        day = self.root / "codex" / "sessions" / "2026" / "12" / "10"
+        day.mkdir(parents=True)
+        for name, cwd, mtime in (("rollout-own.jsonl", folder, 700), ("rollout-other.jsonl", self.root, 900)):
+            meta = {"type": "session_meta", "payload": {"id": name, "cwd": str(cwd)}}
+            (day / name).write_text(json.dumps(meta) + "\n" + "{}\n", encoding="utf-8")
+            os.utime(day / name, (mtime, mtime))
+        (day / "rollout-broken.jsonl").write_text("not json\n", encoding="utf-8")
+        with patch.dict(os.environ, CODEX_HOME=str(self.root / "codex"), CLAUDE_CONFIG_DIR=str(self.root / "claude")):
+            self.assertTrue(bot_profiles.codex_has_session(folder))
+            self.assertFalse(bot_profiles.codex_has_session(self.root / "elsewhere"))
+            with patch.object(bots.manager.brain, "bot_agent", return_value="claude"):
+                self.assertIsNone(self.states()["scout"]["lastActivity"])
+            with patch.object(bots.manager.brain, "bot_agent", return_value="codex"):
+                self.assertEqual(self.states()["scout"]["lastActivity"], 700)
+                self.assertIsNone(self.states()["manager"]["lastActivity"])
 
     def test_prompt_edits_apply_to_workers_and_preserve_other_profiles(self):
         defaults = bot_profiles.catalog(self.root)

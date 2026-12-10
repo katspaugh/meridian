@@ -255,26 +255,6 @@ class UsageLimit(Exception):
     """The provider reported a limit that another configured model might avoid."""
 
 
-# Still used by scheduled custom bots until they move to agent_reply.
-def hermes_reply(args, context, timeout, cwd, env):
-    p = subprocess.run(args, input=context, capture_output=True, text=True, encoding="utf-8",
-                       timeout=timeout, cwd=cwd, env=env)
-    # Stream fragments and tool output can look like verdicts. Only the terminal
-    # result of a successful run is a candidate for an action.
-    last_line = p.stdout.rstrip().rsplit("\n", 1)[-1]
-    result = json.loads(last_line) if last_line else {}
-    if not isinstance(result, dict) or result.get("type") != "result":
-        raise ValueError("missing final result")
-    if p.returncode or result.get("exit_code") != 0 or result.get("error"):
-        if LIMIT.search(str(result.get("error") or result.get("text") or "")):
-            raise UsageLimit()
-        raise ValueError("failed run")
-    reply = result.get("text")
-    if not isinstance(reply, str) or not reply.strip():
-        raise ValueError("empty result")
-    return reply
-
-
 def _claude(executable, query, timeout, cwd, env, model, effort, system, mode, allow):
     args = [executable, "-p", "--output-format", "json", "--no-session-persistence"]
     if mode == "user":
