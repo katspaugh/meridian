@@ -101,10 +101,12 @@ AGENTS = ("claude", "codex")
 AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex"}
 # Keys that belong to the calling session or that would let a run bill a different account.
 PRIVATE = ("LINEAR_API_KEY", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
-# Codex features that would give an assessment tools beyond reading its prompt.
-CODEX_HARDENING = ["-c", "approval_policy=\"never\"", "-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}",
-                   "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps",
-                   "--disable", "plugins", "--disable", "memories", "--disable", "multi_agent"]
+# Codex runs without the owner's config, as Reviewer does: it can add MCP servers that run outside
+# the sandbox. Features that would give an assessment tools beyond reading its prompt stay off.
+CODEX_HARDENING = ["--ignore-user-config", "-c", "approval_policy=\"never\"", "-c", "project_doc_max_bytes=0",
+                   *[flag for feature in ("shell_tool", "unified_exec", "apps", "plugins", "memories", "multi_agent",
+                                          "browser_use", "computer_use", "in_app_browser", "image_generation")
+                     for flag in ("--disable", feature)]]
 
 
 def bot_agent(root):
@@ -297,9 +299,8 @@ def _codex(executable, query, timeout, cwd, env, model, effort, system, mode, wr
             args += ["--sandbox", "workspace-write",
                      "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(list(writable))]
         else:
-            args += ["--sandbox", "read-only", *CODEX_HARDENING]
-            if mode == "web":
-                args += ["-c", 'web_search="live"']
+            args += ["--sandbox", "read-only", *CODEX_HARDENING,
+                     "-c", 'web_search="live"' if mode == "web" else 'web_search="disabled"']
         if model:
             args += ["-m", model]
         if effort:

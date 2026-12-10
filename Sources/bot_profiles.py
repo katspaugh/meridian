@@ -41,16 +41,20 @@ def chat_transcript(folder, session):
     return next((p for p in projects.glob(f"*/{filename}") if p.is_file()), None)
 
 
-def codex_transcript(folder):
-    """The newest Codex conversation recorded in this folder. Only each file's first line is read."""
+def codex_transcript(folder, newer_than=0):
+    """The newest Codex conversation recorded in this folder and changed after newer_than.
+    Only the first line of each recently changed file is read."""
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     folder, found = str(folder), []
     for path in (home / "sessions").glob("**/rollout-*.jsonl"):
         try:
+            modified = path.stat().st_mtime
+            if modified <= newer_than:
+                continue
             with path.open(encoding="utf-8") as source:
                 meta = json.loads(source.readline())
             if meta.get("payload", {}).get("cwd") == folder:
-                found.append((path.stat().st_mtime, path))
+                found.append((modified, path))
         except (OSError, ValueError, AttributeError):
             continue
     return max(found)[1] if found else None

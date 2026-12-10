@@ -95,6 +95,12 @@ class ManagerBrainTests(unittest.TestCase):
         self.assertIn("--ephemeral", args)
         self.assertIn('model_reasoning_effort="high"', args)
         self.assertNotIn('web_search="live"', args)
+        self.assertIn('web_search="disabled"', args)
+        # User config can add MCP servers that run outside the sandbox, so assessments skip it.
+        self.assertIn("--ignore-user-config", args)
+        disabled = {args[i + 1] for i, arg in enumerate(args) if arg == "--disable"}
+        self.assertLessEqual({"shell_tool", "unified_exec", "apps", "plugins", "browser_use", "computer_use",
+                              "in_app_browser", "image_generation"}, disabled)
         self.assertEqual(args[-1], "-")
         self.assertIn("CONTEXT", options["input"])
         self.assertFalse(Path(args[args.index("-o") + 1]).exists())
@@ -193,6 +199,8 @@ class ManagerBrainTests(unittest.TestCase):
         brain.consult(self.root, "permission", "CONTEXT", investigate=True)
         args = self.args()
         self.assertIn('web_search="live"', args)
+        self.assertNotIn('web_search="disabled"', args)
+        self.assertIn("--ignore-user-config", args)
         self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
 
     def test_scheduled_runs_keep_user_permissions_with_bridge_rules(self):

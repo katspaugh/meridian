@@ -149,6 +149,12 @@ class BotTests(Fixture):
             with patch.object(bots.manager.brain, "bot_agent", return_value="codex"):
                 self.assertEqual(self.states()["scout"]["lastActivity"], 700)
                 self.assertIsNone(self.states()["manager"]["lastActivity"])
+                # Status refreshes every few seconds: rollouts no newer than the known activity are not read.
+                self.assertIsNone(bot_profiles.codex_transcript(folder, newer_than=700))
+                self.assertEqual(bot_profiles.codex_transcript(folder, newer_than=699).name, "rollout-own.jsonl")
+                with patch.object(bots.bot_profiles, "codex_transcript", wraps=bot_profiles.codex_transcript) as scan:
+                    self.assertEqual(self.states()["scout"]["lastActivity"], 700)
+                self.assertIn(((folder,), {"newer_than": 700.0}), scan.call_args_list)
 
     def test_prompt_edits_apply_to_workers_and_preserve_other_profiles(self):
         defaults = bot_profiles.catalog(self.root)
