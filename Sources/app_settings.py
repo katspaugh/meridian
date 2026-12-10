@@ -1,9 +1,13 @@
 """Settings bridge. Credentials travel over stdin and stay in macOS Keychain."""
+import json
 import os
+from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 import manager
+import manager_brain as brain
 import manager_comments as comments
 import manager_store as store
 import soul_bots
@@ -25,7 +29,37 @@ def state(bridge):
         paused = store.paused(db)
     return dict(paused=paused, watchComments=manager.watch_comments(bridge), linearStored=stored,
                 watchReviews=soul_bots.watching(bridge, "reviews"),
-                linearEnvironment=bool(os.environ.get('LINEAR_API_KEY')))
+                linearEnvironment=bool(os.environ.get('LINEAR_API_KEY')),
+                botAgent=brain.bot_agent(bridge.ROOT),
+                agents=[agent for agent in brain.AGENTS if brain.shutil.which(agent)])
+
+
+def save_bot_agent(bridge, agent):
+    if not isinstance(agent, str) or agent not in brain.AGENTS:
+        raise ValueError('Choose Claude Code or Codex.')
+    name = brain.AGENT_NAMES[agent]
+    if not brain.shutil.which(agent):
+        raise ValueError(f'Install {name} first.')
+    folder = Path(bridge.ROOT) / 'manager'
+    with bridge.bridge_lock():
+        try:
+            settings = json.loads((folder / 'config.json').read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            settings = {}
+        except (OSError, ValueError):
+            settings = None
+        if not isinstance(settings, dict):
+            raise ValueError('Meridian could not read manager/config.json. Fix or remove it, then try again.')
+        settings['bot_agent'] = agent
+        folder.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=folder, prefix='.config-', delete=False) as out:
+            temp = Path(out.name)
+        try:
+            temp.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            os.replace(temp, folder / 'config.json')
+        finally:
+            temp.unlink(missing_ok=True)
+    return dict(ok=True, message=f'Bots will use {name}.')
 
 
 def perform(bridge, action, payload=None):
@@ -43,6 +77,8 @@ def perform(bridge, action, payload=None):
                 store.set_setting(db, 'watch_reviews', '1' if payload['watchReviews'] else '0')
             store.set_setting(db, 'watch_comments', '1' if payload['watchComments'] else '0')
         return dict(ok=True, message='Settings saved.')
+    if action == 'bot-agent':
+        return save_bot_agent(bridge, payload.get('agent'))
     if action == 'save-linear':
         key = payload.get('key', '')
         # Reject command separators, whitespace and quotes before the security interactive parser.
