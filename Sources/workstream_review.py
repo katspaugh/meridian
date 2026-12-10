@@ -140,6 +140,23 @@ def git(folder, *args, env=None):
     return proc.stdout
 
 
+def start_revision(meta, root):
+    """The commit the workstream's own changes are compared against."""
+    base = meta.get("worktreeBase")
+    if meta.get("epicBranch"):
+        # A sub-workstream may have merged newer epic work; review only its own change.
+        found = subprocess.run(["git", "-C", str(root), "merge-base", "HEAD", "refs/remotes/origin/" + meta["epicBranch"]],
+                               capture_output=True, text=True, timeout=90)
+        if not found.returncode and found.stdout.strip():
+            base = found.stdout.strip()
+    if not base:
+        history = git(root, "reflog", "show", "--format=%H%x09%gs", meta["worktreeBranch"]).decode().splitlines()
+        base = next((line.split("\t")[0] for line in reversed(history) if "\tbranch: Created from " in line), None)
+        if not base:
+            raise ValueError("Cannot determine the starting revision of this older workstream.")
+    return base
+
+
 def snapshot(meta, paths, *, revision_only=False, local_evidence=()):
     root = Path(meta.get("worktreeRoot") or meta["folder"]).resolve()
     if not meta.get("worktreeRoot"):
@@ -154,18 +171,7 @@ def snapshot(meta, paths, *, revision_only=False, local_evidence=()):
             data.append(f"File {path}\n" + file.read_text())
         diff = "\n".join(data)
         return hashlib.sha256(diff.encode()).hexdigest(), diff
-    base = meta.get("worktreeBase")
-    if meta.get("epicBranch"):
-        # A sub-workstream may have merged newer epic work; review only its own change.
-        found = subprocess.run(["git", "-C", str(root), "merge-base", "HEAD", "refs/remotes/origin/" + meta["epicBranch"]],
-                               capture_output=True, text=True, timeout=90)
-        if not found.returncode and found.stdout.strip():
-            base = found.stdout.strip()
-    if not base:
-        history = git(root, "reflog", "show", "--format=%H%x09%gs", meta["worktreeBranch"]).decode().splitlines()
-        base = next((line.split("\t")[0] for line in reversed(history) if "\tbranch: Created from " in line), None)
-        if not base:
-            raise ValueError("Cannot determine the starting revision of this older workstream.")
+    base = start_revision(meta, root)
     with tempfile.TemporaryDirectory() as temp:
         index = Path(temp) / "index"
         actual = git(root, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
@@ -558,21 +564,72 @@ def tick(bridge):
     deliver(bridge)
 
 
-def current_diff(bridge, stream):
-    """Write everything changed since the workstream started, untracked files included, for the owner to read."""
+def filemerge():
+    """Xcode's opendiff, only when FileMerge is installed: without Xcode the shim asks to install tools."""
+    try:
+        found = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    developer = Path(found.stdout.strip())
+    opendiff = developer / "usr/bin/opendiff"
+    if found.returncode or not (developer.parent / "Applications/FileMerge.app").is_dir() or not opendiff.is_file():
+        return None
+    return opendiff
+
+
+def changed_paths(root, base):
+    """Files that differ from the starting revision, untracked files included, as snapshot() sees them."""
+    tracked = git(root, "diff", "--name-only", "--no-renames", "-z", base, "--", ".")
+    untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+    return sorted({os.fsdecode(path) for path in (tracked + untracked).split(b"\0") if path})
+
+
+def current_changes(bridge, stream):
+    """Show everything changed since the workstream started: in FileMerge, or as a .diff file to open."""
     issue, _ = bridge.terminal_issue(stream, allow_closed=True)
     meta = issue["metadata"]
     if not meta.get("worktreeRoot"):
         raise ValueError("This workstream has no worktree to compare.")
-    folder = bridge.ROOT / "diffs"
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # One stable path per stream, rewritten on each request.
-    path = folder / (issue["id"] + ".diff")
-    # Without changes, or on any failure, leave no earlier diff that reads as current.
-    path.unlink(missing_ok=True)
-    _, diff = snapshot(meta, [])
-    path.write_text(diff)
-    return str(path)
+    root = Path(meta["worktreeRoot"]).resolve()
+    (bridge.ROOT / "diffs").mkdir(mode=0o700, exist_ok=True)
+    folder = bridge.ROOT / "diffs" / issue["id"]
+    # Each request gets a new folder, so an app showing an earlier one never passes for current.
+    shutil.rmtree(folder, ignore_errors=True)
+    target = folder / time.strftime("%Y%m%d-%H%M%S")
+    target.mkdir(mode=0o700, parents=True)
+    try:
+        opendiff = filemerge()
+        if not opendiff:
+            _, diff = snapshot(meta, [])
+            path = target / (issue["id"] + ".diff")
+            path.write_text(diff)
+            return {"file": str(path)}
+        base = start_revision(meta, root)
+        paths = changed_paths(root, base)
+        if not paths:
+            raise ValueError("There are no changes since the workstream started.")
+        started, now = target / "started", target / "now"
+        started.mkdir()
+        now.mkdir()
+        literal = dict(os.environ, GIT_LITERAL_PATHSPECS="1")
+        listed = [os.fsdecode(p) for p in git(root, "ls-tree", "-r", "-z", "--name-only", base, "--", *paths,
+                                                  env=literal).split(b"\0") if p]
+        if listed:
+            archive = git(root, "archive", "--format=tar", base, "--", *listed, env=literal)
+            subprocess.run(["tar", "-x", "-C", str(started)], input=archive, check=True, timeout=90)
+        for name in paths:
+            source = root / name
+            if source.is_symlink() or source.is_file():
+                (now / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, now / name, follow_symlinks=False)
+        # Detached with no pipes: the bridge returns while FileMerge stays open.
+        subprocess.Popen([str(opendiff), str(started), str(now)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"tool": "FileMerge"}
+    except Exception:
+        # Without changes, or on any failure, leave nothing that reads as current.
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
 
 def current_revision(bridge, stream, packet=None):

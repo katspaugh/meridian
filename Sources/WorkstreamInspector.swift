@@ -147,7 +147,7 @@ struct WorkstreamInspector: View {
                     // The footer stays visible, so the current diff is one click away at any time.
                     Button("Show changes", systemImage: "plusminus") { Task { await showChanges() } }
                         .buttonStyle(.borderless).font(.callout).disabled(diffLoading)
-                        .help("Open everything changed since this workstream started, including uncommitted and new files, in your default app for .diff files")
+                        .help("Compare everything changed since this workstream started, including uncommitted and new files, in FileMerge or your default app for .diff files")
                     if !diffError.isEmpty { Text(diffError).font(.caption).foregroundStyle(.secondary) }
                 }
                 if stream.primary == nil && !stream.reference.isEmpty { Text(stream.reference).font(.callout).textSelection(.enabled) }
@@ -452,15 +452,21 @@ private struct TaskBlockerDetails: View {
     }
 }
 
-/// The owner chose their default app for .diff files over an in-app viewer.
+/// The owner chose Xcode's FileMerge, which colours the changes, over the default app for .diff files.
 enum CurrentDiff {
-    /// Writes everything changed since the workstream started and opens it. Returns the error to show, if any.
+    private struct Shown: Decodable {
+        /// A .diff file for the default app, when FileMerge is not installed.
+        let file: String?
+    }
+
+    /// Shows everything changed since the workstream started. Returns the error to show, if any.
     static func show(_ streamID: String,
                      run: ([String]) async throws -> Data = { try await Bridge.run($0) },
                      open: (URL) -> Bool = { NSWorkspace.shared.open($0) }) async -> String? {
         do {
             let data = try await run(["workstream-diff", streamID])
-            let path = try JSONDecoder().decode(String.self, from: data)
+            // Otherwise the bridge has already opened FileMerge.
+            guard let path = try JSONDecoder().decode(Shown.self, from: data).file else { return nil }
             return open(URL(fileURLWithPath: path)) ? nil : "No app is set to open .diff files. The diff is at " + path
         } catch {
             return error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)

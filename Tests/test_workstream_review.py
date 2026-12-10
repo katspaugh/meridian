@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import time
 import sys
 import unittest
 from unittest.mock import patch
@@ -76,27 +77,69 @@ class ReviewerTests(unittest.TestCase):
                     review.worker(bridge, key)
                 self.env.live.remove(key)
 
-    def test_current_diff_shows_working_files_without_staging_or_a_review(self):
+    def changes(self):
+        return review.current_changes(bridge, self.stream)
+
+    def test_current_changes_write_a_diff_file_without_filemerge(self):
         (self.folder / "extra").write_text("included\n")
         index = self.git("diff", "--cached")
-        path = Path(review.current_diff(bridge, self.stream))
-        text = path.read_text()
-        self.assertIn("+after", text)
-        self.assertIn("+included", text)
-        self.assertFalse(path.is_relative_to(self.folder))
-        self.assertEqual(self.git("diff", "--cached"), index)
-        self.assertEqual(self.history(), [])
-        (self.folder / "extra").write_text("revised\n")
-        self.assertEqual(Path(review.current_diff(bridge, self.stream)), path)
-        self.assertIn("+revised", path.read_text())
-        (self.folder / "extra").unlink()
-        (self.folder / "src").write_text("before\n")
-        with self.assertRaisesRegex(ValueError, "no changes"):
-            review.current_diff(bridge, self.stream)
-        self.assertFalse(path.exists())
+        with patch.object(review, "filemerge", return_value=None):
+            path = Path(self.changes()["file"])
+            text = path.read_text()
+            self.assertIn("+after", text)
+            self.assertIn("+included", text)
+            self.assertFalse(path.is_relative_to(self.folder))
+            self.assertEqual(self.git("diff", "--cached"), index)
+            self.assertEqual(self.history(), [])
+            (self.folder / "extra").write_text("revised\n")
+            second = Path(self.changes()["file"])
+            self.assertIn("+revised", second.read_text())
+            # Each request replaces the stream's earlier output.
+            self.assertEqual(list((bridge.ROOT / "diffs" / self.stream).rglob("*.diff")), [second])
+            (self.folder / "extra").unlink()
+            (self.folder / "src").write_text("before\n")
+            with self.assertRaisesRegex(ValueError, "no changes"):
+                self.changes()
+            self.assertFalse((bridge.ROOT / "diffs" / self.stream).exists())
         del self.env.parent["metadata"]["worktreeRoot"]
         with self.assertRaisesRegex(ValueError, "no worktree"):
-            review.current_diff(bridge, self.stream)
+            self.changes()
+
+    def test_current_changes_open_filemerge_on_both_versions(self):
+        calls = self.folder.parent / "opendiff-calls"
+        opendiff = self.folder.parent / "opendiff"
+        opendiff.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{calls}'\n")
+        opendiff.chmod(0o755)
+        (self.folder / "extra").write_text("included\n")
+        index = self.git("diff", "--cached")
+
+        def compared():
+            for _ in range(100):
+                if calls.exists() and len(calls.read_text().splitlines()) >= 2:
+                    return [Path(line) for line in calls.read_text().splitlines()[-2:]]
+                time.sleep(0.05)
+            self.fail("opendiff was not started")
+
+        with patch.object(review, "filemerge", return_value=opendiff):
+            self.assertEqual(self.changes(), {"tool": "FileMerge"})
+            started, now = compared()
+            self.assertEqual((started / "src").read_text(), "before\n")
+            self.assertEqual((now / "src").read_text(), "after\n")
+            self.assertFalse((started / "extra").exists())
+            self.assertEqual((now / "extra").read_text(), "included\n")
+            self.assertEqual(self.git("diff", "--cached"), index)
+            calls.unlink()
+            (self.folder / "src").unlink()
+            self.changes()
+            started, now = compared()
+            self.assertEqual((started / "src").read_text(), "before\n")
+            self.assertFalse((now / "src").exists())
+            self.assertEqual(len(list((bridge.ROOT / "diffs" / self.stream).iterdir())), 1)
+            (self.folder / "src").write_text("before\n")
+            (self.folder / "extra").unlink()
+            with self.assertRaisesRegex(ValueError, "no changes"):
+                self.changes()
+            self.assertFalse((bridge.ROOT / "diffs" / self.stream).exists())
 
     def test_snapshot_captures_untracked_without_staging_and_keeps_old_rules(self):
         (self.folder / "extra").write_text("included\n")

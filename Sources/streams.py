@@ -1531,7 +1531,7 @@ def main(action, *args):
         print(json.dumps(workstream_review.current_revision(sys.modules[__name__], *args)))
         return
     if action == "workstream-diff":
-        print(json.dumps(workstream_review.current_diff(sys.modules[__name__], *args)))
+        print(json.dumps(workstream_review.current_changes(sys.modules[__name__], *args)))
         return
     if action == "review-worker":
         return workstream_review.worker(sys.modules[__name__], *args)
