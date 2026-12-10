@@ -640,7 +640,7 @@ class ConflictTests(Fixture):
 
     def test_unmatched_conflict_opens_and_starts_a_workstream_from_a_known_checkout(self):
         self.checkout()
-        def open_stream(url, folder, provider, brief=None):
+        def open_stream(url, folder, provider, brief=None, origin=None):
             created = self.stream(id='w2', terminals=[self.terminal('w2', 'codex', 'Offline', stream='w2', live=False)])
             created['links'] = [dict(url=url)]
             self.rows.append(created)
@@ -648,7 +648,8 @@ class ConflictTests(Fixture):
         self.bridge.open_github_stream = Mock(side_effect=open_stream)
         self.poll(page(node()))
         self.follow()
-        self.bridge.open_github_stream.assert_called_once_with(PR, '/checkouts/r', 'codex', brief=comments.CONFLICT_MESSAGE)
+        self.bridge.open_github_stream.assert_called_once_with(PR, '/checkouts/r', 'codex', brief=comments.CONFLICT_MESSAGE,
+                                                               origin='scout')
         self.assertEqual(self.bridge.launched, ['w2'])
         self.assertIn(('w2', 'comments', 'create'), [(e[0], e[2], e[3]) for e in self.events()])
         self.assertEqual(len(self.pending()), 1, 'delivered once the new agent is idle')
@@ -657,7 +658,7 @@ class ConflictTests(Fixture):
     def test_second_watch_pass_neither_recreates_nor_prompts_the_new_workstream(self):
         self.checkout()
         snapshot = list(self.rows)
-        def open_stream(url, folder, provider, brief=None):
+        def open_stream(url, folder, provider, brief=None, origin=None):
             created = self.stream(id='w2', terminals=[self.terminal('w2', 'codex', 'Offline', stream='w2', live=False)])
             created['links'] = [dict(url=url)]
             self.rows.append(created)

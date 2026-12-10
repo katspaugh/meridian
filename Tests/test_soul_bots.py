@@ -27,7 +27,7 @@ class BotTests(Fixture):
                         dict(name="New bot", prompt=" ")]:
             with self.assertRaises(ValueError):
                 bot_profiles.save(self.bridge, payload)
-        self.assertEqual(len(bot_profiles.catalog(self.root)), 5)
+        self.assertEqual(len(bot_profiles.catalog(self.root)), 6)
 
     def test_daily_schedule_persists_and_runs_once_when_due(self):
         profile = bot_profiles.save(self.bridge, dict(name="Mobile", prompt="Check mobile usage.", frequency="daily"))

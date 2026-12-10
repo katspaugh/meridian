@@ -151,6 +151,11 @@ def review(bridge, key, sid, event):
                     store.set_setting(db, 'project:' + row['id'], store.project_key(row))
                 store.set_setting(db, 'planned_reminder:' + key, '0')
         return NOTHING
+    if name in ("PreToolUse", "PermissionRequest", "PermissionDenied"):
+        with transaction(bridge) as db:
+            # Launch marks every terminal of a question, so no owner lookup runs before a decision.
+            if store.is_question(db, key):
+                return NOTHING  # A question stays read-only: the manager never approves anything there.
     tool, tool_input = event.get("tool_name") or "", event.get("tool_input") or {}
     subagent = bool(event.get("agent_id"))
     if name in ("PostToolUse", "PostToolUseFailure"):
@@ -903,6 +908,8 @@ def planned_reminder(bridge, key, sid):
         age = store.user_prompt_age(db, key)
         if age is None or age < 300 or store.setting(db, 'planned_reminder:' + key) == '1':
             return False
+        if store.is_question(db, key):
+            return False  # A question keeps no task list.
         if not db.execute("SELECT 1 FROM activity WHERE id=? AND session=? AND state='Working'", (key, sid)).fetchone():
             return False
     with bridge.bridge_lock():

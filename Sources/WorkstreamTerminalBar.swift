@@ -4,6 +4,8 @@ struct WorkstreamTerminalBar: View {
     let terminals: [WorkstreamTerminal]
     let selectedID: String
     let switching, canAdd: Bool
+    /// Question workstreams are read-only, so they offer no + for another agent or shell.
+    var allowsAdd = true
     let select: (WorkstreamTerminal) -> Void
     let add: (String) -> Void
     let close: (WorkstreamTerminal) -> Void
@@ -17,6 +19,7 @@ struct WorkstreamTerminalBar: View {
                     }
                 }
             }.scrollIndicators(.hidden)
+            if allowsAdd {
             Menu {
                 Button("Plain terminal", systemImage: "terminal") { add("shell") }
                 Button { add("claude") } label: {
@@ -29,6 +32,7 @@ struct WorkstreamTerminalBar: View {
                 .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 8)
                 .help("Add terminal in this workstream").accessibilityLabel("Add terminal")
                 .disabled(!canAdd)
+            }
         }.padding(5).background(.bar)
     }
 

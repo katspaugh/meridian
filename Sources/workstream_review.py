@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,80 @@ def initialize(db):
         terminal TEXT PRIMARY KEY, review INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
         status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
         UNIQUE(review,provider))""")
+    # Older databases predate the implementer columns. Concurrent bridges may race to add them.
+    present = {row[1] for row in db.execute("PRAGMA table_info(workstream_reviews)")}
+    for column in ("implementer_provider", "implementer_model"):
+        if column not in present:
+            try:
+                db.execute(f"ALTER TABLE workstream_reviews ADD COLUMN {column} TEXT")
+            except sqlite3.OperationalError as error:
+                if "duplicate column" not in str(error):
+                    raise
+
+
+def tail_lines(path, size=512 * 1024):
+    """The complete lines at the end of a JSONL file, newest first. Splits on newlines only."""
+    with open(path, "rb") as file:
+        file.seek(0, os.SEEK_END)
+        end = file.tell()
+        file.seek(max(0, end - size))
+        lines = file.read().split(b"\n")
+    if end > size:
+        lines = lines[1:]
+    return reversed(lines)
+
+
+def records(lines, marker):
+    for line in lines:
+        if marker in line:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                yield record
+
+
+def claude_model(transcript):
+    for record in records(tail_lines(transcript), b'"assistant"'):
+        model = (record.get("message") or {}).get("model") if record.get("type") == "assistant" else None
+        if isinstance(model, str) and model and model != "<synthetic>":
+            return model
+    return None
+
+
+def codex_model(thread):
+    # Codex writes each thread to $CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<thread>.jsonl,
+    # and records the model of every turn in a turn_context line.
+    if not thread or not re.fullmatch(r"[A-Za-z0-9-]+", thread):
+        return None
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    for rollout in sorted((home / "sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl"), reverse=True):
+        for record in records(tail_lines(rollout, 4 * 1024 * 1024), b'"turn_context"'):
+            model = (record.get("payload") or {}).get("model") if record.get("type") == "turn_context" else None
+            if isinstance(model, str) and model:
+                return model
+    return None
+
+
+def implementer(bridge, owner):
+    """The implementing agent's provider and, when its session shows one, its model."""
+    with bridge.database() as db:
+        row = db.execute("SELECT provider FROM workstream_terminals WHERE id=?", (owner,)).fetchone()
+        activity = db.execute("SELECT session,transcript FROM activity WHERE id=?", (owner,)).fetchone()
+    provider = row[0] if row else None
+    session, transcript = activity or (None, None)
+    try:
+        if not provider:
+            _, provider = bridge.terminal_issue(owner, allow_closed=True)
+        # Reading the model is best effort: an unreadable session never blocks a handoff.
+        if provider == "claude" and transcript:
+            return provider, claude_model(transcript)
+        if provider == "codex":
+            return provider, codex_model(session)
+    except Exception:
+        pass
+    return provider, None
 
 
 def git(folder, *args, env=None):
@@ -188,6 +263,8 @@ def handoff(bridge, owner, payload, expected_session=None):
     issue, provider = bridge.terminal_issue(owner)
     if owner.startswith("review-") or provider not in NAMES or issue["status"] == "closed":
         raise ValueError("Review handoffs belong to an open implementation terminal.")
+    if issue["metadata"].get("kind") == "question":
+        raise ValueError("Question workstreams are never reviewed.")
     meta = issue["metadata"]
     root = Path(meta.get("worktreeRoot") or meta["folder"]).resolve()
     local_evidence = [local_file(root, name, 100_000_000) for name in payload.get("localEvidence", [])]
@@ -197,7 +274,8 @@ def handoff(bridge, owner, payload, expected_session=None):
     if len(diff.encode()) > LIMIT:
         raise ValueError("The review diff exceeds 2 MB. Split the change before handing it back.")
     stream = issue["id"]
-    rules = bot_profiles.get(bridge.ROOT, "reviewer")["prompt"] + "\n\n" + FORMAT
+    rules = review_rules(bridge.ROOT, meta)
+    implementer_provider, implementer_model = implementer(bridge, owner)
     directory = bridge.ROOT / "review-packets"
     directory.mkdir(mode=0o700, exist_ok=True)
     packet = Path(tempfile.mkdtemp(dir=directory))
@@ -242,10 +320,11 @@ def handoff(bridge, owner, payload, expected_session=None):
                     and not db.execute("SELECT 1 FROM workstream_reviewers WHERE review=? AND status='Failed'", (last[0],)).fetchone()):
                 return last[0]
             (packet / "identity").write_text(identity)
-            review = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created)
-                                   VALUES (?,?,?,?,?,?,?)""",
-                                (stream, owner, session, revision, str(packet), rules, time.time())).lastrowid
-            for provider in NAMES:
+            review = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created,
+                                   implementer_provider,implementer_model) VALUES (?,?,?,?,?,?,?,?,?)""",
+                                (stream, owner, session, revision, str(packet), rules, time.time(),
+                                 implementer_provider, implementer_model)).lastrowid
+            for provider in reviewers_enabled(db):
                 key = "review-" + uuid.uuid4().hex[:16]
                 db.execute("INSERT INTO workstream_reviewers(terminal,review,provider,model,status) VALUES (?,?,?,?,'Queued')",
                            (key, review, provider, "fable" if provider == "claude" else "Latest Codex"))
@@ -254,6 +333,54 @@ def handoff(bridge, owner, payload, expected_session=None):
     finally:
         if not keep:
             shutil.rmtree(packet)
+
+
+def reviewers_enabled(db):
+    """The reviewer providers the owner left on, in NAMES order. Unreadable or empty settings mean both."""
+    try:
+        value = json.loads(manager_store.setting(db, "reviewers_enabled") or "null")
+    except ValueError:
+        value = None
+    enabled = [p for p in NAMES if isinstance(value, list) and p in value]
+    return enabled or list(NAMES)
+
+
+def save_reviewers(db, enabled):
+    if not isinstance(enabled, list) or not all(isinstance(p, str) for p in enabled) or set(enabled) - set(NAMES):
+        raise ValueError("Choose the Fable or Codex reviewer.")
+    if not enabled:
+        raise ValueError("Keep at least one reviewer on.")
+    manager_store.set_setting(db, "reviewers_enabled", json.dumps([p for p in NAMES if p in enabled]))
+
+
+def settings(bridge):
+    with bridge.database() as db:
+        enabled = reviewers_enabled(db)
+    return dict(enabled=enabled, instructions=bot_profiles.get(bridge.ROOT, "reviewer")["prompt"])
+
+
+def save_settings(bridge, payload):
+    """The Review panel's switches and instructions. Instructions save through the reviewer profile."""
+    if not isinstance(payload, dict):
+        raise ValueError("Expected reviewer settings.")
+    if "enabled" in payload:
+        with bridge.database() as db:
+            save_reviewers(db, payload["enabled"])
+    if "instructions" in payload:
+        fields = dict(prompt=payload["instructions"])
+        if "previousInstructions" in payload:
+            fields["previousPrompt"] = payload["previousInstructions"]
+        bot_profiles.save(bridge, fields, "reviewer")
+    return settings(bridge)
+
+
+def review_rules(root, meta):
+    """Reviewer instructions, then the project's standing rules, then the verdict format."""
+    rules = bot_profiles.get(root, "reviewer")["prompt"]
+    project = manager_store.project_rules(root, manager_store.project_key(meta))
+    if project.strip():
+        rules += "\n\nProject standing rules the change must follow:\n" + project
+    return rules + "\n\n" + FORMAT
 
 
 def latest_codex():
@@ -315,6 +442,12 @@ def finish(db, key, status, detail):
     db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,))
 
 
+def verdict(detail):
+    """The first line's verdict, allowing the Markdown emphasis or heading a model may wrap around it."""
+    line = detail.strip().partition("\n")[0].strip().strip("*_`#").strip().rstrip(".").upper()
+    return line if line in ("PASS", "CHANGES REQUESTED") else None
+
+
 def worker(bridge, key):
     with bridge.database() as db:
         provider, model, packet, rules = db.execute("""SELECT w.provider,w.model,r.packet,r.rules FROM
@@ -335,8 +468,7 @@ def worker(bridge, key):
             db.execute("UPDATE workstream_reviewers SET model=? WHERE terminal=?", (model,key))
         print(f"Reviewing the captured change with {model}…", flush=True)
         detail, model = run_model(provider, model, Path(packet), rules)
-        verdict = detail.strip().partition("\n")[0].strip().upper()
-        status = {"PASS": "Passed", "CHANGES REQUESTED": "Changes requested"}.get(verdict)
+        status = {"PASS": "Passed", "CHANGES REQUESTED": "Changes requested"}.get(verdict(detail))
         if not status:
             raise ValueError("Reviewer returned an unrecognized verdict.\n" + detail)
     except Exception as error:

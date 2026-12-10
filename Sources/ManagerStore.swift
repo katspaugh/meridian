@@ -185,6 +185,9 @@ struct ManagerSlot: View {
     /// The selected workstream, or nil for every workstream.
     let stream: Stream?
     var streams: [Stream] = []
+    /// Retro's pending proposals, shown on the overview card. They are approved in the Standing rules panel.
+    var retro: [RetroProposal] = []
+    var openRetro: () -> Void = {}
     let asks: [ManagerAsk]
     @ObservedObject var store: ManagerStore
     /// Opens a workstream's conversation: the workstream ID, then a terminal ID or "".
@@ -197,8 +200,17 @@ struct ManagerSlot: View {
             (order[$0.kind] ?? 4, -$0.time) < (order[$1.kind] ?? 4, -$1.time)
         }
     }
-    private var count: Int { asks.count + messages.count }
+    /// What one page of the card shows. Retro's proposals share a single page after the asks and messages.
+    enum Page: Equatable { case ask(Int), message(Int), retro, nothing }
+    nonisolated static func page(_ index: Int, asks: Int, messages: Int, retro: Bool) -> Page {
+        if index < asks { return .ask(index) }
+        if index - asks < messages { return .message(index - asks) }
+        return retro && index == asks + messages ? .retro : .nothing
+    }
+    private var retroPages: Int { retro.isEmpty ? 0 : 1 }
+    private var count: Int { asks.count + messages.count + retroPages }
     private var index: Int { min(page, max(0, count - 1)) }
+    private var current: Page { Self.page(index, asks: asks.count, messages: messages.count, retro: !retro.isEmpty) }
     private func workstream(_ id: String) -> Stream? { stream?.id == id ? stream : streams.first { $0.id == id } }
     /// Only the card for an open workstream marks what it shows as read; the overview card just previews.
     private func readAsk() {
@@ -208,11 +220,19 @@ struct ManagerSlot: View {
     }
     /// "From Manager" beside a workstream; elsewhere the bot and the workstream the item is about.
     private var sender: String {
-        let bot = index < asks.count ? asks[index].bot : "manager"
+        let page = current
+        let bot = switch page {
+        case let .ask(i): asks[i].bot
+        case .retro: "retro"
+        case .message, .nothing: "manager"
+        }
         let name = store.state?.bots.first { $0.id == bot }?.name ?? "Manager"
         guard stream == nil else { return "From " + name }
-        let id = index < asks.count ? asks[index].stream
-            : index - asks.count < messages.count ? messages[index - asks.count].stream : ""
+        let id = switch page {
+        case let .ask(i): asks[i].stream
+        case let .message(i): messages[i].stream
+        case .retro, .nothing: ""
+        }
         return [name, workstream(id)?.title ?? id].filter { !$0.isEmpty }.joined(separator: " · ")
     }
     var body: some View {
@@ -234,8 +254,9 @@ struct ManagerSlot: View {
                 }
             }
             .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(.secondary).frame(height: 16)
-            if index < asks.count {
-                let ask = asks[index]
+            switch current {
+            case let .ask(i):
+                let ask = asks[i]
                 VStack(alignment: .leading, spacing: 8) {
                     Text(String(ask.summary.prefix(100))).font(.callout).lineLimit(2).minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
@@ -246,15 +267,20 @@ struct ManagerSlot: View {
                         if count > 1 { Button("Later") { page = (index + 1) % count } }
                     }.controlSize(.small).frame(height: 22)
                 }
-            } else if index - asks.count < messages.count {
-                let message = messages[index - asks.count]
-                ManagerMessageCard(message: message, store: store,
-                                   terminals: workstream(message.stream)?.terminals ?? [],
-                                   open: { openTerminal(message.stream, $0) }, markWhenVisible: stream != nil)
-                    .id(message.id)
-            } else {
-                Text("Nothing from Meridian").font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            case let .message(i):
+                messageCard(messages[i])
+            case .nothing:
+                nothingCard
+            case .retro:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Retro proposed \(retro.count) change\(retro.count == 1 ? "" : "s") to standing rules or Reviewer instructions.")
+                        .font(.callout).lineLimit(2).minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
+                    HStack(spacing: 6) {
+                        Button("Review", action: openRetro).buttonStyle(.borderedProminent)
+                        if count > 1 { Button("Later") { page = (index + 1) % count } }
+                    }.controlSize(.small).frame(height: 22)
+                }
             }
         }
         .padding(12)
@@ -274,6 +300,16 @@ struct ManagerSlot: View {
         .onChange(of: asks.map(\.id)) { _, _ in readAsk() }
         .onAppear { readAsk() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in readAsk() }
+    }
+    private func messageCard(_ message: ManagerMessage) -> some View {
+        ManagerMessageCard(message: message, store: store,
+                           terminals: workstream(message.stream)?.terminals ?? [],
+                           open: { openTerminal(message.stream, $0) }, markWhenVisible: stream != nil)
+            .id(message.id)
+    }
+    private var nothingCard: some View {
+        Text("Nothing from Meridian").font(.callout).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 

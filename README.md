@@ -40,6 +40,7 @@ For a second, independent task in the same repository, press **⌘N** again and 
 | Find an agent waiting for you, inspect its plan, or resume a terminal after quitting | [Working with workstreams](docs/workstreams.md) |
 | Start from an issue or PR, investigate a failed check, or share work for review | [Using GitHub and Linear](docs/integrations.md) |
 | Get a project briefing, route review comments, or automate incoming review requests | [Using bots](docs/bots.md) |
+| See how work flows from intake to merge, tune reviewers and standing rules, or approve Retro proposals | [See and tune the workflow](docs/bots.md#see-and-tune-the-workflow) |
 
 ## Support
 

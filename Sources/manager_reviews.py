@@ -44,6 +44,65 @@ def checkouts(root):
             and (scope is None or repo.strip().casefold() in scope)}
 
 
+SLUG = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
+
+
+def request_settings(root):
+    """The Review buddy panel's view of manager/config.json."""
+    value = brain.config(root)
+    scope, mapping = value.get('github_repositories'), value.get('review_requests')
+    return dict(github_repositories=[r for r in scope if isinstance(r, str)] if isinstance(scope, list) else None,
+                review_requests={r: f for r, f in mapping.items() if isinstance(r, str) and isinstance(f, str)}
+                if isinstance(mapping, dict) else {})
+
+
+def save_request_settings(root, payload):
+    """Write the repository scope and checkout map into manager/config.json, keeping its other keys."""
+    import os
+    import tempfile
+    from pathlib import Path
+    if not isinstance(payload, dict):
+        raise ValueError('Expected review request settings.')
+    scope, mapping = payload.get('github_repositories'), payload.get('review_requests')
+    if scope is not None and (not isinstance(scope, list) or not all(isinstance(r, str) for r in scope)):
+        raise ValueError('Expected a list of GitHub repositories.')
+    if not isinstance(mapping, dict):
+        raise ValueError('Expected a map of repositories to checkouts.')
+    scope = None if scope is None else list(dict.fromkeys(r.strip() for r in scope if r.strip()))
+    for repo in scope or []:
+        if not SLUG.fullmatch(repo):
+            raise ValueError(f'Use owner/name for {repo}.')
+    checkouts = {}
+    for repo, folder in mapping.items():
+        repo, folder = repo.strip(), folder.strip() if isinstance(folder, str) else folder
+        if not SLUG.fullmatch(repo):
+            raise ValueError(f'Use owner/name for {repo or "each repository"}.')
+        if not isinstance(folder, str) or not Path(folder).expanduser().is_absolute():
+            raise ValueError(f'Choose a local checkout folder for {repo}.')
+        if scope is not None and repo.casefold() not in {r.casefold() for r in scope}:
+            raise ValueError(f'{repo} is not in the watched GitHub repositories.')
+        checkouts[repo] = str(Path(folder).expanduser())
+    path = Path(root) / 'manager' / 'config.json'
+    try:
+        current = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        current = {}
+    except (OSError, ValueError):
+        current = None
+    if not isinstance(current, dict):
+        raise ValueError(f'Fix or remove {path} before saving: it is not a JSON object.')
+    current['review_requests'] = checkouts
+    if scope is None:
+        current.pop('github_repositories', None)
+    else:
+        current['github_repositories'] = scope
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as out:
+        json.dump(current, out, indent=2, ensure_ascii=False)
+    os.replace(out.name, path)
+    return request_settings(root)
+
+
 def initial_prompt(db, stream):
     row = db.execute('SELECT prompt FROM review_requests WHERE stream=? AND owned=1 AND prompt IS NOT NULL '
                      'ORDER BY rowid DESC', (stream,)).fetchone()
@@ -156,7 +215,8 @@ def _start(bridge, rows, transaction, url, repo, association, folder, me, now):
             db.execute('INSERT OR IGNORE INTO review_streams VALUES (?)', (key,))
             store.record_event(db, key, '', 'reviews', 'create', 'Started a review workstream for ' + url)
 
-    key = bridge.open_github_stream(url, folder, 'claude', brief=REVIEW_BRIEF, new_only=True, on_create=register)
+    key = bridge.open_github_stream(url, folder, 'claude', brief=REVIEW_BRIEF, new_only=True, on_create=register,
+                                    origin='review_buddy')
     if key is None:
         # Another bot or the user opened it after our snapshot. Recheck it on the next poll.
         return

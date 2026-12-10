@@ -35,6 +35,8 @@ import manager_reviews
 import bot_profiles
 import soul_bots
 import workstream_review
+import workflow_data
+import retro
 import substreams
 
 import meridian_paths
@@ -75,6 +77,7 @@ def database():
     subagents.initialize(db)
     tracker.initialize(db)
     manager_store.initialize(db)
+    workflow_data.initialize(db)
     substreams.initialize(db)
     trace.record("activity database ready")
     return db
@@ -90,6 +93,40 @@ def bridge_lock():
 
 
 PROVIDERS = {"claude": "Claude", "codex": "Codex", "shell": "Terminal"}
+KINDS = ("build", "question")
+RESEARCHER_GUIDE = """You are Meridian's Researcher. The owner asked a question about this codebase; answer it.
+Read the code, its Git history and its documentation. Cite files and lines for your claims, separate what you
+verified from what you infer, and say what you could not determine. Keep the answer in your reply.
+When the answer points to code work, describe that work so the owner can start it with Build this."""
+# Question sessions run only these tools. Anything else, including tools added later, is denied.
+READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "TodoWrite", "Task", "Agent",
+                             "AskUserQuestion", "BashOutput", "TaskOutput", "KillShell", "ToolSearch", "LSP",
+                             "ListMcpResourcesTool", "ReadMcpResourceTool", "EnterPlanMode", "Skill"})
+MCP_READS = ("get_", "list_", "search_", "read_", "find_", "fetch_", "extract_", "whoami")
+# Bash programs a question may run, with the subcommands allowed for git and bd. Builds and tests write files, so
+# they are not here. Extend this list when a read-only command is missing; never loosen the checks below.
+READ_ONLY_COMMANDS = {
+    "git": frozenset({"log", "show", "diff", "status", "grep", "blame", "ls-files", "ls-tree", "rev-parse",
+                      "cat-file", "describe", "shortlog", "rev-list", "merge-base", "name-rev", "show-ref"}),
+    "bd": frozenset({"show", "list", "children"}),
+    **dict.fromkeys(("rg", "grep", "egrep", "fgrep", "cat", "ls", "find", "head", "tail", "wc", "pwd", "echo",
+                     "cd", "sed", "sort", "cut", "tr", "diff", "cmp", "comm", "nl", "jq", "stat", "du", "basename",
+                     "dirname", "realpath", "readlink", "which")),
+}
+GIT_OPTIONS = ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects")
+DENIED_ARGUMENTS = {"find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"),
+                    "rg": ("--pre", "--hostname-bin"), "sort": ("--output", "--compress-program", "-o"),
+                    "git": ("--output", "--open-files-in-pager", "-O")}
+SED_READ = re.compile(r"(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?)?[pq]")
+OPERATORS = set("();<>|&")
+# Programs without option that runs or writes, so a file named like an option cannot turn a glob into one.
+GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgrep", "diff", "cmp", "comm", "nl",
+                       "stat", "du", "cut", "tr", "echo", "basename", "dirname", "realpath", "readlink", "cd"})
+READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
+                    "Answer from what you can read.")
+READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
+                  "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
+                  "Quote revisions that contain braces, such as 'HEAD@{1}'.")
 
 
 def workstream_folder(folder, start_commit=None):
@@ -144,23 +181,42 @@ def initial_stream_title(folder, reference):
     return folder.name or str(folder)
 
 
+def question_folder(folder):
+    """A question reads the chosen folder in place: no worktree or branch, but the project is still its repository."""
+    metadata = {"folder": str(folder), "sourceFolder": str(folder), "kind": "question"}
+    probe = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
+    if not probe.returncode and probe.stdout.strip():
+        metadata["repository"] = str(Path(probe.stdout.strip()).resolve())
+    return metadata
+
+
 def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
-                  extra_metadata=None):
+                  kind="build", from_question=None, origin="manual", extra_metadata=None):
     if provider not in ("claude", "codex"):
         raise ValueError("Unknown agent.")
+    if kind not in KINDS:
+        raise ValueError("Unknown workstream kind.")
     folder = Path(folder).expanduser().resolve()
     if not folder.is_dir():
         raise ValueError("Choose an existing folder.")
-    metadata = workstream_folder(folder, start_commit)
+    metadata = question_folder(folder) if kind == "question" else workstream_folder(folder, start_commit)
     metadata["provider"] = provider
+    metadata["origin"] = origin
     if linear_id:
         metadata["linearIssueID"] = linear_id
+    if from_question:
+        metadata["fromQuestion"] = from_question
     metadata.update(extra_metadata or {})
     try:
-        return bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
-                  "--metadata", json.dumps(metadata), "--silent",
-                  *(["--description", brief] if brief else []),
-                  *(["--external-ref", reference.strip()] if reference.strip() else []))
+        key = bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
+                 "--metadata", json.dumps(metadata), "--silent",
+                 *(["--description", brief] if brief else []),
+                 *(["--external-ref", reference.strip()] if reference.strip() else []))
+        if kind == "question":
+            with database() as db:
+                manager_store.mark_question(db, key)
+        return key
     except Exception as error:
         if metadata.get("worktreeRoot"):
             try:
@@ -176,6 +232,71 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
         raise
 
 
+def create_action(args):
+    """create TITLE FOLDER REFERENCE [PROVIDER [LINEAR_ID]] [--question] [--brief TEXT] [--from-question ID]"""
+    positional, options = [], {}
+    items = iter(args)
+    for arg in items:
+        if arg == "--question":
+            options["kind"] = "question"
+        elif arg == "--brief":
+            options["brief"] = next(items, "")
+        elif arg == "--from-question":
+            options["from_question"] = next(items, "")
+        else:
+            positional.append(arg)
+    if options.get("kind") == "question":
+        # A question without a chosen agent uses the default question agent.
+        positional += [""] * (4 - len(positional))
+        positional[3] = positional[3] or researcher_settings()["question_provider"]
+    source = options.get("from_question")
+    if source is None:
+        return create_stream(*positional, **options)
+    question = json.loads(bd("show", source, "--json"))[0]
+    if options.get("kind") or (question.get("metadata") or {}).get("kind") != "question":
+        raise ValueError("Build this starts a workstream from a question.")
+    if positional and not positional[0].strip():
+        positional[0] = question["title"]
+    key = create_stream(*positional, **options)
+    # The new workstream exists from here on; a failed link or close must not lose it.
+    try:
+        bd("update", source, "--set-metadata", "builtAs=" + key)
+        bd("close", source, "--reason", "Build this started " + key + ".")
+    except ValueError as error:
+        trace.record(f"question {source} link or close failed type={type(error).__name__}")
+    # The answered question's Researcher stops; Start terminal can still resume it.
+    try:
+        if source in terminals():
+            close_terminal(source)
+    except Exception as error:  # A busy database or a vanished terminal must not fail the new workstream.
+        trace.record(f"question {source} stop failed type={type(error).__name__}")
+    return key
+
+
+def build_from_question(key):
+    """The New workstream draft for Build this: the question's folder and agent, and a brief from its answer."""
+    issue, _ = terminal_issue(key, allow_closed=True)
+    meta = issue["metadata"]
+    if meta.get("kind") != "question":
+        raise ValueError("Build this starts a workstream from a question.")
+    with database() as db:
+        row = db.execute("SELECT state,detail FROM activity WHERE id=?", (issue["id"],)).fetchone()
+    if not row or row[0] != "Review" or not (row[1] or "").strip():
+        raise ValueError("Wait for the Researcher to finish its answer.")
+    brief = (f"Build this, based on the Researcher's answer to: {issue['title']}\n\n{row[1].strip()}\n\n"
+             f"From Meridian question {issue['id']}.")
+    return dict(folder=meta.get("sourceFolder") or meta["folder"], provider=meta.get("provider", "claude"), brief=brief)
+
+
+def stream_origin(metadata, review_buddy):
+    """How a workstream started. Streams from before origins were recorded count as manual or review_buddy."""
+    if metadata.get("kind") == "question":
+        return "question"
+    if metadata.get("fromQuestion"):
+        return "from_question"
+    return metadata.get("origin") or ("review_buddy" if review_buddy else "manual")
+
+
 def linked_stream(url):
     matches = [row for row in streams()
                if any((links.github_item(value) or '').casefold() == url.casefold()
@@ -184,7 +305,7 @@ def linked_stream(url):
         return min(matches, key=lambda row: row['state'] == 'Done')['id']
 
 
-def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_create=None):
+def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_create=None, origin="manual"):
     """Return the workstream for a PR or issue, creating it if none is linked. With new_only, return None
     instead of an existing workstream, so a caller never mistakes it for one it created."""
     url = links.github_item(url)
@@ -224,7 +345,7 @@ def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_
         existing = linked_stream(url)
         if existing:
             return None if new_only else existing
-        key = create_stream(item['title'], folder, url, provider, start_commit=commit, brief=brief)
+        key = create_stream(item['title'], folder, url, provider, start_commit=commit, brief=brief, origin=origin)
         if on_create:
             on_create(key)
         return key
@@ -258,12 +379,229 @@ def terminal_issue(key, allow_closed=False):
     return issue, row[0]
 
 
+def denied_argument(arg, denied):
+    """Matches options as the programs parse them: abbreviated long options and clustered short flags too."""
+    name = arg.split("=", 1)[0]
+    for option in denied:
+        if arg.startswith(option):
+            return True
+        if option.startswith("--") and name.startswith("--") and len(name) > 2 and option.startswith(name):
+            return True
+        if len(option) == 2 and name.startswith("-") and not name.startswith("--") and option[1] in name[1:]:
+            return True
+    return False
+
+
+def read_only_program(words):
+    program, rest = words[0], list(words[1:])
+    if program not in READ_ONLY_COMMANDS:
+        return False
+    if program == "git":
+        while rest and rest[0].startswith("-"):
+            option = rest.pop(0)
+            if option == "-C" and rest:
+                rest.pop(0)
+            elif option not in GIT_OPTIONS:
+                return False
+    subcommands = READ_ONLY_COMMANDS[program]
+    if subcommands is not None and (not rest or rest[0] not in subcommands):
+        return False
+    if any(denied_argument(arg, DENIED_ARGUMENTS.get(program, ())) for arg in rest):
+        return False
+    if program == "sed":
+        # Only printing scripts, such as sed -n '1,20p' FILE: sed can also write and execute.
+        scripts = [arg for arg in rest if not arg.startswith("-")]
+        flags = [arg for arg in rest if arg.startswith("-")]
+        return bool(scripts) and SED_READ.fullmatch(scripts[0]) is not None and all(
+            flag in ("-n", "--quiet", "--silent", "-E", "-r") for flag in flags)
+    return True
+
+
+def shell_expansions(command):
+    """(parameter, glob, braces): whether the shell would expand a $ form, a *, ? or [ pattern, or a brace list.
+
+    Braces are not paired: any unquoted { followed anywhere by , or .. counts, so escaped,
+    quoted or nested braces such as {a\\},-delete} cannot hide a list."""
+    quote, escaped, parameter, glob, brace = None, False, False, False, None
+    for index, char in enumerate(command):
+        following = command[index + 1:index + 2]
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote == "'":
+            quote = None if char == "'" else quote
+        elif char == "$" and following and (following.isalnum() or following in "_{(@*#?$!-"
+                                            or (quote is None and following in "'\"")):
+            # $X and ${X:-…} expand in and out of double quotes; $'…' and $"…" only outside them.
+            parameter = True
+        elif quote:
+            quote = None if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char in "*?[":
+            glob = True
+        elif char == "{" and brace is None:
+            brace = index
+    braces = brace is not None and ("," in command[brace:] or ".." in command[brace:])
+    return parameter, glob, braces
+
+
+def shell_tokens(command):
+    """The command's words and operators as the shell splits them: (text, is_operator) pairs.
+
+    Only unquoted, unescaped operator characters form operators, so '<' or \\; stay arguments.
+    Raises ValueError on an unterminated quote or a trailing backslash."""
+    tokens, word, in_word, quote, index = [], [], False, None, 0
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            else:
+                word.append(char)
+        elif quote == '"':
+            if char == '"':
+                quote = None
+            elif char == "\\" and command[index + 1:index + 2] in ('"', "\\", "$", "`"):
+                index += 1
+                word.append(command[index])
+            else:
+                word.append(char)
+        elif char == "\\":
+            if index + 1 >= len(command):
+                raise ValueError("trailing backslash")
+            index += 1
+            word.append(command[index])
+            in_word = True
+        elif char in "'\"":
+            quote, in_word = char, True
+        elif char in " \t" or char in OPERATORS:
+            if in_word:
+                tokens.append(("".join(word), False))
+                word, in_word = [], False
+            if char in OPERATORS:
+                end = index
+                while end < len(command) and command[end] in OPERATORS:
+                    end += 1
+                tokens.append((command[index:end], True))
+                index = end
+                continue
+        else:
+            word.append(char)
+            in_word = True
+        index += 1
+    if quote:
+        raise ValueError("unterminated quote")
+    if in_word:
+        tokens.append(("".join(word), False))
+    return tokens
+
+
+def read_only_command(command):
+    """True for a Bash command made only of allowlisted programs, with no writing redirection or substitution."""
+    if not isinstance(command, str):
+        return False
+    # The shell splits words only on space and tab, and a newline ends a command (a backslash-newline joins
+    # words): deny every other whitespace or control character, so the classifier never splits differently.
+    if any(char == "\x7f" or (ord(char) < 32 and char != "\t") or (char.isspace() and char not in " \t")
+           for char in command):
+        return False
+    parameter, glob, braces = shell_expansions(command)
+    if not command.strip() or any(mark in command for mark in ("`", "$(")) or parameter or braces:
+        return False
+    try:
+        tokens = shell_tokens(command)
+    except ValueError:
+        return False
+    commands, target = [[]], None
+    for token, operator in tokens:
+        if target:
+            # Output may only be discarded or merged into another stream; input may come from any file.
+            if operator or not (target == "<" or (target == ">&" and token in ("1", "2")) or token == "/dev/null"):
+                return False
+            target = None
+        elif operator:
+            if token in ("|", "||", "&&", ";", "&", "|&"):
+                commands.append([])
+            elif token in (">", ">>", "&>", "&>>", ">|", ">&", "<"):
+                target = token
+            else:
+                return False
+        else:
+            commands[-1].append(token)
+    words = [c for c in commands if c]
+    if glob and any(c[0] not in GLOB_SAFE for c in words):
+        return False
+    return target is None and bool(words) and all(read_only_program(c) for c in words)
+
+
+def question_tool_decision(tool, tool_input):
+    """Whether a question session may run a tool call: only reads are allowed."""
+    if tool == "Bash":
+        return "allow" if isinstance(tool_input, dict) and read_only_command(tool_input.get("command")) else "deny"
+    if tool in READ_ONLY_TOOLS:
+        return "allow"
+    parts = tool.split("__")
+    if len(parts) >= 3 and parts[0] == "mcp" and parts[-1].lower().startswith(MCP_READS):
+        return "allow"
+    return "deny"
+
+
+def question_gate(key, event, marked):
+    """The read-only guard for a question's tool calls, decided before and without the manager; None elsewhere."""
+    name = event.get("hook_event_name")
+    if name not in ("PreToolUse", "PermissionRequest", "PermissionDenied"):
+        return None
+    if not (marked or question_stream(key)):
+        return None
+    if name != "PreToolUse":
+        return manager.NOTHING  # The owner answers permission prompts; the manager never approves here.
+    try:
+        decision = question_tool_decision(event.get("tool_name") or "", event.get("tool_input") or {})
+    except Exception:
+        decision = "deny"
+    if decision == "allow":
+        return manager.NOTHING
+    return manager.Outcome(manager.pre_tool("deny", permissionDecisionReason=READ_ONLY_DENIED), "Working",
+                           f"Meridian denied {event.get('tool_name') or 'a tool'} in this read-only question.")
+
+
+def question_stream(key):
+    """Whether a terminal or workstream belongs to a read-only question, without a Beads lookup."""
+    owner = terminal_owner(key)
+    with database() as db:
+        return manager_store.is_question(db, owner)
+
+
+def researcher_settings(payload=None):
+    """The default question agent and the Researcher instructions; a payload saves the fields it names."""
+    if payload is not None:
+        if not isinstance(payload, dict):
+            raise ValueError("Expected Researcher settings.")
+        if "question_provider" in payload and payload["question_provider"] not in ("claude", "codex"):
+            raise ValueError("Choose Claude or Codex for questions.")
+        if "researcher_prompt" in payload and not isinstance(payload["researcher_prompt"], str):
+            raise ValueError("Expected Researcher instructions as text.")
+    with database() as db:
+        if payload is not None:
+            if "question_provider" in payload:
+                manager_store.set_setting(db, "question_provider", payload["question_provider"])
+            if "researcher_prompt" in payload:
+                text = payload["researcher_prompt"].strip()
+                manager_store.set_setting(db, "researcher_prompt", "" if text == RESEARCHER_GUIDE else text)
+        return dict(question_provider=manager_store.setting(db, "question_provider") or "claude",
+                    researcher_prompt=manager_store.setting(db, "researcher_prompt") or RESEARCHER_GUIDE)
+
+
 def add_terminal(parent, provider):
     if provider not in PROVIDERS:
         raise ValueError("Choose a plain terminal, Claude, or Codex.")
     issue, _ = terminal_issue(parent, allow_closed=True)
     if issue["id"] != parent or issue["status"] == "closed":
         raise ValueError("Reopen this workstream before adding a terminal.")
+    if issue["metadata"].get("kind") == "question":
+        raise ValueError("Questions are read-only and take no other terminals. Use Build this to start a workstream that can change files.")
     key = "term-" + uuid.uuid4().hex[:16]
     with database() as db:
         count = db.execute("SELECT count(*) FROM workstream_terminals WHERE stream=? AND provider=?", (parent, provider)).fetchone()[0]
@@ -299,6 +637,8 @@ def use_shell(key):
 def run_terminal(key, command):
     """The PTY outlives its agent; the shell's exit ends the terminal itself."""
     _, provider = terminal_issue(key)
+    # A question's agent never turns into a writable shell. It stays offline so Start terminal resumes it.
+    question = question_stream(key)
     def stop(signum, frame):
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGHUP, stop)
@@ -308,17 +648,20 @@ def run_terminal(key, command):
     tty = termios.tcgetattr(0) if os.isatty(0) else None
     try:
         subprocess.run(command, check=False)
-        if provider != 'shell' and use_shell(key):
+        if provider != 'shell' and not question and use_shell(key):
             if tty is not None:
                 termios.tcsetattr(0, termios.TCSANOW, tty)
                 print('\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[0m', end='', flush=True)
             subprocess.run([os.environ.get('SHELL') or '/bin/zsh', '-l'], check=False)
     finally:
-        mark_terminal_closed(key)
+        if not question:
+            mark_terminal_closed(key)
 
 
 def close_terminal(key):
     terminal_issue(key, allow_closed=True)
+    # Closing a question's only terminal stops its agent; Start terminal resumes it.
+    reusable = question_stream(key)
     if key in terminals():
         path = str(TERMINALS / key)
         # The socket identifies the owning dtach daemon, never an agent by its name.
@@ -327,7 +670,8 @@ def close_terminal(key):
         pids = [int(p) for p in result.stdout.split() if p.isdigit()]
         if not pids:
             raise ValueError('Cannot find the terminal process. Try closing it again.')
-        mark_terminal_closed(key)
+        if not reusable:
+            mark_terminal_closed(key)
         for pid in pids:
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -335,9 +679,11 @@ def close_terminal(key):
                 pass
     elif key in legacy_sessions():
         run(LEGACY_TMUX + ['kill-session', '-t', '=' + key])
-        mark_terminal_closed(key)
+        if not reusable:
+            mark_terminal_closed(key)
     else:
-        mark_terminal_closed(key)
+        if not reusable:
+            mark_terminal_closed(key)
 
 
 def terminal_exited(key):
@@ -350,14 +696,28 @@ def terminal_exited(key):
     if key in terminals() or key in legacy_sessions():
         return
     issue, provider = terminal_issue(key)
+    if issue['metadata'].get('kind') == 'question':
+        return  # Never closed, even when Build this closed the question: a reopened question resumes it.
     if provider == 'shell' or issue['status'] == 'closed':
         mark_terminal_closed(key)
     elif use_shell(key):
         launch(key)
 
 
+def researcher_context(db, key):
+    """A question session gets the Researcher instructions and the project rules, never handoff or Beads guidance."""
+    guide = researcher_settings()["researcher_prompt"] + "\n" + READ_ONLY_NOTE
+    rules = manager_store.project_rules(ROOT, manager_store.setting(db, 'project:' + key, ''))
+    if rules:
+        guide += '\nProject standing rules saved by the owner:\n' + rules
+    return guide
+
+
 def agent_context(key, event):
     key = terminal_owner(key)
+    with database() as db:
+        if manager_store.is_question(db, key):
+            return researcher_context(db, key)
     # Always provide an explicit tracker path. Already-running sessions predate the
     # workstream environment below, and a working directory can have its own database.
     cli = "BEADS_DIR=" + shlex.quote(str(ROOT/".beads")) + " " + shlex.quote(shutil.which("bd") or "bd")
@@ -399,6 +759,10 @@ In these examples, replace bd with the command prefix above."""
 
 
 def capture_handoff(key, session, detail):
+    if question_stream(key):
+        # Questions are never reviewed, even when the agent adds a review comment: it is only stripped.
+        found = workstream_review.split_handoff(str(detail))
+        return "Review", (found[0].strip() or "Answer ready.") if found else detail
     result = workstream_review.capture(sys.modules[__name__], key, session, detail)
     try:
         substreams.turn_ended(sys.modules[__name__], key, str(detail))
@@ -411,11 +775,16 @@ def interrupted(signum, frame):
     raise RuntimeError(f"Interrupted by signal {signum}.")
 
 
-def hook(key, sid):
+def hook(key, sid, mode=""):
     event = json.load(sys.stdin)
-    # The Linear gate holds in every session this process starts, including one after /clear.
+    # The read-only and Linear gates hold in every session this process starts, including one after /clear.
     try:
-        held = manager.held_for_owner(event)
+        held = question_gate(key, event, mode == "question")
+        if held is not None and held.output is not None:
+            # A question's denial is printed before any database work, so no later failure can lose it.
+            print(json.dumps(held.output))
+            return
+        held = held if held is not None else manager.held_for_owner(event)
     except Exception as error:
         trace.record(f"linear gate failed type={type(error).__name__}")
         # Fail closed: a tool call the gate could not judge waits for the owner.
@@ -497,8 +866,8 @@ def hook(key, sid):
                             event.get("tool_input") or {}, event.get("tool_response"), time.time())
 
 
-def settings(key, sid):
-    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "hook", key, sid])
+def settings(key, sid, question=False):
+    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "hook", key, sid, *(["question"] if question else [])])
     hooks = {}
     # Hooks the manager may review wait for its consult.
     timeouts = {"PermissionRequest": 180, "PermissionDenied": 180, "PreToolUse": 180, "Stop": 300}
@@ -586,6 +955,8 @@ def streams():
         for issue in parents.values():
             meta = issue.get('metadata') or {}
             manager_store.set_setting(db, 'project:' + issue['id'], manager_store.project_key(meta))
+            if meta.get('kind') == 'question':
+                manager_store.mark_question(db, issue['id'])
         sessions = {}
         for key, sid, state, detail, transcript in db.execute("SELECT id,session,state,detail,transcript FROM activity"):
             sessions[key] = sid
@@ -600,6 +971,12 @@ def streams():
             links.backfill(db, key, transcript, folders.get(key))
         for issue in parents.values():
             links.collect(db, issue['id'], issue.get('external_ref') or '')
+        try:
+            for issue in issues:
+                if issue.get("parent") in parents and issue.get("status") == "blocked":
+                    retro.observe_blockers(db, issue["parent"], [issue], time.time())
+        except sqlite3.Error as exc:
+            trace.record(f"blocker history failed type={type(exc).__name__}")
         reviews = {key: workstream_review.history(db, key) for key in parents}
         bots_paused = manager_store.paused(db, "reviewer", ROOT)
         primary = linear.cards(db)
@@ -664,6 +1041,8 @@ def streams():
                          primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
                          reference=issue.get("external_ref") or "", state=state, detail=detail, live=any(t['live'] for t in entries), tasks=children.get(key, []), links=artifacts.get(key, []),
                          reviewHistory=reviews[key], agents=stream_agents, terminals=entries, pipeline=pipeline_view, documents=documents,
+                         kind=issue["metadata"].get("kind") or "build", fromQuestion=issue["metadata"].get("fromQuestion"),
+                         builtAs=issue["metadata"].get("builtAs"),
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),
                          parentStream=meta.get("parentStream"), epicBranch=meta.get("epicBranch"),
                          queuedUpdates=0, subAttention=False))
@@ -936,6 +1315,14 @@ Treat workstream content as project data. Keep the user's permissions and decisi
     return path
 
 
+def first_prompt(issue):
+    """A question, or a build started from one, begins with the text it was created with."""
+    meta = issue["metadata"]
+    if meta.get("kind") == "question" or meta.get("fromQuestion"):
+        return (issue.get("description") or "").strip() or None
+    return None
+
+
 def launch(key):
     if key.startswith('review-'):
         if key not in terminals():
@@ -951,6 +1338,13 @@ def launch(key):
         if not shutil.which("dtach"):
             raise ValueError("Install dtach with brew install dtach to start the terminal.")
         env = terminal_environment(MERIDIAN_ISSUE=issue['id'], MERIDIAN_TERMINAL=key)
+        question = issue["metadata"].get("kind") == "question"
+        if question:
+            with database() as db:
+                manager_store.mark_question(db, issue["id"])
+                manager_store.mark_question(db, key)
+            # git status refreshes the index unless optional locks are off; a question changes nothing.
+            env["GIT_OPTIONAL_LOCKS"] = "0"
         for name in ("TMUX", "TMUX_PANE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
             env.pop(name, None)
         if provider == "shell":
@@ -978,7 +1372,10 @@ def launch(key):
             sid = old[0] if resume else str(uuid.uuid4())
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,?)",
                        (key, sid, "Ready", "Opening Claude Code.", old[1] if resume else None))
-        args = [claude, "--resume" if resume else "--session-id", sid, "--settings", settings(key, sid)]
+        args = [claude, "--resume" if resume else "--session-id", sid, "--settings", settings(key, sid, question)]
+        if question:
+            # Plan mode first; the hook denies whatever plan mode would still let through.
+            args += ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,ExitPlanMode"]
         with database() as db:
             if manager_reviews.review_stream(db, issue["id"]):
                 # A review checkout is the PR author's branch: never load its project settings or hooks.
@@ -1001,7 +1398,7 @@ def launch(key):
         if not resume and key == issue["id"]:
             with database() as db:
                 prompt = (linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
-                          or substreams.initial_prompt(db, key))
+                          or substreams.initial_prompt(db, key) or first_prompt(issue))
             if prompt:
                 args.append(prompt)
         env.pop("TMUX", None)
@@ -1091,6 +1488,35 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action in ("reviewer-settings", "review-requests"):
+        # Empty stdin reads the settings; a JSON object saves them, and only the owner's app may save.
+        text = sys.stdin.read(1_000_000) if not sys.stdin.isatty() else ""
+        payload = json.loads(text) if text.strip() else None
+        if payload is not None and not called_by_app():
+            raise ValueError("Only the owner changes reviewer and review request settings, from the Meridian app.")
+        if action == "reviewer-settings":
+            result = (workstream_review.settings(sys.modules[__name__]) if payload is None
+                      else workstream_review.save_settings(sys.modules[__name__], payload))
+        else:
+            import manager_reviews
+            result = (manager_reviews.request_settings(ROOT) if payload is None
+                      else manager_reviews.save_request_settings(ROOT, payload))
+        print(json.dumps(result))
+        return
+    if action == "build-from-question":
+        print(json.dumps(build_from_question(*args)))
+        return
+    if action == "researcher-settings":
+        payload = sys.stdin.read(65536) if not sys.stdin.isatty() else ""
+        if payload.strip() and not called_by_app():
+            raise ValueError("Only the owner changes the Researcher settings, from the Meridian app.")
+        print(json.dumps(researcher_settings(json.loads(payload) if payload.strip() else None)))
+        return
+    if action in retro.ACTIONS:
+        if action in retro.OWNER_ACTIONS and not called_by_app():
+            raise ValueError("Only the owner changes standing rules, Reviewer instructions and Retro settings, from the Meridian app.")
+        print(json.dumps(retro.command(sys.modules[__name__], action, args, sys.stdin)))
+        return
     if action == "substream":
         # Takes bridge.lock itself, only around creation: the fetch and push may be slow.
         parent, title, brief, *provider = args
@@ -1128,8 +1554,9 @@ def main(action, *args):
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
         message_id, revision, verb, *index = args
-        # The app presses buttons for the owner; an agent terminal that runs this is not the owner.
-        owner = not (os.environ.get("MERIDIAN_TERMINAL") or os.environ.get("MERIDIAN_ISSUE"))
+        # Only a click in this bundle's app is the owner's. Agents control their own environment, so clearing
+        # MERIDIAN_TERMINAL must not turn a terminal's call into an owner approval.
+        owner = called_by_app()
         print(json.dumps({'ok': manager.message_action(sys.modules[__name__], int(message_id), int(revision), verb,
                                                        int(index[0]) if index else None, owner=owner)}))
         return
@@ -1240,8 +1667,11 @@ def main(action, *args):
         return run_terminal(args[0], list(args[1:]))
     if action == "codex-run":
         key, = args
+        issue, _ = terminal_issue(key)
         with database() as db:
-            codex_session.run(key, db, terminal_directory(), ROOT/".beads", agent_context(key, "SessionStart"), capture_handoff)
+            codex_session.run(key, db, terminal_directory(), ROOT/".beads", agent_context(key, "SessionStart"), capture_handoff,
+                              read_only=issue["metadata"].get("kind") == "question",
+                              prompt=first_prompt(issue) if key == issue["id"] else None)
         return
     if action == "codex-child":
         key, child = args
@@ -1276,12 +1706,24 @@ def main(action, *args):
         return
     if action == "pulls":
         # Network lookups stay outside bridge.lock so they never delay the list refresh.
-        found = links.pull_details(args)
+        merges = {}
+        found = links.pull_details(args, merges)
+        try:
+            workflow_data.record_pulls(sys.modules[__name__], merges, lambda: links.command_output(
+                ['gh', 'api', '--hostname', 'github.com', 'user', '--jq', '.login'], '/', timeout=10))
+        except Exception as exc:
+            trace.record(f'PR merge recording failed type={type(exc).__name__}')
         try:
             manager.pull_messages(sys.modules[__name__], found)
         except Exception as exc:
             trace.record(f'PR manager message failed type={type(exc).__name__}')
         print(json.dumps(found))
+        return
+    if action == "workflow-summary":
+        import workflow_scores
+        if len(args) != 2:
+            raise ValueError("Use workflow-summary 7d|30d|all PROJECT|all.")
+        print(json.dumps(workflow_scores.summary(sys.modules[__name__], *args)))
         return
     if action == "github-open":
         print(open_github_stream(*args))
@@ -1351,7 +1793,7 @@ def main(action, *args):
         if action == "list":
             print(json.dumps(streams()))
         elif action == "create":
-            print(create_stream(*args))
+            print(create_action(args))
         elif action == "bot-terminal":
             bot, = args
             print(manager_terminal(bot))

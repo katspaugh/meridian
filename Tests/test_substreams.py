@@ -365,6 +365,33 @@ class EventTests(EventCase):
         substreams.tick(streams)
         self.assertEqual(self.told, [(self.child, "Use the folder icon.")])
 
+    def test_tell_reaches_the_sub_in_its_open_terminal_after_the_first_closes(self):
+        second = "term-second"
+        with streams.database() as db:
+            db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,?)", (second, self.child, "claude", "Claude 2"))
+            db.execute("INSERT INTO activity VALUES (?,?,?,?,NULL)", (second, "sid-2", "Ready", ""))
+            db.execute("INSERT INTO closed_terminals VALUES (?)", (self.child,))
+        self.live.add(second)
+        self.assertEqual(substreams.send(streams, self.epic, self.child, "Resend the handoff."), "sent")
+        self.assertEqual(self.told, [(second, "Resend the handoff.")])
+        # A message queued while the owner types in that terminal goes there once they look away.
+        with streams.database() as db:
+            manager_store.set_setting(db, "focus", second)
+        self.assertEqual(substreams.send(streams, self.epic, self.child, "Then rebase."), "queued")
+        substreams.tick(streams)
+        self.assertEqual(len(self.told), 1)
+        with streams.database() as db:
+            manager_store.set_setting(db, "focus", "elsewhere")
+        substreams.tick(streams)
+        self.assertEqual(self.told[1:], [(second, "Then rebase.")])
+
+    def test_tell_waits_while_the_sub_has_no_open_terminal(self):
+        with streams.database() as db:
+            db.execute("INSERT INTO closed_terminals VALUES (?)", (self.child,))
+        self.assertEqual(substreams.send(streams, self.epic, self.child, "Resend."), "queued")
+        substreams.tick(streams)
+        self.assertEqual(self.told, [])
+
     def test_send_rejects_unrelated_stream(self):
         other = self.parent()
         with self.assertRaisesRegex(ValueError, "Not a sub-workstream of this workstream."):
@@ -828,6 +855,53 @@ class PullTests(PullCase):
             with patch.dict(os.environ, MERIDIAN_TERMINAL=self.epic), contextlib.redirect_stdout(io.StringIO()):
                 streams.main(*click)
             self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
+
+    def test_cleared_terminal_environment_is_not_the_owner(self):
+        # The real gate, not a mock: this test process is not the app, and everything an agent controls is forged.
+        url = "https://github.com/o/r/pull/40"
+        item = self.merge_message(url)
+        click = ["manager-message", str(item["id"]), str(item["revision"]), "tell", "0"]
+        app = str(Path(streams.__file__).resolve().parents[1] / "MacOS" / "Meridian")
+        environment = {k: v for k, v in os.environ.items() if k not in ("MERIDIAN_TERMINAL", "MERIDIAN_ISSUE")}
+        environment.update(_=app, __CFBundleIdentifier="local.meridian", XPC_SERVICE_NAME="application.local.meridian",
+                           __CF_USER_TEXT_ENCODING=os.environ.get("__CF_USER_TEXT_ENCODING", "0x1F5:0:0"))
+        out = io.StringIO()
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
+                patch.object(substreams.links, "repository", return_value="o/r"), \
+                patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", [app]), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(streams.called_by_app())
+            streams.main(*click)
+            # The click itself ran: the prompt reached the terminal and the card closed, just without an approval.
+            self.assertEqual(json.loads(out.getvalue()), {"ok": True})
+            with streams.database() as db:
+                self.assertIsNone(manager_store.setting(db, "merge_approval:" + self.epic))
+            self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
+
+    def test_bridge_started_under_a_forged_app_name_is_not_the_app(self):
+        # A real process tree: the bridge's parent is a shell started with argv[0] set to the app's path,
+        # with MERIDIAN_TERMINAL and MERIDIAN_ISSUE cleared. The kernel still reports /bin/sh as the parent.
+        app = str(Path(streams.__file__).resolve().parents[1] / "MacOS" / "Meridian")
+        code = ("import sys; sys.path.insert(0, %r); import streams; print(streams.called_by_app())"
+                % str(Path(streams.__file__).parent))
+        environment = {k: v for k, v in os.environ.items() if k not in ("MERIDIAN_TERMINAL", "MERIDIAN_ISSUE")}
+        environment.update(_=app, __CFBundleIdentifier="local.meridian", MERIDIAN_HOME=str(self.root / "home"))
+        # The trailing ":" keeps the shell from exec-ing Python in its place.
+        shell = subprocess.run([app, "-c", '"$0" -I -c "$1"; :', sys.executable, code], executable="/bin/sh",
+                               env=environment, capture_output=True, text=True, timeout=60)
+        self.assertEqual((shell.returncode, shell.stdout.strip()), (0, "False"), shell.stderr)
+
+    def test_click_whose_parent_is_the_app_approves_the_merge(self):
+        # Only the kernel's answer for the parent is stood in for: the app's own executable.
+        url = "https://github.com/o/r/pull/40"
+        item = self.merge_message(url)
+        click = ["manager-message", str(item["id"]), str(item["revision"]), "tell", "0"]
+        app = str(Path(streams.__file__).resolve().parents[1] / "MacOS" / "Meridian")
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
+                patch.object(substreams.links, "repository", return_value="o/r"), \
+                patch.object(streams, "executable_path", return_value=app), contextlib.redirect_stdout(io.StringIO()):
+            streams.main(*click)
+            self.assertIsNone(self.guard(self.epic, "gh pr merge 40 --squash"))
 
     def test_owner_approval_expires_and_binds_repository(self):
         url = "https://github.com/o/r/pull/40"

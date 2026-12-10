@@ -6,6 +6,10 @@ struct WorkstreamInspector: View {
     let terminal: WorkstreamTerminal?
     let busy: Bool
     @Binding var blockerDestination: String?
+    /// The question this workstream was built from, or the workstream built from this question.
+    let linked: [Stream]
+    /// Build this, for a question workstream.
+    let buildThis: (() -> Void)?
     let clearPipeline: () -> Void
     let pulls: [String: PullRequest]
     let viewingParent: Bool
@@ -115,6 +119,20 @@ struct WorkstreamInspector: View {
                                 .textSelection(.enabled)
                         }
                     }
+                    if stream.isQuestion {
+                        GridRow {
+                            Text("Kind").foregroundStyle(.secondary)
+                            Label("Question · read-only", systemImage: "questionmark.bubble")
+                        }
+                    }
+                    ForEach(linked) { other in
+                        GridRow {
+                            Text(other.isQuestion ? "Question" : "Built in").foregroundStyle(.secondary)
+                            Button(other.title) { openStream(other.id) }
+                                .buttonStyle(.link).lineLimit(1)
+                                .help("Open " + other.title)
+                        }
+                    }
                     if stream.terminals.count > 1 {
                         GridRow {
                             Text("Terminals").foregroundStyle(.secondary)
@@ -124,6 +142,16 @@ struct WorkstreamInspector: View {
                 }
                 .font(.caption)
                 if stream.primary == nil && !stream.reference.isEmpty { Text(stream.reference).font(.callout).textSelection(.enabled) }
+                if let buildThis, stream.state != "Done" {
+                    let answered = stream.terminals.contains { $0.id == stream.id && $0.state == "Review" }
+                    Button { buildThis() } label: {
+                        Label("Build this", systemImage: "hammer").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 4)
+                    .disabled(busy || !answered)
+                    .help(answered ? "Start a workstream that builds from this answer and complete the question"
+                                   : "Available once the Researcher has answered")
+                }
                 if let parent = stream.parentStream {
                     Button { openStream(parent) } label: {
                         Label("Part of \(parentTitle ?? parent)", systemImage: "arrow.turn.left.up")

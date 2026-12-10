@@ -92,7 +92,7 @@ extension Stream {
     var stateLabel: String {
         switch displayState {
         case "Needs you": return "Needs input"
-        case "Review": return "Ready for review"
+        case "Review": return isQuestion ? "Answered" : "Ready for review"
         case "Working": return "Working"
         case "Done": return "Completed"
         case "Ready": return "Idle"
