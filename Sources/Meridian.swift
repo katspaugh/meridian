@@ -143,6 +143,7 @@ enum Inbox: String, CaseIterable {
 enum Bridge {
     static func run(_ args: [String], traceRefresh: Bool = false, input: Data? = nil) async throws -> Data {
         guard await SetupCheck.toolsReady else { throw SetupError.toolsMissing }
+        guard await SetupCheck.passed else { throw SetupError.setupIncomplete }
         return try await Task.detached {
             let p = Process(), output = Pipe(), stdin = Pipe()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -1197,7 +1198,9 @@ struct NewStream: View {
         .onChange(of: notifications.destination) { _, id in
             if id != nil { openWindow(id: "dashboard") }
         }
-        Settings { AppSettingsView(manager: notifications.manager) }
+        Settings {
+            SetupRequired(setup: notifications.setup) { AppSettingsView(manager: notifications.manager) }
+        }
         WindowGroup("Document", id: "document", for: URL.self) { $url in
             if let url { DocumentWindow(url: url) }
         }.defaultSize(width: 760, height: 820)
