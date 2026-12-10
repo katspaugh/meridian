@@ -566,15 +566,38 @@ def tick(bridge):
 
 def filemerge():
     """Xcode's opendiff, only when FileMerge is installed: without Xcode the shim asks to install tools."""
-    try:
-        found = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    developer = Path(found.stdout.strip())
-    opendiff = developer / "usr/bin/opendiff"
-    if found.returncode or not (developer.parent / "Applications/FileMerge.app").is_dir() or not opendiff.is_file():
-        return None
-    return opendiff
+    if os.environ.get("DEVELOPER_DIR"):
+        # An explicit choice of developer tools is honoured as is.
+        candidates = [Path(os.environ["DEVELOPER_DIR"])]
+    else:
+        candidates = [Path("/Applications/Xcode.app/Contents/Developer")]
+        try:
+            found = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, timeout=10)
+            if not found.returncode:
+                # The selected tools may be the Command Line Tools while Xcode is still installed.
+                candidates.insert(0, Path(found.stdout.strip()))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    for developer in candidates:
+        opendiff = developer / "usr/bin/opendiff"
+        if (developer.parent / "Applications/FileMerge.app").is_dir() and opendiff.is_file():
+            return opendiff
+    return None
+
+
+def open_filemerge(opendiff, started, now):
+    """opendiff stays running while its window is open, so only an early exit reports a failure."""
+    with tempfile.TemporaryFile() as errors:
+        launched = subprocess.Popen([str(opendiff), str(started), str(now)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)
+        try:
+            code = launched.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            return
+        if code:
+            errors.seek(0)
+            detail = errors.read().decode(errors="replace").strip()
+            raise ValueError("FileMerge could not open the changes." + (" " + detail if detail else ""))
 
 
 def changed_paths(root, base):
@@ -595,8 +618,8 @@ def current_changes(bridge, stream):
     folder = bridge.ROOT / "diffs" / issue["id"]
     # Each request gets a new folder, so an app showing an earlier one never passes for current.
     shutil.rmtree(folder, ignore_errors=True)
-    target = folder / time.strftime("%Y%m%d-%H%M%S")
-    target.mkdir(mode=0o700, parents=True)
+    folder.mkdir(mode=0o700)
+    target = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=folder))
     try:
         opendiff = filemerge()
         if not opendiff:
@@ -622,9 +645,7 @@ def current_changes(bridge, stream):
             if source.is_symlink() or source.is_file():
                 (now / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, now / name, follow_symlinks=False)
-        # Detached with no pipes: the bridge returns while FileMerge stays open.
-        subprocess.Popen([str(opendiff), str(started), str(now)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+        open_filemerge(opendiff, started, now)
         return {"tool": "FileMerge"}
     except Exception:
         # Without changes, or on any failure, leave nothing that reads as current.

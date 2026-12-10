@@ -72,20 +72,31 @@ func showChangesOpensTheCurrentDiffFromTheRealBridge() async throws {
     let diff = try String(contentsOf: first, encoding: .utf8)
     #expect(diff.contains("+after") && diff.contains("+new"))
 
-    // A second click opens the latest changes and leaves no earlier diff behind.
-    try await Task.sleep(for: .seconds(1.1))
+    // A second click, even within the same second, opens the latest changes and leaves no earlier diff behind.
     try "again\n".write(to: worktree.appendingPathComponent("readme.txt"), atomically: true, encoding: .utf8)
     #expect(await CurrentDiff.show(stream, run: bridge, open: { opened.append($0); return true }) == nil)
     let second = try #require(opened.last)
     #expect(opened.count == 2 && second != first && !FileManager.default.fileExists(atPath: first.path))
     #expect(try String(contentsOf: second, encoding: .utf8).contains("+again"))
+}
 
-    var shown = [URL]()
-    let noApp = await CurrentDiff.show(stream, run: bridge, open: { shown.append($0); return false })
-    #expect(noApp == "No app is set to open .diff files. The diff is at " + (shown.first?.path ?? ""))
+/// The reply handling needs no bridge, Beads or developer tools.
+@Test func showChangesHandlesEachBridgeReply() async {
+    var opened = [URL]()
+    var asked = [[String]]()
+    let reply = { (json: String) in { (arguments: [String]) throws -> Data in asked.append(arguments); return Data(json.utf8) } }
 
     // With FileMerge the bridge opens it itself and replies without a file.
-    let fileMerge = await CurrentDiff.show(stream, run: { _ in Data(#"{"tool":"FileMerge"}"#.utf8) },
-                                           open: { opened.append($0); return true })
-    #expect(fileMerge == nil && opened.count == 2)
+    #expect(await CurrentDiff.show("mx-1", run: reply(#"{"tool":"FileMerge"}"#), open: { opened.append($0); return true }) == nil)
+    #expect(asked == [["workstream-diff", "mx-1"]] && opened.isEmpty)
+
+    #expect(await CurrentDiff.show("mx-1", run: reply(#"{"file":"/tmp/a b.diff"}"#), open: { opened.append($0); return true }) == nil)
+    #expect(opened == [URL(fileURLWithPath: "/tmp/a b.diff")])
+
+    let noApp = await CurrentDiff.show("mx-1", run: reply(#"{"file":"/tmp/a.diff"}"#), open: { _ in false })
+    #expect(noApp == "No app is set to open .diff files. The diff is at /tmp/a.diff")
+
+    let failed = await CurrentDiff.show("mx-1", run: { _ in throw Failure(errorDescription: "FileMerge could not open the changes.\n") },
+                                        open: { opened.append($0); return true })
+    #expect(failed == "FileMerge could not open the changes." && opened.count == 1)
 }

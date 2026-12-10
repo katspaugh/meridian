@@ -93,6 +93,9 @@ class ReviewerTests(unittest.TestCase):
             self.assertEqual(self.history(), [])
             (self.folder / "extra").write_text("revised\n")
             second = Path(self.changes()["file"])
+            # Within the same second, too, so an app showing the first never passes for current.
+            self.assertNotEqual(second, path)
+            self.assertFalse(path.exists())
             self.assertIn("+revised", second.read_text())
             # Each request replaces the stream's earlier output.
             self.assertEqual(list((bridge.ROOT / "diffs" / self.stream).rglob("*.diff")), [second])
@@ -140,6 +143,28 @@ class ReviewerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no changes"):
                 self.changes()
             self.assertFalse((bridge.ROOT / "diffs" / self.stream).exists())
+
+    def test_a_failed_filemerge_launch_is_reported(self):
+        opendiff = self.folder.parent / "opendiff"
+        opendiff.write_text("#!/bin/sh\necho 'You have not agreed to the Xcode license.' >&2\nexit 69\n")
+        opendiff.chmod(0o755)
+        with patch.object(review, "filemerge", return_value=opendiff):
+            with self.assertRaisesRegex(ValueError, "FileMerge could not open the changes. You have not agreed"):
+                self.changes()
+        self.assertFalse((bridge.ROOT / "diffs" / self.stream).exists())
+        opendiff.write_text("#!/bin/sh\nexit 0\n")
+        with patch.object(review, "filemerge", return_value=opendiff):
+            self.assertEqual(self.changes(), {"tool": "FileMerge"})
+
+    def test_filemerge_is_found_in_xcode_unless_other_tools_are_chosen(self):
+        xcode = self.folder.parent / "Xcode.app/Contents"
+        (xcode / "Applications/FileMerge.app").mkdir(parents=True)
+        (xcode / "Developer/usr/bin").mkdir(parents=True)
+        (xcode / "Developer/usr/bin/opendiff").write_text("")
+        with patch.dict(review.os.environ, {"DEVELOPER_DIR": str(xcode / "Developer")}):
+            self.assertEqual(review.filemerge(), xcode / "Developer/usr/bin/opendiff")
+        with patch.dict(review.os.environ, {"DEVELOPER_DIR": str(self.folder)}):
+            self.assertIsNone(review.filemerge())
 
     def test_snapshot_captures_untracked_without_staging_and_keeps_old_rules(self):
         (self.folder / "extra").write_text("included\n")
