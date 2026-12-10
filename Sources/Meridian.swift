@@ -142,7 +142,8 @@ enum Inbox: String, CaseIterable {
 
 enum Bridge {
     static func run(_ args: [String], traceRefresh: Bool = false, input: Data? = nil) async throws -> Data {
-        try await Task.detached {
+        guard await SetupCheck.toolsReady else { throw SetupError.toolsMissing }
+        return try await Task.detached {
             let p = Process(), output = Pipe(), stdin = Pipe()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             p.arguments = [Bundle.main.url(forResource: "streams", withExtension: "py")!.path] + args
@@ -998,6 +999,8 @@ struct TerminalCommands: Commands {
     @FocusedValue(\.closeWorkstreamTerminal) private var closeTerminal
     @FocusedValue(\.openManagerChat) private var openManagerChat
     @FocusedValue(\.closeCommandTitle) private var closeTitle
+    @Environment(\.openWindow) private var openWindow
+    let setup: SetupModel
 
     var body: some Commands {
         CommandGroup(replacing: .appTermination) {
@@ -1011,6 +1014,12 @@ struct TerminalCommands: Commands {
             Button(closeTitle ?? "Close Terminal") { closeTerminal?() }
                 .keyboardShortcut("w", modifiers: .command)
                 .disabled(closeTerminal == nil)
+        }
+        CommandGroup(replacing: .help) {
+            Button("Setup Meridian…") {
+                openWindow(id: "dashboard")
+                setup.show()
+            }
         }
     }
 }
@@ -1180,9 +1189,11 @@ struct NewStream: View {
     @Environment(\.openWindow) private var openWindow
     var body: some Scene {
         Window("Meridian", id: "dashboard") {
-            MainWindowView(store: notifications.store, notifications: notifications, manager: notifications.manager)
+            SetupGate(setup: notifications.setup) {
+                MainWindowView(store: notifications.store, notifications: notifications, manager: notifications.manager)
+            }
         }.defaultSize(width: 1080, height: 760)
-        .commands { TerminalCommands() }
+        .commands { TerminalCommands(setup: notifications.setup) }
         .onChange(of: notifications.destination) { _, id in
             if id != nil { openWindow(id: "dashboard") }
         }

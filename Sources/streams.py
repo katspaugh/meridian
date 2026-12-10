@@ -38,7 +38,17 @@ import workstream_review
 
 import meridian_paths
 
+
+def helper_dir():
+    """Contents/Helpers of the app bundle that holds this file, when there is one."""
+    helpers = Path(__file__).resolve().parent.parent / "Helpers"
+    return helpers if helpers.is_dir() else None
+
+
 ROOT, previous_root = meridian_paths.data_root()
+# The bundled bd must win over any other copy: every Meridian terminal shares one task database.
+if helper_dir():
+    os.environ["PATH"] = os.pathsep.join([str(helper_dir()), os.environ["PATH"]])
 os.environ["PATH"] += os.pathsep + os.pathsep.join(map(str, [Path.home()/".local/bin", "/opt/homebrew/bin", "/usr/local/bin"]))
 SOCKET, TERMINALS, previous_terminals = meridian_paths.terminal_paths(ROOT, previous_root)
 LEGACY_TMUX = ["tmux", "-L", SOCKET]
@@ -909,7 +919,7 @@ def manager_terminal(bot="manager"):
     if not provider:
         raise ValueError("Install Claude Code or Codex to open a Meridian bot chat.")
     if not shutil.which("dtach"):
-        raise ValueError("Install dtach to open a Meridian bot chat.")
+        raise ValueError("Meridian's bundled tools are missing. Reinstall Meridian.")
     retired = TERMINALS / (RETIRED_CHAT + bot)
     if retired.name in live:
         # Stopped once: the next launch finds no live socket under the old name.
@@ -959,7 +969,7 @@ def launch(key):
         if not folder.is_dir():
             raise ValueError("Check the workstream folder.")
         if not shutil.which("dtach"):
-            raise ValueError("Install dtach with brew install dtach to start the terminal.")
+            raise ValueError("Meridian's bundled tools are missing. Reinstall Meridian.")
         env = terminal_environment(MERIDIAN_ISSUE=issue['id'], MERIDIAN_TERMINAL=key)
         for name in ("TMUX", "TMUX_PANE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
             env.pop(name, None)

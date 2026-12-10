@@ -1,0 +1,233 @@
+import Foundation
+
+enum SetupItem: String, CaseIterable {
+    case commandLineTools, agent, github, helpers
+}
+
+/// Each case carries the row's detail text.
+enum SetupStatus: Equatable {
+    case ok(String), missing(String), signedOut(String)
+
+    var detail: String {
+        switch self {
+        case .ok(let text), .missing(let text), .signedOut(let text): return text
+        }
+    }
+
+    var isOK: Bool { if case .ok = self { true } else { false } }
+}
+
+/// A coding agent CLI found on the bridge's `PATH`.
+struct SetupAgent: Equatable {
+    let cli, path: String
+    let signedIn: Bool
+    var name: String { SetupCheck.agentNames[cli] ?? cli }
+}
+
+struct SetupReport {
+    var items: [SetupItem: SetupStatus]
+    /// Agent CLIs on the bridge's `PATH`, Claude Code first.
+    var agents: [SetupAgent] = []
+    /// A CLI that only the login shell finds, which the bridge cannot run.
+    var hiddenAgent: String? = nil
+    var githubPath: String? = nil
+
+    /// Sign-in never blocks: API-key, Bedrock and Vertex users can report signed out and still work.
+    var ready: Bool {
+        guard items[.commandLineTools]?.isOK == true, items[.helpers]?.isOK == true else { return false }
+        switch items[.agent] {
+        case .ok, .signedOut: return true
+        case .missing, nil: return false
+        }
+    }
+}
+
+enum SetupError: LocalizedError, Equatable {
+    case toolsMissing
+
+    var errorDescription: String? {
+        switch self {
+        case .toolsMissing: return "Install Command Line Tools to continue."
+        }
+    }
+}
+
+enum SetupCheck {
+    static let agentNames = ["claude": "Claude Code", "codex": "Codex"]
+    static let helperNames = ["bd", "dtach"]
+
+    /// The last known Command Line Tools result. The bridge runs `/usr/bin/python3`, which is a stub
+    /// that opens a system install dialog until the tools exist, so nothing spawns it before this is true.
+    @MainActor static var toolsReady = false
+
+    static func parseClaudeAuth(_ output: String) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else { return false }
+        return object["loggedIn"] as? Bool == true
+    }
+
+    static func parseCodexLogin(_ output: String, exitCode: Int32) -> Bool {
+        exitCode == 0 && output.contains("Logged in")
+    }
+
+    /// The bridge's `PATH`: the app's own, then the folders `streams.py` appends. Like Python's
+    /// `Path.home()`, `~` comes from `HOME`.
+    static func bridgePath(_ environment: [String: String]) -> [String] {
+        let home = environment["HOME"] ?? NSHomeDirectory()
+        let own = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        return own + [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+    }
+
+    static func agentStatus(_ agents: [SetupAgent], hidden: String?) -> SetupStatus {
+        func names(_ agents: [SetupAgent]) -> String { agents.map(\.name).joined(separator: " and ") }
+        let signedIn = agents.filter(\.signedIn)
+        if !signedIn.isEmpty {
+            return .ok(names(signedIn) + (signedIn.count == 1 ? " is" : " are") + " signed in.")
+        }
+        if !agents.isEmpty {
+            return .signedOut(names(agents) + " reports that it is signed out. Sign in, or continue if you use an API key.")
+        }
+        if let hidden { return .missing(hiddenMessage(hidden)) }
+        return .missing("Install Claude Code or Codex, then sign in.")
+    }
+
+    static func hiddenMessage(_ path: String) -> String {
+        "Found in \((path as NSString).deletingLastPathComponent), which Meridian can't see. Link it into ~/.local/bin."
+    }
+
+    static func run() async -> SetupReport {
+        let tools = await commandLineTools()
+        await MainActor.run { toolsReady = tools.isOK }
+        let path = bridgePath(ProcessInfo.processInfo.environment)
+        let environment = ProcessInfo.processInfo.environment.merging(["PATH": path.joined(separator: ":")]) { _, new in new }
+        async let claude = agent("claude", path: path, environment: environment)
+        async let codex = agent("codex", path: path, environment: environment)
+        async let github = github(path: path, environment: environment)
+        let found = await [claude, codex]
+        let agents = found.compactMap(\.agent)
+        let hidden = agents.isEmpty ? found.compactMap(\.hidden).first : nil
+        let (githubStatus, githubPath) = await github
+        return SetupReport(items: [
+            .commandLineTools: tools,
+            .agent: agentStatus(agents, hidden: hidden),
+            .github: githubStatus,
+            .helpers: helpers(path: path)
+        ], agents: agents, hiddenAgent: hidden, githubPath: githubPath)
+    }
+
+    private static func commandLineTools() async -> SetupStatus {
+        let missing = SetupStatus.missing("Meridian needs Apple's Command Line Tools for Python and Git.")
+        // Without the tools, /usr/bin/python3 opens an install dialog, so it only runs once xcode-select finds them.
+        guard await execute("/usr/bin/xcode-select", ["-p"])?.status == 0 else { return missing }
+        for (tool, arguments) in [("/usr/bin/python3", ["-c", ""]), ("/usr/bin/git", ["--version"])] {
+            guard await execute(tool, arguments)?.status == 0 else { return missing }
+        }
+        return .ok("Python and Git are installed.")
+    }
+
+    private static func agent(_ cli: String, path: [String], environment: [String: String]) async -> (agent: SetupAgent?, hidden: String?) {
+        guard let executable = locate(cli, in: path) else {
+            return (nil, await loginShellPath(cli))
+        }
+        let signedIn: Bool
+        if cli == "claude" {
+            let output = await execute(executable, ["auth", "status"], environment: environment)
+            signedIn = output.map { $0.status == 0 && parseClaudeAuth($0.stdout) } ?? false
+        } else {
+            // `codex login status` writes its result to stderr.
+            let output = await execute(executable, ["login", "status"], environment: environment)
+            signedIn = output.map { parseCodexLogin($0.stdout + $0.stderr, exitCode: $0.status) } ?? false
+        }
+        return (SetupAgent(cli: cli, path: executable, signedIn: signedIn), nil)
+    }
+
+    private static func github(path: [String], environment: [String: String]) async -> (SetupStatus, String?) {
+        guard let executable = locate("gh", in: path) else {
+            if let hidden = await loginShellPath("gh") { return (.missing(hiddenMessage(hidden)), nil) }
+            return (.missing("Needed for pull request features."), nil)
+        }
+        let output = await execute(executable, ["auth", "status"], environment: environment)
+        if output?.status == 0 { return (.ok("Signed in."), executable) }
+        return (.signedOut("Sign in to use pull request features."), executable)
+    }
+
+    /// Mirrors the bridge: a bundle with a Helpers folder must carry both helpers there; a build without
+    /// one, such as `swift run`, uses whatever the bridge's `PATH` finds.
+    private static func helpers(path: [String]) -> SetupStatus {
+        let folder = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers")
+        var isDirectory: ObjCBool = false
+        let bundled = FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        let found = helperNames.allSatisfy { name in
+            bundled ? FileManager.default.isExecutableFile(atPath: folder.appendingPathComponent(name).path)
+                    : locate(name, in: path) != nil
+        }
+        return found ? .ok("Included with Meridian.") : .missing("Meridian's bundled tools are missing. Reinstall Meridian.")
+    }
+
+    static func locate(_ name: String, in path: [String]) -> String? {
+        path.lazy.map { ($0 as NSString).appendingPathComponent(name) }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private static func loginShellPath(_ cli: String) async -> String? {
+        guard let output = await execute("/bin/zsh", ["-lc", "command -v " + cli]), output.status == 0 else { return nil }
+        let found = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return found.hasPrefix("/") && !found.contains("\n") ? found : nil
+    }
+
+    struct Output {
+        let status: Int32
+        let stdout, stderr: String
+    }
+
+    /// Runs a check and gives up after `timeout` seconds. A check that does not finish returns nil.
+    static func execute(_ executable: String, _ arguments: [String], environment: [String: String]? = nil,
+                        timeout: TimeInterval = 10) async -> Output? {
+        await withCheckedContinuation { continuation in
+            let once = Once(continuation)
+            let process = Process(), output = Pipe(), errors = Pipe()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+            if let environment { process.environment = environment }
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = output
+            process.standardError = errors
+            do { try process.run() } catch { once.resume(nil); return }
+            // A child that keeps the pipes open would hold the reads, so the deadline resumes on its own.
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                if process.isRunning { process.terminate() }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 1) { once.resume(nil) }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let group = DispatchGroup()
+                let stderr = Box()
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    stderr.data = errors.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                let stdout = output.fileHandleForReading.readDataToEndOfFile()
+                group.wait()
+                process.waitUntilExit()
+                let timedOut = process.terminationReason == .uncaughtSignal
+                once.resume(timedOut ? nil : Output(status: process.terminationStatus,
+                                                    stdout: String(decoding: stdout, as: UTF8.self),
+                                                    stderr: String(decoding: stderr.data, as: UTF8.self)))
+            }
+        }
+    }
+
+    private final class Box: @unchecked Sendable { var data = Data() }
+
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Output?, Never>?
+        init(_ continuation: CheckedContinuation<Output?, Never>) { self.continuation = continuation }
+        func resume(_ value: Output?) {
+            lock.lock()
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            pending?.resume(returning: value)
+        }
+    }
+}
