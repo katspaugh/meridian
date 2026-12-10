@@ -68,6 +68,28 @@ class ReviewerTests(unittest.TestCase):
                     review.worker(bridge, key)
                 self.env.live.remove(key)
 
+    def test_current_diff_shows_working_files_without_staging_or_a_review(self):
+        (self.folder / "extra").write_text("included\n")
+        index = self.git("diff", "--cached")
+        path = Path(review.current_diff(bridge, self.stream))
+        text = path.read_text()
+        self.assertIn("+after", text)
+        self.assertIn("+included", text)
+        self.assertFalse(path.is_relative_to(self.folder))
+        self.assertEqual(self.git("diff", "--cached"), index)
+        self.assertEqual(self.history(), [])
+        (self.folder / "extra").write_text("revised\n")
+        self.assertEqual(Path(review.current_diff(bridge, self.stream)), path)
+        self.assertIn("+revised", path.read_text())
+        (self.folder / "extra").unlink()
+        (self.folder / "src").write_text("before\n")
+        with self.assertRaisesRegex(ValueError, "no changes"):
+            review.current_diff(bridge, self.stream)
+        self.assertFalse(path.exists())
+        del self.env.parent["metadata"]["worktreeRoot"]
+        with self.assertRaisesRegex(ValueError, "no worktree"):
+            review.current_diff(bridge, self.stream)
+
     def test_snapshot_captures_untracked_without_staging_and_keeps_old_rules(self):
         (self.folder / "extra").write_text("included\n")
         self.packet["attachments"] = ["evidence.png"]

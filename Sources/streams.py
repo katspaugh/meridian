@@ -1484,6 +1484,9 @@ def main(action, *args):
     if action == "review-current":
         print(json.dumps(workstream_review.current_revision(sys.modules[__name__], *args)))
         return
+    if action == "workstream-diff":
+        print(json.dumps(workstream_review.current_diff(sys.modules[__name__], *args)))
+        return
     if action == "review-worker":
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":

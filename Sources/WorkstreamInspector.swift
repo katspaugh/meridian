@@ -25,6 +25,8 @@ struct WorkstreamInspector: View {
     @State private var sharing = false
     @State private var issueError = ""
     @State private var issueRefreshing = false
+    @State private var diffLoading = false
+    @State private var diffError = ""
 
     @State private var confirmingCompletion = false
     private var unfinishedTasks: [BeadsTask] { stream.tasks.filter { $0.status != "closed" } }
@@ -141,6 +143,13 @@ struct WorkstreamInspector: View {
                     }
                 }
                 .font(.caption)
+                if stream.worktreeBranch != nil {
+                    // The footer stays visible, so the current diff is one click away at any time.
+                    Button("Show changes", systemImage: "plusminus") { Task { await showChanges() } }
+                        .buttonStyle(.borderless).font(.callout).disabled(diffLoading)
+                        .help("Open everything changed since this workstream started, including uncommitted and new files, in your default app for .diff files")
+                    if !diffError.isEmpty { Text(diffError).font(.caption).foregroundStyle(.secondary) }
+                }
                 if stream.primary == nil && !stream.reference.isEmpty { Text(stream.reference).font(.callout).textSelection(.enabled) }
                 if let buildThis, stream.state != "Done" {
                     let answered = stream.terminals.contains { $0.id == stream.id && $0.state == "Review" }
@@ -220,6 +229,12 @@ struct WorkstreamInspector: View {
                 Text(stream.state == "Done" ? "Reopen" : "Mark complete").frame(maxWidth: .infinity)
             }
         }
+    }
+
+    private func showChanges() async {
+        diffLoading = true
+        defer { diffLoading = false }
+        diffError = await CurrentDiff.show(stream.id) ?? ""
     }
 
     private func refreshIssue() async {
@@ -433,6 +448,22 @@ private struct TaskBlockerDetails: View {
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// The owner chose their default app for .diff files over an in-app viewer.
+enum CurrentDiff {
+    /// Writes everything changed since the workstream started and opens it. Returns the error to show, if any.
+    static func show(_ streamID: String,
+                     run: ([String]) async throws -> Data = { try await Bridge.run($0) },
+                     open: (URL) -> Bool = { NSWorkspace.shared.open($0) }) async -> String? {
+        do {
+            let data = try await run(["workstream-diff", streamID])
+            let path = try JSONDecoder().decode(String.self, from: data)
+            return open(URL(fileURLWithPath: path)) ? nil : "No app is set to open .diff files. The diff is at " + path
+        } catch {
+            return error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 }

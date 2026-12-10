@@ -553,6 +553,23 @@ def tick(bridge):
     deliver(bridge)
 
 
+def current_diff(bridge, stream):
+    """Write everything changed since the workstream started, untracked files included, for the owner to read."""
+    issue, _ = bridge.terminal_issue(stream, allow_closed=True)
+    meta = issue["metadata"]
+    if not meta.get("worktreeRoot"):
+        raise ValueError("This workstream has no worktree to compare.")
+    folder = bridge.ROOT / "diffs"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # One stable path per stream, rewritten on each request.
+    path = folder / (issue["id"] + ".diff")
+    # Without changes, or on any failure, leave no earlier diff that reads as current.
+    path.unlink(missing_ok=True)
+    _, diff = snapshot(meta, [])
+    path.write_text(diff)
+    return str(path)
+
+
 def current_revision(bridge, stream, packet=None):
     if packet is None:
         with bridge.database() as db:
