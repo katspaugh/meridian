@@ -42,18 +42,16 @@ struct ManagerView: View {
                     .background(Color.red.opacity(0.08))
             }
             // The terminal keeps its place whether or not the panel is shown, so toggling never reconnects it.
-            HSplitView {
-                Group {
-                    if bot.hasWorker || bot.enabled {
-                        terminal
-                    } else {
-                        ContentUnavailableView("Bot paused", systemImage: "pause.circle",
-                                               description: Text("Resume this bot to open Home Chat."))
-                    }
-                }.frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
-                if panelVisible {
-                    panel.frame(minWidth: 260, idealWidth: 340, maxWidth: 420, maxHeight: .infinity)
+            SidePanelSplit(widthKey: "botPanelWidth", defaultWidth: 340, showsPanel: panelVisible,
+                           range: 260...420, mainMinWidth: 260) {
+                if bot.hasWorker || bot.enabled {
+                    terminal
+                } else {
+                    ContentUnavailableView("Bot paused", systemImage: "pause.circle",
+                                           description: Text("Resume this bot to open Home Chat."))
                 }
+            } panel: {
+                panel
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

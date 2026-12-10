@@ -873,7 +873,8 @@ struct MainWindowView: View {
                         }
                     } else if let stream = selected {
                         let terminal = selectedTerminal(stream)
-                        HSplitView {
+                        SidePanelSplit(widthKey: "inspectorWidth", defaultWidth: 285, showsPanel: inspectorVisible,
+                                       range: 218...410, mainMinWidth: 260) {
                             VStack(spacing: 0) {
                                 terminalBar(stream)
                                 Divider()
@@ -911,14 +912,9 @@ struct MainWindowView: View {
                                     Text("No terminals open. Use + to add one.").foregroundStyle(.secondary)
                                 }
                                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                            }.frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
-                            if inspectorVisible {
-                                // The split pane keeps one identity so its width survives a change of workstream;
-                                // only the content inside it resets. An identity change on the pane itself makes
-                                // HSplitView insert a fresh pane at its minimum width.
-                                ZStack { inspector(stream).id(stream.id) }
-                                    .frame(minWidth: 218, idealWidth: 285, maxWidth: 410)
                             }
+                        } panel: {
+                            inspector(stream).id(stream.id)
                         }
                         // Pull requests are listed under Pull request in the inspector.
                         let issues = stream.links.filter { $0.kind == "github-issue" }
