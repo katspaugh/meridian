@@ -960,13 +960,17 @@ struct MainWindowView: View {
         .onAppear { if let node = WorkflowLink.take() { openWorkflow(node) } }
         #if DEBUG
         // Debug builds only, for screenshots: `-MeridianOpenWorkflow review` opens the Workflow pane at a node,
-        // and `-MeridianAppearance dark` forces dark mode.
+        // and `-MeridianAppearance dark` or `light` forces that appearance.
         .onAppear {
             let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
             if let node = arguments["MeridianOpenWorkflow"] as? String {
                 openWorkflow(WorkflowNode(rawValue: node))
             }
-            if arguments["MeridianAppearance"] as? String == "dark" { NSApp.appearance = NSAppearance(named: .darkAqua) }
+            switch arguments["MeridianAppearance"] as? String {
+            case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+            case "light": NSApp.appearance = NSAppearance(named: .aqua)
+            default: break
+            }
         }
         #endif
         .onChange(of: pane == .workstream ? selectedTerminalID : nil, initial: true) { _, id in
