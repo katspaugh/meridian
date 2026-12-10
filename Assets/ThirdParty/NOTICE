@@ -1,0 +1,11 @@
+Meridian includes the following third-party programs in Contents/Helpers.
+
+Beads (bd) 1.3.4
+https://github.com/steveyegge/beads
+Licensed under the MIT License. See beads-LICENSE.
+
+dtach 0.9
+https://github.com/crigler/dtach
+Licensed under the GNU General Public License, version 2 or later. See dtach-COPYING.
+The complete dtach source code (dtach-0.9.tar.gz) is attached to each Meridian
+release at https://github.com/katspaugh/meridian/releases.

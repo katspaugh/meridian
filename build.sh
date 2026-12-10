@@ -1,11 +1,20 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-contents=build/Meridian.app/Contents
-mkdir -p "$contents/MacOS" "$contents/Resources"
-swift build -c release
-bin=$(swift build -c release --show-bin-path)
+# ARCH is arm64 or x86_64. OUT is the folder that receives Meridian.app.
+ARCH=${ARCH:-$(uname -m)}
+OUT=${OUT:-build}
+app=$OUT/Meridian.app
+contents=$app/Contents
+mkdir -p "$contents/MacOS" "$contents/Resources" "$contents/Helpers" "$contents/Resources/ThirdParty"
+helpers=$(mktemp -d)
+trap 'rm -rf "$helpers"' EXIT
+scripts/helpers.sh "$ARCH" "$helpers"
+swift build -c release --arch "$ARCH"
+bin=$(swift build -c release --arch "$ARCH" --show-bin-path)
 cp "$bin/Meridian" "$contents/MacOS/"
+cp "$helpers/bd" "$helpers/dtach" "$contents/Helpers/"
+cp "$helpers/beads-LICENSE" "$helpers/dtach-COPYING" Assets/ThirdParty/NOTICE "$contents/Resources/ThirdParty/"
 for bundle in "$bin"/GhosttyKit_GhosttyTerminal.bundle "$bin"/Meridian_Meridian.bundle; do
     cp -R "$bundle" "$contents/Resources/"
 done
@@ -34,4 +43,6 @@ cat > "$contents/Info.plist" <<'PLIST'
 PLIST
 # Ad-hoc signatures change on every build, so macOS forgets folder permissions each time.
 # Set MERIDIAN_SIGN_IDENTITY (for example "Apple Development") to keep them across rebuilds.
-codesign --force --sign "${MERIDIAN_SIGN_IDENTITY:--}" build/Meridian.app
+# Sign from the inside out: the helpers first, then the app that seals them.
+codesign --force --sign "${MERIDIAN_SIGN_IDENTITY:--}" "$contents/Helpers/bd" "$contents/Helpers/dtach"
+codesign --force --sign "${MERIDIAN_SIGN_IDENTITY:--}" "$app"
