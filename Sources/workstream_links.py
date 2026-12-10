@@ -116,12 +116,13 @@ def summarize(pull):
     return summary
 
 
-def pull_details(urls):
-    """Look up each PR on GitHub. PRs gh cannot read are omitted and stay plain links."""
+def pull_details(urls, merges=None):
+    """Look up each PR on GitHub. PRs gh cannot read are omitted and stay plain links.
+    When given, `merges` receives {url: {author, mergedAt}} for merged PRs."""
     urls = [url for url in dict.fromkeys(urls) if PR.fullmatch(url)]
 
     def fetch(url):
-        fields = 'title,state,isDraft,author,additions,deletions,statusCheckRollup,headRefOid,reviewRequests,reviewDecision,mergeable'
+        fields = 'title,state,isDraft,author,additions,deletions,statusCheckRollup,headRefOid,reviewRequests,reviewDecision,mergeable,mergedAt'
         try:
             pull = json.loads(command_output(['gh', 'pr', 'view', url, '--json', fields], '/', timeout=15))
             return pull, summarize(pull)
@@ -139,6 +140,8 @@ def pull_details(urls):
     result = {}
     for url, (pull, row) in found.items():
         result[url] = row
+        if merges is not None and pull.get('state') == 'MERGED':
+            merges[url] = dict(author=(pull.get('author') or {}).get('login') or '', mergedAt=pull.get('mergedAt'))
         if pull.get('state') != 'OPEN':
             continue
         requests = pull.get('reviewRequests') or []

@@ -5,6 +5,7 @@ import time
 import workstream_review
 
 import bot_profiles
+import retro
 import manager
 import manager_comments as comments
 import manager_reviews as reviews
@@ -90,6 +91,12 @@ def statuses(bridge, db, rows, state):
                                due=bool(pending) and enabled and time.time()-poll >= 5,
                                lastRun=last, errors=[], streams=[r["id"] for r in streams]))
             continue
+        if bot == "retro":
+            error = store.setting(db, "retro_error")
+            result.append(dict(id=bot, name=name, description=bot_profiles.ROLES[bot][1], hasWorker=True, enabled=enabled,
+                               due=retro.due(db, time.time()), lastRun=retro.number(store.setting(db, "retro_last_run")) or None,
+                               errors=[error] if error else [], streams=[]))
+            continue
         if bot not in bot_profiles.ROLES:
             interval = bot_profiles.FREQUENCIES[profile["frequency"]]
             last = manager._number(store.setting(db, bot + "_poll_time"))
@@ -143,6 +150,8 @@ def run(bridge, bot, manual=False, exclude=None):
             with manager.transaction(bridge) as db:
                 store.set_setting(db, "reviewer_poll_time", str(time.time()))
             return workstream_review.tick(bridge)
+        if bot == "retro":
+            return retro.run(bridge, manual)
         if bot == "manager":
             with manager.transaction(bridge) as db:
                 if store.is_deleted(db, bot) or (not manual and store.paused(db)):
@@ -156,8 +165,9 @@ def run(bridge, bot, manual=False, exclude=None):
             if not manual and time.time() - last < comments.INTERVAL:
                 return
             store.set_setting(db, key, str(time.time()))
+        import substreams
         with bridge.bridge_lock():
-            rows = bridge.streams()
+            rows = substreams.managed(bridge.streams())
         args = (bridge, rows, manager.transaction, manager.brain, manager.untrusted, manager._act_one, exclude)
         if bot == "scout":
             comments.watch(*args)

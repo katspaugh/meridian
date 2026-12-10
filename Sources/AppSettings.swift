@@ -11,6 +11,7 @@ private struct SettingsResult: Decodable { let ok: Bool; let message: String }
 
 struct AppSettingsView: View {
     @ObservedObject var manager: ManagerStore
+    @Environment(\.openWindow) private var openWindow
     @State private var linearStored = false
     @State private var linearEnvironment = false
     @State private var botAgent: String?
@@ -83,8 +84,17 @@ struct AppSettingsView: View {
                     HStack(spacing: 10) {
                         Text(profile.name).fontWeight(.semibold)
                         Spacer()
-                        Button { editing = profile } label: { Image(systemName: "pencil") }
-                            .accessibilityLabel("Edit \(profile.name)").help("Edit \(profile.name)")
+                        if profile.id == "reviewer" {
+                            // Reviewer instructions and switches live in the Workflow screen's Review panel.
+                            Button("Edit in Workflow") {
+                                WorkflowLink.open(.review)
+                                openWindow(id: "dashboard")
+                            }
+                            .buttonStyle(.link)
+                        } else {
+                            Button { editing = profile } label: { Image(systemName: "pencil") }
+                                .accessibilityLabel("Edit \(profile.name)").help("Edit \(profile.name)")
+                        }
                         Button { deleting = profile } label: { Image(systemName: "trash") }
                             .accessibilityLabel("Delete \(profile.name)").help("Delete \(profile.name)")
                         if let bot = manager.state?.bots.first(where: { $0.id == profile.id }) {

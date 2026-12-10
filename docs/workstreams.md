@@ -18,7 +18,7 @@
 | --- | --- |
 | **Needs input** | Click **Needs input** under the workstream title to open the conversation waiting for an answer or permission. If you enabled macOS notifications, clicking an alert takes you to the relevant terminal while Meridian is open. |
 | **Blocked** | Read **Why it’s blocked** and **To unblock** in the inspector. Follow the recorded action and tell the agent when it can continue. For an older task with only notes, ask the agent what it needs. |
-| **Ready for review** | Open the workstream and select the terminal marked for review to read the agent’s answer or ask for a revision. In the workstream you can use a plain terminal to inspect the diff or run tests. |
+| **Ready for review** | Open the workstream and select the terminal marked for review to read the agent’s answer or ask for a revision. In a stream with its own worktree, click **Show changes** at the bottom of the inspector. Meridian writes everything changed since the stream started, including uncommitted and new files, to a `.diff` file and opens it in your default app for that file type. In any workstream you can use a plain terminal to inspect the diff or run tests. |
 | Finished work | Choose **Mark complete** in the inspector. If tasks are still open, Meridian lists them before you confirm. Those tasks stay open. To continue, select the stream under **Completed** and click **Reopen** in the inspector. |
 
 Click **Ready to complete** in the sidebar to open the inspector. For workstreams with linked PRs, this status appears once every PR is merged or closed and the work is finished.
@@ -41,13 +41,27 @@ Expand a workstream in the sidebar and select a subagent. For Codex this selects
 
 The live Claude view requires Claude Code 2.1.300 or later and a terminal launched with Meridian’s agent-view plugin. Older sessions and unloaded agents open as transcript snapshots. If you already have a Claude keybindings file, add the Chat binding `ctrl+x ctrl+y` → `command:meridian-view`, or run `/meridian-view` after selecting the agent. Meridian creates the shortcut when there is no keybindings file.
 
+## Split work into sub-workstreams
+
+A sub-workstream is a full workstream that another workstream's agent starts and manages. Unlike a subagent, it has its own terminal, worktree, tasks, pull request and review, so you can open it, watch it, and talk to it directly.
+
+| Question | Answer |
+| --- | --- |
+| How do I start them? | Ask the agent to split the work, for example *"Plan this, then run the independent parts as sub-workstreams."* Agents in Git workstreams with a GitHub remote are told how. Up to four can be active per workstream. |
+| Where do they appear? | Under their parent in the sidebar, above its subagents. Each shows its own status. A completed one leaves that list and moves to **Completed**, where you can still open or reopen it. A sub-workstream that needs you also marks its parent. Select one to open its terminal, or select **Part of …** in its inspector to go back. |
+| Where does their code go? | The parent's branch becomes the epic branch. Each sub-workstream branches from it and opens its pull request into it, never into main. Once the epic branch has merged work, Meridian opens a draft pull request from it into main. To use an existing branch, such as one that already has a pull request into main, the parent's agent runs `streams.py substream-epic PARENT BRANCH` before starting sub-workstreams; Meridian then adopts that branch's open pull request as the epic pull request. |
+| Who answers them? | The parent's agent. When a sub-workstream stops, asks something, finishes review, or has its pull request merged or closed, Meridian types the update into the parent's terminal once it is idle. If you have that terminal selected, the update waits; the inspector shows **N updates for the manager** with **Deliver**. If you are talking to a sub-workstream yourself, the parent only learns that you are. |
+| Who merges what? | The parent merges a sub-workstream's pull request into the epic branch once both reviewers passed it and its checks are green, and the sub-workstream moves to **Completed**. You merge the epic pull request into main. In Claude terminals, Meridian blocks direct `gh pr merge` and pushes to the default branch. The parent may merge another pull request linked to it, including the epic pull request, once you press **Merge** on it in Meridian Manager. Pull requests a sub-workstream has linked get no **Merge** button. |
+
+Sub-workstreams cannot start their own sub-workstreams. Meridian Manager still reviews their permission prompts and plans, and leaves everything else to the parent.
+
 ## Review a finished change
 
 When an implementation is ready, its agent submits the request, change, and verification evidence to **Reviewer**. With bots running, Meridian opens a **Fable reviewer** terminal if Claude Code is installed and a **Codex reviewer** terminal if Codex is installed. Each uses high effort and receives the same captured change and instructions in a fresh session. With only one of them installed, its verdict completes the review. With neither installed, the change waits for your own review. Uncommitted files are included. A question or an unfinished implementation does not start a review.
 
 Open **Review** in the inspector to read the evidence, open screenshots, inspect the captured change, and expand each verdict. Reviewer returns actionable findings to the originating agent when it is idle. After a fix, fresh reviewers review the new handoff. Earlier reviews remain in the inspector when their terminals finish. An interrupted or unavailable reviewer leaves a visible incomplete result. Reviewers receive the captured diff, verification summary, and attached screenshots. Recordings and log files attached under **For owner review** stay on your Mac and are excluded from the review inputs. The current limit is 2 MB of diff text and four screenshots per handoff.
 
-Open **Bots → Reviewer** for reviewed workstreams. Edit the shared instructions in **Settings → Bots → Reviewer**. The switch beside Reviewer holds queued reviews until the bot resumes.
+Open **Bots → Reviewer** for reviewed workstreams. Edit the shared instructions and turn either reviewer off in **Workflow → Review**. [See and tune the workflow](bots.md#see-and-tune-the-workflow). The switch beside Reviewer holds queued reviews until the bot resumes.
 
 ## Follow a Superpowers plan
 

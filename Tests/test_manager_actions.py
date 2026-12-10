@@ -723,7 +723,7 @@ class BridgeActionTests(unittest.TestCase):
             store.set_setting(db, "watch_reviews", "1")
         self.main("bot-pause", "manager", "1")
         bots = {b["id"]: b for b in self.state()["bots"]}
-        self.assertEqual({bot for bot in bots if bots[bot]["enabled"]}, {"reviews", "reviewer"})
+        self.assertEqual({bot for bot in bots if bots[bot]["enabled"]}, {"reviews", "reviewer", "retro"})
         self.assertFalse(bots["reviewer"]["due"])
         self.assertTrue(bots["reviews"]["due"])
         self.main("bot-pause", "scout", "0")
