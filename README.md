@@ -10,7 +10,7 @@ Give each task a **workstream**. In a Git project, that gives the agent its own 
 
 ## Build and open Meridian
 
-You'll need macOS 15 or later, Swift 6.2 or newer (`swift --version`), Homebrew, and one agent CLI installed and signed in on this Mac. Choose [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. Bot Home Chats and background assessments also require [Hermes Agent](https://hermes-agent.nousresearch.com/docs/).
+You'll need macOS 15 or later, Swift 6.2 or newer (`swift --version`), Homebrew, and one agent CLI installed and signed in on this Mac. Choose [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. Bots run on the agent you choose in **Settings → Bots → Bot agent**.
 
 In Terminal, install Beads for task tracking and dtach for persistent terminals, then build the app from source.
 

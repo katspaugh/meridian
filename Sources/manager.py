@@ -65,7 +65,7 @@ CHAT = ("# Trigger: chat\nThe boss is writing to you. Answer in `reply`, conclus
         " Add any preference or standing instruction the boss states to `remember`. You cannot create workstreams through chat yet. When asked to create one, explain that the boss can use New workstream in the chat header; never claim to have created it.")
 SWEEP_PAUSED = "You are paused: return no actions."
 CHAT_ACTION = "The boss asked for this in chat."
-UNREACHABLE = "Meridian could not be reached. Check that Hermes has a configured provider, then try again."
+UNREACHABLE = "Meridian could not be reached. Check that Claude Code or Codex is installed and signed in, then try again."
 NUDGE_CAP = ("Meridian nudged this agent three times and it is waiting again. "
              "Have a look at where it is stuck.")
 # Only an idle agent: a dialog can be on screen while the state still says Working, and Enter would accept it.
