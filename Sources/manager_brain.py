@@ -136,9 +136,13 @@ def models(root, provider):
     return [primary] + ([fallback] if fallback and fallback != primary else [])
 
 
+# Sign-in and provider choices that an assessment needs, among the CLAUDE_CODE_ variables a parent session sets.
+CLAUDE_SIGN_IN = ("CLAUDE_CODE_USE_", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
 def agent_environment():
     return {key: value for key, value in os.environ.items() if key not in PRIVATE
-            and not (key.startswith("CLAUDE_CODE_") and not key.startswith("CLAUDE_CODE_USE_"))}
+            and not (key.startswith("CLAUDE_CODE_") and not key.startswith(CLAUDE_SIGN_IN))}
 
 
 def _matches(value, spec):

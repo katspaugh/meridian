@@ -67,7 +67,7 @@ class ManagerBrainTests(unittest.TestCase):
     def test_claude_runner_builds_a_toolless_command(self):
         with patch.dict(brain.os.environ, {"LINEAR_API_KEY": "private", "CLAUDECODE": "1",
                                            "CLAUDE_CODE_ENTRYPOINT": "cli", "ANTHROPIC_API_KEY": "key",
-                                           "CLAUDE_CODE_USE_BEDROCK": "1"}):
+                                           "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_OAUTH_TOKEN": "token"}):
             result = brain.consult(self.root, "permission", "CONTEXT")
         self.assertEqual(result["verdict"], "allow")
         args, options = self.args(), self.run.call_args.kwargs
@@ -86,6 +86,7 @@ class ManagerBrainTests(unittest.TestCase):
         # Users who sign in with an API key, Bedrock or Vertex keep that access, as Home Chat does.
         self.assertEqual(options["env"]["ANTHROPIC_API_KEY"], "key")
         self.assertEqual(options["env"]["CLAUDE_CODE_USE_BEDROCK"], "1")
+        self.assertEqual(options["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "token")
 
     def test_codex_runner_reads_the_last_message(self):
         self.configure(bot_agent="codex", effort="high")

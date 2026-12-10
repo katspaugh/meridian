@@ -1,4 +1,5 @@
 """Role identities, independent worker schedules and the sidebar's workstream associations."""
+import json
 import time
 
 import workstream_review
@@ -42,9 +43,16 @@ def last_activity(root, db, bot, last_run, state):
                 times.append(transcript.stat().st_mtime)
             # Codex conversations are found by scanning, so only when Codex runs the bots.
             if manager.brain.bot_agent(root) == "codex":
-                codex = bot_profiles.codex_transcript(folder, newer_than=previous)
+                scan_key = bot + "_codex_scan"
+                try:
+                    scan = json.loads(store.setting(db, scan_key) or "{}")
+                except ValueError:
+                    scan = {}
+                scan = scan if isinstance(scan, dict) else {}
+                codex = bot_profiles.codex_activity(folder, scan)
+                store.set_setting(db, scan_key, json.dumps(scan))
                 if codex:
-                    times.append(codex.stat().st_mtime)
+                    times.append(codex)
     except OSError:
         pass  # The transcript may have moved or become inaccessible during refresh.
 

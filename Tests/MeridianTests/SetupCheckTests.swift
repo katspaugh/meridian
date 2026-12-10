@@ -84,6 +84,45 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
         #expect(!model.presented && model.passed)
     }
 
+    @MainActor @Test func testLaunchOpensTheGateBeforeSignInChecksFinish() async {
+        let previous = SetupCheck.passed
+        defer { SetupCheck.passed = previous }
+        let (release, releaseSignIn) = AsyncStream<Void>.makeStream()
+        let calls = Calls()
+        let model = SetupModel { signIn in
+            calls.all.append(signIn)
+            guard signIn else { return report(agent: .ok("Claude Code found. Checking sign-in…")) }
+            for await _ in release { break }  // Stands in for a slow `gh auth status`.
+            return report(agent: .ok("Claude Code is signed in."), github: .signedOut(""))
+        }
+        let launch = Task { await model.launch() }
+        for _ in 0..<200 where !model.passed { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.passed && SetupCheck.passed && !model.presented)
+        #expect(calls.all == [false, true])
+        #expect(model.report?.items[.agent] == .ok("Claude Code found. Checking sign-in…"))
+        releaseSignIn.yield()
+        await launch.value
+        #expect(model.report?.items[.agent] == .ok("Claude Code is signed in."))
+        #expect(model.report?.items[.github] == .signedOut(""))
+    }
+
+    @MainActor @Test func testLaunchShowsTheSheetWhenLocalChecksFail() async {
+        let previous = SetupCheck.passed
+        defer { SetupCheck.passed = previous }
+        let model = SetupModel { _ in report(agent: .missing("Install Claude Code or Codex, then sign in.")) }
+        await model.launch()
+        #expect(model.presented && !model.passed)
+    }
+
+    @Test func testSignedOutWordingAgreesWithTheNumberOfAgents() {
+        let claude = SetupAgent(cli: "claude", path: "/bin/claude", signedIn: false)
+        let codex = SetupAgent(cli: "codex", path: "/bin/codex", signedIn: false)
+        #expect(SetupCheck.agentStatus([claude, codex], hidden: nil).detail
+                == "Claude Code and Codex report that they are signed out. Sign in, or continue if you use an API key.")
+        #expect(SetupCheck.agentStatus([codex], hidden: nil).detail
+                == "Codex reports that it is signed out. Sign in, or continue if you use an API key.")
+    }
+
     @Test func testPythonNeverRunsWithoutCommandLineTools() async {
         let ran = Ran()
         let status = await SetupCheck.commandLineTools { executable, _ in
@@ -95,6 +134,10 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
         let ready = await SetupCheck.commandLineTools { _, _ in SetupCheck.Output(status: 0, stdout: "", stderr: "") }
         #expect(ready.isOK)
     }
+}
+
+@MainActor private final class Calls {
+    var all: [Bool] = []
 }
 
 private actor Ran {

@@ -10,18 +10,26 @@ import AppKit
         didSet { SetupCheck.passed = passed }
     }
     private var checking = false
+    private let check: @MainActor (_ signIn: Bool) async -> SetupReport
 
-    /// The sheet appears on its own only when a required item is missing.
+    init(check: @escaping @MainActor (_ signIn: Bool) async -> SetupReport = { await SetupCheck.run(signIn: $0) }) {
+        self.check = check
+    }
+
+    /// The sheet appears on its own only when a required item is missing. The gate opens on the local
+    /// checks, so a slow sign-in or GitHub check never holds the window; those fill in afterwards.
     func launch() async {
+        let local = await check(false)
+        if report == nil { report = local }
+        if local.ready { passed = true } else { presented = true }
         await recheck()
-        if report?.ready == true { passed = true } else { presented = true }
     }
 
     func recheck() async {
         guard !checking else { return }
         checking = true
         defer { checking = false }
-        report = await SetupCheck.run()
+        report = await check(true)
     }
 
     func show() { presented = true }

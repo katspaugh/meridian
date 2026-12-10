@@ -87,7 +87,8 @@ enum SetupCheck {
             return .ok(names(signedIn) + (signedIn.count == 1 ? " is" : " are") + " signed in.")
         }
         if !agents.isEmpty {
-            return .signedOut(names(agents) + " reports that it is signed out. Sign in, or continue if you use an API key.")
+            let verb = agents.count == 1 ? " reports that it is signed out." : " report that they are signed out."
+            return .signedOut(names(agents) + verb + " Sign in, or continue if you use an API key.")
         }
         if let hidden { return .missing(hiddenMessage(hidden)) }
         return .missing("Install Claude Code or Codex, then sign in.")
@@ -97,21 +98,26 @@ enum SetupCheck {
         "Found in \((path as NSString).deletingLastPathComponent), which Meridian can't see. Link it into ~/.local/bin."
     }
 
-    static func run() async -> SetupReport {
+    /// Without signIn, only local checks run: Command Line Tools, the bundled helpers, and which CLIs are on
+    /// the `PATH`. They decide whether Meridian can start, so launch waits for them alone. Sign-in and GitHub
+    /// status, which may contact a server, fill in with a full run afterwards.
+    static func run(signIn: Bool = true) async -> SetupReport {
         let tools = await commandLineTools()
         await MainActor.run { toolsReady = tools.isOK }
         let path = bridgePath(ProcessInfo.processInfo.environment)
         let environment = ProcessInfo.processInfo.environment.merging(["PATH": path.joined(separator: ":")]) { _, new in new }
-        async let claude = agent("claude", path: path, environment: environment)
-        async let codex = agent("codex", path: path, environment: environment)
-        async let github = github(path: path, environment: environment)
+        async let claude = agent("claude", path: path, environment: environment, signIn: signIn)
+        async let codex = agent("codex", path: path, environment: environment, signIn: signIn)
+        async let github = github(path: path, environment: environment, signIn: signIn)
         let found = await [claude, codex]
         let agents = found.compactMap(\.agent)
         let hidden = agents.isEmpty ? found.compactMap(\.hidden).first : nil
         let (githubStatus, githubPath) = await github
+        let agentItem = signIn || agents.isEmpty ? agentStatus(agents, hidden: hidden)
+            : .ok(agents.map(\.name).joined(separator: " and ") + " found. Checking sign-in…")
         return SetupReport(items: [
             .commandLineTools: tools,
-            .agent: agentStatus(agents, hidden: hidden),
+            .agent: agentItem,
             .github: githubStatus,
             .helpers: helpers(path: path)
         ], agents: agents, hiddenAgent: hidden, githubPath: githubPath)
@@ -129,12 +135,15 @@ enum SetupCheck {
         return .ok("Python and Git are installed.")
     }
 
-    private static func agent(_ cli: String, path: [String], environment: [String: String]) async -> (agent: SetupAgent?, hidden: String?) {
+    private static func agent(_ cli: String, path: [String], environment: [String: String],
+                              signIn: Bool) async -> (agent: SetupAgent?, hidden: String?) {
         guard let executable = locate(cli, in: path) else {
             return (nil, await loginShellPath(cli))
         }
         let signedIn: Bool
-        if cli == "claude" {
+        if !signIn {
+            signedIn = false
+        } else if cli == "claude" {
             let output = await execute(executable, ["auth", "status"], environment: environment)
             signedIn = output.map { $0.status == 0 && parseClaudeAuth($0.stdout) } ?? false
         } else {
@@ -145,11 +154,13 @@ enum SetupCheck {
         return (SetupAgent(cli: cli, path: executable, signedIn: signedIn), nil)
     }
 
-    private static func github(path: [String], environment: [String: String]) async -> (SetupStatus, String?) {
+    private static func github(path: [String], environment: [String: String], signIn: Bool) async -> (SetupStatus, String?) {
         guard let executable = locate("gh", in: path) else {
             if let hidden = await loginShellPath("gh") { return (.missing(hiddenMessage(hidden)), nil) }
             return (.missing("Needed for pull request features."), nil)
         }
+        // `gh auth status` contacts GitHub, so the launch check leaves it to the full run.
+        guard signIn else { return (.ok("Checking sign-in…"), executable) }
         let output = await execute(executable, ["auth", "status"], environment: environment)
         if output?.status == 0 { return (.ok("Signed in."), executable) }
         return (.signedOut("Sign in to use pull request features."), executable)
