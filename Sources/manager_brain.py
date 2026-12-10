@@ -342,6 +342,28 @@ def agent_reply(provider, query, *, timeout, cwd, env, model=None, effort=None, 
     return _codex(executable, query, timeout, cwd, env, model, effort, system, mode, writable)
 
 
+def _json_reply(text):
+    """The JSON object in an agent's final message. Agents sometimes fence it or add a line before it."""
+    text = text.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S)
+    if fenced:
+        text = fenced.group(1)
+    try:
+        return json.loads(text)
+    except ValueError:
+        start, end = text.find("{"), text.rfind("}")
+        if 0 <= start < end:
+            try:
+                return json.loads(text[start:end + 1])
+            except ValueError:
+                pass
+    return None
+
+
+CORRECTION = ("\nYour last reply did not match the schema above. Reply again with only one JSON object that "
+              "matches it, with no other text.")
+
+
 def consult(root, trigger, context, investigate=False, timeout=150, folders=()):
     error = "Install Claude Code or Codex and sign in to enable bot assessments."
     try:
@@ -368,8 +390,8 @@ def consult(root, trigger, context, investigate=False, timeout=150, folders=()):
                 if remaining <= 0:
                     raise TimeoutError()
                 try:
-                    output = json.loads(agent_reply(provider, query, timeout=remaining, cwd=cwd, env=env, model=model,
-                                                    effort=effort, mode="web" if investigate else "none"))
+                    output = _json_reply(agent_reply(provider, query, timeout=remaining, cwd=cwd, env=env,
+                                                     model=model, effort=effort, mode="web" if investigate else "none"))
                     break
                 except UsageLimit:
                     if not candidates:
@@ -379,9 +401,12 @@ def consult(root, trigger, context, investigate=False, timeout=150, folders=()):
             if _matches(output, spec):
                 set_consult_error(root, "")
                 return output
-            if not isinstance(output, dict) or not isinstance(output.get("lookup"), dict) or lookup_count == 4:
+            if lookup_count == 4:
                 error = f"{name} returned an incomplete or invalid assessment."
                 raise ValueError("invalid assessment")
+            if not isinstance(output, dict) or not isinstance(output.get("lookup"), dict):
+                query += CORRECTION  # Agents occasionally drop a required field or misspell a verdict.
+                continue
             try:
                 evidence = _lookup(output["lookup"], root, folders, investigate)
             except (OSError, RuntimeError, subprocess.SubprocessError):

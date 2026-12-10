@@ -156,6 +156,19 @@ class ManagerBrainTests(unittest.TestCase):
             self.assertNotIn("secret", brain.consult_error(self.root))
         self.assertIn("Claude Code", brain.consult_error(self.root))
 
+    def test_a_fenced_or_wrapped_reply_is_read(self):
+        verdict = {"verdict": "allow", "summary": "Fine.", "message": ""}
+        for text in ("```json\n" + json.dumps(verdict) + "\n```", "Here it is:\n" + json.dumps(verdict)):
+            self.run.return_value = Mock(returncode=0, stdout=json.dumps({"type": "result", "result": text}))
+            self.assertEqual(brain.consult(self.root, "permission", "CONTEXT"), verdict)
+
+    def test_a_reply_outside_the_schema_is_asked_again(self):
+        verdict = {"verdict": "allow", "summary": "Fine.", "message": ""}
+        self.run.side_effect = [reply({"verdict": "allow", "decisions": [{"decision": "x"}]}), reply(verdict)]
+        self.assertEqual(brain.consult(self.root, "permission", "CONTEXT"), verdict)
+        self.assertEqual(self.run.call_count, 2)
+        self.assertIn("did not match the schema", self.run.call_args.kwargs["input"])
+
     def test_unknown_trigger_and_timeout(self):
         self.assertIsNone(brain.consult(self.root, "nonsense", "CONTEXT"))
         self.run.assert_not_called()
