@@ -8,14 +8,27 @@ Give each task a **workstream**. In a Git project, that gives the agent its own 
 
 *Illustrated with example data.*
 
-## Build and open Meridian
+## Install Meridian
 
-You'll need macOS 15 or later, Swift 6.2 or newer (`swift --version`), Homebrew, and one agent CLI installed and signed in on this Mac. Choose [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. Bot Home Chats and background assessments also require [Hermes Agent](https://hermes-agent.nousresearch.com/docs/).
+You'll need macOS 15 or later and one agent CLI: [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. Meridian checks the rest on first launch and helps you set it up. Bot Home Chats and background assessments also require [Hermes Agent](https://hermes-agent.nousresearch.com/docs/).
 
-In Terminal, install Beads for task tracking and dtach for persistent terminals, then build the app from source.
+In Terminal, run:
 
 ```sh
-brew install beads dtach
+curl -fsSL https://raw.githubusercontent.com/katspaugh/meridian/main/install.sh | sh
+```
+
+The script installs Meridian in `/Applications` and opens it. Run the same command again to update.
+
+If you download the zip in a browser instead, macOS blocks the first launch. Open System Settings → Privacy & Security and click Open Anyway.
+
+After each update macOS may ask again for access to folders.
+
+### Build from source
+
+You'll also need Swift 6.2 or newer (`swift --version`). The build downloads the pinned Beads and dtach helpers and bundles them in the app.
+
+```sh
 git clone https://github.com/katspaugh/meridian.git
 cd meridian
 ./build.sh
