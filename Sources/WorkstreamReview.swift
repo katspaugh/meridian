@@ -61,8 +61,9 @@ struct WorkstreamReviewSection: View {
             DisclosureGroup("Request and review instructions") {
                 Text(review.request + "\n\n" + review.rules).textSelection(.enabled)
             }
-            Text("Verification evidence").font(.caption.bold())
-            Text(review.evidence).textSelection(.enabled)
+            DisclosureGroup("Verification evidence") {
+                Text(review.evidence).textSelection(.enabled)
+            }
             ForEach(review.images, id: \.self) { path in
                 Button(URL(fileURLWithPath: path).lastPathComponent) {
                     NSWorkspace.shared.open(URL(fileURLWithPath: path))
