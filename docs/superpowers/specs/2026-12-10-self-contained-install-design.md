@@ -1,6 +1,6 @@
 # Self-contained install and onboarding — design
 
-Status: draft for the owner's approval, 2026-12-10.
+Approved by the owner on 2026-12-10.
 
 ## Intent
 
@@ -112,6 +112,26 @@ Scope (my call, shown to the owner for review): a **Setup** sheet, written in Sw
   3. **GitHub CLI** (optional; needed for PR features). Check: `gh auth status`. Action: a link to install instructions, then **Sign in**, which opens a terminal running `gh auth login`. Marked "Optional".
 - **Leaving the sheet.** **Continue** is enabled once the required rows pass. The sheet then closes and the app starts normally. Until then, no bridge calls run.
 - **What it leaves out.** Bundled helpers have no rows. If they are missing, the sheet shows one "Reinstall Meridian" row.
+
+## Calls made after the builder check (the builder's own calls, for the owner to check)
+
+- **Reviewer with one agent.** Automatic reviews start only the reviewers whose CLI is installed. One finished reviewer makes a complete review. A missing CLI no longer makes the review "Incomplete". With both CLIs installed, nothing changes.
+- **Scheduled custom bots** may run Meridian's own bridge commands without approval, as they could under Hermes:
+  - Claude: `--allowedTools "Bash(<bridge> *)"`.
+  - Codex: `--sandbox workspace-write` with Meridian's data folder as a writable root.
+  - Other actions keep the user's own permission settings.
+- **Investigations keep web access**, as before Hermes and under Hermes:
+  - Claude: `--tools WebFetch,WebSearch` when `investigate` is set, otherwise `""`.
+  - Codex: live web search enabled for those runs.
+  - Codex runs also copy Reviewer's hardening flags where they apply.
+- **Models are per agent.** `claude_model`, `claude_fallback_model`, `codex_model` and `codex_fallback_model` live in `manager/config.json`. The existing `model` and `fallback_model` keys are read as the Claude keys, so the owner's `"model": "opus"` keeps working and is never sent to Codex. When no key is set, each CLI uses its own default. `effort` stays shared (`high` exists for both).
+- **The setup sheet never locks the user out over sign-in.**
+  - Required: CLT, and at least one agent CLI found on the same `PATH` the bridge uses (`streams.py:42`).
+  - "Signed out" is a warning with a **Sign in** action. It does not block **Continue**, because API-key, Bedrock and Vertex users may report signed out while working fine.
+  - When a CLI is found only through the login shell, the row says which folder it is in and that Meridian cannot see it.
+- **Bundled `bd` on `PATH`.**
+  - The bridge and agent terminals get `Contents/Helpers` first on `PATH`. Every terminal Meridian starts already exports `BEADS_DIR` pointing at Meridian's database, so a bare `bd` there must be the bundled one.
+  - Plain shell tabs run a login shell, which may reorder `PATH`. That is accepted.
 
 ## Migration for existing installs (including the owner's)
 
