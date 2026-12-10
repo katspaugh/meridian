@@ -343,7 +343,8 @@ def agent_reply(provider, query, *, timeout, cwd, env, model=None, effort=None, 
 
 
 def _json_reply(text):
-    """The JSON object in an agent's final message. Agents sometimes fence it or add a line before it."""
+    """The agent's final message as JSON. Agents sometimes fence the whole reply in a code block. A reply
+    with any other text around the object is not read: the prompt carries untrusted text that could hold one."""
     text = text.strip()
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S)
     if fenced:
@@ -351,13 +352,7 @@ def _json_reply(text):
     try:
         return json.loads(text)
     except ValueError:
-        start, end = text.find("{"), text.rfind("}")
-        if 0 <= start < end:
-            try:
-                return json.loads(text[start:end + 1])
-            except ValueError:
-                pass
-    return None
+        return None
 
 
 CORRECTION = ("\nYour last reply did not match the schema above. Reply again with only one JSON object that "
@@ -384,6 +379,7 @@ def consult(root, trigger, context, investigate=False, timeout=150, folders=()):
         folders = [Path(f).resolve() for f in folders if Path(f).is_dir()]
         instructions = _prompt(root, trigger, folders, investigate)
         query = instructions + "\n\n" + context
+        corrected = False
         for lookup_count in range(5):
             while True:
                 remaining = deadline - time.monotonic()
@@ -405,7 +401,12 @@ def consult(root, trigger, context, investigate=False, timeout=150, folders=()):
                 error = f"{name} returned an incomplete or invalid assessment."
                 raise ValueError("invalid assessment")
             if not isinstance(output, dict) or not isinstance(output.get("lookup"), dict):
-                query += CORRECTION  # Agents occasionally drop a required field or misspell a verdict.
+                if corrected:
+                    error = f"{name} returned an incomplete or invalid assessment."
+                    raise ValueError("invalid assessment")
+                # Agents occasionally drop a required field or wrap the reply in prose: ask once more.
+                corrected = True
+                query += CORRECTION
                 continue
             try:
                 evidence = _lookup(output["lookup"], root, folders, investigate)

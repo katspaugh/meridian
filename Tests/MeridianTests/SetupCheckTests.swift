@@ -114,6 +114,29 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
         #expect(model.presented && !model.passed)
     }
 
+    @Test func testLocalPassSpawnsOnlyLocalChecks() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("setup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // One agent on the PATH, no second agent and no GitHub CLI: the usual one-agent install.
+        let claude = folder.appendingPathComponent("claude")
+        try Data("#!/bin/sh\n".utf8).write(to: claude)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: claude.path)
+        let ran = Ran()
+        let runner: SetupCheck.Runner = { executable, arguments, _ in
+            await ran.add(([executable] + arguments).joined(separator: " "))
+            return SetupCheck.Output(status: 0, stdout: "", stderr: "")
+        }
+        let local = await SetupCheck.run(signIn: false, path: [folder.path], runner: runner)
+        #expect(local.items[.agent] == .ok("Claude Code found. Checking sign-in…"))
+        #expect(await ran.all.sorted() == ["/usr/bin/git --version", "/usr/bin/python3 -c ", "/usr/bin/xcode-select -p"])
+        _ = await SetupCheck.run(signIn: true, path: [folder.path], runner: runner)
+        let full = await ran.all
+        #expect(full.contains(claude.path + " auth status"))
+        #expect(full.contains("/bin/zsh -lc command -v gh"))
+        #expect(!full.contains("/bin/zsh -lc command -v codex"))  // An agent is on the PATH, so no probe for another.
+    }
+
     @Test func testSignedOutWordingAgreesWithTheNumberOfAgents() {
         let claude = SetupAgent(cli: "claude", path: "/bin/claude", signedIn: false)
         let codex = SetupAgent(cli: "codex", path: "/bin/codex", signedIn: false)

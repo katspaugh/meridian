@@ -156,18 +156,25 @@ class ManagerBrainTests(unittest.TestCase):
             self.assertNotIn("secret", brain.consult_error(self.root))
         self.assertIn("Claude Code", brain.consult_error(self.root))
 
-    def test_a_fenced_or_wrapped_reply_is_read(self):
+    def test_a_fenced_reply_is_read(self):
         verdict = {"verdict": "allow", "summary": "Fine.", "message": ""}
-        for text in ("```json\n" + json.dumps(verdict) + "\n```", "Here it is:\n" + json.dumps(verdict)):
-            self.run.return_value = Mock(returncode=0, stdout=json.dumps({"type": "result", "result": text}))
-            self.assertEqual(brain.consult(self.root, "permission", "CONTEXT"), verdict)
+        self.run.return_value = Mock(returncode=0, stdout=json.dumps(
+            {"type": "result", "result": "```json\n" + json.dumps(verdict) + "\n```"}))
+        self.assertEqual(brain.consult(self.root, "permission", "CONTEXT"), verdict)
+        self.assertEqual(self.run.call_count, 1)
 
-    def test_a_reply_outside_the_schema_is_asked_again(self):
+    def test_a_reply_outside_the_schema_is_asked_again_once(self):
         verdict = {"verdict": "allow", "summary": "Fine.", "message": ""}
-        self.run.side_effect = [reply({"verdict": "allow", "decisions": [{"decision": "x"}]}), reply(verdict)]
+        prose = Mock(returncode=0, stdout=json.dumps({"type": "result", "result": "Here it is: " + json.dumps(verdict)}))
+        self.run.side_effect = [prose, reply(verdict)]
         self.assertEqual(brain.consult(self.root, "permission", "CONTEXT"), verdict)
         self.assertEqual(self.run.call_count, 2)
         self.assertIn("did not match the schema", self.run.call_args.kwargs["input"])
+        # A second off-schema reply ends the assessment rather than spending the whole round limit.
+        self.run.reset_mock()
+        self.run.side_effect = [reply({"verdict": "allow"}), prose, reply(verdict)]
+        self.assertIsNone(brain.consult(self.root, "permission", "CONTEXT"))
+        self.assertEqual(self.run.call_count, 2)
 
     def test_unknown_trigger_and_timeout(self):
         self.assertIsNone(brain.consult(self.root, "nonsense", "CONTEXT"))
