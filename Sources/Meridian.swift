@@ -769,12 +769,27 @@ struct MainWindowView: View {
     }
 
     private var panelToggleTitle: String {
-        if pane == .workflow { return workflowPanelVisible ? "Hide details" : "Show details" }
+        if pane == .workflow { return workflowPanelVisible && workflowNode != nil ? "Hide details" : "Show details" }
         guard pane == .meridian else { return inspectorVisible ? "Hide details" : "Show details" }
         let name = selectedBot?.id == "manager" ? "briefing" : "overview"
         if botPanelVisible { return "Hide " + name }
         let asks = manager.state?.asks.filter { $0.bot == botID }.count ?? 0
         return "Show " + name + (asks > 0 ? " (\(asks))" : "")
+    }
+
+    private func togglePanel() {
+        switch pane {
+        case .meridian: botPanelVisible.toggle()
+        case .workstream: inspectorVisible.toggle()
+        case .workflow:
+            // After a background click there is no panel to hide: show the Review node's.
+            if workflowNode == nil {
+                workflowNode = .review
+                workflowPanelVisible = true
+            } else {
+                workflowPanelVisible.toggle()
+            }
+        }
     }
 
     private var windowActions: some View {
@@ -789,16 +804,10 @@ struct MainWindowView: View {
                 Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1, height: 18)
             }
             if pane != .meridian || (selectedBot != nil && selectedBot?.id != "reviewer") {
-                Button(panelToggleTitle) {
-                    switch pane {
-                    case .meridian: botPanelVisible.toggle()
-                    case .workstream: inspectorVisible.toggle()
-                    case .workflow: workflowPanelVisible.toggle()
-                    }
-                }
-                .buttonStyle(HeaderButtonStyle())
-                .help(panelToggleTitle)
-                .keyboardShortcut("i", modifiers: [.command, .option])
+                Button(panelToggleTitle, action: togglePanel)
+                    .buttonStyle(HeaderButtonStyle())
+                    .help(panelToggleTitle)
+                    .keyboardShortcut("i", modifiers: [.command, .option])
             }
             Button("New workstream") { newWorkstream() }
                 .buttonStyle(HeaderButtonStyle(prominent: true))
@@ -834,6 +843,8 @@ struct MainWindowView: View {
                                      actions: WorkflowActions(openStream: openFromOverview, openBot: openBot,
                                                               newWorkstream: { newWorkstream() },
                                                               newQuestion: { newWorkstream(question: true) }))
+                            // Clicking a node opens its panel, even after Hide details.
+                            .onChange(of: workflowNode) { _, node in if node != nil { workflowPanelVisible = true } }
                     } else if pane == .meridian {
                         if selectedBot?.id == "reviewer" {
                             ReviewerOverview(streams: store.rows) { stream in

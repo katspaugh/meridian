@@ -265,6 +265,13 @@ struct RulesEdit: Equatable {
     }
 
     mutating func endEdit() { editing = nil; editBase = [] }
+
+    /// Ends an edit or delete whose row is gone after the rules changed outside the panel. A kept edit would
+    /// otherwise disable every row with no Cancel button to reach.
+    mutating func fit(_ count: Int) {
+        if let editing, editing >= count { endEdit() }
+        if let deleting, deleting >= count { endDelete() }
+    }
     mutating func endDelete() { deleting = nil; deleteBase = [] }
 }
 
@@ -276,9 +283,10 @@ struct InstructionsDraft: Equatable {
 
     func shown(_ current: String) -> String { text ?? current }
 
+    /// Typing back to the starting text drops the draft, so the panel follows later changes to the instructions.
     mutating func type(_ value: String, current: String) {
-        if text == nil { base = current }
-        text = value
+        let start = text == nil ? current : (base ?? current)
+        if value == start { clear() } else { base = start; text = value }
     }
 
     /// The text to save and the text it started from, when it differs from that start.

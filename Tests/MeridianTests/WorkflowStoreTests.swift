@@ -158,8 +158,8 @@ private actor FakeBridge {
     #expect(change?.text == "Review the change.\nCheck tests.")
     #expect(change?.previous == "Review the change.")
     draft.type("Review the change.", current: "Review the change carefully.")
-    #expect(draft.change("Review the change carefully.") == nil)  // Typed back to where it began.
-    draft.clear()
+    // Typed back to where it began: the draft is gone and the panel shows the current instructions.
+    #expect(draft.change("Review the change carefully.") == nil)
     #expect(draft.shown("Review the change carefully.") == "Review the change carefully.")
 }
 
@@ -201,4 +201,26 @@ func retroRunNowFollowsTheBotSwitch(running: Bool, pending: Bool, bot: Bool?, re
     let proposals = try WorkflowStore.decode([RetroProposal].self, Data(json.utf8))
     #expect(proposals.filter { $0.shown(in: "all") }.map(\.id) == [1, 2, 3])
     #expect(proposals.filter { $0.shown(in: "/a") }.map(\.id) == [1, 3])
+}
+
+@Test func draftTypedBackToItsStartFollowsLaterChanges() {
+    var draft = InstructionsDraft()
+    draft.type("Review the change.x", current: "Review the change.")
+    draft.type("Review the change.", current: "Review the change.")  // The typed character deleted again.
+    // Retro's proposal is applied: the panel shows the new instructions, not the old text.
+    #expect(draft.shown("Review the change carefully.") == "Review the change carefully.")
+    #expect(draft.change("Review the change carefully.") == nil)
+    #expect(draft == InstructionsDraft())
+}
+
+@Test func keptRuleEditEndsWhenItsRowIsGone() {
+    var edit = RulesEdit()
+    edit.beginEdit(2, rules: ["A", "B", "C"])
+    edit.fit(3)
+    #expect(edit.editing == 2)
+    edit.fit(2)  // Someone shortened the rules file by hand.
+    #expect(edit.idle)
+    edit.beginDelete(1, rules: ["A", "B"])
+    edit.fit(1)
+    #expect(edit.idle)
 }

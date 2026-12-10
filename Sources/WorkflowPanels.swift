@@ -762,6 +762,9 @@ private struct ProjectRulesEditor: View {
             if let error { PanelError(error) }
         }
         .disabled(busy)
+        .onChange(of: project.rules.count, initial: true) { _, count in
+            if edit.editing.map({ $0 >= count }) == true || edit.deleting.map({ $0 >= count }) == true { edit.fit(count) }
+        }
         .confirmationDialog("Delete this rule?", isPresented: Binding(get: { edit.deleting != nil },
                                                                       set: { if !$0 { edit.endDelete() } })) {
             Button("Delete", role: .destructive) {
