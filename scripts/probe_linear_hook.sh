@@ -16,6 +16,6 @@ case $mode in
     *) echo "Unknown mode: $mode" >&2; exit 2 ;;
 esac
 event="{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"probe-no-such-session\",$call}"
-out=$(printf '%s' "$event" | /Applications/Xcode.app/Contents/Developer/usr/bin/python3 "$streams" hook probe-terminal probe-session)
+out=$(printf '%s' "$event" | /usr/bin/python3 "$streams" hook probe-terminal probe-session)
 echo "streams.py: $streams ($mode)"
 echo "hook output: ${out:-<empty: no permission prompt>}"
