@@ -82,9 +82,17 @@ model), so routing data needs no work here.
 
 ### Behaviour
 
-A **success** is a workstream whose first complete review round passed (as `workflow_scores` defines an episode's
-first pass) **and** whose PR the owner merged (`workflow_data.merged_streams`). These match the article's reward
-signals: reviews passed, CI passed (implied by the merge) and a human merge.
+A **success** is a workstream that meets both conditions:
+
+- Its review **passed by the second round**. Count the stream's complete review rounds in order, across all of its
+  owner terminals, using `workflow_scores.round_result`. Round 1 or round 2 must be `passed`.
+- The owner merged its PR (`workflow_data.merged_streams`).
+
+These match the article's reward signals: reviews passed, CI passed (implied by the merge) and a human merge.
+
+*Amended 2026-12-11 by the owner.* The first draft required a pass in the first round. On the owner's real history,
+that matched nothing: of 34 merged workstreams, 13 had a complete first round, and all 13 had changes requested. A
+second round still filters out messy streams.
 
 For each success not yet assessed, Retro's input gains an entry with:
 
@@ -104,7 +112,7 @@ Successes are marked assessed after a successful run, so they are not resent. Th
 run threshold. Only Changes-requested rounds trigger early runs, as today.
 
 The Retro panel shows the evidence for a success-based proposal. Today it shows reviews behind a proposal. For a
-success, show the workstream title and that it passed first review and merged.
+success, show the workstream title and the caption `passed review by round 2, merged`.
 
 ### Left to the builder
 
