@@ -1,12 +1,43 @@
 <p align="center"><img src="docs/images/icon.png" width="80" height="80" alt=""></p>
 <h1 align="center">Meridian</h1>
-<p align="center">Run Claude Code and Codex CLI side by side on your Mac.</p>
+<p align="center">An agentic development environment for your Mac, and a small software factory around it.</p>
 
-Give each task a **workstream**. In a Git project, that gives the agent its own branch and working copy. You can start another task while the first one runs, see which agent needs an answer, and come back to its terminal, task list, and pull request together.
+Meridian is an ADE: an agentic development environment. Your coding agents, Claude Code and Codex CLI, do the work, and Meridian gives each task a **workstream**. In a Git project, that gives the agent its own branch and working copy. You can start another task while the first one runs, see which agent needs an answer, and come back to its terminal, task list, and pull request together.
+
+Around the workstreams, Meridian runs the rest of a software factory. Bots take in work from GitHub and Linear, two reviewers check every implementation handoff, and a retrospective turns repeated review findings into rules for the next task. You stay the owner: you approve each rule and merge each pull request.
 
 ![Meridian showing bots, a Codex workstream, and the task inspector with example data.](docs/images/meridian-bots.png)
 
 *Illustrated with example data.*
+
+## How work flows through Meridian
+
+Select **Workflow** above **Bots** in the sidebar to see the whole factory on one screen.
+
+![The Workflow screen: intake, Implement, Review, and Merged, with the Retro loop that proposes standing rules. Illustrated with example data.](docs/images/workflow.png)
+
+*Illustrated with example data.*
+
+- **Intake.** Work arrives from **⌘N**, from **Scout**, which routes new GitHub and Linear feedback to the right workstream, and from **Review buddy**, which picks up review requests addressed to you.
+- **Implement.** A Claude Code or Codex agent works in the workstream's own worktree and records its plan as tasks. A large task can be split into sub-workstreams, each with its own terminal, branch and pull request.
+- **Review.** When an agent hands off an implementation, the Fable and Codex reviewers check it against the request. If either one requests changes, the work goes back to **Implement**. That is the red arc.
+- **Merged.** You merge the pull request. Reviewers only comment.
+- **Questions.** **⌘⇧N** asks the read-only **Researcher**. Click **Build this** on an answer to start a workstream from it.
+
+Click a node to open its settings and numbers. For example, select **Review** to turn a reviewer on or off, edit the Reviewer instructions, and see how many implementations passed their first review.
+
+### It improves itself over time
+
+The dashed purple loop is **Retro**. Weekly or daily, or sooner when changes are requested often, Retro reads the review findings, reviewer disagreements and blockers from recent workstreams. When the same problem shows up in at least two workstreams, Retro proposes a fix:
+
+- a **standing rule** for that project, such as "Paste the unedited test output in every handoff", or
+- a revised version of the **Reviewer instructions**.
+
+Each proposal shows its full text, its rationale, and the reviews behind it. Click **Save** or **Apply** to accept it, or **No** to reject it. Retro never changes anything on its own and doesn't repeat a proposal you rejected.
+
+Meridian adds accepted rules to the instructions that the project's agents, the Researcher and both reviewers receive. So a mistake the reviewers catch twice becomes a rule that helps prevent it in later tasks. The first-review pass rate under **Workflow** shows whether that is working. All of this stays in the Meridian data directory. Nothing is written into your repositories.
+
+[See and tune the workflow](docs/bots.md#see-and-tune-the-workflow)
 
 ## Install Meridian
 
