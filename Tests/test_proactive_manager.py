@@ -272,7 +272,15 @@ class ProactiveTests(Fixture):
         with patch('workstream_review.current_revision', return_value='r1') as current:
             self.poll()
             self.poll()
-        self.assertEqual(current.call_count, 1)
+            self.assertEqual(current.call_count, 1)
+            self.assertEqual(json.loads(self.setting('pr_verified:w1:' + self.PR)), ['abc', 'r1'])
+            # A different review revision on the same head is not what was verified: git runs again.
+            self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r2')] + self.rows[0]['reviewHistory']
+            current.return_value = 'r2'
+            self.poll()
+            self.assertEqual(current.call_count, 2)
+            self.poll()
+            self.assertEqual(current.call_count, 2)
 
     def test_not_ready_while_agent_working(self):
         self.rows[0]['terminals'][0]['state'] = 'Working'
@@ -372,10 +380,45 @@ class ProactiveTests(Fixture):
             for status in ('Reviewing', 'Changes requested'):
                 self.rows[0]['reviewHistory'] = [dict(status=status, revision='r2'), dict(status='Passed', revision='r1')]
                 self.assertEqual(self.poll(), [])
+            # r2 passed, but the tree is no longer r2: the revisions differ, so the card stays withdrawn.
             self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r2')] + self.rows[0]['reviewHistory']
-            self.assertEqual([m['id'] for m in self.poll()], [msg['id']])
-        # git ran once, when the head was signalled; watching a signalled card runs only the cheap gates.
-        self.assertEqual(current.call_count, 1)
+            current.return_value = 'r3'
+            self.assertEqual(self.poll(), [])
+            self.assertEqual(self.poll(), [])
+            current.return_value = 'r2'
+            back, = self.poll()
+        self.assertEqual((back['id'], back['revision']), (msg['id'], msg['revision']))
+        # git ran when the head was signalled and for each poll after the review revision changed from r1.
+        self.assertEqual(current.call_count, 4)
+        self.assertEqual(json.loads(self.setting('pr_verified:w1:' + self.PR)), ['abc', 'r2'])
+
+    def test_restored_card_rechecks_a_review_that_arrived_after_the_signal(self):
+        msg, = self.poll()
+        self.assertTrue(msg['text'].endswith('no Meridian review.'))
+        self.assertEqual(json.loads(self.setting('pr_verified:w1:' + self.PR)), ['abc', ''])
+        with patch('workstream_review.current_revision', return_value='r0') as current:
+            self.rows[0]['reviewHistory'] = [dict(status='Reviewing', revision='r1')]
+            self.assertEqual(self.poll(), [])
+            # Reviewer passed r1, but the tree is r0: the Reviewer gate still holds the card back.
+            self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+            self.assertEqual(self.poll(), [])
+            current.assert_called_with(self.bridge, 'w1')
+            current.return_value = 'r1'
+            back, = self.poll()
+        # The restored card carries freshly computed text, never its old second line.
+        self.assertEqual(back['id'], msg['id'])
+        self.assertEqual(back['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
+        self.assertGreater(back['revision'], msg['revision'])
+
+    def test_open_card_gets_fresh_text_when_a_review_passes_on_the_same_head(self):
+        msg, = self.poll()
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+        with patch('workstream_review.current_revision', return_value='r1') as current:
+            again, = self.poll()
+            self.poll()
+        self.assertEqual(current.call_count, 1)  # Once for the new review revision, then skipped while both match.
+        self.assertEqual(again['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
+        self.assertGreater(again['revision'], msg['revision'])
 
     def test_card_hidden_with_later_is_not_restored(self):
         msg, = self.poll()

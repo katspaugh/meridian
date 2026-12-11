@@ -269,6 +269,49 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(bridge.manager.ready_note(row, pull, lambda: row["reviewHistory"][0]["revision"]),
                          "CI green, no conflicts, Reviewer passed.")
 
+    def test_pull_messages_reads_a_real_stream_row(self):
+        # The streams producer's row: two review rounds newest first, and an owner terminal with a Working subagent.
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.complete_pair()
+        with patch.object(review.manager, "tell", return_value=True):
+            review.tick(bridge)
+        (self.folder / "src").write_text("fixed\n")
+        self.started = []
+        self.queue()
+        review.tick(bridge)
+        self.complete_pair(code="PASS\nVerified.")
+        url = "https://github.com/example/project/pull/12"
+        check = dict(__typename="CheckRun", name="ci", status="COMPLETED", conclusion="SUCCESS")
+        pull = bridge.links.summarize(dict(title="Fix", state="OPEN", isDraft=False, statusCheckRollup=[check],
+                                           headRefOid="abc123", mergeable="MERGEABLE", reviewDecision=""))
+        with bridge.database() as db:
+            bridge.links.collect(db, self.stream, url)
+            db.execute("INSERT INTO codex_children VALUES (?,?,?,?,?)", (self.owner, "child", "Check", "Agent", "Working"))
+            bridge.manager_store.set_setting(db, "paused", "0")  # Manager starts paused; a paused Manager posts nothing.
+
+        def poll():
+            bridge.manager.pull_messages(bridge, {url: pull})
+            with bridge.database() as db:
+                ready = [m for m in bridge.manager_store.messages(db) if m["kind"] == "ready"]
+                return ready, bridge.manager_store.setting(db, "pr_ready:" + self.stream + ":" + url)
+        row = next(r for r in bridge.streams() if r["id"] == self.stream)
+        self.assertEqual([h["status"] for h in row["reviewHistory"]], ["Passed", "Changes requested"])
+        self.assertGreater(row["reviewHistory"][0]["id"], row["reviewHistory"][1]["id"])
+        self.assertEqual(row["reviewHistory"][0]["revision"], review.current_revision(bridge, self.stream))
+        owner = next(t for t in row["terminals"] if t["id"] == self.owner)
+        self.assertEqual([a["state"] for a in owner["agents"]], ["Working"])
+        self.assertEqual(poll(), ([], None))  # A working agent holds the card back and leaves the head unsignalled.
+        with bridge.database() as db:
+            db.execute("DELETE FROM codex_children")
+        (card,), head = poll()
+        self.assertEqual(card["text"], "PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.")
+        self.assertEqual(head, "abc123")
+        with bridge.database() as db:
+            self.assertEqual(json.loads(bridge.manager_store.setting(db, "pr_verified:" + self.stream + ":" + url)),
+                             ["abc123", row["reviewHistory"][0]["revision"]])
+
     def test_no_reviewer_installed_skips_review(self):
         self.agents = set()
         self.assertIsNone(self.queue())
