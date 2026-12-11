@@ -33,7 +33,7 @@ The dashed purple loop is **Retro**. Weekly or daily, or sooner when changes are
 - a **standing rule** for that project, such as "Paste the unedited test output in every handoff", or
 - a revised version of the **Reviewer instructions**.
 
-Each proposal shows its full text, its rationale, and the reviews behind it. Click **Save** or **Apply** to accept it, or **No** to reject it. Retro never changes anything on its own and doesn't repeat a proposal you rejected.
+Each proposal shows its full text, its rationale, and the reviews behind it. Click **Save** to add a rule, **Apply** to accept an instructions change, or **No** to reject either. Retro never changes anything on its own and doesn't repeat a proposal you rejected.
 
 Meridian adds accepted rules to the instructions that the project's agents, the Researcher and both reviewers receive. So a mistake the reviewers catch twice becomes a rule that helps prevent it in later tasks. The first-review pass rate under **Workflow** shows whether that is working. All of this stays in the Meridian data directory. Nothing is written into your repositories.
 
