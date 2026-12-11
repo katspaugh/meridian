@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Retro also receives workstreams that passed their first review and were merged by the owner. From these it may propose positive project rules backed by at least two such workstreams.
+**Goal:** Retro also receives workstreams that passed review by the second round and were merged by the owner. From these it may propose positive project rules backed by at least two such workstreams.
 
 **Architecture:** A new `retro.successes(...)` query finds each qualifying stream's passing first-round review id.
 `build_input` adds those streams as `successes`, reusing that review id as the evidence key and as the `retro_assessed`
@@ -14,8 +14,10 @@ row, so no new table is needed. `accept` treats them as known evidence. The prop
 
 ## Global Constraints
 
-- A success is a stream whose **first complete** review round for its owner terminal passed. Use
+- A success is a stream whose complete review rounds reach `passed` by round 2 at the latest. Rounds are counted per
+  stream, across all owner terminals, oldest first (amended by the owner on 2026-12-11; it was first-pass only). Use
   `workflow_scores.round_result` semantics: every reviewer `Passed`, rounds with `Queued`/`Reviewing` are not complete.
+  The success's review id, which is also its evidence key, is the id of that passing round.
   The stream must also be in `workflow_data.merged_streams(db, None, viewer, review_buddy_streams)`.
 - Free text is wrapped with `manager.untrusted`. The request is capped at `MAX_FINDING` characters, the owner prompt at 500.
 - Projects that appear only in successes must still get `rules`, `_bases["rules"]` and `rejected_rules`. Otherwise
@@ -89,8 +91,8 @@ row, so no new table is needed. `accept` treats them as known evidence. The prop
 
 **Files:**
 - Modify: `Sources/WorkflowModel.swift` (`RetroEvidence`): add `let kind: String?`.
-- Modify: `Sources/WorkflowPanels.swift:625` (`EvidenceLinks` label): for `kind == "success"`, the suffix is `" · passed first review, merged"`.
-- Docs: `docs/bots.md`, the Retro paragraph in "See and tune the workflow". One sentence: Retro also reads workstreams that passed their first review and were merged, and can propose rules from what they did well.
+- Modify: `Sources/WorkflowPanels.swift:625` (`EvidenceLinks` label): for `kind == "success"`, the suffix is `" · passed review by round 2, merged"`.
+- Docs: `docs/bots.md`, the Retro paragraph in "See and tune the workflow". One sentence: Retro also reads workstreams that passed review by the second round and were merged, and can propose rules from what they did well.
 
 - [ ] **Step 1: Implement.** Then run `swift build 2>&1 | tail -5`. Expected: `Build complete!`
 - [ ] **Step 2: Commit.** `git commit -m "Show success evidence on Retro proposals"`
