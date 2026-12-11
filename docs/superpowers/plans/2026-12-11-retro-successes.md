@@ -17,7 +17,9 @@ row, so no new table is needed. `accept` treats them as known evidence. The prop
 - A success is a stream whose **first complete** review round for its owner terminal passed. Use
   `workflow_scores.round_result` semantics: every reviewer `Passed`, rounds with `Queued`/`Reviewing` are not complete.
   The stream must also be in `workflow_data.merged_streams(db, None, viewer, review_buddy_streams)`.
-- Free text is wrapped with `manager.untrusted`. The request is capped at `MAX_FINDING` characters, the first prompt at 500.
+- Free text is wrapped with `manager.untrusted`. The request is capped at `MAX_FINDING` characters, the owner prompt at 500.
+- Projects that appear only in successes must still get `rules`, `_bases["rules"]` and `rejected_rules`. Otherwise
+  `accept` silently drops their positive rules. Extend `affected` in `build_input` with success projects.
 - At most `MAX_SUCCESSES = 30` successes per run, newest first.
 - Successes never count toward the early-run threshold (`unassessed`). Do not change `OPEN_ROUNDS`.
 - Existing guards stay: at least 2 distinct streams of evidence, no repeats of rejected, pending or current rules, owner approval.
@@ -50,8 +52,10 @@ row, so no new table is needed. `accept` treats them as known evidence. The prop
   - `review`, `stream`, `project`;
   - `implementer` = `{provider, model}`, the same shape as findings;
   - `request` (wrapped);
-  - `first_prompt` (wrapped, or `""`).
-- `first_prompt` is the oldest `manager_prompts.text` whose `terminal` is the review owner.
+  - `owner_prompt` (wrapped, or `""`).
+- `owner_prompt` is the oldest `manager_prompts.text` still kept for the review owner's terminal. Meridian keeps only
+  the 30 latest prompts per project, each truncated to 500 characters. So this is often empty for older streams, and
+  it is not guaranteed to be the stream's first prompt. The request text is the primary signal.
 - Produces: evidence rows `{"stream", "review", "kind": "success"}` for success evidence. Findings and blockers keep `{"stream","review"}`.
 - Consumes: `workflow_data.merged_streams`, `workflow_data.VIEWER`, `manager_reviews.STREAMS` (Review buddy streams).
 
@@ -61,6 +65,8 @@ row, so no new table is needed. `accept` treats them as known evidence. The prop
   - `test_unmerged_or_other_author_or_review_buddy_is_not_a_success`
   - `test_success_is_sent_once`: after a successful `run(manual=True)`, the review id is in `retro_assessed` and the next `build_input` has none. After a failing consult it is still pending.
   - `test_success_only_run_consults`: no findings or blockers, two successes. The mocked consult is called once.
+  - `test_success_only_project_rule_is_accepted`: a project with successes and no findings or blockers. A
+    `project_rule` citing two of its successes is accepted, and `_bases["rules"]` contains that project.
   - `test_positive_rule_needs_two_success_streams`:
     - `accept` with evidence of one success stream → `None`;
     - two success streams → a row whose evidence items have `kind == "success"`.
@@ -69,7 +75,7 @@ row, so no new table is needed. `accept` treats them as known evidence. The prop
   Run: `python3 -m unittest Tests.test_retro -v`
   Expected: new tests FAIL (`KeyError: 'successes'` or `AttributeError: successes`).
 - [ ] **Step 3: Implement.**
-  - Add `successes`. In `build_input`, add `successes` and extend `_assessed` with their review ids.
+  - Add `successes`. In `build_input`, add `successes`, extend `_assessed` with their review ids, and add their projects to `affected`.
   - In `accept`, add success keys to `known` and tag their evidence `kind="success"`.
   - Change the `run` guard to `findings or blockers or successes`.
   - Append one sentence to `ROLE`:
@@ -90,6 +96,10 @@ row, so no new table is needed. `accept` treats them as known evidence. The prop
 - [ ] **Step 2: Commit.** `git commit -m "Show success evidence on Retro proposals"`
 
 ### Task 3: Live verification (standing rules)
+
+Do this on the epic branch after both sub-workstreams merge, never from a sub-workstream: two parallel installs would
+overwrite each other's bundle. A sub-workstream may run Step 2 read-only against the owner's data. It hands off
+Steps 1 and 3 as unverified.
 
 - [ ] **Step 1: Install.** `./build.sh`, then install to `/Applications`. Record:
   - the `shasum` of the binary against the installed one;

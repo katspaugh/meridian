@@ -15,9 +15,11 @@ presented before.
 
 ## Global Constraints
 
-- Card text: first line `PR #<n> is ready to merge.` Second line, exactly one of:
-  - `CI green, no conflicts, Reviewer passed.`
-  - `CI green, no conflicts, no Meridian review.`
+- Card text: `PR #<n> is ready to merge. CI green, no conflicts, Reviewer passed.`, or `... no Meridian review.`
+  when the stream was never reviewed. It is one line: `accept_messages` collapses whitespace and truncates at 100
+  characters.
+- `MERGE_PROMPT` stays byte-identical (`'The PR checks passed. Merge it: '`). The merge guard and
+  `Tests/test_substreams.py` depend on its literal text.
 - Buttons stay as today: `Merge` (only when an agent terminal exists, value `MERGE_PROMPT + url`), `Open`, `Later`.
 - Sub-workstream PRs stay excluded. Manager's pause switch still suppresses the card. Nothing merges automatically.
 - One card per PR head (`pull["head"]`). When a summary has no `head`, keep today's not-ready→ready transition rule.
@@ -28,7 +30,9 @@ presented before.
 - A PR whose checks flap red→green on the same head must not post a second card. Test it in Task 1.
 - A stream whose latest review is `Previous revision` (stale) or `Reviewing` must not count as Reviewer passed. Test it in Task 1.
 - The epic and parent-stream Merge flow in `Tests/test_substreams.py` must keep working unchanged. Task 1 runs that file.
-- A Manager restart must not re-notify `ready` cards it already showed. Task 2 persists presented ids.
+- A Manager restart must not re-notify `ready` cards it already showed. Task 2 persists presented `id/revision` keys.
+- After upgrade, PRs that are already green must not all fire at once. Seed the marker from the old `pr_green:` key
+  (Task 1).
 - A PR with zero checks is never ready (current rule). Test it in Task 1.
 
 ---
@@ -51,7 +55,8 @@ presented before.
   - `workstream_review.current_revision(bridge, stream)`.
 
 - [ ] **Step 1: Write failing tests.** In `test_proactive_manager.py`, replace `test_pr_transition_is_once_and_later_survives_polling` and add tests. Use `ready = dict(state='OPEN', checks=2, finished=2, failed=0, head='abc')`.
-  - `test_ready_card_text_without_review`: a ready PR posts text `'PR #12 is ready to merge.\nCI green, no conflicts, no Meridian review.'`, kind `'ready'`, buttons labelled `['Merge','Open','Later']` when an agent terminal exists.
+  - `test_ready_card_text_without_review`: a ready PR posts text `'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.'`, kind `'ready'`, buttons labelled `['Merge','Open','Later']` when an agent terminal exists.
+  - `test_upgrade_does_not_refire_green_prs`: with setting `pr_green:<stream>:<url>` = `'1'` and no `pr_ready:` marker, a ready PR posts no card; the marker is set to its head.
   - `test_not_ready_when_draft_conflict_or_changes_requested`: three separate cases, each posting no message.
     - `state='DRAFT'`
     - `attention=['Merge conflict']`
@@ -60,7 +65,7 @@ presented before.
   - `test_reviewer_gate`:
     - `reviewHistory=[{'status':'Changes requested','revision':'r1'}]` → no card.
     - `[{'status':'Passed','revision':'r1'}]` with `current_revision` patched to `'r2'` → no card.
-    - Patched to `'r1'` → card whose second line is `CI green, no conflicts, Reviewer passed.`
+    - Patched to `'r1'` → card text ends with `CI green, no conflicts, Reviewer passed.`
     - `'Previous revision'` and `'Reviewing'` → no card.
   - `test_not_ready_while_agent_working`: any terminal state `'Working'` → no card; flipping it to `'Ready'` → card.
   - `test_once_per_head`:
@@ -76,7 +81,11 @@ presented before.
 - [ ] **Step 3: Implement.**
   - Add `ready_note` and use it in `pull_messages` in place of the `green` expression.
   - Store the marker per head under the setting key `'pr_ready:' + row['id'] + ':' + url`. The value is the head that was signalled, or `'1'`/`'0'` when there is no head.
-  - Ignore the existing `pr_green:` keys. Do not migrate them: one extra card at most after upgrade is acceptable.
+  - Upgrade: with no `pr_ready:` marker and `pr_green:<stream>:<url>` == `'1'`, record the current head as already signalled and post nothing.
+  - Never call `current_revision` while holding `transaction(bridge)`. It opens its own connection and runs git.
+    Read the markers first, then compute the gates and revisions outside the transaction, only for PRs whose head
+    has not been signalled yet. Then write markers and cards in a second transaction.
+  - Pass `newSubject=True` like today, so a new head reopens a card hidden with Later.
   - Add `'ready'` to the kinds `accept_messages` accepts. Keep it out of the `stop` trigger whitelist.
   - Wrap `current_revision` in `lambda: workstream_review.current_revision(bridge, row['id'])`. Treat any exception as not ready.
 
@@ -100,7 +109,8 @@ presented before.
   - It caps the saved list at the most recent 200 ids.
 
 - [ ] **Step 1: Implement `notifyReady`.**
-  - Request identifier: `"ready/\(message.id)"`.
+  - Request identifier: `"ready/\(message.id)/\(message.revision)"`. `put_message` upserts per `(stream, kind)`, so the id
+    stays the same across pushes and only `revision` changes.
   - `userInfo`: `["stream": message.stream]`. The existing click handler routes `stream` to `destination`; confirm that it does.
   - Skip if authorization is not `.authorized`.
   - Never re-post an id already in `presentedReadyMessages`.
@@ -111,11 +121,15 @@ presented before.
 
 ### Task 3: Live verification (standing rules)
 
+Do this on the epic branch after both sub-workstreams merge, never from a sub-workstream: two parallel installs
+would overwrite each other's bundle. A sub-workstream hands off with unit tests and `swift build` only, and lists
+live behaviour as unverified.
+
 - [ ] **Step 1: Install.** `./build.sh`, then install to `/Applications`. Record:
   - `shasum` of `build/Meridian.app/Contents/MacOS/Meridian` against the installed one;
   - `diff -r` of the `Contents/Resources` trees;
   - `ps -o lstart,command -p $(pgrep -x Meridian)`, showing the process started after the swap.
-- [ ] **Step 2: Real PR.** Open a throwaway workstream on a test repository and open a PR. Show:
+- [ ] **Step 2: Real PR.** Use a repository with real CI checks (the owner names it; Meridian's own repo has no CI, and zero checks is never ready). Open a throwaway workstream there and open a PR. Show:
   - no card while checks run;
   - the card plus a macOS notification once green;
   - a click on the notification opening the workstream;
