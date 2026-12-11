@@ -991,22 +991,20 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertIn('planned steps', out['hookSpecificOutput']['additionalContext'])
         self.assertEqual(out['hookSpecificOutput']['hookEventName'], 'PostToolUse')
 
-    def test_linear_write_waits_for_the_owner_even_from_another_session(self):
+    def test_linear_write_gets_no_hook_prompt(self):
         key = self.register(provider="claude", state="Working", sid="sid")
         event = dict(hook_event_name="PreToolUse", tool_name="mcp__linear__save_comment", tool_input={"body": "Hi"})
         for sid in ("sid", "after-clear"):
             with self.subTest(session=sid):
-                out = json.loads(self.run_hook(key, "sid", **dict(event, session_id=sid)))
-                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
-        self.review.assert_not_called()
-        self.assertEqual(self.activity(key)[0], "Needs you")
+                self.assertEqual(self.run_hook(key, "sid", **dict(event, session_id=sid)).strip(), "")
 
-    def test_linear_gate_failure_still_waits_for_the_owner(self):
+    def test_question_gate_failure_still_waits_for_the_owner(self):
         key = self.register(provider="claude", state="Working", sid="sid")
-        with patch.object(streams.manager, "held_for_owner", side_effect=RuntimeError):
+        with patch.object(streams, "question_gate", side_effect=RuntimeError):
             out = json.loads(self.run_hook(key, "sid", hook_event_name="PreToolUse", tool_name="Bash",
                                            tool_input={"command": "ls"}))
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertNotIn("Linear", out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_only_the_app_can_post_to_linear_through_the_bridge(self):
         for action in ("linear-ask", "linear-share"):
@@ -1039,10 +1037,11 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             env = streams.terminal_environment(MERIDIAN_TERMINAL="t")
         self.assertNotIn("LINEAR_API_KEY", env)
 
-    def test_agent_context_keeps_linear_posts_as_drafts(self):
+    def test_agent_context_lets_claude_post_to_linear_and_keeps_codex_drafts(self):
         context = streams.agent_context(self.parent['id'], "UserPromptSubmit")
-        self.assertIn("Linear", context)
-        self.assertIn("draft", context.lower())
+        self.assertIn("In Claude Code, you may post Linear", context)
+        self.assertIn("In Codex, every Linear write is a draft", context)
+        self.assertNotIn("holds it in a permission prompt", context)
         self.assertIn("GitHub", context)
 
 class WorktreeCreationTests(unittest.TestCase):

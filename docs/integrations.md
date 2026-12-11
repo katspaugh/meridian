@@ -33,10 +33,10 @@ If lookup fails, choose **Retry lookup**, open **Settings…** to test the conne
 
 - **Post a question.** In a workstream with a primary issue, open **Details** on a Manager question and click **Ask on Linear**. Reply in the resulting Linear thread. With Scout enabled, Meridian checks about every 45 seconds. The answer appears under **Linear replies** and in Scout’s activity. An idle agent can receive it immediately, and a busy terminal can pick it up on a later turn.
 - **Hand off a PR.** With both a primary issue and a linked PR, click **Pull request → Share for review…**. Choose the PR, describe what you verified and what remains open, then click **Share to Linear**. Sharing again updates the same workstream attachment with the current summary and PR.
-- **Review an agent’s draft.** Linear activity can sync to Slack. Agents are instructed to show you every proposed Linear write for approval, including replies, issue edits, and status changes. Claude shows the draft in a permission prompt that Manager leaves for you. Codex presents the draft in its conversation and relies on instructions to wait for approval.
+- **Agent posts.** Linear activity can sync to Slack. Claude agents may post Linear comments, replies, issue edits, and status changes directly; Meridian adds no prompt of its own. Codex agents are instructed to present every proposed Linear write in their conversation and wait for your approval.
 
 ### How the app connects to Linear
 
 Settings stores the verified key in macOS Keychain under service `local.meridian.linear`, account `comments`, so it works when you launch from Finder. An exported `LINEAR_API_KEY` takes precedence when you launch the executable from that shell. For the source build in the quickstart, quit Meridian and run `./build/Meridian.app/Contents/MacOS/Meridian` from the repository root. An agent’s MCP login is separate from the app connection.
 
-Meridian strips `LINEAR_API_KEY` from workstream terminals and restricts its question and attachment commands to calls from the app executable. Claude’s hooks prompt on Linear MCP writes and recognizable Linear shell commands. Shell inspection is best effort, and scripts can make their own API calls. Keep the key out of repository files and agent notes.
+Meridian strips `LINEAR_API_KEY` from workstream terminals and restricts its question and attachment commands to calls from the app executable. Keep the key out of repository files and agent notes.

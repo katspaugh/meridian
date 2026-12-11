@@ -384,7 +384,8 @@ class CommentTests(Fixture):
         self.rows[0]['links'] = [dict(url=url)]
         with patch.object(manager, 'tell', return_value=True) as tell:
             self.follow()
-        self.assertIn('draft', tell.call_args.args[2].lower())
+        self.assertIn('In Codex, draft', tell.call_args.args[2])
+        self.assertIn('in Claude Code, you may post it directly', tell.call_args.args[2])
         self.assertIn('Comment: ' + item['url'], tell.call_args.args[2])
 
     def test_github_follow_up_has_no_draft_rule(self):

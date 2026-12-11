@@ -137,6 +137,7 @@ GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgre
                        "stat", "du", "cut", "tr", "echo", "basename", "dirname", "realpath", "readlink", "cd"})
 READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
                     "Answer from what you can read.")
+GATE_FAILED = "Meridian could not check whether this terminal is a read-only question, so this tool call waits for you."
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
                   "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
@@ -755,7 +756,7 @@ Refresh both fields whenever the blocker changes. When resuming, clear them with
 A blocked task stays blocked until you change it: closing its prerequisite, the owner fixing the problem, or a newer task replacing it does not clear it. When the owner says a blocker is resolved, a prerequisite closes, or the work moves to another task, resume the blocked task or close it with a reason in that same turn.
 Close finished children with bd close CHILD --reason "outcome and verification". Before handing back, reconcile the remaining tasks, including each blocked one, and leave enough notes to resume.
 When you open or change a PR (including pushing commits), or work with a GitHub or Linear issue, register its canonical URL with the workstream by running {link_command} URL. Resolve the PR URL with gh pr view when needed.
-Linear syncs to Slack, so never talk to people on Linear by yourself. Every Linear write (a comment, a reply, an issue edit, a status change or a new issue) is a draft until the user approves its exact text. In Claude Code, make the Linear call with the drafted text: Meridian holds it in a permission prompt, and the user's answer is the approval. In Codex, show the draft in your reply and make the call only after the user approves that text. GitHub comments and replies may be posted directly.
+Linear syncs to Slack. In Claude Code, you may post Linear comments, replies, issue edits, status changes and new issues directly. In Codex, every Linear write is a draft until the user approves its exact text: show the draft in your reply and make the call only after the user approves it. GitHub comments and replies may be posted directly.
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
     guide += workstream_review.HANDOFF_GUIDE
@@ -844,18 +845,17 @@ def interrupted(signum, frame):
 
 def hook(key, sid, mode=""):
     event = json.load(sys.stdin)
-    # The read-only and Linear gates hold in every session this process starts, including one after /clear.
+    # The read-only gate holds in every session this process starts, including one after /clear.
     try:
         held = question_gate(key, event, mode == "question")
         if held is not None and held.output is not None:
             # A question's denial is printed before any database work, so no later failure can lose it.
             print(json.dumps(held.output))
             return
-        held = held if held is not None else manager.held_for_owner(event)
     except Exception as error:
-        trace.record(f"linear gate failed type={type(error).__name__}")
+        trace.record(f"question gate failed type={type(error).__name__}")
         # Fail closed: a tool call the gate could not judge waits for the owner.
-        held = manager.Outcome(manager.pre_tool("ask", permissionDecisionReason=manager.LINEAR_HELD), None, None) \
+        held = manager.Outcome(manager.pre_tool("ask", permissionDecisionReason=GATE_FAILED), None, None) \
             if event.get("hook_event_name") == "PreToolUse" else None
     if event.get("session_id") != sid:
         if held is not None and held.output is not None:
