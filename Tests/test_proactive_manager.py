@@ -405,20 +405,26 @@ class ProactiveTests(Fixture):
             current.assert_called_with(self.bridge, 'w1')
             current.return_value = 'r1'
             back, = self.poll()
-        # The restored card carries freshly computed text, never its old second line.
-        self.assertEqual(back['id'], msg['id'])
+        # The restored card carries freshly computed text, never its old second line, at the same revision:
+        # the app keys notifications on ready/<id>/<revision>, and head abc already notified.
+        self.assertEqual((back['id'], back['revision'], back['head']), (msg['id'], msg['revision'], 'abc'))
         self.assertEqual(back['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
-        self.assertGreater(back['revision'], msg['revision'])
+        self.assertEqual([b['label'] for b in back['buttons']], ['Merge', 'Open', 'Later'])
 
     def test_open_card_gets_fresh_text_when_a_review_passes_on_the_same_head(self):
         msg, = self.poll()
         self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
         with patch('workstream_review.current_revision', return_value='r1') as current:
             again, = self.poll()
-            self.poll()
-        self.assertEqual(current.call_count, 1)  # Once for the new review revision, then skipped while both match.
+            self.assertEqual(self.poll(), [again])
+            self.assertEqual(current.call_count, 1)  # Once for the new review revision, then skipped while both match.
+            # A new head still gets a new revision, so the app notifies once for it.
+            newer, = self.poll(head='def')
         self.assertEqual(again['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
-        self.assertGreater(again['revision'], msg['revision'])
+        # Same head, same notification key ready/<id>/<revision>: the text changes, the revision does not.
+        self.assertEqual((again['id'], again['revision']), (msg['id'], msg['revision']))
+        self.assertEqual((newer['id'], newer['head']), (msg['id'], 'def'))
+        self.assertGreater(newer['revision'], msg['revision'])
 
     def test_card_hidden_with_later_is_not_restored(self):
         msg, = self.poll()

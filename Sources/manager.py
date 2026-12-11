@@ -933,6 +933,18 @@ def reviewed_revision(row):
     return latest.get('revision') if isinstance(latest.get('revision'), str) else ''
 
 
+def refresh_ready_text(db, card, text):
+    """Restate a card's text in place. Same revision, so the app's ready/<id>/<revision> key does not notify again
+    for a head that already notified."""
+    row = db.execute('SELECT body FROM manager_messages WHERE id=? AND revision=?', (card['id'], card['revision'])).fetchone()
+    if row is None:
+        return
+    body = store.loads(row[0], {})
+    body['text'] = text
+    db.execute('UPDATE manager_messages SET body=? WHERE id=? AND revision=?',
+               (json.dumps(body, sort_keys=True), card['id'], card['revision']))
+
+
 def restore_ready(db, withdrawn_key, head):
     """Show a withdrawn card again when its own head is ready again: same revision, so no second notification.
     A card the owner hid with Later was never withdrawn and stays hidden."""
@@ -1025,9 +1037,11 @@ def pull_messages(bridge, found):
                 if previous == head:
                     restore_ready(db, withdrawn_key, head)
                     card = ready_card(db, row['id'], url)
-                    # A restored or open card states what was just checked, never its old second line.
-                    if card is None or card.get('text') == text:
-                        continue
+                    # A restored or open card states what was just checked, never its old second line,
+                    # without a new revision: this head already notified once.
+                    if card is not None and card.get('text') != text:
+                        refresh_ready_text(db, card, text)
+                    continue
                 store.set_setting(db, key, head)
             else:
                 # Without a head, keep the not-ready to ready transition rule.
