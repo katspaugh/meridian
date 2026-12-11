@@ -19,6 +19,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     private var focusReport: Task<Void, Never>?
     private let center = UNUserNotificationCenter.current()
     private let defaultsKey = "presentedAttentionRequests"
+    private let readyDefaultsKey = "presentedReadyMessages"
     private let log = Logger(subsystem: "local.meridian.app", category: "notifications")
     private var lastPipelinePoll = Date.distantPast
     private var pipelinePollRunning = false
@@ -108,7 +109,9 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                 // The Workflow numbers read all of Beads, so they refresh beside the loop on their own cadence.
                 Task { await workflow.tick() }
                 // A sweep can take minutes, so it runs beside the loop rather than inside it.
-                if await manager.refresh() {
+                let refreshed = await manager.refresh()
+                await notifyReady(manager.state?.messages ?? [], streams: store.rows)
+                if refreshed {
                     let exclude = NSApp.isActive ? focusedTerminal : nil
                     for bot in manager.state?.bots ?? [] where bot.due && !manager.running.contains(bot.id) {
                         Task { await manager.runBot(bot.id, excluding: exclude) }
@@ -191,6 +194,35 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
         let saved = presented.sorted()
         if saved != (UserDefaults.standard.stringArray(forKey: defaultsKey) ?? []) {
             UserDefaults.standard.set(saved, forKey: defaultsKey)
+        }
+    }
+
+    /// Posts one notification per revision of each "ready to merge" card. Manager keeps one card per workstream
+    /// and bumps its revision for a new pull request head, so a new push notifies again and a restart does not.
+    func notifyReady(_ messages: [ManagerMessage], streams: [Stream]) async {
+        var presented = UserDefaults.standard.stringArray(forKey: readyDefaultsKey) ?? []
+        let ready = messages.filter { $0.kind == "ready" && !presented.contains("ready/\($0.id)/\($0.revision)") }
+        guard !ready.isEmpty, await center.notificationSettings().authorizationStatus == .authorized else { return }
+        for message in ready {
+            guard let stream = streams.first(where: { $0.id == message.stream }) else { continue }
+            let id = "ready/\(message.id)/\(message.revision)"
+            let content = UNMutableNotificationContent()
+            content.title = stream.title
+            content.subtitle = "Ready to merge"
+            content.body = message.text
+            content.threadIdentifier = stream.id
+            content.userInfo = ["stream": stream.id]
+            content.sound = .default
+            do {
+                try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+                presented.append(id)
+            } catch {
+                log.error("Unable to deliver ready-to-merge alert: \(error.localizedDescription)")
+            }
+        }
+        let saved = Array(presented.suffix(200))
+        if saved != (UserDefaults.standard.stringArray(forKey: readyDefaultsKey) ?? []) {
+            UserDefaults.standard.set(saved, forKey: readyDefaultsKey)
         }
     }
 

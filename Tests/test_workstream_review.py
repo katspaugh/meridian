@@ -174,6 +174,8 @@ class ReviewerTests(unittest.TestCase):
         first = self.queue()
         self.assertEqual(self.queue(), first)
         item = self.history()[0]
+        # Manager's ready-to-merge gate compares these two; an unchanged tree must match its review.
+        self.assertEqual(review.current_revision(bridge,self.stream), item["revision"])
         self.assertEqual(len(item["reviewers"]), 2)
         self.assertIn("extra", Path(item["diff"]).read_text())
         self.assertEqual(self.git("diff","--cached"), index)

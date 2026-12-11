@@ -1006,14 +1006,14 @@ def target(url, merging, cwd, repo):
 def reoffer(bridge, stream, merging, cwd, repo):
     """After a denied merge, let Meridian Manager post the Merge button again for the parent's pull request.
 
-    The button appears only when checks turn green, so a lost or expired approval would otherwise be final."""
+    The button appears once per pull request head, so a lost or expired approval would otherwise be final."""
     with bridge.database() as db:
         sub_urls = {u for u, in db.execute("""SELECT url FROM links WHERE stream IN
                    (SELECT stream FROM substream_links WHERE parent=?)""", (stream,))}
         urls = [u for u, in db.execute("SELECT url FROM links WHERE stream=? AND kind='pr'", (stream,))
                 if u not in sub_urls and target(u, merging, cwd, repo)]
         for url in urls:
-            manager_store.set_setting(db, f"pr_green:{stream}:{url}", "0")
+            manager_store.set_setting(db, f"pr_ready:{stream}:{url}", "0")
     return urls
 
 

@@ -757,9 +757,12 @@ def accept_messages(db, reply, rows, trigger, stream=None):
         if not isinstance(raw, dict):
             continue
         sid, kind, text = raw.get('stream'), raw.get('kind'), raw.get('text')
-        if not isinstance(sid, str) or sid not in known or kind not in ('status', 'next', 'reminder', 'rule'):
+        if not isinstance(sid, str) or sid not in known or kind not in ('status', 'next', 'reminder', 'rule', 'ready'):
             continue
         if trigger == 'stop' and (sid != stream or kind not in ('status', 'next')):
+            continue
+        # Only pull_messages, after every merge gate passed, may say a pull request is ready to merge.
+        if (kind == 'ready') != (trigger == 'pull'):
             continue
         if not isinstance(text, str) or not text.strip():
             continue
@@ -811,7 +814,9 @@ def accept_messages(db, reply, rows, trigger, stream=None):
             workstream_log.record('manager message truncated to 100 characters')
         store.put_message(db, dict(stream=sid, terminal=terminal, kind=kind, text=' '.join(text.split())[:100],
                                   buttons=clean_buttons, newSubject=raw.get('newSubject') is True,
-                                  project=project, rule=rule if kind == 'rule' else ''))
+                                  project=project, rule=rule if kind == 'rule' else '',
+                                  # A new pull request head changes the body, so its card gets a new revision.
+                                  **({'head': str(raw.get('head') or '')[:64]} if kind == 'ready' else {})))
 
 
 def message_action(bridge, message_id, revision, action, index=None, owner=True):
@@ -865,10 +870,43 @@ def message_action(bridge, message_id, revision, action, index=None, owner=True)
 MERGE_PROMPT = 'The PR checks passed. Merge it: '
 
 
+def ci_green(pull):
+    total = pull.get('checks') or 0
+    return pull.get('state') == 'OPEN' and total > 0 and pull.get('finished') == total and pull.get('failed') == 0
+
+
+def ready_note(row, pull, current_revision):
+    """The card's second line when the pull request is ready to merge; None while any gate fails.
+
+    `current_revision` runs git and opens its own connection, so it is called last and only when it decides."""
+    if not ci_green(pull):
+        return None
+    if {'Merge conflict', 'Changes requested'} & set(pull.get('attention') or []):
+        return None
+    for terminal in row.get('terminals') or []:
+        if terminal.get('state') == 'Working' or any(a.get('state') == 'Working' for a in terminal.get('agents') or []):
+            return None
+    history = row.get('reviewHistory') or []
+    if not history:
+        return 'CI green, no conflicts, no Meridian review.'
+    latest = history[0]
+    if latest.get('status') != 'Passed' or not latest.get('revision'):
+        return None
+    try:
+        if current_revision() != latest['revision']:
+            return None
+    except Exception as exc:
+        workstream_log.record(f'manager ready revision failed type={type(exc).__name__}')
+        return None
+    return 'CI green, no conflicts, Reviewer passed.'
+
+
 def pull_messages(bridge, found):
-    """Use existing poll results, never a second network lookup."""
+    """Use existing poll results, never a second network lookup. One card per pull request head."""
+    import workstream_review
     with bridge.bridge_lock():
         rows = bridge.streams()
+    candidates = []
     with transaction(bridge) as db:
         if store.paused(db):
             return
@@ -885,22 +923,44 @@ def pull_messages(bridge, found):
                 pull = found.get(url)
                 if not isinstance(pull, dict):
                     continue
-                total = pull.get('checks') or 0
-                green = pull.get('state') == 'OPEN' and total > 0 and pull.get('finished') == total and pull.get('failed') == 0
-                key = 'pr_green:' + row['id'] + ':' + url
+                head = pull.get('head') if isinstance(pull.get('head'), str) else ''
+                key = 'pr_ready:' + row['id'] + ':' + url
                 previous = store.setting(db, key)
-                store.set_setting(db, key, '1' if green else '0')
-                if not green or previous == '1':
+                if previous is None and store.setting(db, 'pr_green:' + row['id'] + ':' + url) == '1':
+                    # Upgrade: the old CI-only card already fired for this pull request while its checks stay green.
+                    green = ci_green(pull)
+                    store.set_setting(db, key, (head or '1') if green else '0')
+                    if green:
+                        continue
+                if head and previous == head:
                     continue
-                terminal = next((t['id'] for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex')), '')
-                buttons = [dict(label='Open', action='open', terminal='', value=url),
-                           dict(label='Later', action='later', terminal='', value='')]
-                if terminal:
-                    buttons.insert(0, dict(label='Merge', action='tell', terminal=terminal,
-                                           value=MERGE_PROMPT + url))
-                text = 'PR #' + url.rstrip('/').split('/')[-1] + ' checks passed. Merge it?'
-                accept_messages(db, {'messages': [dict(stream=row['id'], terminal=terminal, kind='next', text=text,
-                                                       buttons=buttons, newSubject=True)]}, rows, 'sweep')
+                candidates.append((row, url, pull, key, head))
+    # Readiness runs git for the review revision, so no transaction is open here.
+    decided = [(row, url, key, head, ready_note(row, pull, lambda row=row: workstream_review.current_revision(bridge, row['id'])))
+               for row, url, pull, key, head in candidates]
+    with transaction(bridge) as db:
+        if store.paused(db):
+            return
+        for row, url, key, head, note in decided:
+            previous = store.setting(db, key)
+            if head:
+                if note is None or previous == head:
+                    continue
+                store.set_setting(db, key, head)
+            else:
+                # Without a head, keep the not-ready to ready transition rule.
+                store.set_setting(db, key, '1' if note else '0')
+                if note is None or previous == '1':
+                    continue
+            terminal = next((t['id'] for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex')), '')
+            buttons = [dict(label='Open', action='open', terminal='', value=url),
+                       dict(label='Later', action='later', terminal='', value='')]
+            if terminal:
+                buttons.insert(0, dict(label='Merge', action='tell', terminal=terminal,
+                                       value=MERGE_PROMPT + url))
+            text = 'PR #' + url.rstrip('/').split('/')[-1] + ' is ready to merge. ' + note
+            accept_messages(db, {'messages': [dict(stream=row['id'], terminal=terminal, kind='ready', text=text,
+                                                   buttons=buttons, newSubject=True, head=head)]}, rows, 'pull')
 
 
 def planned_reminder(bridge, key, sid):
