@@ -998,13 +998,23 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             with self.subTest(session=sid):
                 self.assertEqual(self.run_hook(key, "sid", **dict(event, session_id=sid)).strip(), "")
 
+    def test_reading_the_linear_key_waits_for_the_owner_even_from_another_session(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash",
+                     tool_input={"command": "security find-generic-password -s local.meridian.linear -w"})
+        for sid in ("sid", "after-clear"):
+            with self.subTest(session=sid):
+                out = json.loads(self.run_hook(key, "sid", **dict(event, session_id=sid)))
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.review.assert_not_called()
+
     def test_question_gate_failure_still_waits_for_the_owner(self):
         key = self.register(provider="claude", state="Working", sid="sid")
         with patch.object(streams, "question_gate", side_effect=RuntimeError):
             out = json.loads(self.run_hook(key, "sid", hook_event_name="PreToolUse", tool_name="Bash",
                                            tool_input={"command": "ls"}))
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
-        self.assertNotIn("Linear", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], streams.GATE_FAILED)
 
     def test_only_the_app_can_post_to_linear_through_the_bridge(self):
         for action in ("linear-ask", "linear-share"):

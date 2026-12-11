@@ -16,6 +16,11 @@ import workstream_log
 Outcome = collections.namedtuple("Outcome", "output state detail")
 NOTHING = Outcome(None, None, None)
 REVIEWED_TOOLS = {"AskUserQuestion": "question", "ExitPlanMode": "plan"}
+# Agents never hold Meridian's Linear key: a command that names its Keychain item waits for the owner,
+# once quotes and line continuations are gone. Best effort: a script file still slips through.
+LINEAR_KEY = re.compile(r"local\.meridian\.linear", re.I)
+KEY_HELD = ("This command names Meridian's Linear API key in the Keychain. Agents never hold that key, "
+            "so Meridian holds the command for you.")
 TRIGGERS = {"PermissionRequest": "permission", "PermissionDenied": "denied", "Stop": "stop"}
 APPROVED = "Approved by Meridian."
 CONTINUING = "Claude is continuing after auto mode blocked an action."
@@ -100,7 +105,25 @@ def after_approval(bridge, key, verdict, tool, stream=None):
         workstream_log.record(f"manager evidence verdict={verdict} failed type={type(exc).__name__}")
 
 
+def key_access(event):
+    """The owner's gate on Meridian's Linear key, decided before and without the manager; None when it does not apply."""
+    name = event.get("hook_event_name")
+    if name not in ("PreToolUse", "PermissionRequest", "PermissionDenied") or event.get("tool_name") != "Bash":
+        return None
+    tool_input = event.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else tool_input
+    if not LINEAR_KEY.search(re.sub(r"\\\n|[\\'\"`\s]", "", str(command or ""))):
+        return None
+    if name != "PreToolUse":
+        return NOTHING  # The owner answers the prompt; the manager never approves it.
+    return Outcome(pre_tool("ask", permissionDecisionReason=KEY_HELD), "Needs you",
+                   "Approve or reject the agent's command that reads Meridian's Linear key.")
+
+
 def review(bridge, key, sid, event):
+    held = key_access(event)
+    if held is not None:
+        return status(held, bool(event.get("agent_id")))
     name = event.get("hook_event_name")
     if name == "UserPromptSubmit":
         with transaction(bridge) as db:

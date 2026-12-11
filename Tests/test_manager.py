@@ -712,6 +712,28 @@ class LinearWritesTests(Fixture):
                     "PreToolUse", tool_name=tool, tool_input=tool_input)), manager.NOTHING)
         self.consult.assert_not_called()
 
+    def test_reading_meridians_linear_key_waits_for_the_owner(self):
+        for command in ("security find-generic-password -s local.meridian.linear -a comments -w",
+                        "security find-generic-password -s 'local.meri''dian.linear' -w",
+                        "security find-generic-password \\\n  -s LOCAL.MERIDIAN.LINEAR -w"):
+            with self.subTest(command=command):
+                outcome = manager.review(self.bridge, "t1", "s", self.event(
+                    "PreToolUse", tool_name="Bash", tool_input={"command": command}))
+                self.assertEqual(outcome.output["hookSpecificOutput"]["permissionDecision"], "ask")
+                self.assertEqual(outcome.state, "Needs you")
+        self.consult.assert_not_called()
+
+    def test_the_manager_never_approves_reading_the_key(self):
+        tool_input = {"command": "security find-generic-password -s local.meridian.linear -w"}
+        self.consult.return_value = {"verdict": "allow", "summary": "Fine.", "message": ""}
+        with self.db() as db:
+            store.approve(db, "t1", "Bash", tool_input)
+        for name in ("PermissionRequest", "PermissionDenied"):
+            with self.subTest(event=name):
+                self.assertEqual(manager.review(self.bridge, "t1", "s", self.event(
+                    name, tool_name="Bash", tool_input=tool_input, permission_mode="auto")), manager.NOTHING)
+        self.consult.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

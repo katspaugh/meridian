@@ -137,7 +137,7 @@ GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgre
                        "stat", "du", "cut", "tr", "echo", "basename", "dirname", "realpath", "readlink", "cd"})
 READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
                     "Answer from what you can read.")
-GATE_FAILED = "Meridian could not check whether this terminal is a read-only question, so this tool call waits for you."
+GATE_FAILED = "Meridian could not check this tool call against its read-only and Linear key guards, so it waits for you."
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
                   "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
@@ -845,15 +845,16 @@ def interrupted(signum, frame):
 
 def hook(key, sid, mode=""):
     event = json.load(sys.stdin)
-    # The read-only gate holds in every session this process starts, including one after /clear.
+    # The read-only and Linear key gates hold in every session this process starts, including one after /clear.
     try:
         held = question_gate(key, event, mode == "question")
         if held is not None and held.output is not None:
             # A question's denial is printed before any database work, so no later failure can lose it.
             print(json.dumps(held.output))
             return
+        held = held if held is not None else manager.key_access(event)
     except Exception as error:
-        trace.record(f"question gate failed type={type(error).__name__}")
+        trace.record(f"owner gate failed type={type(error).__name__}")
         # Fail closed: a tool call the gate could not judge waits for the owner.
         held = manager.Outcome(manager.pre_tool("ask", permissionDecisionReason=GATE_FAILED), None, None) \
             if event.get("hook_event_name") == "PreToolUse" else None
