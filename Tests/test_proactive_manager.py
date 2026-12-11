@@ -16,9 +16,9 @@ class ProactiveTests(Fixture):
         return dict(dict(stream='w1', terminal='t1', kind='next', text='Tests pass. Ship it?', newSubject=False,
                          buttons=[dict(label='Later', action='later', terminal='', value='')]), **changes)
 
-    def accept(self, item, trigger='sweep'):
+    def accept(self, item, trigger='sweep', **kwargs):
         with self.db() as db:
-            manager.accept_messages(db, {'messages': [item]}, self.rows, trigger, 'w1')
+            manager.accept_messages(db, {'messages': [item]}, self.rows, trigger, 'w1', **kwargs)
             return store.messages(db)
 
     def messages(self):
@@ -316,6 +316,83 @@ class ProactiveTests(Fixture):
         again, = poll(headRefOid='def456')
         self.assertGreater(again['revision'], msg['revision'])
 
+    def test_card_is_withdrawn_when_a_new_head_is_not_ready(self):
+        msg, = self.poll()
+        self.assertEqual((msg['head'], msg['pull']), ('abc', self.PR))
+        # A push while the card is up: the new head's checks are still running, so the card comes down.
+        self.assertEqual(self.poll(head='def', finished=1), [])
+        self.assertEqual(self.poll(head='def', finished=1), [])
+        again, = self.poll(head='def')
+        self.assertEqual((again['id'], again['head']), (msg['id'], 'def'))
+        self.assertGreater(again['revision'], msg['revision'])
+
+    def test_card_is_withdrawn_when_a_gate_fails_and_restored_without_a_new_revision(self):
+        msg, = self.poll()
+        for changes in (dict(failed=1), dict(attention=['Merge conflict']), dict(attention=['Changes requested']),
+                        dict(state='DRAFT'), dict(finished=1)):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.poll(**changes), [])
+                back, = self.poll()
+                # The same card returns at the same revision, so the app does not notify a second time.
+                self.assertEqual((back['id'], back['revision']), (msg['id'], msg['revision']))
+        self.rows[0]['terminals'][0]['state'] = 'Working'
+        self.assertEqual(self.poll(), [])
+        self.rows[0]['terminals'][0]['state'] = 'Review'
+        self.assertEqual([m['revision'] for m in self.poll()], [msg['revision']])
+
+    def test_card_is_withdrawn_when_a_new_review_round_starts(self):
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+        with patch('workstream_review.current_revision', return_value='r1') as current:
+            msg, = self.poll()
+            for status in ('Reviewing', 'Changes requested'):
+                self.rows[0]['reviewHistory'] = [dict(status=status, revision='r2'), dict(status='Passed', revision='r1')]
+                self.assertEqual(self.poll(), [])
+            self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r2')] + self.rows[0]['reviewHistory']
+            self.assertEqual([m['id'] for m in self.poll()], [msg['id']])
+        # git ran once, when the head was signalled; watching a signalled card runs only the cheap gates.
+        self.assertEqual(current.call_count, 1)
+
+    def test_card_hidden_with_later_is_not_restored(self):
+        msg, = self.poll()
+        self.assertTrue(manager.message_action(self.bridge, msg['id'], msg['revision'], 'later', 2))
+        self.assertEqual(self.poll(failed=1), [])
+        self.assertEqual(self.poll(), [])
+
+    def test_withdrawal_only_touches_its_own_pull_request(self):
+        other = 'https://github.com/o/r/pull/13'
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
+        manager.pull_messages(self.bridge, {self.PR: self.READY, other: dict(self.READY, failed=1)})
+        self.assertEqual([m['pull'] for m in self.messages()], [self.PR])
+        manager.pull_messages(self.bridge, {self.PR: self.READY, other: dict(self.READY, failed=1)})
+        self.assertEqual([m['pull'] for m in self.messages()], [self.PR])
+
+    def pause(self, value):
+        with self.db() as db:
+            store.set_setting(db, 'paused', value)
+
+    def test_paused_manager_still_withdraws_but_posts_and_restores_nothing(self):
+        msg, = self.poll()
+        self.pause('1')
+        self.assertEqual([m['id'] for m in self.poll()], [msg['id']])
+        self.assertEqual(self.poll(failed=1), [])
+        self.assertEqual(self.poll(), [])  # Paused: no restore.
+        self.pause('0')
+        self.assertEqual([m['revision'] for m in self.poll()], [msg['revision']])
+        self.pause('1')
+        self.assertEqual(self.poll(head='def'), [])  # A push while paused takes the old head's card down.
+        self.assertEqual(self.poll(head='def'), [])
+        self.pause('0')
+        again, = self.poll(head='def')
+        self.assertGreater(again['revision'], msg['revision'])
+
+    def test_withdrawn_card_is_not_the_owners_later_and_has_no_live_merge(self):
+        msg, = self.poll()
+        self.assertEqual(self.poll(head='def', finished=1), [])
+        with self.db() as db:
+            self.assertEqual(store.messages(db, hidden=True), [])  # The sweep reads these as "Owner said Later".
+        self.assertFalse(manager.message_action(self.bridge, msg['id'], msg['revision'], 'tell', 0))
+        self.assertEqual(self.run.call_args_list, [])
+
     def test_without_head_keeps_transition_rule(self):
         green = dict(self.READY)
         del green['head']
@@ -337,9 +414,16 @@ class ProactiveTests(Fixture):
         for trigger in ('stop', 'sweep', 'chat'):
             with self.subTest(trigger=trigger):
                 self.assertEqual(self.accept(self.item(kind='ready'), trigger=trigger), [])
-        # The pull trigger carries nothing but ready cards.
-        self.assertEqual(self.accept(self.item(kind='next'), trigger='pull'), [])
-        self.assertEqual([m['kind'] for m in self.accept(self.item(kind='ready'), trigger='pull')], ['ready'])
+        # Only the internal gated argument, which pull_messages alone passes, admits them; it admits nothing else.
+        self.assertEqual(self.accept(self.item(kind='next'), gated=True), [])
+        self.assertEqual([m['kind'] for m in self.accept(self.item(kind='ready'), gated=True)], ['ready'])
+
+    def test_pull_messages_posts_through_the_gated_path(self):
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]
+        with patch.object(manager, 'accept_messages') as accept:
+            manager.pull_messages(self.bridge, {self.PR: self.READY})
+        self.assertEqual(accept.call_args.kwargs, {'gated': True})
+        self.assertEqual(accept.call_args.args[3], 'sweep')
 
     def test_sweep_reply_with_ready_kind_is_dropped(self):
         self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]

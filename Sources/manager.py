@@ -748,7 +748,8 @@ def project_context(bridge, rows):
     return MESSAGE_GUIDE + '\n'.join(parts)
 
 
-def accept_messages(db, reply, rows, trigger, stream=None):
+def accept_messages(db, reply, rows, trigger, stream=None, gated=False):
+    """`gated` is internal: only pull_messages sets it, after every merge gate passed, to post `ready` cards."""
     if store.paused(db):
         return
     known = {r['id']: r for r in rows if r.get('state') != 'Done'}
@@ -757,12 +758,11 @@ def accept_messages(db, reply, rows, trigger, stream=None):
         if not isinstance(raw, dict):
             continue
         sid, kind, text = raw.get('stream'), raw.get('kind'), raw.get('text')
-        if not isinstance(sid, str) or sid not in known or kind not in ('status', 'next', 'reminder', 'rule', 'ready'):
+        # A model reply can never say a pull request is ready to merge, and the gated path posts nothing else.
+        allowed = ('ready',) if gated else ('status', 'next', 'reminder', 'rule')
+        if not isinstance(sid, str) or sid not in known or kind not in allowed:
             continue
         if trigger == 'stop' and (sid != stream or kind not in ('status', 'next')):
-            continue
-        # Only pull_messages, after every merge gate passed, may say a pull request is ready to merge.
-        if (kind == 'ready') != (trigger == 'pull'):
             continue
         if not isinstance(text, str) or not text.strip():
             continue
@@ -816,7 +816,8 @@ def accept_messages(db, reply, rows, trigger, stream=None):
                                   buttons=clean_buttons, newSubject=raw.get('newSubject') is True,
                                   project=project, rule=rule if kind == 'rule' else '',
                                   # A new pull request head changes the body, so its card gets a new revision.
-                                  **({'head': str(raw.get('head') or '')[:64]} if kind == 'ready' else {})))
+                                  **({'head': str(raw.get('head') or '')[:64], 'pull': str(raw.get('pull') or '')[:2000]}
+                                     if kind == 'ready' else {})))
 
 
 def message_action(bridge, message_id, revision, action, index=None, owner=True):
@@ -901,15 +902,45 @@ def ready_note(row, pull, current_revision):
     return 'CI green, no conflicts, Reviewer passed.'
 
 
+def ready_card(db, stream, url, hidden=False):
+    return next((m for m in store.messages(db, hidden=hidden)
+                 if m['stream'] == stream and m['kind'] == 'ready' and m.get('pull') == url), None)
+
+
+# Withdrawn, not deferred: the sweep shows Manager only hidden=1 cards, as the owner's Later.
+WITHDRAWN = 2
+
+
+def withdraw_ready(db, stream, url, withdrawn_key):
+    """Hide an open ready card whose pull request is no longer ready, and remember it for its own head."""
+    card = ready_card(db, stream, url)
+    if card is None:
+        return
+    db.execute('UPDATE manager_messages SET hidden=? WHERE id=? AND revision=?', (WITHDRAWN, card['id'], card['revision']))
+    store.set_setting(db, withdrawn_key, json.dumps([card['id'], card['revision'], card.get('head', '')]))
+
+
+def restore_ready(db, withdrawn_key, head):
+    """Show a withdrawn card again when its own head is ready again: same revision, so no second notification.
+    A card the owner hid with Later was never withdrawn and stays hidden."""
+    withdrawn = store.loads(store.setting(db, withdrawn_key), [])
+    if len(withdrawn) == 3 and withdrawn[2] == head:
+        db.execute('UPDATE manager_messages SET hidden=0 WHERE id=? AND revision=? AND hidden=?', (*withdrawn[:2], WITHDRAWN))
+    store.set_setting(db, withdrawn_key, '')
+
+
 def pull_messages(bridge, found):
-    """Use existing poll results, never a second network lookup. One card per pull request head."""
+    """Use existing poll results, never a second network lookup. One card per pull request head.
+
+    A card stays up only while its pull request is ready for the head it names: a new push or a failing gate
+    withdraws it, so a card saying Reviewer passed never offers Merge for a different head. A paused Manager posts
+    and restores nothing but still withdraws."""
     import workstream_review
     with bridge.bridge_lock():
         rows = bridge.streams()
     candidates = []
     with transaction(bridge) as db:
-        if store.paused(db):
-            return
+        paused = store.paused(db)
         # The parent agent merges its sub-workstreams' pull requests; the owner gets no Merge button for them,
         # even where a parent has also collected the link.
         sub_urls = {link.get('url') for row in rows if row.get('parentStream') for link in row.get('links', [])}
@@ -924,6 +955,10 @@ def pull_messages(bridge, found):
                 if not isinstance(pull, dict):
                     continue
                 head = pull.get('head') if isinstance(pull.get('head'), str) else ''
+                if paused:
+                    if ready_card(db, row['id'], url) is not None:
+                        candidates.append((row, url, pull, '', head, True))
+                    continue
                 key = 'pr_ready:' + row['id'] + ':' + url
                 previous = store.setting(db, key)
                 if previous is None and store.setting(db, 'pr_green:' + row['id'] + ':' + url) == '1':
@@ -932,26 +967,50 @@ def pull_messages(bridge, found):
                     store.set_setting(db, key, (head or '1') if green else '0')
                     if green:
                         continue
-                if head and previous == head:
-                    continue
-                candidates.append((row, url, pull, key, head))
+                signalled = bool(head) and previous == head
+                if signalled:
+                    # Watch a signalled head only while its card is up or withdrawn, so it can come down or back.
+                    withdrawn = store.loads(store.setting(db, 'pr_withdrawn:' + row['id'] + ':' + url), [])
+                    if ready_card(db, row['id'], url) is None and withdrawn[2:] != [head]:
+                        continue
+                candidates.append((row, url, pull, key, head, signalled))
+
+    def revision(row, signalled):
+        if signalled:
+            # The revision was checked when this head was signalled; rechecking runs only the gates without git.
+            return lambda: (row.get('reviewHistory') or [{}])[0].get('revision')
+        return lambda: workstream_review.current_revision(bridge, row['id'])
     # Readiness runs git for the review revision, so no transaction is open here.
-    decided = [(row, url, key, head, ready_note(row, pull, lambda row=row: workstream_review.current_revision(bridge, row['id'])))
-               for row, url, pull, key, head in candidates]
+    decided = [(row, url, key, head, ready_note(row, pull, revision(row, signalled)))
+               for row, url, pull, key, head, signalled in candidates]
     with transaction(bridge) as db:
-        if store.paused(db):
-            return
+        paused = store.paused(db)
         for row, url, key, head, note in decided:
+            withdrawn_key = 'pr_withdrawn:' + row['id'] + ':' + url
+            if paused:
+                card = ready_card(db, row['id'], url)
+                if card is not None and (note is None or card.get('head', '') != head):
+                    withdraw_ready(db, row['id'], url, withdrawn_key)
+                continue
+            if not key:
+                continue  # Paused when this was read: watched for withdrawal only.
             previous = store.setting(db, key)
+            if note is None:
+                withdraw_ready(db, row['id'], url, withdrawn_key)
+                if not head:
+                    store.set_setting(db, key, '0')
+                continue
             if head:
-                if note is None or previous == head:
+                if previous == head:
+                    restore_ready(db, withdrawn_key, head)
                     continue
                 store.set_setting(db, key, head)
             else:
                 # Without a head, keep the not-ready to ready transition rule.
-                store.set_setting(db, key, '1' if note else '0')
-                if note is None or previous == '1':
+                store.set_setting(db, key, '1')
+                if previous == '1':
                     continue
+            store.set_setting(db, withdrawn_key, '')
             terminal = next((t['id'] for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex')), '')
             buttons = [dict(label='Open', action='open', terminal='', value=url),
                        dict(label='Later', action='later', terminal='', value='')]
@@ -960,7 +1019,8 @@ def pull_messages(bridge, found):
                                        value=MERGE_PROMPT + url))
             text = 'PR #' + url.rstrip('/').split('/')[-1] + ' is ready to merge. ' + note
             accept_messages(db, {'messages': [dict(stream=row['id'], terminal=terminal, kind='ready', text=text,
-                                                   buttons=buttons, newSubject=True, head=head)]}, rows, 'pull')
+                                                   buttons=buttons, newSubject=True, head=head, pull=url)]},
+                            rows, 'sweep', gated=True)
 
 
 def planned_reminder(bridge, key, sid):
