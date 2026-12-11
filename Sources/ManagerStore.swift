@@ -110,6 +110,13 @@ struct ManagerMessage: Decodable, Identifiable {
     let stream, terminal, kind, text, rule: String
     let seen: Bool
     let buttons: [ManagerButton]
+    /// The pull request head a "ready" card names; the message body persists it. Absent on other kinds.
+    var head: String? = nil
+
+    /// One notification per pull request head. Without a head, one per revision.
+    var readyNotificationID: String {
+        if let head, !head.isEmpty { "ready/\(id)/\(head)" } else { "ready/\(id)/\(revision)" }
+    }
 }
 
 struct ManagerMessageCard: View {

@@ -426,6 +426,23 @@ class ProactiveTests(Fixture):
         self.assertEqual((newer['id'], newer['head']), (msg['id'], 'def'))
         self.assertGreater(newer['revision'], msg['revision'])
 
+    def test_same_head_text_refresh_keeps_the_head_the_app_notifies_on(self):
+        # The app keys its notification on ready/<id>/<head>, read from manager-state; a text refresh keeps both.
+        def card():
+            return next(m for m in manager.state(self.bridge)['messages'] if m['kind'] == 'ready')
+        self.poll()
+        before = card()
+        self.assertEqual((before['head'], before['text']),
+                         ('abc', 'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.'))
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1', awaitingDelivery=False)]
+        with patch('workstream_review.current_revision', return_value='r1'):
+            self.poll()
+            after = card()
+            self.assertEqual((after['id'], after['head']), (before['id'], 'abc'))
+            self.assertEqual(after['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
+            self.poll(head='def')
+        self.assertEqual((card()['id'], card()['head']), (before['id'], 'def'))  # A push names a new head.
+
     def test_card_hidden_with_later_is_not_restored(self):
         msg, = self.poll()
         self.assertTrue(manager.message_action(self.bridge, msg['id'], msg['revision'], 'later', 2))

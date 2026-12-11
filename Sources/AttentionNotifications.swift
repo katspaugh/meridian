@@ -197,15 +197,16 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
         }
     }
 
-    /// Posts one notification per revision of each "ready to merge" card. Manager keeps one card per workstream
-    /// and bumps its revision for a new pull request head, so a new push notifies again and a restart does not.
+    /// Posts one notification per pull request head of each "ready to merge" card, keyed ready/<id>/<head>
+    /// (ready/<id>/<revision> only when the card names no head). A new push notifies again; a text refresh or a new
+    /// revision on the same head, and a restart, do not.
     func notifyReady(_ messages: [ManagerMessage], streams: [Stream]) async {
         var presented = UserDefaults.standard.stringArray(forKey: readyDefaultsKey) ?? []
-        let ready = messages.filter { $0.kind == "ready" && !presented.contains("ready/\($0.id)/\($0.revision)") }
+        let ready = messages.filter { $0.kind == "ready" && !presented.contains($0.readyNotificationID) }
         guard !ready.isEmpty, await center.notificationSettings().authorizationStatus == .authorized else { return }
         for message in ready {
             guard let stream = streams.first(where: { $0.id == message.stream }) else { continue }
-            let id = "ready/\(message.id)/\(message.revision)"
+            let id = message.readyNotificationID
             let content = UNMutableNotificationContent()
             content.title = stream.title
             content.subtitle = "Ready to merge"
