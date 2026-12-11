@@ -40,8 +40,9 @@ ROLE = ("You are Retro, Meridian's retrospective bot. Read the review findings, 
         "as evidence; use review 0 for a blocker. Omit the fields that do not apply to a proposal's kind; never "
         "send null. Your proposals are suggestions: the owner applies or rejects "
         "each one. You may also propose a positive project rule from a practice that successful workstreams "
-        "(review passed by the second round, then merged) followed. Base it on at least two separate workstreams, at least one of them successful; the others may "
-        "be review findings that show the practice was missing. Cite each success by its review id.")
+        "(review passed by the second round, then merged) followed. Base it on at least two separate workstreams, "
+        "at least one of them successful; the others may be review findings that show the practice was missing. "
+        "Cite each success by its review id. Never cite a success for a Reviewer instructions change.")
 
 
 def initialize(db):
@@ -201,12 +202,13 @@ def build_input(bridge, since):
         candidates = []
         for review, stream, owner in successes(db, store.setting(db, workflow_data.VIEWER, ""), review_buddy,
                                                MAX_SUCCESSES):
-            packet, provider, model, owner_provider = db.execute(f"""SELECT r.packet, {recorded}, t.provider
-                FROM workstream_reviews r LEFT JOIN workstream_terminals t ON t.id=r.owner WHERE r.id=?""",
-                                                                 (review,)).fetchone()
-            # The oldest prompt Meridian still keeps for the owner terminal; often gone for older workstreams.
-            prompt = db.execute("SELECT text FROM manager_prompts WHERE terminal=? ORDER BY id LIMIT 1",
-                                (owner,)).fetchone()
+            packet, provider, model, owner_provider, created = db.execute(f"""SELECT r.packet, {recorded},
+                t.provider, r.created FROM workstream_reviews r LEFT JOIN workstream_terminals t ON t.id=r.owner
+                WHERE r.id=?""", (review,)).fetchone()
+            # The oldest prompt Meridian still keeps for the owner terminal from before the passing round; often
+            # gone for older workstreams, since only the latest prompts per project are kept.
+            prompt = db.execute("SELECT text FROM manager_prompts WHERE terminal=? AND time<=? ORDER BY id LIMIT 1",
+                                (owner, created)).fetchone()
             candidates.append((review, stream, project(stream), dict(provider=provider or owner_provider or "unknown",
                                                                      model=model), packet, prompt[0] if prompt else ""))
         affected = {item["project"] for item in findings + blockers}
@@ -241,10 +243,12 @@ def build_input(bridge, since):
 
 
 def accept(data, proposal):
-    """A validated proposal row, or None. Evidence must name reviews and streams Retro was shown."""
+    """A validated proposal row, or None. Evidence must name reviews and streams Retro was shown.
+
+    Successes back only project rules: a Reviewer instructions change counts findings, disagreements and blockers."""
     known = {(f["stream"], f["review"]) for f in data["findings"] + data["disagreements"]}
     known |= {(b["stream"], 0) for b in data["blockers"]}
-    passed = {(s["stream"], s["review"]) for s in data["successes"]}
+    passed = {(s["stream"], s["review"]) for s in data["successes"]} if proposal.get("kind") == "project_rule" else set()
     known |= passed
     evidence = []
     for item in proposal.get("evidence", []):

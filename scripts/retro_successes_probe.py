@@ -46,10 +46,12 @@ def diagnose(path):
         complete = {}  # stream: [(result, review)] of complete rounds, oldest first, across owner terminals
         rounds = {}
         packets = []
+        packet_of = {}
         for review, stream, packet in db.execute("SELECT id,stream,packet FROM workstream_reviews ORDER BY created,id"):
             found = statuses.get(review, [])
             rounds.setdefault(stream, []).append(found)
             packets.append(packet)
+            packet_of[review] = packet
             result = workflow_scores.round_result(found)
             if result != "incomplete":
                 complete.setdefault(stream, []).append((result, review))
@@ -73,10 +75,16 @@ def diagnose(path):
     for label, streams in (("all streams", set(complete)), ("merged streams", set(complete) & merged)):
         print(f"complete rounds per stream, {label} ({len(streams)}):",
               dict(sorted(Counter(outcome(complete[s]) for s in streams).items())))
-    early = {s: next(review for result, review in complete[s][:retro.SUCCESS_ROUNDS] if result == "passed")
-             for s in set(complete) & merged if outcome(complete[s]).startswith("passed in round")}
+    passing = {s: next(review for result, review in complete[s][:retro.SUCCESS_ROUNDS] if result == "passed")
+               for s in complete if outcome(complete[s]).startswith("passed in round")}
+    early = {s: review for s, review in passing.items() if s in merged}
     print(f"merged streams passing by round {retro.SUCCESS_ROUNDS}: {len(early)}; "
           f"their passing round already assessed: {sum(review in assessed for review in early.values())}")
+    for stream, review in sorted(passing.items(), key=lambda item: item[1]):
+        packet = packet_of[review]
+        print(f"passing round {review} ({stream}, merged by the viewer: {stream in merged}): packet folder exists: "
+              f"{bool(packet) and Path(packet).is_dir()}; handoff.json has a readable string request: "
+              f"{retro.handoff_request(packet) is not None}")
     # Why a merged stream has no complete round: no review rows at all, review rows without any reviewer
     # rows, or rounds whose reviewers are all still queued/reviewing or failed.
     reasons = Counter()

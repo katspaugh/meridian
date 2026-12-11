@@ -415,9 +415,9 @@ class RetroRunTests(RetroFixture):
 
 class RetroSuccessTests(RetroFixture):
     """Workstreams whose review passed by round 2 and whose PR the viewer merged."""
-    def prompt(self, terminal, text, project=None):
+    def prompt(self, terminal, text, now=50, project=None):
         with self.db() as db:
-            store.record_prompt(db, project or self.project, terminal, text)
+            store.record_prompt(db, project or self.project, terminal, text, now=now)
 
     def test_first_pass_merged_stream_is_a_success(self):
         self.prompt("w1-t", "Build the migration with a rollback.")
@@ -437,6 +437,21 @@ class RetroSuccessTests(RetroFixture):
         self.assertEqual(set(entry), {"review", "stream", "project", "implementer", "request", "owner_prompt"})
         self.assertIn(review, data["_assessed"])
         self.assertEqual((data["findings"], data["blockers"]), ([], []))
+
+    def test_owner_prompt_is_the_oldest_kept_before_the_passing_round(self):
+        self.prompt("w1-t", "Written after the review passed.", now=900)
+        passed = self.success("w1", 500)
+        self.assertEqual(retro.build_input(self.bridge, 0)["successes"][0]["owner_prompt"], "")
+        self.prompt("w1-t", "Also later.", now=950)
+        with self.db() as db:  # A kept prompt from before the round, though stored after the later ones.
+            db.execute("INSERT INTO manager_prompts (project,terminal,time,text) VALUES (?,?,?,?)",
+                       (self.project, "w1-t", 400, "Start with a reversible migration."))
+            db.execute("INSERT INTO manager_prompts (project,terminal,time,text) VALUES (?,?,?,?)",
+                       (self.project, "w1-t", 500, "Then hand off."))
+        entry = retro.build_input(self.bridge, 0)["successes"][0]
+        self.assertEqual(entry["review"], passed)
+        self.assertIn("Start with a reversible migration.", entry["owner_prompt"])
+        self.assertNotIn("after the review", entry["owner_prompt"])
 
     def test_owner_prompt_is_empty_when_none_is_kept(self):
         self.success("w1", 500)
@@ -601,6 +616,21 @@ class RetroSuccessTests(RetroFixture):
         self.assertEqual(mixed["evidence"], [dict(stream="w1", review=s1, kind="success"),
                                              dict(stream="w3", review=finding)])
         self.assertIn("at least two separate workstreams, at least one of them successful", retro.ROLE)
+
+    def test_successes_never_back_reviewer_instructions(self):
+        s1, s2 = self.success("w1", 500), self.success("w2", 600)
+        f3 = self.changes("w3", 700)
+        f1 = self.changes("w1", 800)
+        data = retro.build_input(self.bridge, 0)
+        edit = lambda *evidence: dict(kind="reviewer_instructions", instructions="Review the change.\nCheck rollbacks.",
+                                      rationale="r", evidence=list(evidence))
+        self.assertIsNone(retro.accept(data, edit(dict(stream="w1", review=s1), dict(stream="w2", review=s2))))
+        # A success beside one finding leaves a single workstream of evidence.
+        self.assertIsNone(retro.accept(data, edit(dict(stream="w2", review=s2), dict(stream="w3", review=f3))))
+        row = retro.accept(data, edit(dict(stream="w2", review=s2), dict(stream="w1", review=f1),
+                                      dict(stream="w3", review=f3)))
+        self.assertEqual(row["evidence"], [dict(stream="w1", review=f1), dict(stream="w3", review=f3)])
+        self.assertIn("Never cite a success for a Reviewer instructions change.", retro.ROLE)
 
     def test_missing_merge_table_means_no_successes(self):
         """A data directory the sidebar refresh has not initialized yet has no pr_merges table."""
