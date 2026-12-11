@@ -108,6 +108,8 @@ struct WorkflowSummary: Decodable, Equatable {
 struct RetroEvidence: Codable, Hashable {
     let stream: String
     let review: Int
+    /// "success" for a workstream that passed its first review and was merged; absent for findings and blockers.
+    var kind: String? = nil
 }
 
 struct RetroProposal: Decodable, Identifiable, Equatable {

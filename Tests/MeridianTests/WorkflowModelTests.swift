@@ -23,7 +23,7 @@ private let emptySummary = #"""
 """#
 
 private let retroWithProposals = #"""
-{"enabled": false, "schedule": "weekly", "threshold": 5, "last_run": 1796637982.672704, "error": "", "counts": {"proposed": 3, "accepted": 0, "rejected": 1}, "pending": [{"id": 1, "kind": "project_rule", "project": "/Users/example/Projects/acme-web", "label": "acme-web", "text": "Cover each API error path with a test before handing off.", "rationale": "Reviewers requested changes for untested error paths in two workstreams.", "evidence": [{"stream": "mx-50z", "review": 2}, {"stream": "mx-fgi", "review": 7}], "base": "\n## Standing rule\n\nEvery migration ships with a test.\n", "status": "pending", "created": 1796807182.672704}, {"id": 2, "kind": "reviewer_instructions", "project": "", "label": "", "text": "Review the change.\n\nCheck that every new error path has a test.", "rationale": "Both reviewers missed untested error paths until the second round.", "evidence": [{"stream": "mx-50z", "review": 2}, {"stream": "mx-fgi", "review": 0}], "base": "Review the change.", "status": "pending", "created": 1796807282.672704}]}
+{"enabled": false, "schedule": "weekly", "threshold": 5, "last_run": 1796637982.672704, "error": "", "counts": {"proposed": 3, "accepted": 0, "rejected": 1}, "pending": [{"id": 1, "kind": "project_rule", "project": "/Users/example/Projects/acme-web", "label": "acme-web", "text": "Cover each API error path with a test before handing off.", "rationale": "Reviewers requested changes for untested error paths in two workstreams.", "evidence": [{"stream": "mx-50z", "review": 2}, {"stream": "mx-fgi", "review": 7, "kind": "success"}], "base": "\n## Standing rule\n\nEvery migration ships with a test.\n", "status": "pending", "created": 1796807182.672704}, {"id": 2, "kind": "reviewer_instructions", "project": "", "label": "", "text": "Review the change.\n\nCheck that every new error path has a test.", "rationale": "Both reviewers missed untested error paths until the second round.", "evidence": [{"stream": "mx-50z", "review": 2}, {"stream": "mx-fgi", "review": 0}], "base": "Review the change.", "status": "pending", "created": 1796807282.672704}]}
 """#
 
 private let emptyRetro = #"""
@@ -73,6 +73,7 @@ private func object(_ value: some Encodable) throws -> NSDictionary {
     #expect(retro.pending.count == 2)
     #expect(retro.pending[0].isRule && retro.pending[0].label == "acme-web")
     #expect(retro.pending[1].kind == "reviewer_instructions" && !retro.pending[1].isRule)
+    #expect(retro.pending[0].evidence.map(\.kind) == [nil, "success"])
     #expect(retro.pending[1].evidence == [RetroEvidence(stream: "mx-50z", review: 2), RetroEvidence(stream: "mx-fgi", review: 0)])
     #expect(retro.counts == .init(proposed: 3, accepted: 0, rejected: 1))
 }
