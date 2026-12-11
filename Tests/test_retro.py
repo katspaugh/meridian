@@ -419,7 +419,7 @@ class RetroSuccessTests(RetroFixture):
         with self.db() as db:
             store.record_prompt(db, project or self.project, terminal, text, now=now)
 
-    def test_first_pass_merged_stream_is_a_success(self):
+    def test_round_one_pass_merged_stream_is_an_early_pass_success(self):
         self.prompt("w1-t", "Build the migration with a rollback.")
         self.prompt("w1-t", "Now run the tests.")
         self.prompt("w2-t", "Another terminal's prompt.")
@@ -442,14 +442,21 @@ class RetroSuccessTests(RetroFixture):
         self.prompt("w1-t", "Written after the review passed.", now=900)
         passed = self.success("w1", 500)
         self.assertEqual(retro.build_input(self.bridge, 0)["successes"][0]["owner_prompt"], "")
-        self.prompt("w1-t", "Also later.", now=950)
-        with self.db() as db:  # A kept prompt from before the round, though stored after the later ones.
-            db.execute("INSERT INTO manager_prompts (project,terminal,time,text) VALUES (?,?,?,?)",
-                       (self.project, "w1-t", 400, "Start with a reversible migration."))
+        # The only qualifying prompt was written at the passing round's own time: it counts.
+        with self.db() as db:
             db.execute("INSERT INTO manager_prompts (project,terminal,time,text) VALUES (?,?,?,?)",
                        (self.project, "w1-t", 500, "Then hand off."))
         entry = retro.build_input(self.bridge, 0)["successes"][0]
         self.assertEqual(entry["review"], passed)
+        self.assertIn("Then hand off.", entry["owner_prompt"])
+        # Qualifying prompts stored in reverse time order: the oldest by time wins, not the first stored.
+        self.prompt("w1-t", "Also later.", now=950)
+        with self.db() as db:
+            db.execute("INSERT INTO manager_prompts (project,terminal,time,text) VALUES (?,?,?,?)",
+                       (self.project, "w1-t", 450, "Plan the rollback."))
+            db.execute("INSERT INTO manager_prompts (project,terminal,time,text) VALUES (?,?,?,?)",
+                       (self.project, "w1-t", 400, "Start with a reversible migration."))
+        entry = retro.build_input(self.bridge, 0)["successes"][0]
         self.assertIn("Start with a reversible migration.", entry["owner_prompt"])
         self.assertNotIn("after the review", entry["owner_prompt"])
 
@@ -513,7 +520,7 @@ class RetroSuccessTests(RetroFixture):
         first = self.passed("w1", 200)
         self.assertEqual([s["review"] for s in retro.build_input(self.bridge, 0)["successes"]], [first])
 
-    def test_unfinished_or_failed_rounds_do_not_count_as_first(self):
+    def test_unfinished_or_failed_rounds_do_not_count_toward_an_early_pass(self):
         self.seed("w1", {"claude": ("Failed", ""), "codex": ("Passed", "PASS")}, 100)  # Incomplete: skipped.
         first = self.success("w1", 200)
         self.seed("w2", {"claude": ("Passed", "PASS"), "codex": ("Reviewing", "")}, 300, packet=self.packet("Wait."))

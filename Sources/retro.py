@@ -207,7 +207,7 @@ def build_input(bridge, since):
                 WHERE r.id=?""", (review,)).fetchone()
             # The oldest prompt Meridian still keeps for the owner terminal from before the passing round; often
             # gone for older workstreams, since only the latest prompts per project are kept.
-            prompt = db.execute("SELECT text FROM manager_prompts WHERE terminal=? AND time<=? ORDER BY id LIMIT 1",
+            prompt = db.execute("SELECT text FROM manager_prompts WHERE terminal=? AND time<=? ORDER BY time,id LIMIT 1",
                                 (owner, created)).fetchone()
             candidates.append((review, stream, project(stream), dict(provider=provider or owner_provider or "unknown",
                                                                      model=model), packet, prompt[0] if prompt else ""))
