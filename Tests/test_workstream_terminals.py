@@ -1007,6 +1007,15 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                 out = json.loads(self.run_hook(key, "sid", **dict(event, session_id=sid)))
                 self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
         self.review.assert_not_called()
+        self.assertEqual(self.activity(key)[0], "Needs you")
+
+    def test_key_gate_failure_still_waits_for_the_owner(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+        with patch.object(streams.manager, "key_access", side_effect=RuntimeError):
+            out = json.loads(self.run_hook(key, "sid", hook_event_name="PreToolUse", tool_name="Bash",
+                                           tool_input={"command": "ls"}))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], streams.GATE_FAILED)
 
     def test_question_gate_failure_still_waits_for_the_owner(self):
         key = self.register(provider="claude", state="Working", sid="sid")

@@ -16,11 +16,13 @@ import workstream_log
 Outcome = collections.namedtuple("Outcome", "output state detail")
 NOTHING = Outcome(None, None, None)
 REVIEWED_TOOLS = {"AskUserQuestion": "question", "ExitPlanMode": "plan"}
-# Agents never hold Meridian's Linear key: a command that names its Keychain item waits for the owner,
-# once quotes and line continuations are gone. Best effort: a script file still slips through.
-LINEAR_KEY = re.compile(r"local\.meridian\.linear", re.I)
-KEY_HELD = ("This command names Meridian's Linear API key in the Keychain. Agents never hold that key, "
-            "so Meridian holds the command for you.")
+# Agents never use Meridian's own Linear key: a command that names its Keychain item or the bridge's
+# posting commands (which post with that key) waits for the owner, once quotes and line continuations
+# are gone. The bridge also refuses agent terminals, but an agent can clear that marker, so both checks
+# stay. Best effort: a script file still slips through. Claude's own Linear tools are not held.
+LINEAR_KEY = re.compile(r"local\.meridian\.linear|linear-(?:ask|share)", re.I)
+KEY_HELD = ("This command uses Meridian's own Linear key, from the Keychain or through the app's posting "
+            "commands. Agents never hold that key, so Meridian holds the command for you.")
 TRIGGERS = {"PermissionRequest": "permission", "PermissionDenied": "denied", "Stop": "stop"}
 APPROVED = "Approved by Meridian."
 CONTINUING = "Claude is continuing after auto mode blocked an action."
@@ -117,7 +119,7 @@ def key_access(event):
     if name != "PreToolUse":
         return NOTHING  # The owner answers the prompt; the manager never approves it.
     return Outcome(pre_tool("ask", permissionDecisionReason=KEY_HELD), "Needs you",
-                   "Approve or reject the agent's command that reads Meridian's Linear key.")
+                   "Approve or reject the agent's command that uses Meridian's Linear key.")
 
 
 def review(bridge, key, sid, event):
