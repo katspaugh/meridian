@@ -10,6 +10,8 @@ Around the workstreams, Meridian runs the rest of a software factory. Bots take 
 
 *Illustrated with example data.*
 
+<p align="center"><img src="docs/images/karpathy-tweet.png" width="587" alt="Andrej Karpathy on X: &quot;Can't tell if brilliant or severe AI psychosis nice&quot;"></p>
+
 ## How work flows through Meridian
 
 Select **Workflow** above **Bots** in the sidebar to see the whole factory on one screen.
