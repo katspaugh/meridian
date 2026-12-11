@@ -6,6 +6,7 @@ The live activity.sqlite is opened read-only and copied with SQLite's backup API
 input is built from that copy. Review packets are read in place (read-only). Nothing in DATA_DIR is written and no
 bot agent runs.
 """
+from collections import Counter
 import json
 from pathlib import Path
 import sqlite3
@@ -13,7 +14,11 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+import manager_reviews  # noqa: E402
+import manager_store  # noqa: E402
 import retro  # noqa: E402
+import workflow_data  # noqa: E402
+import workflow_scores  # noqa: E402
 
 DEFAULT = Path.home() / "Library/Application Support/Meridian"
 
@@ -27,6 +32,34 @@ class CopyBridge:
         return sqlite3.connect(self.path, timeout=1)
 
 
+def diagnose(path):
+    """Why the input has the successes it has. The viewer's login itself is never printed."""
+    db = sqlite3.connect(path)
+    try:
+        viewer = manager_store.setting(db, workflow_data.VIEWER, "")
+        tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        review_buddy = {stream for stream, in db.execute(manager_reviews.STREAMS)}
+        merged = workflow_data.merged_streams(db, None, viewer, review_buddy) if "pr_merges" in tables else set()
+        statuses = {}
+        for review, status in db.execute("SELECT review,status FROM workstream_reviewers ORDER BY rowid"):
+            statuses.setdefault(review, []).append(status)
+        first = {}
+        for review, stream in db.execute("SELECT id,stream FROM workstream_reviews ORDER BY created,id"):
+            result = workflow_scores.round_result(statuses.get(review, []))
+            if stream not in first and result != "incomplete":
+                first[stream] = (result, review)
+        assessed = {review for review, in db.execute("SELECT review FROM retro_assessed")}
+    finally:
+        db.close()
+    print(f"viewer set: {bool(viewer)}; pr_merges table: {'pr_merges' in tables}; "
+          f"streams merged by the viewer outside Review buddy: {len(merged)}")
+    print("first complete round per stream, all streams:", dict(Counter(r for r, _ in first.values())))
+    print("first complete round per stream, merged streams:",
+          dict(Counter(r for s, (r, _) in first.items() if s in merged)))
+    print("merged first passes already assessed:",
+          sum(1 for s, (r, review) in first.items() if s in merged and r == "passed" and review in assessed))
+
+
 def main(source):
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / "activity.sqlite"
@@ -35,6 +68,7 @@ def main(source):
         live.backup(target)
         live.close()
         target.close()
+        diagnose(copy)
         data = retro.build_input(CopyBridge(Path(scratch), copy), 0)
         print(f"successes: {len(data['successes'])} (cap {retro.MAX_SUCCESSES}); findings: {len(data['findings'])}; "
               f"blockers: {len(data['blockers'])}; retired with the run: {len(data['_assessed'])}")

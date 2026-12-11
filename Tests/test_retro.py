@@ -454,6 +454,25 @@ class RetroSuccessTests(RetroFixture):
         self.assessed(rejected)
         self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
 
+    def test_stream_sent_back_under_another_terminal_is_not_a_success(self):
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO workstream_terminals VALUES ('w1-b','w1','codex','Agent')")
+            rejected = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created)
+                                     VALUES ('w1','w1-b','s','rev','','',100)""").lastrowid
+            db.execute("""INSERT INTO workstream_reviewers(terminal,review,provider,model,status,detail)
+                          VALUES ('review-b',?,'claude','m','Changes requested',?)""", (rejected, FINDING))
+        self.success("w1", 200)  # The owner terminal w1-t passes its own first round after w1-b was sent back.
+        self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
+
+    def test_round_without_reviewers_is_not_complete(self):
+        with self.db() as db:
+            db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created)
+                          VALUES ('w1','w1-t','s','rev',?,'',100)""", (self.packet("No reviewers ran."),))
+        self.merged("w1")
+        self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
+        first = self.passed("w1", 200)
+        self.assertEqual([s["review"] for s in retro.build_input(self.bridge, 0)["successes"]], [first])
+
     def test_unfinished_or_failed_rounds_do_not_count_as_first(self):
         self.seed("w1", {"claude": ("Failed", ""), "codex": ("Passed", "PASS")}, 100)  # Incomplete: skipped.
         first = self.success("w1", 200)

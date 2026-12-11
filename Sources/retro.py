@@ -106,11 +106,12 @@ def normal(text):
 
 
 def successes(db, viewer, exclude, limit):
-    """(review, stream, owner) for each first complete review round that passed, newest first.
+    """(review, stream, owner) for each stream whose first complete review round passed, newest first.
 
-    The first complete round of each (stream, owner terminal) is found over the whole history, as
-    workflow_scores cuts episodes, so a stream sent back before it passed never counts. The stream's PR
-    must be merged by the viewer, outside `exclude` (Review buddy streams). Assessed rounds are skipped."""
+    The stream's first complete round is found over its whole history and across all its owner terminals,
+    so a stream sent back before it passed never counts, whichever terminal was sent back. Round results
+    follow workflow_scores. The stream's PR must be merged by the viewer, outside `exclude` (Review buddy
+    streams). A stream whose first round is already assessed is skipped."""
     import workflow_data
     import workflow_scores
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_merges'").fetchone():
@@ -124,13 +125,14 @@ def successes(db, viewer, exclude, limit):
     first = {}
     for review, stream, owner, created in db.execute(
             "SELECT id,stream,owner,created FROM workstream_reviews ORDER BY created,id"):
-        if stream not in merged or (stream, owner) in first:
+        if stream not in merged or stream in first:
             continue
+        # A round still under review, with a failed reviewer or with no reviewers is not complete.
         result = workflow_scores.round_result(statuses.get(review, []))
-        if result != "incomplete":  # A round still under review, or with a failed reviewer, is not complete.
-            first[(stream, owner)] = (result, created, review)
+        if result != "incomplete":
+            first[stream] = (result, created, review, owner)
     assessed = {review for review, in db.execute("SELECT review FROM retro_assessed")}
-    found = sorted(((created, review, stream, owner) for (stream, owner), (result, created, review) in first.items()
+    found = sorted(((created, review, stream, owner) for stream, (result, created, review, owner) in first.items()
                     if result == "passed" and review not in assessed), reverse=True)
     return [(review, stream, owner) for _, review, stream, owner in found[:limit]]
 
