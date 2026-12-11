@@ -248,6 +248,27 @@ class ReviewerTests(unittest.TestCase):
         self.assertNotEqual(row["detail"], "Reviewer could not finish. See the review in the inspector.")
         self.assertNotEqual(row["state"], "Needs you")
 
+    def test_ready_note_reads_a_real_stream_row(self):
+        # The ready-to-merge gate on a bridge.streams() row: Passed on the current tree, then a later edit.
+        self.agents = {"claude"}
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.complete_pair()
+        self.assertEqual(self.history()[0]["status"], "Passed")
+        pull = dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")
+        revision = lambda: review.current_revision(bridge, self.stream)
+        row = next(r for r in bridge.streams() if r["id"] == self.stream)
+        self.assertEqual(row["reviewHistory"][0]["status"], "Passed")
+        self.assertFalse([t for t in row["terminals"] if t["state"] == "Working"])
+        self.assertEqual(bridge.manager.ready_note(row, pull, revision), "CI green, no conflicts, Reviewer passed.")
+        (self.folder / "src").write_text("edited after the review\n")
+        row = next(r for r in bridge.streams() if r["id"] == self.stream)
+        self.assertIsNone(bridge.manager.ready_note(row, pull, revision))
+        # Only the revision gate failed: the reviewed revision still passes every other gate on this row.
+        self.assertEqual(bridge.manager.ready_note(row, pull, lambda: row["reviewHistory"][0]["revision"]),
+                         "CI green, no conflicts, Reviewer passed.")
+
     def test_no_reviewer_installed_skips_review(self):
         self.agents = set()
         self.assertIsNone(self.queue())

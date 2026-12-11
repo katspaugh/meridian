@@ -758,7 +758,7 @@ class PullTests(PullCase):
         with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
                 patch.object(substreams.links, "repository", return_value="o/r"):
             self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
-            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0)})
+            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")})
             with streams.database() as db:
                 item = next(m for m in manager_store.messages(db) if m["stream"] == self.epic and m["buttons"])
             self.assertEqual(item["buttons"][0]["label"], "Merge")
@@ -780,7 +780,7 @@ class PullTests(PullCase):
         with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
                 patch.object(substreams.links, "repository", return_value="o/r"):
             self.assertEqual(self.guard(self.epic, "gh pr merge 41 --squash"), "deny")
-            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0)})
+            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")})
             with streams.database() as db:
                 item = next(m for m in manager_store.messages(db) if m["stream"] == self.epic and m["buttons"])
             self.assertTrue(streams.manager.message_action(streams, item["id"], item["revision"], "tell", 0))
@@ -822,11 +822,11 @@ class PullTests(PullCase):
                 patch.object(substreams.links, "repository", return_value="o/r"):
             self.assertTrue(streams.manager.message_action(streams, item["id"], item["revision"], "tell", 0))
             self.approve(url, time.time() - 1801)  # The click expired before the merge ran.
-            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0)})
+            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")})
             with streams.database() as db:
                 self.assertFalse([m for m in manager_store.messages(db) if m["stream"] == self.epic and m["buttons"]])
             self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
-            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0)})
+            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")})
             with streams.database() as db:
                 again = [m for m in manager_store.messages(db) if m["stream"] == self.epic and m["buttons"]]
             self.assertEqual([m["buttons"][0]["label"] for m in again], ["Merge"])
@@ -841,7 +841,7 @@ class PullTests(PullCase):
             manager_store.set_setting(db, "epic_pr:" + self.epic, url)
             manager_store.set_setting(db, "bot_paused:manager", "0")
             streams.links.save(db, self.epic, "pr", "o/r#40", url)
-        streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0)})
+        streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")})
         with streams.database() as db:
             return next(m for m in manager_store.messages(db) if m["stream"] == self.epic and m["buttons"])
 
@@ -977,7 +977,7 @@ class RowTests(EventCase):
         url = "https://github.com/o/r/pull/12"
         with streams.database() as db:
             streams.links.save(db, self.child, "pr", "o/r#12", url)
-        found = {url: dict(state="OPEN", checks=1, finished=1, failed=0)}
+        found = {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")}
         with streams.database() as db:
             manager_store.set_setting(db, "bot_paused:manager", "0")
             streams.links.save(db, self.epic, "pr", "o/r#7", "https://github.com/o/r/pull/7")
@@ -1139,7 +1139,7 @@ class ReviewFixTests(PullCase):
             streams.links.save(db, self.child, "pr", "o/r#12", url)
             streams.links.save(db, self.epic, "pr", "o/r#12", url)
         with patch.object(streams.manager, "accept_messages") as accept:
-            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0)})
+            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")})
         accept.assert_not_called()
         streams.capture_handoff(self.child, "sid", f"Opened {url} for review.")
         self.assertEqual(self.events()[0][1], "Opened PR #12 for review.")

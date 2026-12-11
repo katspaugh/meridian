@@ -12,6 +12,10 @@ import manager_store as store
 
 
 class ProactiveTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.rows[0]['reviewHistory'] = []  # As bridge.streams() rows carry it; ready_note fails closed without it.
+
     def item(self, **changes):
         return dict(dict(stream='w1', terminal='t1', kind='next', text='Tests pass. Ship it?', newSubject=False,
                          buttons=[dict(label='Later', action='later', terminal='', value='')]), **changes)
@@ -158,7 +162,7 @@ class ProactiveTests(Fixture):
         self.assertEqual(store.tool_phrase(dict(tool_name='WebSearch', agent_id='child')), 'subagent: Searching the web')
 
     PR = 'https://github.com/o/r/pull/12'
-    READY = dict(state='OPEN', checks=2, finished=2, failed=0, head='abc')
+    READY = dict(state='OPEN', checks=2, finished=2, failed=0, head='abc', mergeable='MERGEABLE')
 
     def poll(self, **changes):
         self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]
@@ -209,6 +213,22 @@ class ProactiveTests(Fixture):
         for changes in (dict(finished=1), dict(failed=1), dict(state='MERGED'), dict(state='CLOSED')):
             with self.subTest(changes=changes):
                 self.assertEqual(self.poll(**changes), [])
+
+    def test_unknown_mergeability_waits_without_signalling_the_head(self):
+        self.assertEqual(self.poll(mergeable='UNKNOWN'), [])
+        self.assertIsNone(self.setting('pr_ready:w1:' + self.PR))
+        self.assertEqual(self.poll(mergeable=None), [])
+        self.assertIsNone(self.setting('pr_ready:w1:' + self.PR))
+        self.assertEqual(len(self.poll()), 1)
+        self.assertEqual(self.setting('pr_ready:w1:' + self.PR), 'abc')
+
+    def test_ready_note_fails_closed_without_row_fields(self):
+        for missing in ('reviewHistory', 'terminals'):
+            with self.subTest(missing=missing):
+                row = {k: v for k, v in self.rows[0].items() if k != missing}
+                self.assertIsNone(manager.ready_note(row, self.READY, lambda: 'r1'))
+        self.assertEqual(manager.ready_note(self.rows[0], self.READY, lambda: 'r1'),
+                         'CI green, no conflicts, no Meridian review.')
 
     def test_not_ready_without_checks(self):
         self.assertEqual(self.poll(checks=0, finished=0), [])
@@ -304,11 +324,16 @@ class ProactiveTests(Fixture):
             manager.pull_messages(self.bridge, {self.PR: workstream_links.summarize(self.gh(**changes))})
             return self.messages()
         running = [dict(__typename='CheckRun', name='ci', status='IN_PROGRESS', conclusion='')]
+        self.assertEqual(workstream_links.summarize(self.gh())['mergeable'], 'MERGEABLE')
+        self.assertNotIn('mergeable', workstream_links.summarize(self.gh(mergeable=None)))
         for changes in (dict(isDraft=True), dict(mergeable='CONFLICTING'), dict(reviewDecision='CHANGES_REQUESTED'),
+                        dict(mergeable='UNKNOWN'), dict(mergeable=None),
                         dict(statusCheckRollup=[]), dict(statusCheckRollup=running),
                         dict(statusCheckRollup=[dict(running[0], status='COMPLETED', conclusion='FAILURE')])):
             with self.subTest(changes=changes):
                 self.assertEqual(poll(**changes), [])
+                # Not ready leaves the head unsignalled, so it can still post once GitHub settles.
+                self.assertIsNone(self.setting('pr_ready:w1:' + self.PR))
         msg, = poll()
         self.assertEqual(msg['text'], 'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.')
         self.assertEqual(self.setting('pr_ready:w1:' + self.PR), 'abc123')
@@ -329,7 +354,7 @@ class ProactiveTests(Fixture):
     def test_card_is_withdrawn_when_a_gate_fails_and_restored_without_a_new_revision(self):
         msg, = self.poll()
         for changes in (dict(failed=1), dict(attention=['Merge conflict']), dict(attention=['Changes requested']),
-                        dict(state='DRAFT'), dict(finished=1)):
+                        dict(state='DRAFT'), dict(finished=1), dict(mergeable='UNKNOWN'), dict(mergeable=None)):
             with self.subTest(changes=changes):
                 self.assertEqual(self.poll(**changes), [])
                 back, = self.poll()

@@ -882,12 +882,18 @@ def ready_note(row, pull, current_revision):
     `current_revision` runs git and opens its own connection, so it is called last and only when it decides."""
     if not ci_green(pull):
         return None
+    # GitHub reports UNKNOWN until it has computed mergeability; only a known MERGEABLE passes.
+    if pull.get('mergeable') != 'MERGEABLE':
+        return None
     if {'Merge conflict', 'Changes requested'} & set(pull.get('attention') or []):
         return None
-    for terminal in row.get('terminals') or []:
+    # Fail closed: a row without these fields cannot show that no agent works or that Reviewer passed.
+    if not isinstance(row.get('terminals'), list) or not isinstance(row.get('reviewHistory'), list):
+        return None
+    for terminal in row['terminals']:
         if terminal.get('state') == 'Working' or any(a.get('state') == 'Working' for a in terminal.get('agents') or []):
             return None
-    history = row.get('reviewHistory') or []
+    history = row['reviewHistory']
     if not history:
         return 'CI green, no conflicts, no Meridian review.'
     latest = history[0]
