@@ -53,11 +53,13 @@ def diagnose(path):
         db.close()
     print(f"viewer set: {bool(viewer)}; pr_merges table: {'pr_merges' in tables}; "
           f"streams merged by the viewer outside Review buddy: {len(merged)}")
-    print("first complete round per stream, all streams:", dict(Counter(r for r, _ in first.values())))
-    print("first complete round per stream, merged streams:",
-          dict(Counter(r for s, (r, _) in first.items() if s in merged)))
-    print("merged first passes already assessed:",
-          sum(1 for s, (r, review) in first.items() if s in merged and r == "passed" and review in assessed))
+    passed = {s: review for s, (r, review) in first.items() if r == "passed"}
+    print("first complete round per stream: "
+          f"changes {sum(r == 'changes' for r, _ in first.values())}; "
+          f"passed-unmerged {sum(s not in merged for s in passed)}; "
+          f"passed-merged {sum(s in merged for s in passed)} "
+          f"(already assessed {sum(s in merged and review in assessed for s, review in passed.items())})")
+    print(f"streams with a complete round: {len(first)}; of them merged by the viewer: {len(set(first) & merged)}")
 
 
 def main(source):

@@ -562,7 +562,6 @@ class RetroSuccessTests(RetroFixture):
 
     def test_positive_rule_needs_two_success_streams(self):
         s1, s2 = self.success("w1", 500), self.success("w2", 600)
-        finding = self.changes("w3", 700)
         data = retro.build_input(self.bridge, 0)
         rule = lambda *evidence: dict(kind="project_rule", project=self.project, rule="Ship a rollback test.",
                                       rationale="r", evidence=list(evidence))
@@ -571,8 +570,17 @@ class RetroSuccessTests(RetroFixture):
         row = retro.accept(data, rule(dict(stream="w1", review=s1), dict(stream="w2", review=s2)))
         self.assertEqual(row["evidence"], [dict(stream="w1", review=s1, kind="success"),
                                            dict(stream="w2", review=s2, kind="success")])
-        mixed = retro.accept(data, rule(dict(stream="w1", review=s1), dict(stream="w3", review=finding)))
-        self.assertEqual(mixed["evidence"], [dict(stream="w1", review=s1, kind="success"), dict(stream="w3", review=finding)])
+
+    def test_positive_rule_may_mix_a_success_and_a_finding(self):
+        """Two separate workstreams of any kind suffice, as ROLE tells Retro; only successes carry a kind."""
+        success, finding = self.success("w1", 500), self.changes("w3", 700)
+        data = retro.build_input(self.bridge, 0)
+        mixed = retro.accept(data, dict(kind="project_rule", project=self.project, rule="Ship a rollback test.",
+                                        rationale="r", evidence=[dict(stream="w1", review=success),
+                                                                 dict(stream="w3", review=finding)]))
+        self.assertEqual(mixed["evidence"], [dict(stream="w1", review=success, kind="success"),
+                                             dict(stream="w3", review=finding)])
+        self.assertIn("may mix successful ones with review findings", retro.ROLE)
 
     def test_unreadable_packet_skips_success(self):
         good = self.success("w1", 500)

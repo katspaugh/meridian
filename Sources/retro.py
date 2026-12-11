@@ -38,8 +38,9 @@ ROLE = ("You are Retro, Meridian's retrospective bot. Read the review findings, 
         "proposal, or a rule or Reviewer edit the owner rejected. Cite each workstream and review id you rely on "
         "as evidence; use review 0 for a blocker. Omit the fields that do not apply to a proposal's kind; never "
         "send null. Your proposals are suggestions: the owner applies or rejects "
-        "each one. You may also propose a positive project rule when the same practice appears in at least two "
-        "separate successful workstreams; cite their review ids as evidence.")
+        "each one. You may also propose a positive project rule from a practice that successful workstreams "
+        "followed; it needs at least two separate workstreams of evidence, which may mix successful ones with "
+        "review findings that show the practice was missing. Cite each success by its review id.")
 
 
 def initialize(db):
