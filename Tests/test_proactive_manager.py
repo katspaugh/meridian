@@ -1,20 +1,28 @@
 """Proactive messages, action guards, rules and timing, with no model/network calls."""
 import json
+from pathlib import Path
+import sys
 import time
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_manager_actions import Fixture
 import manager
 import manager_store as store
 
 
 class ProactiveTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.rows[0]['reviewHistory'] = []  # As bridge.streams() rows carry it; ready_note fails closed without it.
+
     def item(self, **changes):
         return dict(dict(stream='w1', terminal='t1', kind='next', text='Tests pass. Ship it?', newSubject=False,
                          buttons=[dict(label='Later', action='later', terminal='', value='')]), **changes)
 
-    def accept(self, item, trigger='sweep'):
+    def accept(self, item, trigger='sweep', **kwargs):
         with self.db() as db:
-            manager.accept_messages(db, {'messages': [item]}, self.rows, trigger, 'w1')
+            manager.accept_messages(db, {'messages': [item]}, self.rows, trigger, 'w1', **kwargs)
             return store.messages(db)
 
     def messages(self):
@@ -153,21 +161,367 @@ class ProactiveTests(Fixture):
         self.assertEqual(store.tool_phrase(dict(tool_name='Edit', tool_input={'file_path': '/tmp/app.py'})), 'Editing app.py')
         self.assertEqual(store.tool_phrase(dict(tool_name='WebSearch', agent_id='child')), 'subagent: Searching the web')
 
-    def test_pr_transition_is_once_and_later_survives_polling(self):
-        url = 'https://github.com/o/r/pull/12'
-        self.rows[0]['links'] = [dict(url=url, kind='pr')]
-        green = dict(state='OPEN', checks=2, finished=2, failed=0)
-        manager.pull_messages(self.bridge, {url: dict(green, finished=1)})
+    PR = 'https://github.com/o/r/pull/12'
+    READY = dict(state='OPEN', checks=2, finished=2, failed=0, head='abc', mergeable='MERGEABLE')
+
+    def poll(self, **changes):
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]
+        manager.pull_messages(self.bridge, {self.PR: dict(self.READY, **changes)})
+        return self.messages()
+
+    def test_ready_card_text_without_review(self):
+        msg, = self.poll()
+        self.assertEqual(msg['text'], 'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.')
+        self.assertEqual(msg['kind'], 'ready')
+        self.assertEqual([b['label'] for b in msg['buttons']], ['Merge', 'Open', 'Later'])
+        self.assertEqual(msg['buttons'][0]['value'], 'The PR checks passed. Merge it: ' + self.PR)
+        self.assertEqual(manager.MERGE_PROMPT, 'The PR checks passed. Merge it: ')
+
+    def test_ready_card_without_agent_terminal_has_no_merge(self):
+        self.rows[0]['terminals'] = [self.terminal('t2', 'shell', 'Ready')]
+        msg, = self.poll()
+        self.assertEqual([b['label'] for b in msg['buttons']], ['Open', 'Later'])
+
+    def test_upgrade_does_not_refire_green_prs(self):
+        with self.db() as db:
+            store.set_setting(db, 'pr_green:w1:' + self.PR, '1')
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.setting('pr_ready:w1:' + self.PR), 'abc')
+        self.assertEqual(len(self.poll(head='def')), 1)
+
+    def test_upgrade_from_green_marker_on_a_red_head_signals_when_green(self):
+        # The old marker said green, but this head's checks are still running: it has not been signalled.
+        with self.db() as db:
+            store.set_setting(db, 'pr_green:w1:' + self.PR, '1')
+        self.assertEqual(self.poll(head='def', finished=1), [])
+        self.assertEqual(self.setting('pr_ready:w1:' + self.PR), '0')
+        self.assertEqual(len(self.poll(head='def')), 1)
+
+    def test_upgrade_from_red_pr_still_signals(self):
+        with self.db() as db:
+            store.set_setting(db, 'pr_green:w1:' + self.PR, '0')
+        self.assertEqual(len(self.poll()), 1)
+
+    def test_not_ready_when_draft_conflict_or_changes_requested(self):
+        for changes in (dict(state='DRAFT'), dict(attention=['Merge conflict']),
+                        dict(attention=['Review requested from you', 'Changes requested'])):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.poll(**changes), [])
+                self.assertIsNone(self.setting('pr_ready:w1:' + self.PR))
+
+    def test_not_ready_while_checks_run_fail_or_close(self):
+        for changes in (dict(finished=1), dict(failed=1), dict(state='MERGED'), dict(state='CLOSED')):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.poll(**changes), [])
+
+    def test_unknown_mergeability_waits_without_signalling_the_head(self):
+        self.assertEqual(self.poll(mergeable='UNKNOWN'), [])
+        self.assertIsNone(self.setting('pr_ready:w1:' + self.PR))
+        self.assertEqual(self.poll(mergeable=None), [])
+        self.assertIsNone(self.setting('pr_ready:w1:' + self.PR))
+        self.assertEqual(len(self.poll()), 1)
+        self.assertEqual(self.setting('pr_ready:w1:' + self.PR), 'abc')
+
+    def test_ready_note_fails_closed_without_row_fields(self):
+        for missing in ('reviewHistory', 'terminals'):
+            with self.subTest(missing=missing):
+                row = {k: v for k, v in self.rows[0].items() if k != missing}
+                self.assertIsNone(manager.ready_note(row, self.READY, lambda: 'r1'))
+        self.assertEqual(manager.ready_note(self.rows[0], self.READY, lambda: 'r1'),
+                         'CI green, no conflicts, no Meridian review.')
+
+    def test_not_ready_without_checks(self):
+        self.assertEqual(self.poll(checks=0, finished=0), [])
+
+    def test_reviewer_gate(self):
+        def history(status, revision='r1'):
+            self.rows[0]['reviewHistory'] = [dict(status=status, revision=revision),
+                                             dict(status='Passed', revision='r0')]
+        with patch('workstream_review.current_revision', return_value='r2') as current:
+            for status in ('Changes requested', 'Previous revision', 'Reviewing', 'Queued', 'Incomplete'):
+                with self.subTest(status=status):
+                    history(status)
+                    self.assertEqual(self.poll(), [])
+            current.assert_not_called()  # Only a Passed review needs the revision.
+            history('Passed')
+            self.assertEqual(self.poll(), [])
+            current.assert_called_with(self.bridge, 'w1')
+            current.return_value = 'r1'
+            msg, = self.poll()
+        self.assertEqual(msg['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
+
+    def test_revision_failure_is_not_ready(self):
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+        with patch('workstream_review.current_revision', side_effect=OSError('no packet')):
+            self.assertEqual(self.poll(), [])
+
+    def test_revision_runs_outside_transaction_and_lock(self):
+        import test_manager
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+        seen = []
+
+        def current(bridge, stream):
+            seen.append((self.bridge.locked, all(test_manager.Fixture.closed(db) for db in self.bridge.connections)))
+            return 'r1'
+        with patch('workstream_review.current_revision', side_effect=current):
+            self.assertEqual(len(self.poll()), 1)
+        self.assertEqual(seen, [(False, True)])
+
+    def test_revision_is_skipped_once_head_was_signalled(self):
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+        with patch('workstream_review.current_revision', return_value='r1') as current:
+            self.poll()
+            self.poll()
+            self.assertEqual(current.call_count, 1)
+            self.assertEqual(json.loads(self.setting('pr_verified:w1:' + self.PR)), ['abc', 'r1'])
+            # A different review revision on the same head is not what was verified: git runs again.
+            self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r2')] + self.rows[0]['reviewHistory']
+            current.return_value = 'r2'
+            self.poll()
+            self.assertEqual(current.call_count, 2)
+            self.poll()
+            self.assertEqual(current.call_count, 2)
+
+    def test_not_ready_while_agent_working(self):
+        self.rows[0]['terminals'][0]['state'] = 'Working'
+        self.assertEqual(self.poll(), [])
+        self.rows[0]['terminals'][0]['state'] = 'Ready'
+        self.rows[0]['terminals'][0]['agents'] = [dict(id='a1', state='Working')]
+        self.assertEqual(self.poll(), [])
+        self.rows[0]['terminals'][0]['agents'] = [dict(id='a1', state='Needs you')]
+        self.assertEqual(len(self.poll()), 1)
+
+    def test_paused_manager_posts_nothing(self):
+        with self.db() as db:
+            store.set_setting(db, 'paused', '1')
+        self.assertEqual(self.poll(), [])
+        self.assertIsNone(self.setting('pr_ready:w1:' + self.PR))
+
+    def test_once_per_head(self):
+        msg, = self.poll()
+        self.assertTrue(manager.message_action(self.bridge, msg['id'], msg['revision'], 'later', 2))
+        self.assertEqual(self.poll(failed=1), [])
+        self.assertEqual(self.poll(), [])
+        again, = self.poll(head='def')
+        self.assertEqual(again['id'], msg['id'])
+        self.assertGreater(again['revision'], msg['revision'])
+
+    def test_new_head_bumps_revision_of_an_open_card(self):
+        # The notification key is ready/<id>/<revision>, so a new push must bump the revision
+        # even when the owner left the previous card open.
+        msg, = self.poll()
+        self.assertEqual(self.poll(), [msg])
+        again, = self.poll(head='def')
+        self.assertEqual(again['id'], msg['id'])
+        self.assertGreater(again['revision'], msg['revision'])
+        self.assertFalse(again['seen'])
+
+    def gh(self, **changes):
+        """A `gh pr view --json` reply for a green, mergeable pull request, as workstream_links reads it."""
+        return dict(dict(title='Ship it', state='OPEN', isDraft=False, headRefOid='abc123', mergeable='MERGEABLE',
+                         reviewDecision='REVIEW_REQUIRED', additions=1, deletions=1,
+                         statusCheckRollup=[dict(__typename='CheckRun', name='ci', status='COMPLETED', conclusion='SUCCESS')]),
+                    **changes)
+
+    def test_real_pull_summaries_drive_the_gates(self):
+        # Feed the poller's own summaries, not hand-made dicts, so draft, conflict, review and head mapping are real.
+        import workstream_links
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]
+
+        def poll(**changes):
+            manager.pull_messages(self.bridge, {self.PR: workstream_links.summarize(self.gh(**changes))})
+            return self.messages()
+        running = [dict(__typename='CheckRun', name='ci', status='IN_PROGRESS', conclusion='')]
+        self.assertEqual(workstream_links.summarize(self.gh())['mergeable'], 'MERGEABLE')
+        self.assertNotIn('mergeable', workstream_links.summarize(self.gh(mergeable=None)))
+        for changes in (dict(isDraft=True), dict(mergeable='CONFLICTING'), dict(reviewDecision='CHANGES_REQUESTED'),
+                        dict(mergeable='UNKNOWN'), dict(mergeable=None),
+                        dict(statusCheckRollup=[]), dict(statusCheckRollup=running),
+                        dict(statusCheckRollup=[dict(running[0], status='COMPLETED', conclusion='FAILURE')])):
+            with self.subTest(changes=changes):
+                self.assertEqual(poll(**changes), [])
+                # Not ready leaves the head unsignalled, so it can still post once GitHub settles.
+                self.assertIsNone(self.setting('pr_ready:w1:' + self.PR))
+        msg, = poll()
+        self.assertEqual(msg['text'], 'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.')
+        self.assertEqual(self.setting('pr_ready:w1:' + self.PR), 'abc123')
+        self.assertEqual(poll(), [msg])
+        again, = poll(headRefOid='def456')
+        self.assertGreater(again['revision'], msg['revision'])
+
+    def test_card_is_withdrawn_when_a_new_head_is_not_ready(self):
+        msg, = self.poll()
+        self.assertEqual((msg['head'], msg['pull']), ('abc', self.PR))
+        # A push while the card is up: the new head's checks are still running, so the card comes down.
+        self.assertEqual(self.poll(head='def', finished=1), [])
+        self.assertEqual(self.poll(head='def', finished=1), [])
+        again, = self.poll(head='def')
+        self.assertEqual((again['id'], again['head']), (msg['id'], 'def'))
+        self.assertGreater(again['revision'], msg['revision'])
+
+    def test_card_is_withdrawn_when_a_gate_fails_and_restored_without_a_new_revision(self):
+        msg, = self.poll()
+        for changes in (dict(failed=1), dict(attention=['Merge conflict']), dict(attention=['Changes requested']),
+                        dict(state='DRAFT'), dict(finished=1), dict(mergeable='UNKNOWN'), dict(mergeable=None)):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.poll(**changes), [])
+                back, = self.poll()
+                # The same card returns at the same revision, so the app does not notify a second time.
+                self.assertEqual((back['id'], back['revision']), (msg['id'], msg['revision']))
+        self.rows[0]['terminals'][0]['state'] = 'Working'
+        self.assertEqual(self.poll(), [])
+        self.rows[0]['terminals'][0]['state'] = 'Review'
+        self.assertEqual([m['revision'] for m in self.poll()], [msg['revision']])
+
+    def test_card_is_withdrawn_when_a_new_review_round_starts(self):
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+        with patch('workstream_review.current_revision', return_value='r1') as current:
+            msg, = self.poll()
+            for status in ('Reviewing', 'Changes requested'):
+                self.rows[0]['reviewHistory'] = [dict(status=status, revision='r2'), dict(status='Passed', revision='r1')]
+                self.assertEqual(self.poll(), [])
+            # r2 passed, but the tree is no longer r2: the revisions differ, so the card stays withdrawn.
+            self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r2')] + self.rows[0]['reviewHistory']
+            current.return_value = 'r3'
+            self.assertEqual(self.poll(), [])
+            self.assertEqual(self.poll(), [])
+            current.return_value = 'r2'
+            back, = self.poll()
+        self.assertEqual((back['id'], back['revision']), (msg['id'], msg['revision']))
+        # git ran when the head was signalled and for each poll after the review revision changed from r1.
+        self.assertEqual(current.call_count, 4)
+        self.assertEqual(json.loads(self.setting('pr_verified:w1:' + self.PR)), ['abc', 'r2'])
+
+    def test_restored_card_rechecks_a_review_that_arrived_after_the_signal(self):
+        msg, = self.poll()
+        self.assertTrue(msg['text'].endswith('no Meridian review.'))
+        self.assertEqual(json.loads(self.setting('pr_verified:w1:' + self.PR)), ['abc', ''])
+        with patch('workstream_review.current_revision', return_value='r0') as current:
+            self.rows[0]['reviewHistory'] = [dict(status='Reviewing', revision='r1')]
+            self.assertEqual(self.poll(), [])
+            # Reviewer passed r1, but the tree is r0: the Reviewer gate still holds the card back.
+            self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+            self.assertEqual(self.poll(), [])
+            current.assert_called_with(self.bridge, 'w1')
+            current.return_value = 'r1'
+            back, = self.poll()
+        # The restored card carries freshly computed text, never its old second line, at the same revision:
+        # the app keys notifications on ready/<id>/<revision>, and head abc already notified.
+        self.assertEqual((back['id'], back['revision'], back['head']), (msg['id'], msg['revision'], 'abc'))
+        self.assertEqual(back['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
+        self.assertEqual([b['label'] for b in back['buttons']], ['Merge', 'Open', 'Later'])
+
+    def test_open_card_gets_fresh_text_when_a_review_passes_on_the_same_head(self):
+        msg, = self.poll()
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+        with patch('workstream_review.current_revision', return_value='r1') as current:
+            again, = self.poll()
+            self.assertEqual(self.poll(), [again])
+            self.assertEqual(current.call_count, 1)  # Once for the new review revision, then skipped while both match.
+            # A new head still gets a new revision, so the app notifies once for it.
+            newer, = self.poll(head='def')
+        self.assertEqual(again['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
+        # Same head, same notification key ready/<id>/<revision>: the text changes, the revision does not.
+        self.assertEqual((again['id'], again['revision']), (msg['id'], msg['revision']))
+        self.assertEqual((newer['id'], newer['head']), (msg['id'], 'def'))
+        self.assertGreater(newer['revision'], msg['revision'])
+
+    def test_same_head_text_refresh_keeps_the_head_the_app_notifies_on(self):
+        # The app keys its notification on ready/<id>/<head>, read from manager-state; a text refresh keeps both.
+        def card():
+            return next(m for m in manager.state(self.bridge)['messages'] if m['kind'] == 'ready')
+        self.poll()
+        before = card()
+        self.assertEqual((before['head'], before['text']),
+                         ('abc', 'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.'))
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1', awaitingDelivery=False)]
+        with patch('workstream_review.current_revision', return_value='r1'):
+            self.poll()
+            after = card()
+            self.assertEqual((after['id'], after['head']), (before['id'], 'abc'))
+            self.assertEqual(after['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
+            self.poll(head='def')
+        self.assertEqual((card()['id'], card()['head']), (before['id'], 'def'))  # A push names a new head.
+
+    def test_card_hidden_with_later_is_not_restored(self):
+        msg, = self.poll()
+        self.assertTrue(manager.message_action(self.bridge, msg['id'], msg['revision'], 'later', 2))
+        self.assertEqual(self.poll(failed=1), [])
+        self.assertEqual(self.poll(), [])
+
+    def test_withdrawal_only_touches_its_own_pull_request(self):
+        other = 'https://github.com/o/r/pull/13'
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
+        manager.pull_messages(self.bridge, {self.PR: self.READY, other: dict(self.READY, failed=1)})
+        self.assertEqual([m['pull'] for m in self.messages()], [self.PR])
+        manager.pull_messages(self.bridge, {self.PR: self.READY, other: dict(self.READY, failed=1)})
+        self.assertEqual([m['pull'] for m in self.messages()], [self.PR])
+
+    def pause(self, value):
+        with self.db() as db:
+            store.set_setting(db, 'paused', value)
+
+    def test_paused_manager_still_withdraws_but_posts_and_restores_nothing(self):
+        msg, = self.poll()
+        self.pause('1')
+        self.assertEqual([m['id'] for m in self.poll()], [msg['id']])
+        self.assertEqual(self.poll(failed=1), [])
+        self.assertEqual(self.poll(), [])  # Paused: no restore.
+        self.pause('0')
+        self.assertEqual([m['revision'] for m in self.poll()], [msg['revision']])
+        self.pause('1')
+        self.assertEqual(self.poll(head='def'), [])  # A push while paused takes the old head's card down.
+        self.assertEqual(self.poll(head='def'), [])
+        self.pause('0')
+        again, = self.poll(head='def')
+        self.assertGreater(again['revision'], msg['revision'])
+
+    def test_withdrawn_card_is_not_the_owners_later_and_has_no_live_merge(self):
+        msg, = self.poll()
+        self.assertEqual(self.poll(head='def', finished=1), [])
+        with self.db() as db:
+            self.assertEqual(store.messages(db, hidden=True), [])  # The sweep reads these as "Owner said Later".
+        self.assertFalse(manager.message_action(self.bridge, msg['id'], msg['revision'], 'tell', 0))
+        self.assertEqual(self.run.call_args_list, [])
+
+    def test_without_head_keeps_transition_rule(self):
+        green = dict(self.READY)
+        del green['head']
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]
+        manager.pull_messages(self.bridge, {self.PR: dict(green, finished=1)})
         self.assertEqual(self.messages(), [])
-        manager.pull_messages(self.bridge, {url: green})
+        manager.pull_messages(self.bridge, {self.PR: green})
         msg = self.messages()[0]
-        self.assertEqual(msg['text'], 'PR #12 checks passed. Merge it?')
+        self.assertEqual(msg['text'], 'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.')
         manager.message_action(self.bridge, msg['id'], msg['revision'], 'later', 2)
-        manager.pull_messages(self.bridge, {url: green})
+        manager.pull_messages(self.bridge, {self.PR: green})
         self.assertEqual(self.messages(), [])
-        manager.pull_messages(self.bridge, {url: dict(green, finished=1)})
-        manager.pull_messages(self.bridge, {url: green})
+        manager.pull_messages(self.bridge, {self.PR: dict(green, finished=1)})
+        manager.pull_messages(self.bridge, {self.PR: green})
         self.assertEqual(len(self.messages()), 1)
+
+    def test_only_pull_messages_may_post_ready_cards(self):
+        # A model reply (sweep, chat or stop) cannot skip the merge gates by naming the kind.
+        for trigger in ('stop', 'sweep', 'chat'):
+            with self.subTest(trigger=trigger):
+                self.assertEqual(self.accept(self.item(kind='ready'), trigger=trigger), [])
+        # Only the internal gated argument, which pull_messages alone passes, admits them; it admits nothing else.
+        self.assertEqual(self.accept(self.item(kind='next'), gated=True), [])
+        self.assertEqual([m['kind'] for m in self.accept(self.item(kind='ready'), gated=True)], ['ready'])
+
+    def test_pull_messages_posts_through_the_gated_path(self):
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]
+        with patch.object(manager, 'accept_messages') as accept:
+            manager.pull_messages(self.bridge, {self.PR: self.READY})
+        self.assertEqual(accept.call_args.kwargs, {'gated': True})
+        self.assertEqual(accept.call_args.args[3], 'sweep')
+
+    def test_sweep_reply_with_ready_kind_is_dropped(self):
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]
+        reply = {'messages': [self.item(kind='ready', text='PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')]}
+        with self.db() as db:
+            manager.accept_messages(db, reply, self.rows, 'sweep')
+        self.assertEqual(self.messages(), [])
 
     def test_hourly_sweep_does_not_run_while_paused_or_all_done(self):
         with self.db() as db:

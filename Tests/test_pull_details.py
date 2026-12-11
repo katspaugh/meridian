@@ -52,6 +52,17 @@ class PullDetailsTests(unittest.TestCase):
         self.assertEqual(row, dict(title="", state="MERGED", additions=None, deletions=None,
                                    checks=0, finished=0, failed=0))
 
+    def test_lookup_requests_the_head_and_mergeability(self):
+        # pull_messages keys the ready card on the head and needs a known mergeable value.
+        with patch.object(links, "command_output", return_value=reply(headRefOid="abc123", mergeable="MERGEABLE")) as gh:
+            row = links.pull_details([URL])[URL]
+        args = gh.call_args_list[0].args[0]
+        self.assertEqual(args[:4], ["gh", "pr", "view", URL])
+        fields = args[args.index("--json") + 1].split(",")
+        self.assertIn("headRefOid", fields)
+        self.assertIn("mergeable", fields)
+        self.assertEqual((row["head"], row["mergeable"]), ("abc123", "MERGEABLE"))
+
     def test_unreachable_and_unrelated_urls_are_left_as_plain_links(self):
         private = "https://github.com/example/private/pull/3"
         asked = []
