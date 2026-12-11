@@ -560,8 +560,10 @@ class RetroSuccessTests(RetroFixture):
         evidence = json.loads(self.query("SELECT evidence FROM retro_proposals")[0][0])
         self.assertEqual(evidence, [dict(stream="s1", review=s1, kind="success"), dict(stream="s2", review=s2, kind="success")])
 
-    def test_positive_rule_needs_two_success_streams(self):
+    def test_positive_rule_needs_two_separate_streams_successes_or_mixed(self):
+        """Two successes, or a success and a finding, from separate workstreams; only successes carry a kind."""
         s1, s2 = self.success("w1", 500), self.success("w2", 600)
+        finding = self.changes("w3", 700)
         data = retro.build_input(self.bridge, 0)
         rule = lambda *evidence: dict(kind="project_rule", project=self.project, rule="Ship a rollback test.",
                                       rationale="r", evidence=list(evidence))
@@ -570,17 +572,19 @@ class RetroSuccessTests(RetroFixture):
         row = retro.accept(data, rule(dict(stream="w1", review=s1), dict(stream="w2", review=s2)))
         self.assertEqual(row["evidence"], [dict(stream="w1", review=s1, kind="success"),
                                            dict(stream="w2", review=s2, kind="success")])
-
-    def test_positive_rule_may_mix_a_success_and_a_finding(self):
-        """Two separate workstreams of any kind suffice, as ROLE tells Retro; only successes carry a kind."""
-        success, finding = self.success("w1", 500), self.changes("w3", 700)
-        data = retro.build_input(self.bridge, 0)
-        mixed = retro.accept(data, dict(kind="project_rule", project=self.project, rule="Ship a rollback test.",
-                                        rationale="r", evidence=[dict(stream="w1", review=success),
-                                                                 dict(stream="w3", review=finding)]))
-        self.assertEqual(mixed["evidence"], [dict(stream="w1", review=success, kind="success"),
+        mixed = retro.accept(data, rule(dict(stream="w1", review=s1), dict(stream="w3", review=finding)))
+        self.assertEqual(mixed["evidence"], [dict(stream="w1", review=s1, kind="success"),
                                              dict(stream="w3", review=finding)])
-        self.assertIn("may mix successful ones with review findings", retro.ROLE)
+        self.assertIn("at least two separate workstreams, at least one of them successful", retro.ROLE)
+
+    def test_missing_merge_table_means_no_successes(self):
+        """A data directory the sidebar refresh has not initialized yet has no pr_merges table."""
+        self.passed("w1", 500)
+        with self.db() as db:
+            db.execute("DROP TABLE pr_merges")
+            self.assertEqual(retro.successes(db, "owner", set(), retro.MAX_SUCCESSES), [])
+        data = retro.build_input(self.bridge, 0)
+        self.assertEqual((data["successes"], data["_assessed"]), ([], []))
 
     def test_unreadable_packet_skips_success(self):
         good = self.success("w1", 500)

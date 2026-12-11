@@ -44,8 +44,13 @@ def diagnose(path):
         for review, status in db.execute("SELECT review,status FROM workstream_reviewers ORDER BY rowid"):
             statuses.setdefault(review, []).append(status)
         first = {}
-        for review, stream in db.execute("SELECT id,stream FROM workstream_reviews ORDER BY created,id"):
-            result = workflow_scores.round_result(statuses.get(review, []))
+        rounds = {}
+        packets = []
+        for review, stream, packet in db.execute("SELECT id,stream,packet FROM workstream_reviews ORDER BY created,id"):
+            found = statuses.get(review, [])
+            rounds.setdefault(stream, []).append(found)
+            packets.append(packet)
+            result = workflow_scores.round_result(found)
             if stream not in first and result != "incomplete":
                 first[stream] = (result, review)
         assessed = {review for review, in db.execute("SELECT review FROM retro_assessed")}
@@ -60,6 +65,25 @@ def diagnose(path):
           f"passed-merged {sum(s in merged for s in passed)} "
           f"(already assessed {sum(s in merged and review in assessed for s, review in passed.items())})")
     print(f"streams with a complete round: {len(first)}; of them merged by the viewer: {len(set(first) & merged)}")
+    # Why a merged stream has no complete first round: no review rows at all, review rows without any reviewer
+    # rows, or rounds whose reviewers are all still queued/reviewing or failed.
+    reasons = Counter()
+    for stream in merged - set(first):
+        found = rounds.get(stream, [])
+        if not found:
+            reasons["no review rows"] += 1
+        elif not any(found):
+            reasons["review rows without reviewer rows"] += 1
+        elif any(s in workflow_scores.ACTIVE for statuses_ in found for s in statuses_):
+            reasons["rounds still queued or reviewing"] += 1
+        else:
+            seen = sorted({s for statuses_ in found for s in statuses_})
+            reasons["rounds incomplete, reviewer statuses " + "/".join(seen)] += 1
+    print(f"merged streams without a complete first round: {len(merged - set(first))}:", dict(reasons))
+    kept = [packet for packet in packets if packet and Path(packet).is_dir()]
+    readable = sum(retro.handoff_request(packet) is not None for packet in kept)
+    print(f"review rows: {len(packets)}; packet folders kept: {len(kept)}; "
+          f"with a readable string request in handoff.json: {readable}")
 
 
 def main(source):
