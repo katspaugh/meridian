@@ -619,10 +619,12 @@ private struct EvidenceLinks: View {
             VStack(alignment: .leading, spacing: 3) {
                 ForEach(evidence, id: \.self) { item in
                     let stream = streams.first { $0.id == item.stream }
+                    let suffix = item.kind == "success" ? " · passed review by round 2, merged"
+                        : item.review > 0 ? " · review \(item.review)" : " · blocker"
                     Button {
                         if let stream { actions.openStream(stream) } else { actions.openBot("reviewer") }
                     } label: {
-                        Label((stream?.title ?? item.stream) + (item.review > 0 ? " · review \(item.review)" : " · blocker"),
+                        Label((stream?.title ?? item.stream) + suffix,
                               systemImage: stream == nil ? "checkmark.seal" : "arrow.up.forward.square")
                             .lineLimit(1)
                     }
