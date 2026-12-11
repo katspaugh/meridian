@@ -68,7 +68,7 @@ class RetroFixture(Fixture):
             workflow_data.record_merge(db, stream, url or "https://github.com/o/r/pull/" + stream, author, 1000)
 
     def success(self, stream, created, **kwargs):
-        """A round that passed first review in a stream whose PR the viewer merged."""
+        """A passing round in a stream whose PR the viewer merged."""
         review = self.passed(stream, created, **kwargs)
         self.merged(stream)
         return review
@@ -414,7 +414,7 @@ class RetroRunTests(RetroFixture):
 
 
 class RetroSuccessTests(RetroFixture):
-    """Workstreams whose first complete review round passed and whose PR the viewer merged."""
+    """Workstreams whose review passed by round 2 and whose PR the viewer merged."""
     def prompt(self, terminal, text, project=None):
         with self.db() as db:
             store.record_prompt(db, project or self.project, terminal, text)
@@ -446,23 +446,48 @@ class RetroSuccessTests(RetroFixture):
         self.success("w1", 500, request="x" * 9000)
         self.assertLess(len(retro.build_input(self.bridge, 0)["successes"][0]["request"]), retro.MAX_FINDING + 100)
 
-    def test_rejected_then_passed_is_not_a_success(self):
+    def owned_round(self, stream, owner, status, created):
+        """A complete round handed off by a second owner terminal of the stream."""
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO workstream_terminals VALUES (?,?,'codex','Agent')", (owner, stream))
+            review = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created)
+                                   VALUES (?,?,'s','rev',?,'',?)""",
+                                (stream, owner, self.packet("Second terminal's handoff."), created)).lastrowid
+            db.execute("""INSERT INTO workstream_reviewers(terminal,review,provider,model,status,detail)
+                          VALUES (?,?,'claude','m',?,?)""",
+                       ("review-%d" % review, review, status, FINDING if status != "Passed" else "PASS"))
+        return review
+
+    def test_passed_in_round_two_is_a_success(self):
         rejected = self.changes("w1", 100)
-        self.success("w1", 200)
-        self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
-        # Assessing the rejected round does not make the later pass the first one.
+        passed = self.success("w1", 200)
+        self.assertEqual([s["review"] for s in retro.build_input(self.bridge, 0)["successes"]], [passed])
+        # The passing round is the evidence key; assessing the rejected round does not hide it.
         self.assessed(rejected)
+        self.assertEqual([s["review"] for s in retro.build_input(self.bridge, 0)["successes"]], [passed])
+
+    def test_passed_only_in_round_three_is_not_a_success(self):
+        self.changes("w1", 100)
+        self.changes("w1", 200)
+        self.success("w1", 300)
         self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
 
-    def test_stream_sent_back_under_another_terminal_is_not_a_success(self):
+    def test_round_counting_spans_owner_terminals(self):
+        # w1: terminal w1-b is sent back (round 1), then w1-t passes (round 2): a success, keyed by w1-t's round.
+        self.owned_round("w1", "w1-b", "Changes requested", 100)
+        passed = self.success("w1", 200)
+        # w2: w2-t and w2-b are each sent back once (rounds 1 and 2); w2-t's later pass is round 3.
+        self.changes("w2", 100)
+        self.owned_round("w2", "w2-b", "Changes requested", 150)
+        self.success("w2", 200)
+        # w3: w3-b passes round 2 after w3-t was sent back; the success is w3-b's round and owner.
+        self.changes("w3", 100)
+        other = self.owned_round("w3", "w3-b", "Passed", 300)
+        self.merged("w3")
+        data = retro.build_input(self.bridge, 0)
+        self.assertEqual([(s["review"], s["stream"]) for s in data["successes"]], [(other, "w3"), (passed, "w1")])
         with self.db() as db:
-            db.execute("INSERT OR REPLACE INTO workstream_terminals VALUES ('w1-b','w1','codex','Agent')")
-            rejected = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created)
-                                     VALUES ('w1','w1-b','s','rev','','',100)""").lastrowid
-            db.execute("""INSERT INTO workstream_reviewers(terminal,review,provider,model,status,detail)
-                          VALUES ('review-b',?,'claude','m','Changes requested',?)""", (rejected, FINDING))
-        self.success("w1", 200)  # The owner terminal w1-t passes its own first round after w1-b was sent back.
-        self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
+            self.assertEqual(retro.successes(db, "owner", set(), retro.MAX_SUCCESSES)[0], (other, "w3", "w3-b"))
 
     def test_round_without_reviewers_is_not_complete(self):
         with self.db() as db:

@@ -22,7 +22,8 @@ MAX_FINDING = 4000  # Characters of each reviewer's findings.
 MAX_BLOCKERS = 100
 MAX_RULE = 2000
 MAX_PROPOSALS = 5
-MAX_SUCCESSES = 30  # Most recent first-pass merged workstreams per run.
+MAX_SUCCESSES = 30  # Most recent successes per run.
+SUCCESS_ROUNDS = 2  # A success passes review by this complete round at the latest.
 MAX_PROMPT = 500  # Characters of the owner prompt; Meridian keeps no more of each.
 EARLY_GAP = 3600  # Threshold-triggered runs, including retries after a failure, are at least an hour apart.
 # A finished Changes-requested round Retro has not assessed yet. Rounds with a reviewer still at
@@ -39,7 +40,7 @@ ROLE = ("You are Retro, Meridian's retrospective bot. Read the review findings, 
         "as evidence; use review 0 for a blocker. Omit the fields that do not apply to a proposal's kind; never "
         "send null. Your proposals are suggestions: the owner applies or rejects "
         "each one. You may also propose a positive project rule from a practice that successful workstreams "
-        "followed. Base it on at least two separate workstreams, at least one of them successful; the others may "
+        "(review passed by the second round, then merged) followed. Base it on at least two separate workstreams, at least one of them successful; the others may "
         "be review findings that show the practice was missing. Cite each success by its review id.")
 
 
@@ -107,12 +108,11 @@ def normal(text):
 
 
 def successes(db, viewer, exclude, limit):
-    """(review, stream, owner) for each stream whose first complete review round passed, newest first.
+    """(review, stream, owner) of the passing round for each stream that passed review by round 2, newest first.
 
-    The stream's first complete round is found over its whole history and across all its owner terminals,
-    so a stream sent back before it passed never counts, whichever terminal was sent back. Round results
-    follow workflow_scores. The stream's PR must be merged by the viewer, outside `exclude` (Review buddy
-    streams). A stream whose first round is already assessed is skipped."""
+    A stream's complete rounds are counted oldest first over its whole history and across all its owner
+    terminals; round 1 or round 2 must pass. Round results follow workflow_scores. The stream's PR must be
+    merged by the viewer, outside `exclude` (Review buddy streams). A passing round already assessed is skipped."""
     import workflow_data
     import workflow_scores
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_merges'").fetchone():
@@ -123,18 +123,24 @@ def successes(db, viewer, exclude, limit):
     statuses = {}
     for review, status in db.execute("SELECT review,status FROM workstream_reviewers ORDER BY rowid"):
         statuses.setdefault(review, []).append(status)
-    first = {}
+    early = {}  # Each merged stream's first SUCCESS_ROUNDS complete rounds.
     for review, stream, owner, created in db.execute(
             "SELECT id,stream,owner,created FROM workstream_reviews ORDER BY created,id"):
-        if stream not in merged or stream in first:
+        rounds = early.setdefault(stream, []) if stream in merged else None
+        if rounds is None or len(rounds) == SUCCESS_ROUNDS:
             continue
         # A round still under review, with a failed reviewer or with no reviewers is not complete.
         result = workflow_scores.round_result(statuses.get(review, []))
         if result != "incomplete":
-            first[stream] = (result, created, review, owner)
+            rounds.append((result, created, review, owner))
     assessed = {review for review, in db.execute("SELECT review FROM retro_assessed")}
-    found = sorted(((created, review, stream, owner) for stream, (result, created, review, owner) in first.items()
-                    if result == "passed" and review not in assessed), reverse=True)
+    found = []
+    for stream, rounds in early.items():
+        passed = next((row for row in rounds if row[0] == "passed"), None)
+        if passed and passed[2] not in assessed:
+            _, created, review, owner = passed
+            found.append((created, review, stream, owner))
+    found.sort(reverse=True)
     return [(review, stream, owner) for _, review, stream, owner in found[:limit]]
 
 
@@ -152,7 +158,7 @@ def handoff_request(packet):
 def build_input(bridge, since):
     """Finished rounds no run has assessed, blockers seen since the last successful run, and successes.
 
-    A success is a workstream whose first complete review round passed and whose PR the owner merged.
+    A success is a workstream whose review passed by round 2 and whose PR the owner merged.
 
     Every free text is marked as untrusted data."""
     import manager

@@ -43,7 +43,7 @@ def diagnose(path):
         statuses = {}
         for review, status in db.execute("SELECT review,status FROM workstream_reviewers ORDER BY rowid"):
             statuses.setdefault(review, []).append(status)
-        first = {}
+        complete = {}  # stream: [(result, review)] of complete rounds, oldest first, across owner terminals
         rounds = {}
         packets = []
         for review, stream, packet in db.execute("SELECT id,stream,packet FROM workstream_reviews ORDER BY created,id"):
@@ -51,24 +51,36 @@ def diagnose(path):
             rounds.setdefault(stream, []).append(found)
             packets.append(packet)
             result = workflow_scores.round_result(found)
-            if stream not in first and result != "incomplete":
-                first[stream] = (result, review)
+            if result != "incomplete":
+                complete.setdefault(stream, []).append((result, review))
         assessed = {review for review, in db.execute("SELECT review FROM retro_assessed")}
     finally:
         db.close()
     print(f"viewer set: {bool(viewer)}; pr_merges table: {'pr_merges' in tables}; "
           f"streams merged by the viewer outside Review buddy: {len(merged)}")
-    passed = {s: review for s, (r, review) in first.items() if r == "passed"}
-    print("first complete round per stream: "
-          f"changes {sum(r == 'changes' for r, _ in first.values())}; "
-          f"passed-unmerged {sum(s not in merged for s in passed)}; "
-          f"passed-merged {sum(s in merged for s in passed)} "
-          f"(already assessed {sum(s in merged and review in assessed for s, review in passed.items())})")
-    print(f"streams with a complete round: {len(first)}; of them merged by the viewer: {len(set(first) & merged)}")
-    # Why a merged stream has no complete first round: no review rows at all, review rows without any reviewer
+
+    def outcome(results):
+        """The stream's review outcome under the success rule (round 1 or 2 passes)."""
+        passes = [i for i, (result, _) in enumerate(results) if result == "passed"]
+        if passes and passes[0] < retro.SUCCESS_ROUNDS:
+            return f"passed in round {passes[0] + 1}"
+        if passes:
+            return "passed only in round 3 or later"
+        if len(results) < retro.SUCCESS_ROUNDS:
+            return "1 complete round, changes requested, no round 2 yet"
+        return "changes in rounds 1 and 2, never passed"
+
+    for label, streams in (("all streams", set(complete)), ("merged streams", set(complete) & merged)):
+        print(f"complete rounds per stream, {label} ({len(streams)}):",
+              dict(sorted(Counter(outcome(complete[s]) for s in streams).items())))
+    early = {s: next(review for result, review in complete[s][:retro.SUCCESS_ROUNDS] if result == "passed")
+             for s in set(complete) & merged if outcome(complete[s]).startswith("passed in round")}
+    print(f"merged streams passing by round {retro.SUCCESS_ROUNDS}: {len(early)}; "
+          f"their passing round already assessed: {sum(review in assessed for review in early.values())}")
+    # Why a merged stream has no complete round: no review rows at all, review rows without any reviewer
     # rows, or rounds whose reviewers are all still queued/reviewing or failed.
     reasons = Counter()
-    for stream in merged - set(first):
+    for stream in merged - set(complete):
         found = rounds.get(stream, [])
         if not found:
             reasons["no review rows"] += 1
@@ -79,7 +91,7 @@ def diagnose(path):
         else:
             seen = sorted({s for statuses_ in found for s in statuses_})
             reasons["rounds incomplete, reviewer statuses " + "/".join(seen)] += 1
-    print(f"merged streams without a complete first round: {len(merged - set(first))}:", dict(reasons))
+    print(f"merged streams without a complete round: {len(merged - set(complete))}:", dict(reasons))
     kept = [packet for packet in packets if packet and Path(packet).is_dir()]
     readable = sum(retro.handoff_request(packet) is not None for packet in kept)
     print(f"review rows: {len(packets)}; packet folders kept: {len(kept)}; "
