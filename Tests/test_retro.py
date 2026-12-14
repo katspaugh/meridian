@@ -542,6 +542,14 @@ class RetroSuccessTests(RetroFixture):
         self.set(workflow_data.VIEWER, "Owner")
         self.assertEqual([s["stream"] for s in retro.build_input(self.bridge, 0)["successes"]], ["w1"])
 
+    def test_another_authors_merged_pr_in_the_same_project_is_not_a_success(self):
+        """w1 and w2 share a project and both pass round 1; only w1's merged PR is authored by the viewer."""
+        mine = self.success("w1", 100)
+        self.passed("w2", 200)
+        self.merged("w2", author="someone-else")
+        successes = retro.build_input(self.bridge, 0)["successes"]
+        self.assertEqual([(s["review"], s["stream"], s["project"]) for s in successes], [(mine, "w1", self.project)])
+
     def test_success_is_sent_once(self):
         first = self.success("w1", 500)
         self.consult.side_effect = FileNotFoundError("agent")
