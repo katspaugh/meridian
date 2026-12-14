@@ -4,10 +4,13 @@ agy reads hooks only from its customization roots. Meridian adds one entry, "mer
 ~/.gemini/config/hooks.json. Its command does nothing unless the agy process was started by Meridian,
 which passes the bridge and a launch token in the environment.
 """
+from datetime import datetime
 import json
 import os
+import re
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -27,6 +30,24 @@ ENVIRONMENT = ("MERIDIAN_AGY_PYTHON", "MERIDIAN_AGY_BRIDGE", "MERIDIAN_AGY_LAUNC
 TAIL = 512 * 1024
 # A final reply is read whole, however long, up to this size.
 LONGEST = 64 * 1024 * 1024
+
+
+# agy asks once per folder whether to trust it; until then the terminal shows that prompt, not a prompt box.
+TRUST = "Antigravity asks whether to trust this folder. Answer in its terminal."
+
+
+def settings_file():
+    return Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+
+
+def trusted(folder, path=None):
+    """Whether agy trusts `folder`. Trust is per folder: a trusted parent does not cover its subfolders."""
+    try:
+        listed = json.loads(Path(path or settings_file()).read_text()).get("trustedWorkspaces") or []
+    except (OSError, ValueError, AttributeError):
+        return False
+    target = os.path.realpath(folder)
+    return any(isinstance(item, str) and os.path.realpath(item) == target for item in listed)
 
 
 def hooks_file():
@@ -86,6 +107,66 @@ def initialize(db):
     # token, is told apart by its process.
     db.execute("CREATE TABLE IF NOT EXISTS agy_terminals (id TEXT PRIMARY KEY, launch TEXT NOT NULL, pid INTEGER, "
                "turns INTEGER NOT NULL DEFAULT 0)")
+    # The folder agy runs in, for its trust question; when the current turn started, to date cancellations; and the
+    # state the hooks reported while agy's trust question was open, shown once it is answered.
+    have = {row[1] for row in db.execute("PRAGMA table_info(agy_terminals)")}
+    for column, kind in (("folder", "TEXT"), ("started", "REAL"), ("parked", "TEXT")):
+        if column not in have:
+            try:
+                db.execute(f"ALTER TABLE agy_terminals ADD COLUMN {column} {kind}")
+            except sqlite3.OperationalError:
+                pass  # Another bridge added it first.
+
+
+def process_folder(pid):
+    """The working directory of a running process, or None."""
+    try:
+        found = subprocess.run(["/usr/sbin/lsof", "-a", "-d", "cwd", "-Fn", "-p", str(pid)], capture_output=True,
+                               text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return next((line[1:] for line in found.stdout.splitlines() if line.startswith("n/")), None)
+
+
+def may_type(db, key):
+    """Whether Meridian may type into an agy terminal: only once agy trusts its folder."""
+    row = db.execute("SELECT folder,pid FROM agy_terminals WHERE id=?", (key,)).fetchone()
+    if not row:
+        return False
+    folder = row[0]
+    if not folder:
+        # A terminal started before Meridian recorded its folder: read it from its running agy process, once.
+        folder = process_folder(row[1]) if row[1] else None
+        if not folder:
+            return True  # Nothing to check against, as before folders were recorded.
+        db.execute("UPDATE agy_terminals SET folder=? WHERE id=? AND folder IS NULL", (folder, key))
+    return trusted(folder)
+
+
+READY = ("Ready", "Antigravity is ready for a prompt.")
+
+
+def show(db, key, state, detail, session=None):
+    """Show a hook's state, or, while agy's trust question is open, keep the question showing and remember the
+    state for when it is answered. `session`, when given, limits the change to that conversation."""
+    if not may_type(db, key):
+        db.execute("UPDATE agy_terminals SET parked=? WHERE id=?", (json.dumps([state, str(detail)]), key))
+        db.execute("UPDATE activity SET state='Needs you',detail=? WHERE id=?", (TRUST, key))
+    elif session is None:
+        db.execute("UPDATE activity SET state=?,detail=? WHERE id=?", (state, str(detail), key))
+    else:
+        db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?", (state, str(detail), key, session))
+
+
+def unpark(db, key):
+    """The state remembered behind the trust question, cleared; Ready when there is none."""
+    row = db.execute("SELECT parked FROM agy_terminals WHERE id=?", (key,)).fetchone()
+    db.execute("UPDATE agy_terminals SET parked=NULL WHERE id=?", (key,))
+    try:
+        state, detail = json.loads(row[0])
+        return (state, detail) if isinstance(state, str) and isinstance(detail, str) else READY
+    except (TypeError, ValueError):
+        return READY
 
 
 def command(conversation=None, prompt=None):
@@ -191,21 +272,37 @@ def outcome(event, reply):
 CANCELED = "Cancelling in-progress response for conversation "
 
 
+def logged_at(line, now=None):
+    """The Unix time of an agy log line ("I1214 20:27:19.164561 ..."), in local time; None if it has none."""
+    found = re.match(r"[IWEF](\d\d)(\d\d) (\d\d):(\d\d):(\d\d)\.(\d{1,6})", line)
+    if not found:
+        return None
+    month, day, hour, minute, second, fraction = (int(x) for x in found.groups())
+    now = now or time.time()
+    try:
+        stamp = datetime(time.localtime(now).tm_year, month, day, hour, minute, second).timestamp()
+    except ValueError:
+        return None
+    if stamp > now + 86400:  # December's lines read in January.
+        stamp = datetime(time.localtime(now).tm_year - 1, month, day, hour, minute, second).timestamp()
+    return stamp + int(found.group(6).ljust(6, "0")) / 1e6
+
+
 def cancellations(log, offset):
-    """Conversations agy's log says were canceled after `offset`, and the offset to read from next.
+    """When agy's log says each conversation was last canceled after `offset`, and the offset to read from next.
     A turn canceled before the model's first step leaves no trace in the transcript, only in this log."""
     try:
         with open(log, "rb") as file:
             file.seek(offset)
             data = file.read()
     except OSError:
-        return set(), offset
+        return {}, offset
     complete = data.rfind(b"\n") + 1
-    found = set()
+    found = {}
     for line in data[:complete].decode(errors="replace").splitlines():
         words = line.split(CANCELED, 1)[1].split() if CANCELED in line else []
         if words:
-            found.add(words[0])
+            found[words[0]] = logged_at(line) or 0.0
     return found, offset + complete
 
 
@@ -215,8 +312,11 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None):
     row = db.execute("SELECT session,transcript FROM activity WHERE id=?", (key,)).fetchone()
     # Resume only a conversation agy saved; a new terminal or a lost transcript starts afresh.
     conversation = row[0] if row and row[0] and row[1] and Path(row[1]).is_file() else None
-    db.execute("INSERT OR REPLACE INTO agy_terminals VALUES (?,?,NULL,0)", (key, launch))
-    db.execute("UPDATE activity SET state='Ready',detail='Antigravity is ready for a prompt.' WHERE id=?", (key,))
+    folder = os.getcwd()
+    db.execute("INSERT OR REPLACE INTO agy_terminals (id,launch,pid,turns,folder,started,parked) "
+               "VALUES (?,?,NULL,0,?,NULL,NULL)", (key, launch, folder))
+    # Text typed into the trust prompt would answer it, so the terminal takes no prompts until it is trusted.
+    show(db, key, *READY)
     db.commit()
     env = dict(os.environ, MERIDIAN_AGY_PYTHON=bridge_python, MERIDIAN_AGY_BRIDGE=bridge_path, MERIDIAN_AGY_LAUNCH=launch)
     args = command(conversation, None if conversation else prompt)
@@ -250,11 +350,25 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None):
 
 
 def watch(db, key, launch, log, offset, seen):
-    """Mark a turn the owner canceled. Returns the log offset and transcript version read so far."""
-    canceled, offset = cancellations(log, offset) if log else (set(), offset)
-    state = db.execute("SELECT a.state,a.transcript,a.session FROM activity a JOIN agy_terminals l ON l.id=a.id "
-                       "WHERE a.id=? AND l.launch=?", (key, launch)).fetchone()
+    """Mark a turn the owner canceled, and show the hooks' state once agy's trust question is answered. Returns the
+    log offset and transcript version read so far."""
+    canceled, offset = cancellations(log, offset) if log else ({}, offset)
+    state = db.execute("SELECT a.state,a.transcript,a.session,a.detail,l.turns,l.started FROM activity a "
+                       "JOIN agy_terminals l ON l.id=a.id WHERE a.id=? AND l.launch=?", (key, launch)).fetchone()
     if not state:
+        return offset, seen
+    if state[:4:3] == ("Needs you", TRUST):
+        # A resumed conversation runs no SessionStart hook, so the answer is read from agy's settings.
+        if may_type(db, key):
+            # What the hooks reported behind the question: a first turn still working, or one that finished.
+            db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND state='Needs you' AND detail=?",
+                       (*unpark(db, key), key, TRUST))
+        db.commit()
+        return offset, seen
+    if state[0] in ("Ready", "Review") and not may_type(db, key):
+        # The owner removed the folder from agy's trusted list, or no hook has run since agy started.
+        show(db, key, state[0], state[3])
+        db.commit()
         return offset, seen
     try:
         stamp = os.stat(state[1]).st_mtime_ns if state[1] else None
@@ -263,11 +377,19 @@ def watch(db, key, launch, log, offset, seen):
     # A held command waits as Needs you; canceling its prompt cancels the turn too.
     if state[0] not in ("Working", "Needs you"):
         return offset, stamp
-    # Each transcript version is judged once: a canceled step a later turn has not yet followed is old news.
-    interrupt = state[2] in canceled or (stamp is not None and stamp != seen and interrupted(state[1]))
+    if log:
+        # agy logs every cancel, with its time: only one after the current turn started counts, so a cancel read
+        # late never ends the turn the owner started next.
+        interrupt = state[2] in canceled and canceled[state[2]] >= (state[5] or 0)
+    else:
+        # Without a log, each transcript version is judged once: a canceled step is old news once seen.
+        interrupt = stamp is not None and stamp != seen and interrupted(state[1])
     if interrupt:
-        db.execute("UPDATE activity SET state='Ready',detail='Turn interrupted.' "
-                   "WHERE id=? AND state IN ('Working','Needs you')", (key,))
-        db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
+        # Only while the same process is still on the same turn.
+        marked = db.execute("UPDATE activity SET state='Ready',detail='Turn interrupted.' WHERE id=? "
+                            "AND state IN ('Working','Needs you') AND EXISTS "
+                            "(SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?)", (key, key, launch, state[4]))
+        if marked.rowcount:
+            db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
         db.commit()
     return offset, stamp

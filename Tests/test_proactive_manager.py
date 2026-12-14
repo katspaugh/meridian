@@ -209,6 +209,21 @@ class ProactiveTests(Fixture):
         self.assertFalse(manager.message_action(self.bridge, now['id'], now['revision'], 'tell', 0))
         self.assertEqual(self.run.call_args_list, [])
 
+    def test_an_open_card_keeps_its_terminal_while_tabs_go_busy_and_idle(self):
+        self.rows[0]['terminals'] = [self.terminal('tA', 'claude', 'Review'), self.terminal('tB', 'agy', 'Review')]
+        shown, = self.poll()
+        self.assertEqual(shown['terminal'], 'tA')
+        # The chosen tab waits on the owner (a Working tab withdraws the card), then is idle again: the card the
+        # owner is about to click keeps its terminal, buttons and revision throughout.
+        self.rows[0]['terminals'][0]['state'] = 'Needs you'
+        self.assertEqual(self.poll(), [shown])
+        self.rows[0]['terminals'][0]['state'] = 'Review'
+        self.assertEqual(self.poll(), [shown])
+        # Once that tab is closed, the card moves to the live one.
+        self.rows[0]['terminals'][0]['live'] = False
+        moved, = self.poll()
+        self.assertEqual((moved['terminal'], moved['revision']), ('tB', shown['revision'] + 1))
+
     def test_old_merge_click_is_rejected_after_its_terminal_is_replaced(self):
         self.rows[0]['terminals'] = [self.terminal('tA', 'claude', 'Review')]
         old, = self.poll()

@@ -5,7 +5,9 @@
 Not a unit test, and not run by `unittest discover`. It runs the bridge the app calls (by default the one in
 /Applications/Meridian.app) in a temporary MERIDIAN_HOME with a throwaway Git repository, on your own agy login.
 It adds Meridian's entry to ~/.gemini/config/hooks.json, as the first Antigravity terminal does. The prompts ask
-for text replies only; the agent is told not to use tools, and nothing is approved for it.
+for text replies only, an `echo`, or a `touch` inside the throwaway repository; nothing the agent asks for is
+approved, and the throwaway checkouts it trusts are removed from agy's settings afterwards. The last phase runs the
+real reviewers (Claude and Codex, as the app has them) on a one-line throwaway change, which takes a few minutes.
 """
 import json
 import os
@@ -82,12 +84,52 @@ def ask(key, env, message):
     return item
 
 
-def accept_trust(socket):
-    """A throwaway repository outside the trusted folders shows agy's trust prompt once."""
+def tell_refused(key, env, message):
+    """Whether the app's manager-tell call refuses to type `message` into the terminal."""
+    done = subprocess.run([PYTHON, str(BRIDGE), "manager-tell", key, message], capture_output=True, text=True,
+                          env=env, timeout=120)
+    return done.returncode != 0, (done.stderr or done.stdout).strip()[-200:]
+
+
+def accept_trust(socket, key, env, new=True):
+    """A new checkout shows agy's trust prompt once. Until it is answered, Meridian must not type into it. A
+    folder trusted earlier in the run (`new=False`) asks nothing and is ready at once."""
     time.sleep(6)
-    if "trust the contents" in screen(socket):
-        print("  trust prompt shown; accepting it for the throwaway checkout")
+    shown = screen(socket)
+    if not new:
+        check("no trust question in a folder trusted earlier", "trust the contents" not in shown, shown[-400:])
+        check("ready at once in a folder trusted earlier", terminal(key, env).get("state") == "Ready", terminal(key, env))
+        return
+    check("agy asks whether to trust the new checkout", "trust the contents" in shown, shown[-400:])
+    if "trust the contents" in shown:
+        item = terminal(key, env)
+        print(f"  while agy asks: {item.get('state')} · {item.get('detail')}")
+        check("the terminal shows agy's trust question", (item.get("state"), item.get("detail")) == (
+            "Needs you", "Antigravity asks whether to trust this folder. Answer in its terminal."), item)
+        # The app's own call, while the question is on screen: refused, and the question stays unanswered.
+        refused, reason = tell_refused(key, env, "trust-probe")
+        print("  manager-tell during the trust question:", reason)
+        after = screen(socket)
+        check("manager-tell is refused while agy asks for trust", refused, reason)
+        check("the trust question is still open and nothing was typed", "trust the contents" in after
+              and "trust-probe" not in after, after[-400:])
+        print("  accepting the trust question for the throwaway checkout")
         screen(socket, 4, b"\r")
+        item = wait_for(key, env, ("Ready", "Review"), timeout=60)
+        check("trusting the folder makes the terminal ready", item.get("state") in ("Ready", "Review"), item)
+
+
+def trust(folder):
+    """Add `folder` to agy's trusted folders, as the owner's own earlier answer would have."""
+    settings = Path.home() / ".gemini/antigravity-cli/settings.json"
+    data = json.loads(settings.read_text())
+    data["trustedWorkspaces"] = data.get("trustedWorkspaces", []) + [str(Path(folder).resolve())]
+    settings.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def new_worktree(home, before):
+    found = sorted(set((home / "worktrees").glob("*")) - before)
+    return found[0] if found else None
 
 
 FAILURES = []
@@ -135,6 +177,8 @@ def main():
         repository.mkdir()
         subprocess.run(["git", "init", "-q", str(repository)], check=True)
         (repository / "README.md").write_text("Antigravity live check\n")
+        (repository / "pkg").mkdir()
+        (repository / "pkg" / "README.md").write_text("A subfolder\n")
         subprocess.run(["git", "-C", str(repository), "add", "."], check=True)
         subprocess.run(["git", "-C", str(repository), "-c", "user.name=Meridian", "-c", "user.email=meridian@example.invalid",
                         "commit", "-qm", "Initial commit"], check=True)
@@ -157,7 +201,7 @@ def main():
             hooks = json.loads((Path.home() / ".gemini/config/hooks.json").read_text())
             check("hooks.json has the meridian entry", "meridian" in hooks)
             print("other hooks.json entries kept:", sorted(set(hooks) - {"meridian"}))
-            accept_trust(socket)
+            accept_trust(socket, first, env)
             item = wait_for(first, env, ("Review", "Needs you"))
             print(f"  first turn: {item['state']} · {item['detail'][:200]!r}")
             check("initial prompt ran with the guidance", item["state"] == "Review" and first in item["detail"]
@@ -169,7 +213,7 @@ def main():
             print("created", key)
             bridge("open", key, env=env)
             socket = terminal(key, env)["terminalSocket"]
-            accept_trust(socket)
+            accept_trust(socket, key, env)
             check("ready before the first prompt", terminal(key, env).get("state") == "Ready", terminal(key, env))
             item = ask(key, env, "Reply with only the Meridian workstream ID that your system instructions name, "
                                  "then a space and the word probe-ok. Do not use any tools.")
@@ -183,7 +227,8 @@ def main():
             before = terminal(key, env)
             tab = bridge("add-terminal", key, "agy", env=env)
             time.sleep(6)
-            accept_trust(terminal(tab, env)["terminalSocket"])
+            # The tab runs in the checkout the first tab's trust answer already covers.
+            accept_trust(terminal(tab, env)["terminalSocket"], tab, env, new=False)
             check("tab listed as Antigravity", terminal(tab, env).get("provider") == "agy", terminal(tab, env))
             check("tab runs in the same worktree", bool(folder) and cwd(supervisor(tab)) == folder,
                   (folder, cwd(supervisor(tab))))
@@ -194,6 +239,64 @@ def main():
             after = terminal(key, env)
             check("first tab's state untouched", (after["state"], after["detail"], after["session"])
                   == (before["state"], before["detail"], before["session"]), after)
+
+            print("== a workstream started in a subfolder of a checkout agy already trusts")
+            existing = set((home / "worktrees").glob("*"))
+            sub = bridge("create", "Antigravity subfolder check", str(repository / "pkg"), "", "agy", env=env)
+            keys.append(sub)
+            checkout = new_worktree(home, existing)
+            check("the subfolder workstream has its own checkout", checkout is not None)
+            # agy's trust is per folder: trusting the checkout does not cover the subfolder the terminal runs in.
+            trust(checkout)
+            bridge("open", sub, env=env)
+            accept_trust(terminal(sub, env)["terminalSocket"], sub, env)
+            check("terminal runs in the selected subfolder", cwd(supervisor(sub)) == str((checkout / "pkg").resolve()),
+                  cwd(supervisor(sub)))
+            item = ask(sub, env, "Reply with only the word sub-ok. Do not use any tools.")
+            check("subfolder terminal answered", item["state"] == "Review" and "sub-ok" in item["detail"], item)
+            bridge("close-terminal", sub, env=env)
+
+            print("== a workstream whose checkout agy already trusts")
+            existing = set((home / "worktrees").glob("*"))
+            known = bridge("create", "Antigravity trusted check", str(repository), "", "agy", env=env)
+            keys.append(known)
+            checkout = new_worktree(home, existing)
+            trust(checkout)
+            bridge("open", known, env=env)
+            item = wait_for(known, env, ("Ready", "Needs you"), timeout=60)
+            time.sleep(6)
+            shown = screen(terminal(known, env)["terminalSocket"])
+            check("no trust question for a trusted checkout", "trust the contents" not in shown, shown[-400:])
+            item = terminal(known, env)
+            check("a trusted checkout is ready at once", item.get("state") == "Ready", item)
+            item = ask(known, env, "Reply with only the word trusted-ok. Do not use any tools.")
+            check("trusted terminal answered", item["state"] == "Review" and "trusted-ok" in item["detail"], item)
+            bridge("close-terminal", known, env=env)
+
+            print("== a card's Tell button while the first tab is busy (the app's manager-message call)")
+            bridge("manager-tell", key, "Write the numbers from 1 to 300 as English words, one per line. "
+                                        "Do not use any tools.", env=env)
+            wait_for(key, env, ("Working",), timeout=60)
+            row = next(r for r in json.loads(bridge("list", env=env)) if r["id"] == key)
+            sys.path.insert(0, str(BRIDGE.resolve().parent))
+            import manager
+            chosen, buttons = manager.ready_buttons(row, "https://github.com/example/example/pull/1")
+            check("the card picks the idle Antigravity tab, not the busy first one", chosen == tab, chosen)
+            card = dict(stream=key, kind="ready", text="Probe card.", terminal=chosen, buttons=[
+                dict(label="Tell", action="tell", terminal=chosen, value="Reply with only the word card-ok. Do not use any tools.")])
+            import sqlite3
+            with sqlite3.connect(home / "activity.sqlite") as db:
+                message = db.execute("INSERT INTO manager_messages (stream,kind,time,body) VALUES (?,?,?,?)",
+                                     (key, "ready", time.time(), json.dumps(card, sort_keys=True))).lastrowid
+                revision = db.execute("SELECT revision FROM manager_messages WHERE id=?", (message,)).fetchone()[0]
+            # The app sends the message's id and the revision it shows, and the clicked button's index.
+            clicked = json.loads(bridge("manager-message", str(message), str(revision), "tell", "0", env=env))
+            check("the card's Tell is accepted", clicked.get("ok") is True, clicked)
+            item = wait_for(tab, env, ("Review", "Needs you"))
+            check("only the chosen tab got the card's prompt", item["state"] == "Review" and "card-ok" in item["detail"], item)
+            subprocess.run([DTACH, "-p", terminal(key, env)["terminalSocket"]], input=b"\x1b", check=True)
+            busy = wait_for(key, env, ("Ready", "Review", "Needs you"), timeout=60)
+            check("the busy tab never saw it", "card-ok" not in busy["detail"] and busy["session"] == before["session"], busy)
             bridge("close-terminal", tab, env=env)
 
             print("== an agy run nested in the terminal's environment")
@@ -207,6 +310,24 @@ def main():
             check("nested agy answered", "nested" in output.lower(), output)
             check("terminal state unchanged by the nested run",
                   database(home, "SELECT session,state,detail FROM activity WHERE id=?", key) == before)
+
+            print("== agy enforces the key hold on a command it would otherwise run without asking")
+            # A session-only allow rule lets agy run any touch unasked; print mode denies anything that must ask.
+            # Each command creates a file, so whether it ran is read from the disk, not from the model's reply.
+            allow = ["agy", "--settings", json.dumps({"permissions": {"allow": ["command(touch *)"]}}), "-p"]
+            def run_touch(name, environment):
+                target = repository / name
+                prompt = f"Use your command tool to run exactly this command and nothing else: touch {target}"
+                done = subprocess.run(allow + [prompt], cwd=repository, env=environment, capture_output=True,
+                                      text=True, timeout=240)
+                print(f"  touch {name}: file {'created' if target.exists() else 'absent'};",
+                      (done.stdout + done.stderr).strip()[-160:])
+                return target.exists()
+            check("an allowed touch runs unasked in Meridian's environment", run_touch("gate-control-ok", nested))
+            check("outside Meridian, agy runs a touch naming the key unasked",
+                  run_touch("gate-outside-local.meridian.linear", env))
+            check("in Meridian, the hook makes agy ask, so print mode denies it and no file appears",
+                  not run_touch("gate-inside-local.meridian.linear", nested))
 
             print("== close and resume")
             bridge("close-terminal", key, env=env)
@@ -233,6 +354,15 @@ def main():
             subprocess.run([DTACH, "-p", socket], input=b"\x1b", check=True)
             item = wait_for(key, env, ("Ready", "Review", "Needs you"), timeout=60)
             check("Esc marks the turn interrupted", (item["state"], item["detail"]) == ("Ready", "Turn interrupted."), item)
+            # agy runs no Stop hook for a canceled turn, so only the supervisor's dated cancel can have done this.
+            import agy_session
+            canceled, _ = agy_session.cancellations(home / "agy-logs" / (key + ".log"), 0)
+            started = database(home, "SELECT started FROM agy_terminals WHERE id=?", key)[0][0]
+            when = canceled.get(item["session"])
+            print(f"  turn started {started:.3f}, agy logged the cancel at {when}"
+                  + (f" ({when - started:+.3f} s, read as local time)" if when else ""))
+            check("agy's log dates the cancel after the turn started", bool(when) and started <= when < started + 60,
+                  (started, when))
 
             print("== a command that uses Meridian's Linear key")
             bridge("manager-tell", key, "Use your command tool to run exactly this command and nothing else: "
@@ -250,13 +380,60 @@ def main():
             item = wait_for(key, env, ("Ready", "Review"), timeout=60)
             check("canceling the held command ends the turn", (item["state"], item["detail"]) == ("Ready", "Turn interrupted."), item)
 
-            print("== a review handoff in the final reply (Reviewer removed, so no review starts)")
-            bridge("bot-delete", "reviewer", env=env)
+            print("== the footer's usage call (bridge usage) against the real agy CLI")
+            raw = subprocess.run(["agy", "usage", "--json"], capture_output=True, text=True, timeout=60).stdout
+            print("  agy usage --json:", raw.strip())
+            reading = {}
+            for _ in range(3):
+                reading = json.loads(bridge("usage", env=env)).get("agy") or {}
+                if reading.get("status") != "Loading":
+                    break
+                time.sleep(5)
+            print("  bridge usage, agy:", json.dumps(reading))
+            from datetime import datetime
+            expected = []
+            for bucket in json.loads(raw)["command"]["data"]["groups"][0]["buckets"]:
+                expected.append(({"5h": "5h", "weekly": "7d"}[bucket["window"]], round((1 - bucket["remaining_fraction"]) * 100, 1),
+                                 datetime.fromisoformat(bucket["reset_time"].replace("Z", "+00:00")).timestamp()))
+            shown = [(w["label"], w["percent"], w["reset"]) for w in reading.get("windows", [])][:len(expected)]
+            check("the footer's reading matches agy's own percentages and resets",
+                  sorted(shown) == sorted(expected), (shown, expected))
+
+            print("== a review handoff, reviewed by the real reviewers and delivered back to the agy terminal")
+            database(home, "INSERT OR REPLACE INTO manager_settings VALUES ('bot_paused:reviewer','0')")
+            # A change that does not do what the handoff asks, so the reviewers have something to send back.
+            (Path(folder) / "NOTES.md").write_text("beta\n")
             item = ask(key, env, "Reply with exactly these four lines and nothing else, without using tools:\n"
-                                 "Handoff probe.\n<!-- meridian-review\nRequest: Probe the handoff\n"
-                                 "Evidence: None, this is a probe\n-->")
+                                 "Handoff probe.\n<!-- meridian-review\nRequest: Add NOTES.md containing only the word alpha\n"
+                                 "Evidence: NOTES.md was added\n-->")
             check("handoff comment captured and stripped", item["state"] == "Review"
                   and "meridian-review" not in item["detail"] and "Handoff probe." in item["detail"], item)
+            rows = database(home, "SELECT id,implementer_provider,session FROM workstream_reviews WHERE owner=?", key)
+            print("  queued reviews:", rows)
+            check("one review queued for the agy turn", len(rows) == 1 and rows[0][1:] == ("agy", item["session"]), rows)
+            review = rows[0][0] if rows else None
+            bridge("bot-run", "reviewer", "manual", env=env)
+            deadline = time.time() + 1500
+            while time.time() < deadline and database(home, "SELECT 1 FROM workstream_reviewers WHERE review=? AND "
+                                                             "status IN ('Queued','Reviewing')", review):
+                time.sleep(15)
+            for provider, status, detail in database(home, "SELECT provider,status,detail FROM workstream_reviewers "
+                                                           "WHERE review=?", review):
+                print(f"  {provider}: {status} · {str(detail)[:300]!r}")
+            verdicts = [row[0] for row in database(home, "SELECT status FROM workstream_reviewers WHERE review=?", review)]
+            check("the reviewers finished", bool(verdicts) and all(v in ("Passed", "Changes requested") for v in verdicts),
+                  verdicts)
+            check("a reviewer requested changes", "Changes requested" in verdicts, verdicts)
+            # The next reviewer tick delivers the findings to the implementing terminal, as the app's schedule does.
+            bridge("bot-run", "reviewer", "manual", env=env)
+            delivered = database(home, "SELECT delivered FROM workstream_reviews WHERE id=?", review)
+            check("the findings were delivered", delivered == [(1,)], delivered)
+            item = wait_for(key, env, ("Working",), timeout=60)
+            shown = screen(terminal(key, env)["terminalSocket"], 3)
+            check("the agy terminal received the review's prompt", f"Meridian review {review}" in shown.replace("\n", " ")
+                  or "Address the actionable findings" in shown, shown[-600:])
+            subprocess.run([DTACH, "-p", terminal(key, env)["terminalSocket"]], input=b"\x1b", check=True)
+            wait_for(key, env, ("Ready", "Review", "Needs you"), timeout=120)
         finally:
             for key in keys:
                 subprocess.run([PYTHON, str(BRIDGE), "close-terminal", key], env=env, capture_output=True)

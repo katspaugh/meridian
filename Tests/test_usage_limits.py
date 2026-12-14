@@ -63,5 +63,103 @@ class ClaudeUsageTests(unittest.TestCase):
         self.assertEqual(result["status"], "Unavailable")
 
 
+class AntigravityUsageTests(unittest.TestCase):
+    @staticmethod
+    def reply(groups):
+        return json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": groups}}})
+
+    def test_own_models_always_and_other_groups_once_used(self):
+        def group(name, five, week, reset="2099-01-01T10:00:00Z"):
+            return {"name": name, "buckets": [
+                {"window": "weekly", "remaining_fraction": week, "reset_time": reset},
+                {"window": "5h", "remaining_fraction": five, "reset_time": reset}]}
+        result = usage.antigravity_windows(self.reply([group("Gemini Models", 0.9, 1), group("Claude and GPT models", 1, 1)]))
+        self.assertEqual([(w["label"], w["percent"]) for w in result["windows"]], [("5h", 10.0), ("7d", 0.0)])
+        result = usage.antigravity_windows(self.reply([group("Gemini Models", 1, 1), group("Claude and GPT models", 0.5, 0.75)]))
+        self.assertEqual([w["label"] for w in result["windows"]],
+                         ["5h", "7d", "Claude and GPT models 5h", "Claude and GPT models 7d"])
+        self.assertEqual(result["windows"][2]["percent"], 50.0)
+        # The ISO reset time is kept as Unix seconds.
+        self.assertEqual(result["windows"][0]["reset"], 4070944800.0)
+
+    def test_malformed_buckets_are_skipped(self):
+        groups = [{"name": "Gemini Models", "buckets": {"window": "5h"}},
+                  {"name": ["x"], "buckets": [{"window": ["5h"], "remaining_fraction": 0.5, "reset_time": 7},
+                                              "junk", {"remaining_fraction": "half"}]}]
+        self.assertEqual([(w["label"], w["percent"], w["reset"]) for w in usage.antigravity_windows(self.reply(groups))["windows"]],
+                         [("Other models Limit", 50.0, None)])
+        for text in ("Not signed in", "{}", '{"command": {"data": null}}'):
+            with self.assertRaises(ValueError):
+                usage.antigravity_windows(text)
+
+
+class AntigravityRunTests(unittest.TestCase):
+    """The footer's reading through a stand-in `agy` on PATH, run as the bridge runs it."""
+
+    def setUp(self):
+        import tempfile, os
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root, bin = Path(self.temp.name) / "home", Path(self.temp.name) / "bin"
+        self.root.mkdir()
+        bin.mkdir()
+        self.answer = Path(self.temp.name) / "answer.json"
+        self.delay = Path(self.temp.name) / "delay"
+        agy = bin / "agy"
+        agy.write_text(f'#!/bin/sh\nsleep "$(cat {self.delay})"\ncat {self.answer}\n')
+        agy.chmod(0o755)
+        self.answer.write_text(AntigravityUsageTests.reply([{"name": "Gemini Models", "buckets": [
+            {"window": "5h", "remaining_fraction": 0.75, "reset_time": "2099-01-01T10:00:00Z"}]}]))
+        self.delay.write_text("0")
+        for p in (patch.dict(os.environ, PATH=f"{bin}:{os.environ['PATH']}"),
+                  patch.object(usage, "codex", return_value=dict(windows=[], hint="c")),
+                  patch.object(usage, "claude", return_value=dict(windows=[], hint="a"))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_prompt_answer_is_read_in_the_same_refresh(self):
+        result = usage.report(self.root)
+        self.assertEqual([(w["label"], w["percent"]) for w in result["agy"]["windows"]], [("5h", 25.0)])
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["agy-usage.json"])
+
+    def test_a_slow_agy_never_holds_the_other_meters(self):
+        import time
+        self.delay.write_text("3")
+        with patch.object(usage, "AGY_WAIT", 0.5):
+            began = time.time()
+            result = usage.report(self.root)
+            self.assertLess(time.time() - began, 2)
+            self.assertEqual((result["claude"]["hint"], result["codex"]["hint"], result["agy"]["status"]), ("a", "c", "Loading"))
+            # A refresh while that run still goes waits for nothing and starts no second run.
+            began = time.time()
+            self.assertEqual(usage.report(self.root)["agy"]["status"], "Loading")
+            self.assertLess(time.time() - began, 1)
+            time.sleep(3.5)
+            # The next refresh shows what the slow run answered, and starts a fresh run.
+            self.delay.write_text("0")
+            self.assertEqual([w["percent"] for w in usage.report(self.root)["agy"]["windows"]], [25.0])
+
+    def test_last_reading_stays_while_a_run_is_slow_and_a_bad_answer_is_unavailable(self):
+        usage.report(self.root)
+        self.delay.write_text("3")
+        with patch.object(usage, "AGY_WAIT", 0.3):
+            self.assertEqual([w["percent"] for w in usage.report(self.root)["agy"]["windows"]], [25.0])
+        import time
+        time.sleep(3.5)
+        self.delay.write_text("0")
+        self.answer.write_text("Not signed in")
+        # The slow run's good answer is collected first; this refresh's own run then answers badly.
+        self.assertEqual(usage.report(self.root)["agy"]["status"], "Unavailable")
+
+    def test_a_failing_antigravity_reading_leaves_the_other_meters(self):
+        with patch.object(usage.AgyUsage, "result", side_effect=TypeError("boom")):
+            result = usage.report(self.root)
+        self.assertEqual((result["claude"]["hint"], result["codex"]["hint"], result["agy"]["status"]), ("a", "c", "Unavailable"))
+
+    def test_missing_cli_is_left_out(self):
+        with patch.object(usage.shutil, "which", return_value=None):
+            self.assertNotIn("agy", usage.report(self.root))
+
+
 if __name__ == "__main__":
     unittest.main()

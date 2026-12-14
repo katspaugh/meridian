@@ -536,6 +536,14 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(row, ("agy", None))
         self.assertEqual([r["name"] for r in self.history()[0]["reviewers"]], ["Fable reviewer", "Codex reviewer"])
 
+    def test_a_handoff_whose_turn_has_passed_queues_no_review(self):
+        self.env.register(key=self.owner, provider="agy", state="Review")
+        with self.assertRaisesRegex(ValueError, "turn changed"):
+            review.handoff(bridge, self.owner, self.packet, current=lambda db: False)
+        self.assertEqual(self.history(), [])
+        # The same handoff while its turn is current queues as usual.
+        self.assertIsNotNone(review.handoff(bridge, self.owner, self.packet, current=lambda db: True))
+
     def test_implementer_model_unknown_is_null(self):
         self.assertEqual(review.implementer(bridge, self.owner), ("codex", None))
         rollout = self.env.root / "codex/sessions/2026/12/08/rollout-2026-12-08T10-00-00-extra-session.jsonl"

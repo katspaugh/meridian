@@ -856,14 +856,16 @@ def blocked_reminder(blockers):
             "bd close CHILD --reason \"...\" when it is done or replaced by another task. Leave the others blocked.")
 
 
-def capture_handoff(key, session, detail):
+def capture_handoff(key, session, detail, current=None):
+    """`current(db)`, when given, says whether the turn that wrote `detail` is still the terminal's; a stale one
+    queues no review and ends no sub-workstream turn."""
     if question_stream(key):
         # Questions are never reviewed, even when the agent adds a review comment: it is only stripped.
         found = workstream_review.split_handoff(str(detail))
         return "Review", (found[0].strip() or "Answer ready.") if found else detail
-    result = workstream_review.capture(sys.modules[__name__], key, session, detail)
+    result = workstream_review.capture(sys.modules[__name__], key, session, detail, current)
     try:
-        substreams.turn_ended(sys.modules[__name__], key, str(detail))
+        substreams.turn_ended(sys.modules[__name__], key, str(detail), current)
     except Exception as error:
         trace.record(f"sub-workstream event failed type={type(error).__name__}")
     return result
@@ -973,15 +975,25 @@ def agy_key_access(event):
         dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input=dict(command=command))) is not None
 
 
-def agy_event(event):
+def agy_gate(event):
+    """The owner's hold on an agy tool call, or None. A gate that cannot judge the call holds it."""
+    try:
+        return {"decision": "force_ask", "reason": manager.KEY_HELD} if agy_key_access(event) else None
+    except Exception as error:
+        trace.record(f"agy key gate failed type={type(error).__name__}")
+        return {"decision": "force_ask", "reason": GATE_FAILED} if event.get("hookEventName") == "PreToolUse" else None
+
+
+def agy_event(event, result=...):
     """Follow one Antigravity hook. Returns the hook's JSON result, or None for an event Meridian ignores."""
     key, launch = os.environ.get("MERIDIAN_TERMINAL"), os.environ.get("MERIDIAN_AGY_LAUNCH")
     conversation = event.get("conversationId")
     name = event.get("hookEventName")
     # Every agy process Meridian started holds a command that uses Meridian's Linear key, including
-    # subagents and nested runs, as the Claude hook does.
-    held = agy_key_access(event)
-    result = {"decision": "force_ask", "reason": manager.KEY_HELD} if held else None
+    # subagents and nested runs, as the Claude hook does. The hook judges it once and passes the decision in.
+    if result is ...:
+        result = agy_gate(event)
+    held = result is not None
     if not key or not launch or not isinstance(conversation, str) or not conversation:
         return result
     # A subagent's events belong to its own conversation; the terminal follows the one the owner talks to.
@@ -998,31 +1010,37 @@ def agy_event(event):
         # The conversation the process runs now, also after the owner starts a new one in it.
         db.execute("UPDATE activity SET session=?,transcript=COALESCE(?,transcript) WHERE id=?",
                    (conversation, event.get("transcriptPath"), key))
+        # While agy asks whether to trust the folder, the terminal keeps showing that question, and each state
+        # below is remembered and shown once it is answered.
+        show = lambda state, detail: agy_session.show(db, key, state, detail)
         if name == "SessionStart":
-            db.execute("UPDATE activity SET state='Ready',detail='Antigravity is ready for a prompt.' WHERE id=?", (key,))
+            show(*agy_session.READY)
             return {}
         if name == "PreToolUse":
             db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)",
                        (key, conversation, agy_session.tool_phrase(event), time.time()))
             if held:
-                db.execute("UPDATE activity SET state='Needs you',detail=? WHERE id=?",
-                           ("Approve or reject the agent's command that uses Meridian's Linear key.", key))
+                show("Needs you", "Approve or reject the agent's command that uses Meridian's Linear key."
+                     if result.get("reason") == manager.KEY_HELD else
+                     "Approve or reject the agent's command; Meridian could not check it.")
                 return result
-            db.execute("UPDATE activity SET state='Working',detail=? WHERE id=?",
-                       ("Antigravity: " + agy_session.tool_phrase(event), key))
+            show("Working", "Antigravity: " + agy_session.tool_phrase(event))
             return {}
         if name == "PostToolUse":
-            db.execute("UPDATE activity SET state='Working',detail='Antigravity is continuing.' WHERE id=?", (key,))
+            show("Working", "Antigravity is continuing.")
             return {}
         if name == "PreInvocation":
             if event.get("invocationNum") != 0:
+                # The model runs again, so a held command was answered.
+                if db.execute("SELECT 1 FROM activity WHERE id=? AND state='Needs you' AND detail<>?",
+                              (key, agy_session.TRUST)).fetchone():
+                    show("Working", "Antigravity is continuing.")
                 return {}
             # The start of a turn: the owner's prompt, or a message Meridian typed for them.
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
-            db.execute("UPDATE activity SET state='Working',detail='Antigravity is working on your request.' WHERE id=?",
-                       (key,))
+            show("Working", "Antigravity is working on your request.")
             manager_store.note_user_prompt(db, key, str(event.get("lastUserInput") or ""))
-            db.execute("UPDATE agy_terminals SET turns=turns+1 WHERE id=?", (key,))
+            db.execute("UPDATE agy_terminals SET turns=turns+1,started=? WHERE id=?", (time.time(), key))
             first = turns == 0
         elif name != "Stop":
             return {}
@@ -1030,16 +1048,21 @@ def agy_event(event):
         # agy keeps injected system messages in the conversation, as Claude keeps added context.
         guide = agent_context(key, "SessionStart" if first else "UserPromptSubmit")
         return {"injectSteps": [{"systemMessage": {"systemMessage": guide}}]}
+    def current(db):
+        # The process and turn this Stop belongs to are still the terminal's.
+        return db.execute("SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?",
+                          (key, launch, turns)).fetchone() is not None
     state, detail = agy_session.outcome(event, agy_session.last_reply(event.get("transcriptPath")))
     if state == "Review":
-        # No connection is open here: capturing a handoff snapshots the change with git.
-        state, detail = capture_handoff(key, conversation, detail)
+        # No connection is open here: capturing a handoff snapshots the change with git. The review is queued
+        # only if this turn is still the terminal's when it is written.
+        state, detail = capture_handoff(key, conversation, detail, current)
     with database() as db:
         # The terminal may have been relaunched, or have started its next turn, while the handoff was captured.
-        if not db.execute("SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?", (key, launch, turns)).fetchone():
+        if not current(db):
             return {}
         db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
-        db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?", (state, str(detail), key, conversation))
+        agy_session.show(db, key, state, detail, conversation)
     return {}
 
 
@@ -1051,15 +1074,9 @@ def agy_hook():
     except ValueError:
         event = None
     if isinstance(event, dict):
+        held = agy_gate(event)
         try:
-            if agy_key_access(event):
-                held = {"decision": "force_ask", "reason": manager.KEY_HELD}
-        except Exception as error:
-            trace.record(f"agy key gate failed type={type(error).__name__}")
-            # Fail closed: a tool call the gate could not judge waits for the owner.
-            held = {"decision": "force_ask", "reason": GATE_FAILED} if event.get("hookEventName") == "PreToolUse" else None
-        try:
-            output = agy_event(event)
+            output = agy_event(event, held)
         except Exception as error:
             trace.record(f"agy hook failed type={type(error).__name__}")
             # A held command stays held when the bookkeeping fails.

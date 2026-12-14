@@ -53,7 +53,7 @@ def github_error(exc):
 
 REVIEW_REQUEST = 'github:review-request:'
 NEW_STREAM = 'New workstream needed: '
-LINEAR_DRAFT = ('Linear syncs to Slack. In Codex, draft any Linear reply for the owner to approve '
+LINEAR_DRAFT = ('Linear syncs to Slack. In Codex or Antigravity, draft any Linear reply for the owner to approve '
                 'instead of posting it yourself; in Claude Code, you may post it directly.')
 LINEAR = re.compile(r'https://linear\.app/(?:[\w-]+/)?issue/([a-z][a-z0-9]*-\d+)', re.I)
 

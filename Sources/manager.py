@@ -497,6 +497,11 @@ def _tell(bridge, terminal, text, *, user_initiated, expected_session):
             return False
         if expected_session and (row[2] != expected_session or row[1] != "Review"):
             return False
+        if row[0] == "agy":
+            import agy_session
+            # Until agy trusts the folder its trust question owns the terminal, and Enter would answer it.
+            if not agy_session.may_type(db, terminal):
+                return False
         if not user_initiated:
             store.note_tell(db, terminal, text)
     path = str(bridge.TERMINALS / terminal)
@@ -920,9 +925,15 @@ def withdraw_ready(db, stream, url, withdrawn_key):
     store.set_setting(db, withdrawn_key, json.dumps([card['id'], card['revision'], card.get('head', '')]))
 
 
-def ready_buttons(row, url):
-    """The ready card's terminal and buttons from the row's current terminals, in the form accept_messages stores."""
-    terminal = next((t['id'] for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex', 'agy')), '')
+def ready_buttons(row, url, keep=''):
+    """The ready card's terminal and buttons from the row's current terminals, in the form accept_messages stores.
+    A card keeps the terminal it names while that one is live, so a tab going busy and idle never changes the
+    card's buttons (and revision) under the owner's click."""
+    agents = [t for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex', 'agy')]
+    kept = [t for t in agents if t['id'] == keep and t.get('live')]
+    # Otherwise Merge goes to an agent that can take it now, so an offline first tab never hides a live one.
+    ready = [t for t in agents if t.get('live') and t.get('state') in TELLABLE]
+    terminal = (kept or ready or agents or [{}])[0].get('id', '')
     buttons = [dict(label='Open', action='open', terminal=terminal, value=url),
                dict(label='Later', action='later', terminal=terminal, value='')]
     if terminal:
@@ -1041,7 +1052,8 @@ def pull_messages(bridge, found):
                     store.set_setting(db, key, '0')
                 continue
             text = 'PR #' + url.rstrip('/').split('/')[-1] + ' is ready to merge. ' + note
-            terminal, buttons = ready_buttons(row, url)
+            shown = ready_card(db, row['id'], url)
+            terminal, buttons = ready_buttons(row, url, (shown or {}).get('terminal', ''))
             if head and previous == head:
                 restore_ready(db, withdrawn_key, head)
                 card = ready_card(db, row['id'], url)

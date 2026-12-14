@@ -245,7 +245,7 @@ def parse_handoff(content):
     return payload
 
 
-def capture(bridge, owner, session, reply):
+def capture(bridge, owner, session, reply, current=None):
     found = split_handoff(reply)
     if not found:
         return "Review", reply
@@ -254,13 +254,15 @@ def capture(bridge, owner, session, reply):
         if manager_store.is_deleted(db, "reviewer"):
             return "Review", body.strip() or "Implementation ready."
     try:
-        handoff(bridge, owner, parse_handoff(content), expected_session=session)
+        handoff(bridge, owner, parse_handoff(content), expected_session=session, current=current)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         return "Needs you", f"Reviewer could not capture this change: {error}"
     return "Review", body.strip() or "Implementation ready for review."
 
 
-def handoff(bridge, owner, payload, expected_session=None):
+def handoff(bridge, owner, payload, expected_session=None, current=None):
+    """`current`, when given, is checked in the transaction that queues the review: false means the turn that wrote
+    this handoff is no longer the terminal's, and nothing is queued."""
     if not isinstance(payload, dict) or not all(isinstance(payload.get(k), str) and payload[k].strip()
                                                 for k in ("request", "evidence")):
         raise ValueError("Supply request and evidence text for the reviewers.")
@@ -326,6 +328,8 @@ def handoff(bridge, owner, payload, expected_session=None):
             session = row[0] if row else None
             if expected_session and session != expected_session:
                 raise ValueError("The implementing session changed before handoff.")
+            if current is not None and not current(db):
+                raise ValueError("The implementing turn changed before handoff.")
             last = db.execute("SELECT id,packet,session FROM workstream_reviews WHERE stream=? AND owner=? ORDER BY id DESC LIMIT 1",
                               (stream, owner)).fetchone()
             if (last and last[2] == session and (Path(last[1]) / "identity").read_text() == identity

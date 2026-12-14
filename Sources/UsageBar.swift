@@ -32,6 +32,8 @@ struct UsageBar: View {
             HStack(spacing: 20) {
                 group("Claude", id: "claude", now: timeline.date)
                 group("Codex", id: "codex", now: timeline.date)
+                // Shown when the bridge finds the Antigravity CLI installed.
+                if readings["agy"] != nil { group("Antigravity", id: "agy", now: timeline.date) }
                 Spacer(minLength: 0)
                 Button {
                     Task { await refresh() }

@@ -236,12 +236,16 @@ def handed_off(reply):
     return workstream_review.split_handoff(reply) is not None
 
 
-def turn_ended(bridge, key, reply):
-    """Queue what a sub-workstream's finished turn means for its parent."""
+def turn_ended(bridge, key, reply, current=None):
+    """Queue what a sub-workstream's finished turn means for its parent. `current(db)`, when given, says whether
+    the turn that wrote `reply` is still the terminal's; it is checked in the transaction that queues the event."""
     if key.startswith("review-"):
         return  # Reviewer verdicts reach the parent through report_reviews.
     stream = bridge.terminal_owner(key)
     with bridge.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if current is not None and not current(db):
+            return
         row = link(db, stream)
         if not row or handed_off(reply):
             return  # A handoff reaches the parent with its review verdict.
