@@ -160,7 +160,7 @@ def handoff_request(packet):
 def build_input(bridge, since):
     """Finished rounds no run has assessed, blockers seen since the last successful run, and successes.
 
-    A success is a workstream whose review passed by round 2 and whose PR the owner merged.
+    A success is a workstream whose review passed by round 2 and that has a merged PR authored by the viewer.
 
     Every free text is marked as untrusted data."""
     import manager

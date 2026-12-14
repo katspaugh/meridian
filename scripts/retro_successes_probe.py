@@ -39,7 +39,8 @@ def diagnose(path):
         viewer = manager_store.setting(db, workflow_data.VIEWER, "")
         tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         review_buddy = {stream for stream, in db.execute(manager_reviews.STREAMS)}
-        merged = workflow_data.merged_streams(db, None, viewer, review_buddy) if "pr_merges" in tables else set()
+        authored = workflow_data.merged_streams(db, None, viewer, set()) if "pr_merges" in tables else set()
+        merged = authored - review_buddy
         statuses = {}
         for review, status in db.execute("SELECT review,status FROM workstream_reviewers ORDER BY rowid"):
             statuses.setdefault(review, []).append(status)
@@ -59,7 +60,8 @@ def diagnose(path):
     finally:
         db.close()
     print(f"viewer set: {bool(viewer)}; pr_merges table: {'pr_merges' in tables}; "
-          f"merged streams with a PR authored by the viewer, outside Review buddy: {len(merged)}")
+          f"streams with a merged PR authored by the viewer: {len(authored)}; of them Review buddy streams "
+          f"(excluded): {len(authored & review_buddy)}; counted as merged: {len(merged)}")
 
     def outcome(results):
         """The stream's review outcome under the success rule (round 1 or 2 passes)."""
@@ -82,7 +84,8 @@ def diagnose(path):
           f"their passing round already assessed: {sum(review in assessed for review in early.values())}")
     for stream, review in sorted(passing.items(), key=lambda item: item[1]):
         packet = packet_of[review]
-        print(f"passing round {review} ({stream}, merged PR authored by the viewer: {stream in merged}): packet folder exists: "
+        print(f"passing round {review} ({stream}, merged PR authored by the viewer: {stream in authored}; "
+              f"Review buddy stream: {stream in review_buddy}): packet folder exists: "
               f"{bool(packet) and Path(packet).is_dir()}; handoff.json has a readable string request: "
               f"{retro.handoff_request(packet) is not None}")
     # Why a merged stream has no complete round: no review rows at all, review rows without any reviewer

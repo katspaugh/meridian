@@ -460,6 +460,17 @@ class RetroSuccessTests(RetroFixture):
         self.assertIn("Start with a reversible migration.", entry["owner_prompt"])
         self.assertNotIn("after the review", entry["owner_prompt"])
 
+    def test_owner_prompt_ties_on_time_go_to_the_lower_id(self):
+        """Two kept prompts for one terminal share a time; the lower id wins, whatever the insert order."""
+        self.success("w1", 500)
+        with self.db() as db:
+            for prompt_id, text in ((20, "Then add the tests."), (10, "Start with the schema.")):
+                db.execute("INSERT INTO manager_prompts (id,project,terminal,time,text) VALUES (?,?,?,?,?)",
+                           (prompt_id, self.project, "w1-t", 400, text))
+        owner_prompt = retro.build_input(self.bridge, 0)["successes"][0]["owner_prompt"]
+        self.assertIn("Start with the schema.", owner_prompt)
+        self.assertNotIn("Then add the tests.", owner_prompt)
+
     def test_owner_prompt_is_empty_when_none_is_kept(self):
         self.success("w1", 500)
         self.assertEqual(retro.build_input(self.bridge, 0)["successes"][0]["owner_prompt"], "")
