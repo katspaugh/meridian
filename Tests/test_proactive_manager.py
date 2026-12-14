@@ -510,11 +510,11 @@ class ProactiveTests(Fixture):
         back, = self.poll()
         self.assertEqual((back['id'], back['revision'], back['head']), (msg['id'], msg['revision'], 'abc'))
 
-    def legacy(self, text, value=None):
+    def legacy(self, text, value=None, label='Merge'):
         """A 'next' card posted through accept_messages, as the old CI-only path did, with a Merge button."""
         self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]
         with self.db() as db:
-            buttons = [dict(label='Merge', action='tell', terminal='t1', value=value or manager.MERGE_PROMPT + self.PR),
+            buttons = [dict(label=label, action='tell', terminal='t1', value=value or manager.MERGE_PROMPT + self.PR),
                        dict(label='Open', action='open', terminal='', value=self.PR),
                        dict(label='Later', action='later', terminal='', value='')]
             manager.accept_messages(db, {'messages': [dict(stream='w1', terminal='t1', kind='next', text=text,
@@ -534,10 +534,16 @@ class ProactiveTests(Fixture):
         self.assertEqual(self.setting('ready_migrated'), '1')
 
     def test_migration_keeps_next_cards_without_a_merge_prompt(self):
-        kept = self.legacy('Tests pass. Ship it?', 'Ship it after the release notes')
-        manager.pull_messages(self.bridge, {})
-        self.assertEqual(self.messages(), [kept])
-        self.assertEqual(self.setting('ready_migrated'), '1')
+        # A tell without MERGE_PROMPT, or MERGE_PROMPT on a button not labelled Merge, is not the old card.
+        for changes in (dict(value='Ship it after the release notes'), dict(label='Ship')):
+            with self.subTest(**changes):
+                with self.db() as db:
+                    db.execute('DELETE FROM manager_messages')
+                    db.execute("DELETE FROM manager_settings WHERE key='ready_migrated'")
+                kept = self.legacy('Tests pass. Ship it?', **changes)
+                manager.pull_messages(self.bridge, {})
+                self.assertEqual(self.messages(), [kept])
+                self.assertEqual(self.setting('ready_migrated'), '1')
 
     def test_migration_runs_once(self):
         manager.pull_messages(self.bridge, {})

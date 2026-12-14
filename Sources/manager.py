@@ -960,7 +960,8 @@ def restore_ready(db, withdrawn_key, head):
 
 
 def migrate_ready_cards(db):
-    """Once, on the first poll after upgrade: delete every 'next' card that offers MERGE_PROMPT. Only the old
+    """Once, on the first poll after upgrade: delete every 'next' card with a Merge tell button whose value starts
+    with MERGE_PROMPT. Only the old
     CI-only path ever put MERGE_PROMPT on a 'next' card, so its Merge buttons stop acting. Deleted rather than
     hidden: a hidden 'next' row would swallow the stream's next model card without newSubject. Pull requests
     that pass every gate afterwards get an ordinary ready card."""
@@ -968,8 +969,8 @@ def migrate_ready_cards(db):
         return
     for message_id, revision, body in db.execute("SELECT id,revision,body FROM manager_messages WHERE kind='next'").fetchall():
         buttons = store.loads(body, {}).get('buttons', [])
-        if any(b.get('action') == 'tell' and str(b.get('value') or '').startswith(MERGE_PROMPT) for b in buttons
-               if isinstance(b, dict)):
+        if any(b.get('label') == 'Merge' and b.get('action') == 'tell' and str(b.get('value') or '').startswith(MERGE_PROMPT)
+               for b in buttons if isinstance(b, dict)):
             db.execute('DELETE FROM manager_messages WHERE id=? AND revision=?', (message_id, revision))
     store.set_setting(db, 'ready_migrated', '1')
 
