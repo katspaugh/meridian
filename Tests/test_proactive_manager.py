@@ -189,16 +189,29 @@ class ProactiveTests(Fixture):
         manager.message_action(self.bridge, msg['id'], msg['revision'], 'seen')
         self.rows[0]['terminals'].append(self.terminal('t1', 'claude', 'Review'))
         now, = self.poll()
-        # Same id, revision, head and read state: the app keys on ready/<id>/<head>, so this does not notify again.
-        self.assertEqual((now['id'], now['revision'], now['head'], now['seen']), (msg['id'], msg['revision'], 'abc', True))
+        # Same id, head and read state: the app keys on ready/<id>/<head>, so this does not notify again. New
+        # buttons bump the revision, so a click on the old ones is rejected.
+        self.assertEqual((now['id'], now['revision'], now['head'], now['seen']), (msg['id'], msg['revision'] + 1, 'abc', True))
         self.assertEqual(now['terminal'], 't1')
         self.assertEqual(now['buttons'][0], dict(label='Merge', action='tell', terminal='t1',
                                                  value=manager.MERGE_PROMPT + self.PR))
         self.assertEqual([b['label'] for b in now['buttons']], ['Merge', 'Open', 'Later'])
+        self.assertEqual(self.poll(), [now])  # Nothing changed: same revision.
         self.rows[0]['terminals'] = [self.terminal('t2', 'shell', 'Ready')]  # The agent terminal closes again.
         gone, = self.poll()
-        self.assertEqual(([b['label'] for b in gone['buttons']], gone['revision']), (['Open', 'Later'], msg['revision']))
+        self.assertEqual(([b['label'] for b in gone['buttons']], gone['revision']), (['Open', 'Later'], now['revision'] + 1))
         self.assertFalse(manager.message_action(self.bridge, now['id'], now['revision'], 'tell', 0))
+        self.assertEqual(self.run.call_args_list, [])
+
+    def test_old_merge_click_is_rejected_after_its_terminal_is_replaced(self):
+        self.rows[0]['terminals'] = [self.terminal('tA', 'claude', 'Review')]
+        old, = self.poll()
+        self.assertEqual(old['buttons'][0]['terminal'], 'tA')
+        self.rows[0]['terminals'] = [self.terminal('tB', 'codex', 'Review')]
+        new, = self.poll()
+        self.assertEqual((new['id'], new['head'], new['revision'], new['buttons'][0]['terminal']),
+                         (old['id'], 'abc', old['revision'] + 1, 'tB'))
+        self.assertFalse(manager.message_action(self.bridge, old['id'], old['revision'], 'tell', 0))
         self.assertEqual(self.run.call_args_list, [])
 
     def test_upgrade_does_not_refire_green_prs(self):
@@ -545,7 +558,9 @@ class ProactiveTests(Fixture):
 
     def test_upgrade_keeps_unrelated_next_cards(self):
         for text, value in (('Tests pass. Ship it?', None), ('PR #99 checks passed. Merge it?', None),
-                            ('PR #12 checks passed. Merge it?', manager.MERGE_PROMPT + self.PR + '-other')):
+                            ('PR #12 checks passed. Merge it?', manager.MERGE_PROMPT + self.PR + '-other'),
+                            # Same number, another repository: the old text matches, the stored Merge does not.
+                            ('PR #12 checks passed. Merge it?', manager.MERGE_PROMPT + 'https://github.com/o/other/pull/12')):
             with self.subTest(text=text, value=value):
                 with self.db() as db:
                     db.execute('DELETE FROM manager_messages')

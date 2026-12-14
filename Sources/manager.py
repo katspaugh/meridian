@@ -937,15 +937,17 @@ def ready_buttons(row, url):
 
 
 def refresh_ready_card(db, card, text, terminal, buttons):
-    """Restate a card's text and buttons in place. Same revision and head, so the app does not notify again for a
-    head that already notified. A click on the buttons shown before still needs the same action at that index."""
+    """Restate a card's text and buttons in place, keeping its head and read state, so the app (which notifies on
+    ready/<id>/<head>) does not notify again. New buttons also bump the revision, so a click on the buttons shown
+    before is rejected rather than run against another terminal."""
     row = db.execute('SELECT body FROM manager_messages WHERE id=? AND revision=?', (card['id'], card['revision'])).fetchone()
     if row is None:
         return
     body = store.loads(row[0], {})
+    bump = int((body.get('terminal'), body.get('buttons')) != (terminal, buttons))
     body.update(text=text, terminal=terminal, buttons=buttons)
-    db.execute('UPDATE manager_messages SET body=? WHERE id=? AND revision=?',
-               (json.dumps(body, sort_keys=True), card['id'], card['revision']))
+    db.execute('UPDATE manager_messages SET body=?,revision=revision+? WHERE id=? AND revision=?',
+               (json.dumps(body, sort_keys=True), bump, card['id'], card['revision']))
 
 
 def restore_ready(db, withdrawn_key, head):
@@ -1055,8 +1057,7 @@ def pull_messages(bridge, found):
                     restore_ready(db, withdrawn_key, head)
                     card = ready_card(db, row['id'], url)
                     # A restored or open card states what was just checked and offers Merge only through a
-                    # terminal that is there now, never its old text or buttons, without a new revision: this
-                    # head already notified once.
+                    # terminal that is there now, never its old text or buttons. Same head, so no new notification.
                     if card is not None and (card.get('text'), card.get('terminal'), card.get('buttons')) != (
                             text, terminal, buttons):
                         refresh_ready_card(db, card, text, terminal, buttons)
