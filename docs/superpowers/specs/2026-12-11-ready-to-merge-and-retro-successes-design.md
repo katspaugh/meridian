@@ -108,8 +108,14 @@ Retro's role text gains one sentence. It may propose a positive project rule whe
 least two separate successful workstreams, and it cites those workstreams as evidence. All existing guards still
 apply: at least two workstreams, no repeats of rejected or pending proposals, and owner approval required.
 
-Successes are marked assessed after a successful run, so they are not resent. They do **not** count toward the early
-run threshold. Only Changes-requested rounds trigger early runs, as today.
+Successes are marked read after a successful run. They do **not** count toward the early run threshold. Only
+Changes-requested rounds trigger early runs, as today.
+
+**Amended 2026-12-14 (owner decision):** a read success stays in Retro's input for 30 days, so successes from
+different weeks can back one rule. The 30 days run from the first run that read it, not from the pass or merge date
+(builder's call: an old success still gets one full window). Read successes come along as context but never start a
+consult on their own; under the cap, unread successes come first. A success whose packet is unreadable is retired at
+once.
 
 The Retro panel shows the evidence for a success-based proposal. Today it shows reviews behind a proposal. For a
 success, show the workstream title and the caption `passed review by round 2, merged`.

@@ -31,6 +31,7 @@ row, so no new table is needed. `accept` treats them as known evidence. The prop
 - A stream reviewed, sent back, then passed is **not** a success. Test it in Task 1.
 - A merged PR by someone other than the viewer, or a Review buddy stream, is not a success. Test it in Task 1.
 - A success already in `retro_assessed` is not resent. A run that errors leaves it unassessed. Test it in Task 1.
+  Amended 2026-12-14: a read success is resent for 30 days after its first reading, but only new input starts a consult (see the spec).
 - A run with only successes, and no findings or blockers, still consults the agent. Test it in Task 1.
 - A missing or unreadable `handoff.json` drops that success instead of failing the run. Test it in Task 1.
 

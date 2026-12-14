@@ -47,7 +47,7 @@ ROLE = ("You are Retro, Meridian's retrospective bot. Read the review findings, 
         "(review passed by the second round, then merged) followed. Base it on at least two separate workstreams, "
         "at least one of them successful; the others may be review findings that show the practice was missing. "
         "Cite each success by its review id. Never cite a success for a Reviewer instructions change. A success "
-        "stays in your input for 30 days, so earlier runs may have seen it; pair it with newer evidence.")
+        "stays in your input for 30 days, so earlier runs may have seen it.")
 
 
 def initialize(db):
