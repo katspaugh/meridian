@@ -42,6 +42,6 @@ case $probe in
     sed -i '' 's|return Array(rest.suffix(max(0, limit - kept.count))) + kept|return Array(presented.suffix(limit))|' \
       "$copy/Sources/AttentionNotifications.swift"
     diff <(git show HEAD:Sources/AttentionNotifications.swift) "$copy/Sources/AttentionNotifications.swift"
-    cd "$copy" && swift test --filter ReadyNotificationTests ;;
+    cd "$copy" && swift test --quiet --filter ReadyNotificationTests ;;
   *) echo "Unknown probe: $probe" >&2; exit 2 ;;
 esac
