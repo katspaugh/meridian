@@ -110,6 +110,13 @@ struct ManagerMessage: Decodable, Identifiable {
     let stream, terminal, kind, text, rule: String
     let seen: Bool
     let buttons: [ManagerButton]
+    /// The pull request head a "ready" card names; the message body persists it. Absent on other kinds.
+    var head: String? = nil
+
+    /// One notification per pull request head. Without a head, one per revision.
+    var readyNotificationID: String {
+        if let head, !head.isEmpty { "ready/\(id)/\(head)" } else { "ready/\(id)/\(revision)" }
+    }
 }
 
 struct ManagerMessageCard: View {
@@ -195,7 +202,7 @@ struct ManagerSlot: View {
     @State private var detailAsk: ManagerAsk?
     @State private var page = 0
     private var messages: [ManagerMessage] {
-        let order = ["rule": 1, "reminder": 1, "next": 2, "status": 3]
+        let order = ["ready": 0, "rule": 1, "reminder": 1, "next": 2, "status": 3]
         return (store.state?.messages ?? []).filter { stream == nil ? !$0.stream.isEmpty : $0.stream == stream?.id }.sorted {
             (order[$0.kind] ?? 4, -$0.time) < (order[$1.kind] ?? 4, -$1.time)
         }

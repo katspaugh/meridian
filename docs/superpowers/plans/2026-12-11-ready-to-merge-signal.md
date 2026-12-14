@@ -31,8 +31,10 @@ presented before.
 - A stream whose latest review is `Previous revision` (stale) or `Reviewing` must not count as Reviewer passed. Test it in Task 1.
 - The epic and parent-stream Merge flow in `Tests/test_substreams.py` must keep working unchanged. Task 1 runs that file.
 - A Manager restart must not re-notify `ready` cards it already showed. Task 2 persists presented `id/revision` keys.
-- After upgrade, PRs that are already green must not all fire at once. Seed the marker from the old `pr_green:` key
-  (Task 1).
+- Upgrade (parent decision, review 178): a one-time global migration replaces seeding from the old `pr_green:` key.
+  On the first poll, while the `ready_migrated` setting is unset, delete every `kind='next'` card with a button whose
+  label is `'Merge'`, action is `'tell'` and value starts with `MERGE_PROMPT`, then set `ready_migrated` to `'1'`. PRs that pass every gate afterwards get
+  an ordinary ready card and one notification each; that small upgrade burst is accepted (Task 1).
 - A PR with zero checks is never ready (current rule). Test it in Task 1.
 
 ---
@@ -56,7 +58,7 @@ presented before.
 
 - [ ] **Step 1: Write failing tests.** In `test_proactive_manager.py`, replace `test_pr_transition_is_once_and_later_survives_polling` and add tests. Use `ready = dict(state='OPEN', checks=2, finished=2, failed=0, head='abc')`.
   - `test_ready_card_text_without_review`: a ready PR posts text `'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.'`, kind `'ready'`, buttons labelled `['Merge','Open','Later']` when an agent terminal exists.
-  - `test_upgrade_does_not_refire_green_prs`: with setting `pr_green:<stream>:<url>` = `'1'` and no `pr_ready:` marker, a ready PR posts no card; the marker is set to its head.
+  - Upgrade tests (replaced per review 178): a legacy `next` card with a button whose label is `'Merge'`, action is `'tell'` and value starts with `MERGE_PROMPT` is deleted on the first poll even with no lookup results; a `next` card without such a button survives; the migration runs once; a ready PR posts once after it.
   - `test_not_ready_when_draft_conflict_or_changes_requested`: three separate cases, each posting no message.
     - `state='DRAFT'`
     - `attention=['Merge conflict']`
@@ -81,7 +83,7 @@ presented before.
 - [ ] **Step 3: Implement.**
   - Add `ready_note` and use it in `pull_messages` in place of the `green` expression.
   - Store the marker per head under the setting key `'pr_ready:' + row['id'] + ':' + url`. The value is the head that was signalled, or `'1'`/`'0'` when there is no head.
-  - Upgrade: with no `pr_ready:` marker and `pr_green:<stream>:<url>` == `'1'`, record the current head as already signalled and post nothing.
+  - Upgrade: at the start of the first transaction, if `ready_migrated` is unset, delete every `kind='next'` card with a button whose label is `'Merge'`, action is `'tell'` and value starts with `MERGE_PROMPT`, and set `ready_migrated` to `'1'`. It does not read `pr_green:`, `pr_ready:` or lookup results.
   - Never call `current_revision` while holding `transaction(bridge)`. It opens its own connection and runs git.
     Read the markers first, then compute the gates and revisions outside the transaction, only for PRs whose head
     has not been signalled yet. Then write markers and cards in a second transaction.
