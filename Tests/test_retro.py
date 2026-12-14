@@ -68,7 +68,7 @@ class RetroFixture(Fixture):
             workflow_data.record_merge(db, stream, url or "https://github.com/o/r/pull/" + stream, author, 1000)
 
     def success(self, stream, created, **kwargs):
-        """A passing round in a stream whose PR the viewer merged."""
+        """A passing round in a stream with a merged PR authored by the viewer."""
         review = self.passed(stream, created, **kwargs)
         self.merged(stream)
         return review
@@ -414,7 +414,7 @@ class RetroRunTests(RetroFixture):
 
 
 class RetroSuccessTests(RetroFixture):
-    """Workstreams whose review passed by round 2 and whose PR the viewer merged."""
+    """Workstreams whose review passed by round 2 and that have a merged PR authored by the viewer."""
     def prompt(self, terminal, text, now=50, project=None):
         with self.db() as db:
             store.record_prompt(db, project or self.project, terminal, text, now=now)
@@ -536,7 +536,7 @@ class RetroSuccessTests(RetroFixture):
         with self.db() as db:
             db.execute("INSERT INTO review_streams VALUES ('w3')")  # A Review buddy stream.
         self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
-        self.set(workflow_data.VIEWER, "")  # Without a known viewer nothing counts as merged by them.
+        self.set(workflow_data.VIEWER, "")  # Without a known viewer no merged PR counts as theirs.
         self.merged("w1")
         self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
         self.set(workflow_data.VIEWER, "Owner")

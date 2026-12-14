@@ -112,8 +112,9 @@ def successes(db, viewer, exclude, limit):
     """(review, stream, owner) of the passing round for each stream that passed review by round 2, newest first.
 
     A stream's complete rounds are counted oldest first over its whole history and across all its owner
-    terminals; round 1 or round 2 must pass. Round results follow workflow_scores. The stream's PR must be
-    merged by the viewer, outside `exclude` (Review buddy streams). A passing round already assessed is skipped."""
+    terminals; round 1 or round 2 must pass. Round results follow workflow_scores. The stream must have a
+    merged PR authored by the viewer (workflow_data.merged_streams; who merged it is not recorded), outside
+    `exclude` (Review buddy streams). A passing round already assessed is skipped."""
     import workflow_data
     import workflow_scores
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_merges'").fetchone():

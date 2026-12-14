@@ -59,7 +59,7 @@ def diagnose(path):
     finally:
         db.close()
     print(f"viewer set: {bool(viewer)}; pr_merges table: {'pr_merges' in tables}; "
-          f"streams merged by the viewer outside Review buddy: {len(merged)}")
+          f"merged streams with a PR authored by the viewer, outside Review buddy: {len(merged)}")
 
     def outcome(results):
         """The stream's review outcome under the success rule (round 1 or 2 passes)."""
@@ -82,7 +82,7 @@ def diagnose(path):
           f"their passing round already assessed: {sum(review in assessed for review in early.values())}")
     for stream, review in sorted(passing.items(), key=lambda item: item[1]):
         packet = packet_of[review]
-        print(f"passing round {review} ({stream}, merged by the viewer: {stream in merged}): packet folder exists: "
+        print(f"passing round {review} ({stream}, merged PR authored by the viewer: {stream in merged}): packet folder exists: "
               f"{bool(packet) and Path(packet).is_dir()}; handoff.json has a readable string request: "
               f"{retro.handoff_request(packet) is not None}")
     # Why a merged stream has no complete round: no review rows at all, review rows without any reviewer
