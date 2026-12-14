@@ -20,6 +20,8 @@ import manager
 import manager_store
 
 NAMES = {"claude": "Fable reviewer", "codex": "Codex reviewer"}
+# Agents whose implementation terminals hand changes to the reviewers above.
+IMPLEMENTERS = ("claude", "codex", "agy")
 RULES = ("Review the change against the request. Identify concrete correctness regressions and missing "
          "verification of requested behavior. Cite the file and line or the specific evidence. "
          "Distinguish observed results from claims. Write in the language of the request. "
@@ -267,7 +269,7 @@ def handoff(bridge, owner, payload, expected_session=None):
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise ValueError(f"Expected a list of {name}.")
     issue, provider = bridge.terminal_issue(owner)
-    if owner.startswith("review-") or provider not in NAMES or issue["status"] == "closed":
+    if owner.startswith("review-") or provider not in IMPLEMENTERS or issue["status"] == "closed":
         raise ValueError("Review handoffs belong to an open implementation terminal.")
     if issue["metadata"].get("kind") == "question":
         raise ValueError("Question workstreams are never reviewed.")

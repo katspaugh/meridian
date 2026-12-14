@@ -28,6 +28,9 @@ struct WorkstreamTerminalBar: View {
                 Button { add("codex") } label: {
                     Label { Text("Codex") } icon: { AgentIcon(provider: "codex") }
                 }
+                Button { add("agy") } label: {
+                    Label { Text("Antigravity") } icon: { AgentIcon(provider: "agy") }
+                }
             } label: { Image(systemName: "plus") }
                 .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 8)
                 .help("Add terminal in this workstream").accessibilityLabel("Add terminal")

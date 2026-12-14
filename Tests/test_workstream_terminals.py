@@ -39,6 +39,8 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             patch.object(streams.manager, "review", return_value=streams.manager.NOTHING),
             # begin() writes to the real log folder and turns on tracing for the whole process.
             patch.object(streams.trace, "begin"),
+            # An Antigravity launch installs its hooks; never in the real home folder.
+            patch.object(streams.agy_session, "hooks_file", return_value=self.root / "gemini" / "hooks.json"),
         ]
         for p in self.patches:
             p.start()
@@ -237,6 +239,9 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                 self.assertIn(str(streams.TERMINALS / key), args)
                 if provider == 'codex':
                     self.assertEqual(args[-2:], ['codex-run', key])
+                if provider == 'agy':
+                    self.assertEqual(args[-2:], ['agy-run', key])
+                    self.assertIn('meridian', json.loads((self.root / 'gemini' / 'hooks.json').read_text()))
                 if provider == 'claude':
                     self.assertIn(key, args[args.index('--settings') + 1])
 
@@ -1059,7 +1064,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
     def test_agent_context_lets_claude_post_to_linear_and_keeps_codex_drafts(self):
         context = streams.agent_context(self.parent['id'], "UserPromptSubmit")
         self.assertIn("In Claude Code, you may post Linear", context)
-        self.assertIn("In Codex, every Linear write is a draft", context)
+        self.assertIn("In Codex or Antigravity, every Linear write is a draft", context)
         self.assertNotIn("holds it in a permission prompt", context)
         self.assertIn("GitHub", context)
 

@@ -470,7 +470,7 @@ def open_stream(bridge, rows, transaction, item):
 
 
 def agent_terminals(row):
-    return [t for t in row.get('terminals') or [] if t.get('provider') in ('claude', 'codex')]
+    return [t for t in row.get('terminals') or [] if t.get('provider') in ('claude', 'codex', 'agy')]
 
 
 def choose_stream(matches, plan):

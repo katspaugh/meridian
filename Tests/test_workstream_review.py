@@ -527,6 +527,15 @@ class ReviewerTests(unittest.TestCase):
                              (review_id,)).fetchone()
         self.assertEqual(row, ("claude", "claude-opus-5-5"))
 
+    def test_antigravity_terminals_hand_changes_to_the_reviewers(self):
+        self.env.register(key=self.owner, provider="agy", state="Review")
+        review_id = self.queue()
+        with bridge.database() as db:
+            row = db.execute("SELECT implementer_provider,implementer_model FROM workstream_reviews WHERE id=?",
+                             (review_id,)).fetchone()
+        self.assertEqual(row, ("agy", None))
+        self.assertEqual([r["name"] for r in self.history()[0]["reviewers"]], ["Fable reviewer", "Codex reviewer"])
+
     def test_implementer_model_unknown_is_null(self):
         self.assertEqual(review.implementer(bridge, self.owner), ("codex", None))
         rollout = self.env.root / "codex/sessions/2026/12/08/rollout-2026-12-08T10-00-00-extra-session.jsonl"

@@ -28,6 +28,7 @@ import linear_workstreams as linear
 import subagents
 import agent_navigation
 import codex_session
+import agy_session
 import pipeline_tracker as tracker
 import manager
 import manager_store
@@ -92,6 +93,7 @@ def database():
     manager_store.initialize(db)
     workflow_data.initialize(db)
     substreams.initialize(db)
+    agy_session.initialize(db)
     trace.record("activity database ready")
     return db
 
@@ -105,7 +107,9 @@ def bridge_lock():
         yield
 
 
-PROVIDERS = {"claude": "Claude", "codex": "Codex", "shell": "Terminal"}
+PROVIDERS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "shell": "Terminal"}
+# Agents that run in a workstream terminal. Questions, reviews and bots run only on Claude Code or Codex.
+AGENTS = ("claude", "codex", "agy")
 KINDS = ("build", "question")
 RESEARCHER_GUIDE = """You are Meridian's Researcher. The owner asked a question about this codebase; answer it.
 Read the code, its Git history and its documentation. Cite files and lines for your claims, separate what you
@@ -205,12 +209,33 @@ def question_folder(folder):
     return metadata
 
 
+AGY_REVIEW = "Review requests and their sub-workstreams run on Claude Code or Codex."
+
+
+def review_chain(db, stream):
+    """Whether `stream`, or a stream it was split from, checks out a pull request under review. Its own
+    .agents hooks would run there, and agy cannot skip them as Claude Code does with --setting-sources."""
+    seen = set()
+    while stream and stream not in seen:
+        if manager_reviews.review_stream(db, stream):
+            return True
+        seen.add(stream)
+        stream = (substreams.link(db, stream) or [None])[0]
+    return False
+
+
 def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
                   kind="build", from_question=None, origin="manual", extra_metadata=None):
-    if provider not in ("claude", "codex"):
+    if provider not in AGENTS:
         raise ValueError("Unknown agent.")
     if kind not in KINDS:
         raise ValueError("Unknown workstream kind.")
+    if kind == "question" and provider == "agy":
+        raise ValueError("Questions run on Claude Code or Codex, which Meridian can keep read-only.")
+    if provider == "agy" and (extra_metadata or {}).get("parentStream"):
+        with database() as db:
+            if review_chain(db, extra_metadata["parentStream"]):
+                raise ValueError(AGY_REVIEW)
     folder = Path(folder).expanduser().resolve()
     if not folder.is_dir():
         raise ValueError("Choose an existing folder.")
@@ -610,12 +635,16 @@ def researcher_settings(payload=None):
 
 def add_terminal(parent, provider):
     if provider not in PROVIDERS:
-        raise ValueError("Choose a plain terminal, Claude, or Codex.")
+        raise ValueError("Choose a plain terminal, Claude, Codex, or Antigravity.")
     issue, _ = terminal_issue(parent, allow_closed=True)
     if issue["id"] != parent or issue["status"] == "closed":
         raise ValueError("Reopen this workstream before adding a terminal.")
     if issue["metadata"].get("kind") == "question":
         raise ValueError("Questions are read-only and take no other terminals. Use Build this to start a workstream that can change files.")
+    if provider == "agy":
+        with database() as db:
+            if review_chain(db, parent):
+                raise ValueError(AGY_REVIEW)
     key = "term-" + uuid.uuid4().hex[:16]
     with database() as db:
         count = db.execute("SELECT count(*) FROM workstream_terminals WHERE stream=? AND provider=?", (parent, provider)).fetchone()[0]
@@ -756,7 +785,7 @@ Refresh both fields whenever the blocker changes. When resuming, clear them with
 A blocked task stays blocked until you change it: closing its prerequisite, the owner fixing the problem, or a newer task replacing it does not clear it. When the owner says a blocker is resolved, a prerequisite closes, or the work moves to another task, resume the blocked task or close it with a reason in that same turn.
 Close finished children with bd close CHILD --reason "outcome and verification". Before handing back, reconcile the remaining tasks, including each blocked one, and leave enough notes to resume.
 When you open or change a PR (including pushing commits), or work with a GitHub or Linear issue, register its canonical URL with the workstream by running {link_command} URL. Resolve the PR URL with gh pr view when needed.
-Linear syncs to Slack. In Claude Code, you may post Linear comments, replies, issue edits, status changes and new issues directly. In Codex, every Linear write is a draft until the user approves its exact text: show the draft in your reply and make the call only after the user approves it. GitHub comments and replies may be posted directly.
+Linear syncs to Slack. In Claude Code, you may post Linear comments, replies, issue edits, status changes and new issues directly. In Codex or Antigravity, every Linear write is a draft until the user approves its exact text: show the draft in your reply and make the call only after the user approves it. GitHub comments and replies may be posted directly.
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
     guide += workstream_review.HANDOFF_GUIDE
@@ -934,6 +963,109 @@ def hook(key, sid, mode=""):
                             event.get("tool_input") or {}, event.get("tool_response"), time.time())
 
 
+def agy_key_access(event):
+    """Whether an agy tool call is a command that uses Meridian's Linear key: the Claude hook's gate."""
+    if event.get("hookEventName") != "PreToolUse":
+        return False
+    command = agy_session.tool_command(event)
+    return bool(command) and manager.key_access(
+        dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input=dict(command=command))) is not None
+
+
+def agy_event(event):
+    """Follow one Antigravity hook. Returns the hook's JSON result, or None for an event Meridian ignores."""
+    key, launch = os.environ.get("MERIDIAN_TERMINAL"), os.environ.get("MERIDIAN_AGY_LAUNCH")
+    conversation = event.get("conversationId")
+    name = event.get("hookEventName")
+    # Every agy process Meridian started holds a command that uses Meridian's Linear key, including
+    # subagents and nested runs, as the Claude hook does.
+    held = agy_key_access(event)
+    result = {"decision": "force_ask", "reason": manager.KEY_HELD} if held else None
+    if not key or not launch or not isinstance(conversation, str) or not conversation:
+        return result
+    # A subagent's events belong to its own conversation; the terminal follows the one the owner talks to.
+    if (event.get("rootConversationId") or conversation) != conversation:
+        return result
+    with database() as db:
+        row = db.execute("""SELECT l.turns,l.pid FROM workstream_terminals w JOIN agy_terminals l ON l.id=w.id
+                            WHERE w.id=? AND w.provider='agy' AND l.launch=?""", (key, launch)).fetchone()
+        # Another process, a terminal that has since become a shell, or an agy run nested inside this one, which
+        # inherits the launch token: agy runs its hooks as direct children, so only the started process counts.
+        if not row or row[1] is not None and row[1] != os.getppid():
+            return result
+        turns = row[0]
+        # The conversation the process runs now, also after the owner starts a new one in it.
+        db.execute("UPDATE activity SET session=?,transcript=COALESCE(?,transcript) WHERE id=?",
+                   (conversation, event.get("transcriptPath"), key))
+        if name == "SessionStart":
+            db.execute("UPDATE activity SET state='Ready',detail='Antigravity is ready for a prompt.' WHERE id=?", (key,))
+            return {}
+        if name == "PreToolUse":
+            db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)",
+                       (key, conversation, agy_session.tool_phrase(event), time.time()))
+            if held:
+                db.execute("UPDATE activity SET state='Needs you',detail=? WHERE id=?",
+                           ("Approve or reject the agent's command that uses Meridian's Linear key.", key))
+                return result
+            db.execute("UPDATE activity SET state='Working',detail=? WHERE id=?",
+                       ("Antigravity: " + agy_session.tool_phrase(event), key))
+            return {}
+        if name == "PostToolUse":
+            db.execute("UPDATE activity SET state='Working',detail='Antigravity is continuing.' WHERE id=?", (key,))
+            return {}
+        if name == "PreInvocation":
+            if event.get("invocationNum") != 0:
+                return {}
+            # The start of a turn: the owner's prompt, or a message Meridian typed for them.
+            db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
+            db.execute("UPDATE activity SET state='Working',detail='Antigravity is working on your request.' WHERE id=?",
+                       (key,))
+            manager_store.note_user_prompt(db, key, str(event.get("lastUserInput") or ""))
+            db.execute("UPDATE agy_terminals SET turns=turns+1 WHERE id=?", (key,))
+            first = turns == 0
+        elif name != "Stop":
+            return {}
+    if name == "PreInvocation":
+        # agy keeps injected system messages in the conversation, as Claude keeps added context.
+        guide = agent_context(key, "SessionStart" if first else "UserPromptSubmit")
+        return {"injectSteps": [{"systemMessage": {"systemMessage": guide}}]}
+    state, detail = agy_session.outcome(event, agy_session.last_reply(event.get("transcriptPath")))
+    if state == "Review":
+        # No connection is open here: capturing a handoff snapshots the change with git.
+        state, detail = capture_handoff(key, conversation, detail)
+    with database() as db:
+        # The terminal may have been relaunched, or have started its next turn, while the handoff was captured.
+        if not db.execute("SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?", (key, launch, turns)).fetchone():
+            return {}
+        db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
+        db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?", (state, str(detail), key, conversation))
+    return {}
+
+
+def agy_hook():
+    """agy parses hook output strictly, so anything but a valid result is replaced by the empty one."""
+    output, held = None, None
+    try:
+        event = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        event = None
+    if isinstance(event, dict):
+        try:
+            if agy_key_access(event):
+                held = {"decision": "force_ask", "reason": manager.KEY_HELD}
+        except Exception as error:
+            trace.record(f"agy key gate failed type={type(error).__name__}")
+            # Fail closed: a tool call the gate could not judge waits for the owner.
+            held = {"decision": "force_ask", "reason": GATE_FAILED} if event.get("hookEventName") == "PreToolUse" else None
+        try:
+            output = agy_event(event)
+        except Exception as error:
+            trace.record(f"agy hook failed type={type(error).__name__}")
+            # A held command stays held when the bookkeeping fails.
+            output = held
+    print(json.dumps(output or {}))
+
+
 def settings(key, sid, question=False):
     command = shlex.join([sys.executable, str(Path(__file__).resolve()), "hook", key, sid, *(["question"] if question else [])])
     hooks = {}
@@ -1030,6 +1162,10 @@ def streams():
             sessions[key] = sid
             runtime[key] = state, detail
             if providers.get(key) == "shell":
+                continue
+            if providers.get(key) == "agy":
+                # agy reports no subagents to Meridian, and its transcript is not Claude's.
+                agents[key] = []
                 continue
             if providers.get(key) == "codex":
                 agents[key] = [dict(id=i,title=t,role=r,state=("Offline" if key not in live and st in ("Working","Needs you") else st),revision="")
@@ -1139,7 +1275,8 @@ def terminal_environment(**extra):
     env = dict(os.environ, TERM="xterm-256color", TERM_PROGRAM="ghostty", COLORTERM="truecolor",
                MERIDIAN_HOME=str(ROOT), BEADS_DIR=str(ROOT / ".beads"), **extra)
     # A tool shell marks itself non-interactive; a Meridian PTY is an interactive terminal.
-    for name in ("NO_COLOR", "CODEX_CI"):
+    # An agy hook's launch token belongs to the one agy process Meridian started with it.
+    for name in ("NO_COLOR", "CODEX_CI", *agy_session.ENVIRONMENT):
         env.pop(name, None)
     # Agents never hold the Linear key: their Linear writes go through tools the owner approves.
     env.pop("LINEAR_API_KEY", None)
@@ -1477,6 +1614,22 @@ def launch(key):
                  sys.executable,str(Path(__file__).resolve()),"codex-run",key],
                 cwd=folder,env=env,stdin=subprocess.DEVNULL)
             return
+        if provider == "agy":
+            if not shutil.which("agy"):
+                raise ValueError("Install the Antigravity CLI (agy) and check the workstream folder.")
+            if question:
+                raise ValueError("Questions run on Claude Code or Codex. Start this question again with one of them.")
+            with database() as db:
+                if review_chain(db, issue["id"]):
+                    raise ValueError(AGY_REVIEW)
+            # Before the process starts, so a broken hooks file is reported here rather than in the terminal.
+            agy_session.install_hooks()
+            with database() as db:
+                db.execute("INSERT OR IGNORE INTO activity VALUES (?,NULL,'Ready','Opening Antigravity.',NULL)", (key,))
+            run(["dtach", "-n", str(TERMINALS / key), "-r", "winch", sys.executable, str(Path(__file__).resolve()),
+                 "terminal-run", key, sys.executable, str(Path(__file__).resolve()), "agy-run", key],
+                cwd=folder, env=env, stdin=subprocess.DEVNULL)
+            return
         claude = shutil.which("claude")
         if not folder.is_dir() or not claude:
             raise ValueError("Check the workstream folder and Claude Code installation.")
@@ -1602,6 +1755,8 @@ def main(action, *args):
         return workstream_review.worker(sys.modules[__name__], *args)
     if action == "hook":
         return hook(*args)
+    if action == "agy-hook":
+        return agy_hook()
     if action in ("reviewer-settings", "review-requests"):
         # Empty stdin reads the settings; a JSON object saves them, and only the owner's app may save.
         text = sys.stdin.read(1_000_000) if not sys.stdin.isatty() else ""
@@ -1787,6 +1942,15 @@ def main(action, *args):
                               read_only=issue["metadata"].get("kind") == "question",
                               prompt=first_prompt(issue) if key == issue["id"] else None)
         return
+    if action == "agy-run":
+        key, = args
+        issue, _ = terminal_issue(key)
+        prompt = None
+        with database() as db:
+            if key == issue["id"]:
+                prompt = linear.initial_prompt(db, key) or substreams.initial_prompt(db, key) or first_prompt(issue)
+            sys.exit(agy_session.run(key, db, sys.executable, str(Path(__file__).resolve()), prompt,
+                                     logs=ROOT / "agy-logs"))
     if action == "codex-child":
         key, child = args
         with database() as db:
@@ -1848,7 +2012,7 @@ def main(action, *args):
     if action == "github-handoff":
         stream, terminal, kind, pr, *details = args
         issue, provider = terminal_issue(terminal)
-        if issue["id"] != stream or issue["status"] == "closed" or provider not in ("claude", "codex"):
+        if issue["id"] != stream or issue["status"] == "closed" or provider not in AGENTS:
             raise ValueError("Select an agent in this open workstream.")
         if kind == "check":
             context = links.check_context(pr, *details)
@@ -1866,7 +2030,7 @@ def main(action, *args):
         try:
             message = request + " Read the quoted GitHub reference material at " + shlex.quote(file.name)
             if not manager.tell(sys.modules[__name__], terminal, message, user_initiated=True):
-                raise ValueError("Select a live, idle Claude or Codex terminal and retry the handoff.")
+                raise ValueError("Select a live, idle agent terminal and retry the handoff.")
         except Exception:
             Path(file.name).unlink(missing_ok=True)
             raise

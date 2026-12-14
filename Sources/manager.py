@@ -493,7 +493,7 @@ def _tell(bridge, terminal, text, *, user_initiated, expected_session):
     with transaction(bridge) as db:
         row = db.execute("""SELECT t.provider, a.state, a.session FROM workstream_terminals t JOIN activity a ON a.id=t.id
                             WHERE t.id=?""", (terminal,)).fetchone()
-        if not row or row[0] not in ("claude", "codex") or row[1] not in TELLABLE:
+        if not row or row[0] not in ("claude", "codex", "agy") or row[1] not in TELLABLE:
             return False
         if expected_session and (row[2] != expected_session or row[1] != "Review"):
             return False
@@ -832,7 +832,7 @@ def message_action(bridge, message_id, revision, action, index=None, owner=True)
         button = buttons[index]
         if action == 'tell':
             terminal = next((t for t in row.get('terminals', []) if t['id'] == button['terminal']), None)
-            if not terminal or terminal.get('state') not in TELLABLE or terminal.get('provider') not in ('claude', 'codex'):
+            if not terminal or terminal.get('state') not in TELLABLE or terminal.get('provider') not in ('claude', 'codex', 'agy'):
                 return False
         if action == 'save':
             if store.project_key(row) != item['project']:
@@ -922,7 +922,7 @@ def withdraw_ready(db, stream, url, withdrawn_key):
 
 def ready_buttons(row, url):
     """The ready card's terminal and buttons from the row's current terminals, in the form accept_messages stores."""
-    terminal = next((t['id'] for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex')), '')
+    terminal = next((t['id'] for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex', 'agy')), '')
     buttons = [dict(label='Open', action='open', terminal=terminal, value=url),
                dict(label='Later', action='later', terminal=terminal, value='')]
     if terminal:

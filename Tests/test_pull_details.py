@@ -165,6 +165,11 @@ class GitHubFollowUpTests(unittest.TestCase):
              patch.object(streams.manager, 'tell') as tell, self.assertRaises(ValueError):
             streams.main('github-handoff', *args)
         tell.assert_not_called()
+        # An Antigravity terminal takes the handoff the same way, typed into its prompt.
+        with patch.object(streams, 'terminal_issue', return_value=({'id': 'mx-test', 'status': 'open'}, 'agy')), \
+             patch.object(streams.manager, 'tell', return_value=True) as tell:
+            streams.main('github-handoff', *args)
+        Path(shlex.split(tell.call_args.args[2])[-1]).unlink()
         with patch.object(streams, 'terminal_issue', return_value=({'id': 'mx-test', 'status': 'open'}, 'codex')), \
              patch.object(streams.manager, 'tell', return_value=True) as tell:
             streams.main('github-handoff', *args)

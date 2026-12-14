@@ -40,6 +40,10 @@ class CommentTests(Fixture):
     def linked(self):
         self.rows[0]['links'] = [dict(url='https://github.com/o/r/pull/12')]
 
+    def test_antigravity_terminals_receive_comments_like_other_agents(self):
+        row = dict(terminals=[dict(id='a', provider='agy'), dict(id='s', provider='shell'), dict(id='c', provider='codex')])
+        self.assertEqual([t['id'] for t in comments.agent_terminals(row)], ['a', 'c'])
+
     def test_classification_sends_only_linked_workstreams_in_brief(self):
         self.seed(); self.linked(); self.plan()
         self.rows[0]['terminals'][0]['detail'] = 'Terminal scrollback ' * 50

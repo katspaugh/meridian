@@ -111,6 +111,7 @@ extension Stream {
             switch provider {
             case "codex": return "Codex"
             case "claude": return "Claude"
+            case "agy": return "Antigravity"
             default: return "Terminal"
             }
         }.joined(separator: " + ")
