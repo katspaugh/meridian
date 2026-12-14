@@ -926,14 +926,24 @@ def withdraw_ready(db, stream, url, withdrawn_key):
     store.set_setting(db, withdrawn_key, json.dumps([card['id'], card['revision'], card.get('head', '')]))
 
 
-def refresh_ready_text(db, card, text):
-    """Restate a card's text in place. Same revision and head, so the app does not notify again for a head that
-    already notified."""
+def ready_buttons(row, url):
+    """The ready card's terminal and buttons from the row's current terminals, in the form accept_messages stores."""
+    terminal = next((t['id'] for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex')), '')
+    buttons = [dict(label='Open', action='open', terminal=terminal, value=url),
+               dict(label='Later', action='later', terminal=terminal, value='')]
+    if terminal:
+        buttons.insert(0, dict(label='Merge', action='tell', terminal=terminal, value=MERGE_PROMPT + url))
+    return terminal, buttons
+
+
+def refresh_ready_card(db, card, text, terminal, buttons):
+    """Restate a card's text and buttons in place. Same revision and head, so the app does not notify again for a
+    head that already notified. A click on the buttons shown before still needs the same action at that index."""
     row = db.execute('SELECT body FROM manager_messages WHERE id=? AND revision=?', (card['id'], card['revision'])).fetchone()
     if row is None:
         return
     body = store.loads(row[0], {})
-    body['text'] = text
+    body.update(text=text, terminal=terminal, buttons=buttons)
     db.execute('UPDATE manager_messages SET body=? WHERE id=? AND revision=?',
                (json.dumps(body, sort_keys=True), card['id'], card['revision']))
 
@@ -1034,14 +1044,17 @@ def pull_messages(bridge, found):
                     store.set_setting(db, key, '0')
                 continue
             text = 'PR #' + url.rstrip('/').split('/')[-1] + ' is ready to merge. ' + note
+            terminal, buttons = ready_buttons(row, url)
             if head:
                 if previous == head:
                     restore_ready(db, withdrawn_key, head)
                     card = ready_card(db, row['id'], url)
-                    # A restored or open card states what was just checked, never its old second line,
-                    # without a new revision: this head already notified once.
-                    if card is not None and card.get('text') != text:
-                        refresh_ready_text(db, card, text)
+                    # A restored or open card states what was just checked and offers Merge only through a
+                    # terminal that is there now, never its old text or buttons, without a new revision: this
+                    # head already notified once.
+                    if card is not None and (card.get('text'), card.get('terminal'), card.get('buttons')) != (
+                            text, terminal, buttons):
+                        refresh_ready_card(db, card, text, terminal, buttons)
                     continue
                 store.set_setting(db, key, head)
             else:
@@ -1050,12 +1063,6 @@ def pull_messages(bridge, found):
                 if previous == '1':
                     continue
             store.set_setting(db, withdrawn_key, '')
-            terminal = next((t['id'] for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex')), '')
-            buttons = [dict(label='Open', action='open', terminal='', value=url),
-                       dict(label='Later', action='later', terminal='', value='')]
-            if terminal:
-                buttons.insert(0, dict(label='Merge', action='tell', terminal=terminal,
-                                       value=MERGE_PROMPT + url))
             accept_messages(db, {'messages': [dict(stream=row['id'], terminal=terminal, kind='ready', text=text,
                                                    buttons=buttons, newSubject=True, head=head, pull=url)]},
                             rows, 'sweep', gated=True)

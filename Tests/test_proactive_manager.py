@@ -182,6 +182,25 @@ class ProactiveTests(Fixture):
         msg, = self.poll()
         self.assertEqual([b['label'] for b in msg['buttons']], ['Open', 'Later'])
 
+    def test_open_card_gains_merge_when_an_agent_terminal_appears_on_the_same_head(self):
+        self.rows[0]['terminals'] = [self.terminal('t2', 'shell', 'Ready')]
+        msg, = self.poll()
+        self.assertEqual([b['label'] for b in msg['buttons']], ['Open', 'Later'])
+        manager.message_action(self.bridge, msg['id'], msg['revision'], 'seen')
+        self.rows[0]['terminals'].append(self.terminal('t1', 'claude', 'Review'))
+        now, = self.poll()
+        # Same id, revision, head and read state: the app keys on ready/<id>/<head>, so this does not notify again.
+        self.assertEqual((now['id'], now['revision'], now['head'], now['seen']), (msg['id'], msg['revision'], 'abc', True))
+        self.assertEqual(now['terminal'], 't1')
+        self.assertEqual(now['buttons'][0], dict(label='Merge', action='tell', terminal='t1',
+                                                 value=manager.MERGE_PROMPT + self.PR))
+        self.assertEqual([b['label'] for b in now['buttons']], ['Merge', 'Open', 'Later'])
+        self.rows[0]['terminals'] = [self.terminal('t2', 'shell', 'Ready')]  # The agent terminal closes again.
+        gone, = self.poll()
+        self.assertEqual(([b['label'] for b in gone['buttons']], gone['revision']), (['Open', 'Later'], msg['revision']))
+        self.assertFalse(manager.message_action(self.bridge, now['id'], now['revision'], 'tell', 0))
+        self.assertEqual(self.run.call_args_list, [])
+
     def test_upgrade_does_not_refire_green_prs(self):
         with self.db() as db:
             store.set_setting(db, 'pr_green:w1:' + self.PR, '1')
