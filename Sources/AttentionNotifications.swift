@@ -201,9 +201,9 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     /// (ready/<id>/<revision> only when the card names no head). A new push notifies again; a text refresh or a new
     /// revision on the same head, and a restart, do not.
     func notifyReady(_ messages: [ManagerMessage], streams: [Stream]) async {
-        var presented = UserDefaults.standard.stringArray(forKey: readyDefaultsKey) ?? []
-        let ready = messages.filter { $0.kind == "ready" && !presented.contains($0.readyNotificationID) }
-        guard !ready.isEmpty, await center.notificationSettings().authorizationStatus == .authorized else { return }
+        let stored = UserDefaults.standard.stringArray(forKey: readyDefaultsKey) ?? []
+        var (ready, presented) = Self.readyToPost(messages, presented: stored)
+        if !ready.isEmpty, await center.notificationSettings().authorizationStatus != .authorized { ready = [] }
         for message in ready {
             guard let stream = streams.first(where: { $0.id == message.stream }) else { continue }
             let id = message.readyNotificationID
@@ -221,10 +221,37 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                 log.error("Unable to deliver ready-to-merge alert: \(error.localizedDescription)")
             }
         }
-        let saved = Array(presented.suffix(200))
-        if saved != (UserDefaults.standard.stringArray(forKey: readyDefaultsKey) ?? []) {
+        let saved = Self.trimmedReadyKeys(presented, visible: messages)
+        if saved != stored {
             UserDefaults.standard.set(saved, forKey: readyDefaultsKey)
         }
+    }
+
+    /// The ready cards to notify about, and the presented keys with any carried over from the old scheme. Before
+    /// keys named the head, a card notified under ready/<id>/<revision>; a card's revision names one head, so that
+    /// key marks the card's current head as already notified, and its head key is saved without a notification.
+    nonisolated static func readyToPost(_ messages: [ManagerMessage],
+                                        presented: [String]) -> (post: [ManagerMessage], presented: [String]) {
+        var presented = presented
+        var post: [ManagerMessage] = []
+        for message in messages where message.kind == "ready" && !presented.contains(message.readyNotificationID) {
+            if let head = message.head, !head.isEmpty, presented.contains("ready/\(message.id)/\(message.revision)") {
+                presented.append(message.readyNotificationID)
+            } else {
+                post.append(message)
+            }
+        }
+        return (post, presented)
+    }
+
+    /// The newest `limit` presented keys, always keeping those of ready cards still on screen, so a card that
+    /// stays up while newer cards notify is never notified again.
+    nonisolated static func trimmedReadyKeys(_ presented: [String], visible: [ManagerMessage],
+                                             limit: Int = 200) -> [String] {
+        let active = Set(visible.filter { $0.kind == "ready" }.map(\.readyNotificationID))
+        let kept = presented.filter { active.contains($0) }
+        let rest = presented.filter { !active.contains($0) }
+        return Array(rest.suffix(max(0, limit - kept.count))) + kept
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
