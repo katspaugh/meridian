@@ -157,3 +157,9 @@ live behaviour as unverified.
 - A visible ready card whose pull request is no longer linked to the stream is withdrawn, freeing the row.
 - `head_tree` adds back evidence only at paths the head does not have, so the head's own file at that path is what
   is compared.
+
+## Amended 2026-12-14 (review 184)
+
+- Upgrade from `ready/<id>/<head>` keys: a visible card whose old key was presented takes its new key in that
+  place, so it does not notify again; another pull request later taking the row at the same head still notifies.
+- A headless pull request's card that was displaced comes back like a headed one (its signal is `'1'`).

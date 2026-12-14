@@ -466,8 +466,8 @@ class ProactiveTests(Fixture):
             return next(m for m in manager.state(self.bridge)['messages'] if m['kind'] == 'ready')
         self.poll()
         before = card()
-        self.assertEqual((before['head'], before['text']),
-                         ('abc', 'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.'))
+        self.assertEqual((before['head'], before['pull'], before['text']),
+                         ('abc', self.PR, 'PR #12 is ready to merge. CI green, no conflicts, no Meridian review.'))
         self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1', awaitingDelivery=False)]
         with patch('workstream_review.current_revision', return_value='r1'):
             self.poll()
@@ -531,28 +531,29 @@ class ProactiveTests(Fixture):
         other = 'https://github.com/o/r/pull/13'
         self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
         b_ready = dict(self.READY, head='fff')
-        for release in ('red', 'later'):
-            with self.subTest(release=release):
+        headless = {k: v for k, v in self.READY.items() if k != 'head'}
+        for release, a_ready in (('red', self.READY), ('later', self.READY), ('red', headless), ('later', headless)):
+            with self.subTest(release=release, head=a_ready.get('head')):
                 with self.db() as db:
                     db.execute('DELETE FROM manager_messages')
                     db.execute("DELETE FROM manager_settings WHERE key LIKE 'pr_%'")
-                manager.pull_messages(self.bridge, {self.PR: self.READY, other: b_ready})
+                manager.pull_messages(self.bridge, {self.PR: a_ready, other: b_ready})
                 a, = self.messages()
                 self.assertEqual(a['pull'], self.PR)
                 manager.pull_messages(self.bridge, {other: b_ready})  # A's lookup failed this poll.
                 b, = self.messages()
                 self.assertEqual((b['pull'], b['head']), (other, 'fff'))
-                manager.pull_messages(self.bridge, {self.PR: self.READY, other: b_ready})
+                manager.pull_messages(self.bridge, {self.PR: a_ready, other: b_ready})
                 self.assertEqual(self.messages(), [b])  # B holds the card; A waits.
                 if release == 'red':
-                    manager.pull_messages(self.bridge, {self.PR: self.READY, other: dict(b_ready, failed=1)})
+                    manager.pull_messages(self.bridge, {self.PR: a_ready, other: dict(b_ready, failed=1)})
                 else:
                     self.assertTrue(manager.message_action(self.bridge, b['id'], b['revision'], 'later', 2))
-                    manager.pull_messages(self.bridge, {self.PR: self.READY, other: b_ready})
+                    manager.pull_messages(self.bridge, {self.PR: a_ready, other: b_ready})
                 back, = self.messages()
-                self.assertEqual((back['pull'], back['head']), (self.PR, 'abc'))
+                self.assertEqual((back['pull'], back['head']), (self.PR, a_ready.get('head', '')))
                 self.assertEqual(back['id'], a['id'])
-                # Same PR and head as before, so the app's notification key is one it already presented.
+                # Same PR and head as before: with a head, the app's notification key is one it already presented.
                 self.assertEqual((back['pull'], back['head']), (a['pull'], a['head']))
 
     def test_unlinking_the_shown_pull_request_releases_the_waiting_one(self):

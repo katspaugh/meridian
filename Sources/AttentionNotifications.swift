@@ -199,11 +199,12 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
         }
     }
 
-    /// Posts one notification per pull request head of each "ready to merge" card, keyed ready/<id>/<head>
-    /// (ready/<id>/<revision> only when the card names no head). A new push notifies again; a text refresh or a new
-    /// revision on the same head, and a restart, do not.
+    /// Posts one notification per pull request and head of each "ready to merge" card, keyed
+    /// ready/<id>/<pull>/<head> (ready/<id>/<revision> only when the card names no head). A new push notifies again;
+    /// a text refresh or a new revision on the same head, a restart, and the upgrade from ready/<id>/<head> keys do not.
     func notifyReady(_ messages: [ManagerMessage], streams: [Stream]) async {
-        var presented = UserDefaults.standard.stringArray(forKey: readyDefaultsKey) ?? []
+        var presented = Self.migratedReadyKeys(UserDefaults.standard.stringArray(forKey: readyDefaultsKey) ?? [],
+                                               visible: messages)
         let ready = messages.filter { $0.kind == "ready" && !presented.contains($0.readyNotificationID) }
         guard !ready.isEmpty, await center.notificationSettings().authorizationStatus == .authorized else { return }
         for message in ready {
@@ -227,6 +228,19 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
         if saved != (UserDefaults.standard.stringArray(forKey: readyDefaultsKey) ?? []) {
             UserDefaults.standard.set(saved, forKey: readyDefaultsKey)
         }
+    }
+
+    /// Keys saved before the pull request joined the key were ready/<id>/<head>. A card on screen whose old key
+    /// was presented gets its new key in that key's place, so the upgrade does not notify it again; another pull
+    /// request that later takes the same row at the same head has a key never presented, so it still notifies.
+    nonisolated static func migratedReadyKeys(_ presented: [String], visible: [ManagerMessage]) -> [String] {
+        var keys = presented
+        for message in visible where message.kind == "ready" {
+            guard let head = message.head, !head.isEmpty, let pull = message.pull, !pull.isEmpty,
+                  let index = keys.firstIndex(of: "ready/\(message.id)/\(head)") else { continue }
+            keys[index] = message.readyNotificationID
+        }
+        return keys
     }
 
     /// The newest `limit` presented keys, always keeping those of ready cards still on screen, so a card that

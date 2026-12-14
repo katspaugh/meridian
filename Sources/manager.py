@@ -931,8 +931,8 @@ def ready_buttons(row, url):
 
 
 def refresh_ready_card(db, card, text, terminal, buttons):
-    """Restate a card's text and buttons in place, keeping its head and read state, so the app (which notifies on
-    ready/<id>/<head>) does not notify again. New buttons also bump the revision, so a click on the buttons shown
+    """Restate a card's text and buttons in place, keeping its pull request, head and read state, so the app
+    (which notifies on ready/<id>/<pull>/<head>) does not notify again. New buttons also bump the revision, so a click on the buttons shown
     before is rejected rather than run against another terminal."""
     row = db.execute('SELECT body FROM manager_messages WHERE id=? AND revision=?', (card['id'], card['revision'])).fetchone()
     if row is None:
@@ -1062,7 +1062,8 @@ def pull_messages(bridge, found):
                 continue
             text = 'PR #' + url.rstrip('/').split('/')[-1] + ' is ready to merge. ' + note
             terminal, buttons = ready_buttons(row, url)
-            if head and previous == head:
+            # Signalled: this head (or, without a head, the not-ready to ready transition) was already shown.
+            if previous == (head or '1'):
                 if ready_card(db, row['id'], url) is None and restore_ready(db, withdrawn_key, head) == 'displaced':
                     if other_ready_card(db, row['id'], url) is not None:
                         continue  # Still displaced: keep the record and wait for the row.
@@ -1080,8 +1081,6 @@ def pull_messages(bridge, found):
                         text, terminal, buttons):
                     refresh_ready_card(db, card, text, terminal, buttons)
                 continue
-            if not head and previous == '1':
-                continue  # Without a head, keep the not-ready to ready transition rule.
             if other_ready_card(db, row['id'], url) is not None:
                 # A stream holds one ready card. While another pull request's card is up, this one stays
                 # unsignalled and posts, with its own notification, once that card comes down.
