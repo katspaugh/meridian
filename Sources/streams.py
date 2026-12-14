@@ -393,8 +393,9 @@ def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_
 def register_original(db, issue):
     """Keep the original socket/activity ID so running pre-upgrade sessions survive."""
     provider = issue["metadata"].get("provider", "claude")
+    # Another Meridian build may have started this workstream with an agent this one does not know.
     db.execute("INSERT OR IGNORE INTO workstream_terminals VALUES (?,?,?,?)",
-               (issue["id"], issue["id"], provider, PROVIDERS[provider]))
+               (issue["id"], issue["id"], provider, PROVIDERS.get(provider, provider)))
 
 
 def terminal_owner(key):
@@ -1385,7 +1386,7 @@ def restartable_session(key):
         if not row:
             return None
         provider, sid, state, transcript = row
-        if provider == "shell" or not sid or state not in ("Ready", "Review"):
+        if provider == "shell" or provider not in PROVIDERS or not sid or state not in ("Ready", "Review"):
             return None
         if db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone():
             return None
@@ -1583,6 +1584,10 @@ def launch(key):
     if issue["status"] == "closed":
         raise ValueError("Reopen this workstream first.")
     if key not in terminals() and key not in legacy_sessions():
+        # A running session of an unknown agent still attaches; starting one is left to a build that knows it.
+        if provider not in PROVIDERS:
+            raise ValueError(f"This terminal runs {provider}, which this version of Meridian cannot start. "
+                             "Install a Meridian build that supports it.")
         folder = Path(issue["metadata"]["folder"])
         if not folder.is_dir():
             raise ValueError("Check the workstream folder.")

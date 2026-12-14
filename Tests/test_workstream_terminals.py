@@ -589,6 +589,44 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         args = run.call_args.args[0]
         self.assertEqual(args[args.index('--resume') + 1], 'extra-session')
 
+    def unknown_agent_terminal(self, key="term-future", state="Review"):
+        """A terminal written by a Meridian build that knows an agent this one does not."""
+        with streams.database() as db:
+            streams.register_original(db, self.parent)
+            db.execute("INSERT OR REPLACE INTO workstream_terminals VALUES (?,?,?,?)",
+                       (key, self.parent['id'], "future-agent", "Future Agent"))
+            db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,NULL)", (key, "future-session", state, "Ready"))
+        return key
+
+    def test_workstreams_load_when_another_build_used_an_unknown_agent(self):
+        self.parent['metadata']['provider'] = "future-agent"
+        self.unknown_agent_terminal()
+        row, = streams.streams()
+        self.assertEqual(row['provider'], "future-agent")
+        self.assertEqual({t['provider'] for t in row['terminals']}, {"future-agent"})
+
+    def test_unknown_agent_is_never_started_as_claude(self):
+        key = self.unknown_agent_terminal()
+        with patch.object(streams.shutil, "which", side_effect=lambda name: "/bin/" + name), \
+             patch.object(streams.shutil, "copyfile"), patch.object(streams, "run") as run:
+            with self.assertRaisesRegex(ValueError, "future-agent"):
+                streams.launch(key)
+        run.assert_not_called()
+        # A session that is already running still opens.
+        self.live.add(key)
+        with patch.object(streams, "run") as run:
+            streams.launch(key)
+        run.assert_not_called()
+
+    def test_unknown_agent_session_is_never_restarted(self):
+        key = self.unknown_agent_terminal()
+        (self.root / "sockets").mkdir(mode=0o700, exist_ok=True)
+        (self.root / "sockets" / key).touch()
+        restarted, kill, run = self.refresh(key)
+        self.assertFalse(restarted)
+        kill.assert_not_called()
+        run.assert_not_called()
+
     def test_live_terminal_is_not_restarted(self):
         key = self.register()
         self.live.add(key)
