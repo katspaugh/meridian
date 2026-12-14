@@ -525,6 +525,60 @@ class ProactiveTests(Fixture):
         self.assertEqual((second['pull'], second['head']), (other, 'fff'))
         self.assertGreater(second['revision'], first['revision'])
 
+    def test_a_displaced_pull_request_gets_its_card_back(self):
+        """A is withdrawn for one poll, B takes the stream's card; A, ready again on the same head, returns
+        once B's card comes down, whether B goes red or the owner presses Later on it."""
+        other = 'https://github.com/o/r/pull/13'
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
+        b_ready = dict(self.READY, head='fff')
+        for release in ('red', 'later'):
+            with self.subTest(release=release):
+                with self.db() as db:
+                    db.execute('DELETE FROM manager_messages')
+                    db.execute("DELETE FROM manager_settings WHERE key LIKE 'pr_%'")
+                manager.pull_messages(self.bridge, {self.PR: self.READY, other: b_ready})
+                a, = self.messages()
+                self.assertEqual(a['pull'], self.PR)
+                manager.pull_messages(self.bridge, {other: b_ready})  # A's lookup failed this poll.
+                b, = self.messages()
+                self.assertEqual((b['pull'], b['head']), (other, 'fff'))
+                manager.pull_messages(self.bridge, {self.PR: self.READY, other: b_ready})
+                self.assertEqual(self.messages(), [b])  # B holds the card; A waits.
+                if release == 'red':
+                    manager.pull_messages(self.bridge, {self.PR: self.READY, other: dict(b_ready, failed=1)})
+                else:
+                    self.assertTrue(manager.message_action(self.bridge, b['id'], b['revision'], 'later', 2))
+                    manager.pull_messages(self.bridge, {self.PR: self.READY, other: b_ready})
+                back, = self.messages()
+                self.assertEqual((back['pull'], back['head']), (self.PR, 'abc'))
+                self.assertEqual(back['id'], a['id'])
+                # Same PR and head as before, so the app's notification key is one it already presented.
+                self.assertEqual((back['pull'], back['head']), (a['pull'], a['head']))
+
+    def test_unlinking_the_shown_pull_request_releases_the_waiting_one(self):
+        other = 'https://github.com/o/r/pull/13'
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
+        both = {self.PR: self.READY, other: dict(self.READY, head='fff')}
+        manager.pull_messages(self.bridge, both)
+        first, = self.messages()
+        self.assertEqual(first['pull'], self.PR)
+        self.rows[0]['links'] = [dict(url=other, kind='pr')]
+        manager.pull_messages(self.bridge, {other: both[other]})
+        second, = self.messages()
+        self.assertEqual((second['pull'], second['head']), (other, 'fff'))
+
+    def test_two_pull_requests_on_one_commit_each_get_a_card(self):
+        other = 'https://github.com/o/r/pull/13'
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
+        both = {self.PR: self.READY, other: self.READY}  # Same head 'abc', e.g. two base branches.
+        manager.pull_messages(self.bridge, both)
+        first, = self.messages()
+        self.assertTrue(manager.message_action(self.bridge, first['id'], first['revision'], 'later', 2))
+        manager.pull_messages(self.bridge, both)
+        second, = self.messages()
+        self.assertEqual((second['pull'], second['head']), (other, 'abc'))
+        self.assertNotEqual((second['pull'], second['head']), (first['pull'], first['head']))
+
     def test_a_waiting_pull_request_going_unready_leaves_the_shown_card(self):
         other = 'https://github.com/o/r/pull/13'
         self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]

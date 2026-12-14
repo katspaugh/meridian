@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -348,6 +349,37 @@ class ReviewerTests(unittest.TestCase):
                 self.assertEqual(review.head_tree(bridge, self.stream, head), self.git("rev-parse", "HEAD^{tree}"))
         packet.write_text(json.dumps(dict(data, localPaths=["scratch.txt"], attachmentPaths=[])))
         self.assertNotEqual(review.head_tree(bridge, self.stream, head), self.git("rev-parse", "HEAD^{tree}"))
+
+    def test_head_that_commits_different_evidence_bytes_is_not_reviewed(self):
+        # The review saw an untracked run.log; a later head commits other bytes there. The local copy must not
+        # stand in for the head's file, and a file that would replace a head directory is refused.
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", "after")
+        (self.folder / "run.log").write_text("ok\n")
+        self.packet = dict(self.packet, localEvidence=["run.log"])
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.complete_pair(code="PASS\nVerified.")
+        row = next(r for r in bridge.streams() if r["id"] == self.stream)
+        reviewed = row["reviewHistory"][0]["revision"]
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(review.head_tree(bridge, self.stream, head), reviewed)
+        env = dict(os.environ, GIT_INDEX_FILE=str(self.folder.parent / "other-index"))
+        def commit_with(path, content):
+            subprocess.run(["git", "-C", str(self.folder), "read-tree", head], env=env, check=True)
+            blob = subprocess.run(["git", "-C", str(self.folder), "hash-object", "-w", "--stdin"], input=content,
+                                  env=env, check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "-C", str(self.folder), "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}"],
+                           env=env, check=True)
+            tree = subprocess.run(["git", "-C", str(self.folder), "write-tree"], env=env, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            return self.git("commit-tree", "-p", head, "-m", "pushed elsewhere", tree)
+        other = commit_with("run.log", "tampered\n")
+        self.assertNotEqual(review.head_tree(bridge, self.stream, other), reviewed)
+        same = commit_with("run.log", "ok\n")  # Committing the very bytes that were reviewed is fine.
+        self.assertEqual(review.head_tree(bridge, self.stream, same), reviewed)
+        nested = commit_with("run.log/inner", "x\n")  # A head directory where the evidence file sits.
+        self.assertNotEqual(review.head_tree(bridge, self.stream, nested), reviewed)
 
     def test_pull_messages_reads_a_real_stream_row(self):
         # The streams producer's row: two review rounds newest first, and an owner terminal with a Working subagent.

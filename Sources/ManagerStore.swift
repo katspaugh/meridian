@@ -112,10 +112,15 @@ struct ManagerMessage: Decodable, Identifiable {
     let buttons: [ManagerButton]
     /// The pull request head a "ready" card names; the message body persists it. Absent on other kinds.
     var head: String? = nil
+    /// The pull request a "ready" card is for. Absent on other kinds.
+    var pull: String? = nil
 
-    /// One notification per pull request head. Without a head, one per revision.
+    /// One notification per pull request head. The stream's one ready card moves between its pull requests,
+    /// and two of them can share a commit, so the key names the pull request too. Without a head, one per revision.
     var readyNotificationID: String {
-        if let head, !head.isEmpty { "ready/\(id)/\(head)" } else { "ready/\(id)/\(revision)" }
+        guard let head, !head.isEmpty else { return "ready/\(id)/\(revision)" }
+        if let pull, !pull.isEmpty { return "ready/\(id)/\(pull)/\(head)" }
+        return "ready/\(id)/\(head)"
     }
 }
 

@@ -710,7 +710,15 @@ def head_tree(bridge, stream, head):
             env = dict(literal, GIT_INDEX_FILE=str(Path(temp) / "index"), GIT_OBJECT_DIRECTORY=str(objects),
                        GIT_ALTERNATE_OBJECT_DIRECTORIES=json.dumps(original, ensure_ascii=False))
             git(root, "read-tree", head, env=env)
-            git(root, "add", "--", *extra, env=env)
+            for path in extra:
+                # Evidence only fills a path the head lacks. A file or directory the head has at that path is the
+                # head's, so the local copy never replaces it; update-index without --replace also refuses an
+                # evidence file that would sit under a file the head commits.
+                if git(root, "ls-files", "-z", "--stage", "--", path, env=env):
+                    continue
+                blob = git(root, "hash-object", "-w", "--", path, env=env).decode().strip()
+                mode = "100755" if os.access(root / path, os.X_OK) else "100644"
+                git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", env=env)
             return git(root, "write-tree", env=env).decode().strip()
     except ValueError:
         return ""

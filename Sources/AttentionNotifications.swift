@@ -74,7 +74,9 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
             do {
                 _ = try await center.requestAuthorization(options: [.alert, .sound])
             } catch {
-                log.error("Unable to request notification permission: \(error.localizedDescription)")
+                // Public: the reason is a system message with no user data, and it is the only way to see why it failed.
+                let failure = error as NSError
+                log.error("Unable to request notification permission: \(failure.domain, privacy: .public) \(failure.code, privacy: .public) \(failure.localizedDescription, privacy: .public)")
             }
         }
         Task {

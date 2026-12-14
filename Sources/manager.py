@@ -946,11 +946,24 @@ def refresh_ready_card(db, card, text, terminal, buttons):
 
 def restore_ready(db, withdrawn_key, head):
     """Show a withdrawn card again when its own head is ready again: same revision, so no second notification.
-    A card the owner hid with Later was never withdrawn and stays hidden."""
+    A card the owner hid with Later was never withdrawn and stays hidden.
+
+    Returns 'restored', 'none' (nothing withdrawn for this head) or 'displaced': another pull request's card has
+    since taken the stream's one ready row, so the record is kept and the caller posts the card again when the
+    row is free."""
     withdrawn = store.loads(store.setting(db, withdrawn_key), [])
-    if len(withdrawn) == 3 and withdrawn[2] == head:
-        db.execute('UPDATE manager_messages SET hidden=0 WHERE id=? AND revision=? AND hidden=?', (*withdrawn[:2], WITHDRAWN))
-    store.set_setting(db, withdrawn_key, '')
+    if len(withdrawn) != 3 or withdrawn[2] != head:
+        store.set_setting(db, withdrawn_key, '')
+        return 'none'
+    if db.execute('UPDATE manager_messages SET hidden=0 WHERE id=? AND revision=? AND hidden=?',
+                  (*withdrawn[:2], WITHDRAWN)).rowcount:
+        store.set_setting(db, withdrawn_key, '')
+        return 'restored'
+    return 'displaced'
+
+
+def other_ready_card(db, stream, url):
+    return next((m for m in store.messages(db) if m['stream'] == stream and m['kind'] == 'ready' and m.get('pull') != url), None)
 
 
 def migrate_ready_cards(db):
@@ -991,6 +1004,12 @@ def pull_messages(bridge, found):
         for row in rows:
             if row.get('state') == 'Done' or row.get('parentStream'):
                 continue
+            linked = {link.get('url') for link in row.get('links', [])} - sub_urls
+            for card in store.messages(db):
+                # A card whose pull request is no longer linked here cannot be rechecked, so it stops holding
+                # the stream's one ready card.
+                if card['stream'] == row['id'] and card['kind'] == 'ready' and card.get('pull') not in linked:
+                    withdraw_ready(db, row['id'], card.get('pull'), 'pr_withdrawn:' + row['id'] + ':' + str(card.get('pull')))
             for link in row.get('links', []):
                 url = link.get('url')
                 if url in sub_urls:
@@ -1025,7 +1044,8 @@ def pull_messages(bridge, found):
                for row, url, pull, key, head in candidates]
     with transaction(bridge) as db:
         paused = store.paused(db)
-        for row, url, key, head, note in decided:
+        # Withdrawals first, so a pull request that stops being ready frees the stream's card for one that is.
+        for row, url, key, head, note in sorted(decided, key=lambda d: d[4] is not None):
             withdrawn_key = 'pr_withdrawn:' + row['id'] + ':' + url
             if paused:
                 card = ready_card(db, row['id'], url)
@@ -1043,7 +1063,16 @@ def pull_messages(bridge, found):
             text = 'PR #' + url.rstrip('/').split('/')[-1] + ' is ready to merge. ' + note
             terminal, buttons = ready_buttons(row, url)
             if head and previous == head:
-                restore_ready(db, withdrawn_key, head)
+                if ready_card(db, row['id'], url) is None and restore_ready(db, withdrawn_key, head) == 'displaced':
+                    if other_ready_card(db, row['id'], url) is not None:
+                        continue  # Still displaced: keep the record and wait for the row.
+                    # The row is free again: post the card anew. Same pull request and head, so the app's
+                    # notification key is one it already presented.
+                    store.set_setting(db, withdrawn_key, '')
+                    accept_messages(db, {'messages': [dict(stream=row['id'], terminal=terminal, kind='ready', text=text,
+                                                           buttons=buttons, newSubject=True, head=head, pull=url)]},
+                                    rows, 'sweep', gated=True)
+                    continue
                 card = ready_card(db, row['id'], url)
                 # A restored or open card states what was just checked and offers Merge only through a
                 # terminal that is there now, never its old text or buttons. Same head, so no new notification.
@@ -1053,8 +1082,7 @@ def pull_messages(bridge, found):
                 continue
             if not head and previous == '1':
                 continue  # Without a head, keep the not-ready to ready transition rule.
-            if any(m['stream'] == row['id'] and m['kind'] == 'ready' and m.get('pull') != url
-                   for m in store.messages(db)):
+            if other_ready_card(db, row['id'], url) is not None:
                 # A stream holds one ready card. While another pull request's card is up, this one stays
                 # unsignalled and posts, with its own notification, once that card comes down.
                 continue

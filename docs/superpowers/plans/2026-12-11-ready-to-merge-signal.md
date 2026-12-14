@@ -147,3 +147,13 @@ live behaviour as unverified.
   A head pushed from elsewhere and not fetched, any other uncommitted file at review time, or a reviewed folder keeps the card back.
 - A stream shows one ready card. A second ready pull request stays unsignalled while another pull request's card is up,
   and posts with its own notification once that card comes down, including after Later on it.
+
+## Amended 2026-12-14 (review 183)
+
+- Notification key: `ready/<id>/<pull>/<head>` (`ready/<id>/<head>` for a card without a pull URL), because the
+  stream's one ready row moves between pull requests and two can share a commit.
+- A displaced pull request (withdrawn, then its row taken by another pull request) keeps its withdrawal record and
+  is posted again once the row is free. Withdrawals run before posts within a poll.
+- A visible ready card whose pull request is no longer linked to the stream is withdrawn, freeing the row.
+- `head_tree` adds back evidence only at paths the head does not have, so the head's own file at that path is what
+  is compared.
