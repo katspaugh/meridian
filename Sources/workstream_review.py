@@ -668,6 +668,53 @@ def current_revision(bridge, stream, packet=None):
                     local_evidence=[root / p for p in data.get("localPaths", [])])[0]
 
 
+def head_tree(bridge, stream, head):
+    """The tree a Reviewer revision would have if the worktree held commit `head` plus the latest handoff's
+    uncommitted Local evidence and Attachments; "" when it is unknown here.
+
+    A Reviewer revision of a workstream branch is the tree of its working files, untracked ones included, so a
+    pull request head whose tree, with the handoff's own evidence files added back, equals the reviewed revision
+    carries exactly the reviewed code. A head pushed from elsewhere and not fetched here gives "" and never
+    matches, and so does a reviewed folder, whose revision is a content hash rather than a tree."""
+    if not head:
+        return ""
+    issue, _ = bridge.terminal_issue(stream, allow_closed=True)
+    meta = issue["metadata"]
+    if not meta.get("worktreeRoot"):
+        return ""
+    root = Path(meta["worktreeRoot"]).resolve()
+    with bridge.database() as db:
+        row = db.execute("SELECT packet FROM workstream_reviews WHERE stream=? ORDER BY id DESC LIMIT 1", (stream,)).fetchone()
+    evidence = []
+    if row:
+        try:
+            data = json.loads((Path(row[0]) / "handoff.json").read_text())
+            # Plain relative paths only: a glob or ".." must never widen what is added back.
+            evidence = [p for p in data.get("localPaths", []) + data.get("attachmentPaths", [])
+                        if isinstance(p, str) and p and not p.startswith("/") and ".." not in Path(p).parts]
+        except (OSError, ValueError):
+            evidence = []
+    try:
+        tree = git(root, "rev-parse", "--verify", "--quiet", head + "^{tree}").decode().strip()
+        # Only evidence files the reviewed snapshot could have held: untracked and not ignored.
+        literal = dict(os.environ, GIT_LITERAL_PATHSPECS="1")
+        listed = git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", *evidence,
+                     env=literal).decode().split("\0") if evidence else []
+        extra = [p for p in listed if p in set(evidence)]
+        if not extra:
+            return tree
+        with tempfile.TemporaryDirectory() as temp:
+            objects = Path(temp) / "objects"
+            objects.mkdir()
+            original = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects").decode().strip()
+            env = dict(literal, GIT_INDEX_FILE=str(Path(temp) / "index"), GIT_OBJECT_DIRECTORY=str(objects),
+                       GIT_ALTERNATE_OBJECT_DIRECTORIES=json.dumps(original, ensure_ascii=False))
+            git(root, "read-tree", head, env=env)
+            git(root, "add", "--", *extra, env=env)
+            return git(root, "write-tree", env=env).decode().strip()
+    except ValueError:
+        return ""
+
 def deliver(bridge):
     with bridge.database() as db:
         rows = db.execute("""SELECT r.id,r.owner,r.packet,r.stream,r.revision,r.session FROM workstream_reviews r

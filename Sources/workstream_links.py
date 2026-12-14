@@ -105,6 +105,9 @@ def summarize(pull):
         summary['failures'] = failures
     if pull.get('headRefOid'):
         summary['head'] = pull['headRefOid']
+    if isinstance(pull.get('mergeable'), str) and pull['mergeable']:
+        # MERGEABLE, CONFLICTING, or UNKNOWN while GitHub is still computing it.
+        summary['mergeable'] = pull['mergeable']
     if state == 'OPEN':
         attention = []
         if pull.get('reviewDecision') == 'CHANGES_REQUESTED':
