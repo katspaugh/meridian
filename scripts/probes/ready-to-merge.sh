@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Probes for the ready-to-merge signal. Each runs on a throwaway copy of the tree, never the worktree.
-#   red      HEAD's tests against the base revision's Sources: the new tests must fail.
+#   red      HEAD's tests against the base revision's Sources: the new tests must fail. Pass the base as
+#            the second argument, for example the previous handoff commit.
 #   reoffer  HEAD with substreams.reoffer re-arming the old pr_green key: the denied-merge test must fail.
 #   gated    HEAD with accept_messages ignoring the internal gated argument: the ready-card tests must fail.
 #   cached   HEAD's tests against fcb69b6's manager.py, which skipped git for a verified head: the two
@@ -18,7 +19,7 @@ case $probe in
   red)
     git archive "$base" Sources | tar -x -C "$copy"
     git archive HEAD Tests | tar -x -C "$copy"
-    cd "$copy" && python3 -m unittest Tests.test_proactive_manager ;;
+    cd "$copy" && python3 -m unittest Tests.test_proactive_manager Tests.test_workstream_review ;;
   reoffer)
     git archive HEAD Sources Tests | tar -x -C "$copy"
     sed -i '' 's/f"pr_ready:{stream}:{url}", "0"/f"pr_green:{stream}:{url}", "0"/' "$copy/Sources/substreams.py"
@@ -41,6 +42,6 @@ case $probe in
     sed -i '' 's|return Array(rest.suffix(max(0, limit - kept.count))) + kept|return Array(presented.suffix(limit))|' \
       "$copy/Sources/AttentionNotifications.swift"
     diff <(git show HEAD:Sources/AttentionNotifications.swift) "$copy/Sources/AttentionNotifications.swift"
-    cd "$copy" && swift test --filter ReadyNotificationTests 2>&1 | grep -E '^(✔|✘) Test' ;;
+    cd "$copy" && swift test --filter ReadyNotificationTests ;;
   *) echo "Unknown probe: $probe" >&2; exit 2 ;;
 esac

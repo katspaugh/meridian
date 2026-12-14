@@ -482,6 +482,54 @@ class ProactiveTests(Fixture):
         self.assertFalse(manager.message_action(self.bridge, msg['id'], msg['revision'], 'tell', 0))
         self.assertEqual(self.run.call_args_list, [])
 
+    def test_card_is_withdrawn_when_its_pull_request_has_no_details(self):
+        import workstream_links
+        msg, = self.poll()
+        # A failed gh call (non-zero exit, timeout, no network) makes command_output return '', which
+        # pull_details drops, so the bridge's pulls action hands pull_messages no entry for this URL.
+        with patch.object(workstream_links, 'command_output', return_value='') as gh:
+            found = workstream_links.pull_details([self.PR])
+        self.assertEqual(found, {})
+        self.assertEqual(gh.call_args.args[0][:3], ['gh', 'pr', 'view'])
+        manager.pull_messages(self.bridge, found)
+        self.assertEqual(self.messages(), [])
+        self.assertFalse(manager.message_action(self.bridge, msg['id'], msg['revision'], 'tell', 0))
+        self.assertEqual(self.run.call_args_list, [])
+        back, = self.poll()
+        self.assertEqual((back['id'], back['revision'], back['head']), (msg['id'], msg['revision'], 'abc'))
+
+    def legacy(self, text, value=None):
+        """The card the old CI-only path posted, through the same accept_messages call it used."""
+        with self.db() as db:
+            buttons = [dict(label='Merge', action='tell', terminal='t1', value=value or manager.MERGE_PROMPT + self.PR),
+                       dict(label='Open', action='open', terminal='', value=self.PR),
+                       dict(label='Later', action='later', terminal='', value='')]
+            manager.accept_messages(db, {'messages': [dict(stream='w1', terminal='t1', kind='next', text=text,
+                                                           buttons=buttons, newSubject=True)]}, self.rows, 'sweep')
+            store.set_setting(db, 'pr_green:w1:' + self.PR, '1')
+            return store.messages(db)[0]
+
+    def test_upgrade_retires_the_old_checks_passed_card(self):
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr')]
+        old = self.legacy('PR #12 checks passed. Merge it?')
+        self.assertEqual(old['kind'], 'next')
+        self.assertEqual(self.poll(), [])  # Retired, and the green head it fired for stays quiet.
+        self.assertFalse(manager.message_action(self.bridge, old['id'], old['revision'], 'tell', 0))
+        self.assertEqual(self.run.call_args_list, [])
+        msg, = self.poll(head='def')
+        self.assertEqual(msg['kind'], 'ready')
+        self.assertEqual(self.poll(head='def'), [msg])  # The next eligible head signals once.
+
+    def test_upgrade_keeps_unrelated_next_cards(self):
+        for text, value in (('Tests pass. Ship it?', None), ('PR #99 checks passed. Merge it?', None),
+                            ('PR #12 checks passed. Merge it?', manager.MERGE_PROMPT + self.PR + '-other')):
+            with self.subTest(text=text, value=value):
+                with self.db() as db:
+                    db.execute('DELETE FROM manager_messages')
+                    db.execute("DELETE FROM manager_settings WHERE key LIKE 'pr_%'")
+                kept = self.legacy(text, value)
+                self.assertEqual(self.poll(), [kept])
+
     def test_without_head_keeps_transition_rule(self):
         green = dict(self.READY)
         del green['head']

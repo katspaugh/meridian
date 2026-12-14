@@ -947,11 +947,22 @@ def restore_ready(db, withdrawn_key, head):
     store.set_setting(db, withdrawn_key, '')
 
 
+def retire_legacy_card(db, stream, url):
+    """Upgrade: remove the open card the old CI-only path posted, so its Merge button no longer acts. Deleted
+    rather than hidden: a hidden 'next' row would swallow the stream's next model card without newSubject."""
+    text = 'PR #' + url.rstrip('/').split('/')[-1] + ' checks passed. Merge it?'
+    for m in store.messages(db):
+        merges = [b['value'] for b in m.get('buttons', []) if b.get('action') == 'tell']
+        if (m['stream'] == stream and m['kind'] == 'next' and m.get('text') == text
+                and all(value == MERGE_PROMPT + url for value in merges)):
+            db.execute('DELETE FROM manager_messages WHERE id=? AND revision=?', (m['id'], m['revision']))
+
+
 def pull_messages(bridge, found):
     """Use existing poll results, never a second network lookup. One card per pull request head.
 
-    A card stays up only while its pull request is ready for the head it names: a new push or a failing gate
-    withdraws it, so a card saying Reviewer passed never offers Merge for a different head. A paused Manager posts
+    A card stays up only while its pull request is ready for the head it names: a new push, a failing gate or a
+    poll without the pull request's details withdraws it, so a card saying Reviewer passed never offers Merge for a different head. A paused Manager posts
     and restores nothing but still withdraws.
 
     Every poll rechecks every gate, including current_revision() for a reviewed stream, so an edit to the
@@ -972,12 +983,16 @@ def pull_messages(bridge, found):
                 url = link.get('url')
                 if url in sub_urls:
                     continue
-                pull = found.get(url)
-                if not isinstance(pull, dict):
-                    continue
-                head = pull.get('head') if isinstance(pull.get('head'), str) else ''
                 key = 'pr_ready:' + row['id'] + ':' + url
                 previous = store.setting(db, key)
+                if previous is None:
+                    retire_legacy_card(db, row['id'], url)
+                pull = found.get(url)
+                if not isinstance(pull, dict):
+                    # No details this poll (lookup failed or missing): nothing says the card is still true.
+                    withdraw_ready(db, row['id'], url, 'pr_withdrawn:' + row['id'] + ':' + url)
+                    continue
+                head = pull.get('head') if isinstance(pull.get('head'), str) else ''
                 if paused:
                     if ready_card(db, row['id'], url) is not None:
                         candidates.append((row, url, pull, '', head))

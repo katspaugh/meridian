@@ -314,10 +314,18 @@ class ReviewerTests(unittest.TestCase):
         (self.folder / "src").write_text("edited after the review\n")
         row = next(r for r in bridge.streams() if r["id"] == self.stream)
         self.assertEqual([h["status"] for h in row["reviewHistory"]], ["Passed", "Changes requested"])
+        # A poll without this pull request's details (lookup failed) cannot recheck it, so it withdraws too.
+        bridge.manager.pull_messages(bridge, {})
+        with bridge.database() as db:
+            self.assertEqual([m for m in bridge.manager_store.messages(db) if m["kind"] == "ready"], [])
+        with patch.object(review.manager, "tell") as tell:
+            self.assertFalse(bridge.manager.message_action(bridge, card["id"], card["revision"], "tell", 0))
+            tell.assert_not_called()
         self.assertEqual(poll(), ([], "abc123"))
         (self.folder / "src").write_text("fixed\n")
         (back,), _ = poll()
-        self.assertEqual((back["id"], back["revision"]), (card["id"], card["revision"]))
+        # Same id, revision and head: the app's ready/<id>/<head> key already notified, so no second notification.
+        self.assertEqual((back["id"], back["revision"], back["head"]), (card["id"], card["revision"], "abc123"))
 
     def test_no_reviewer_installed_skips_review(self):
         self.agents = set()
