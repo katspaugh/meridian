@@ -702,74 +702,70 @@ class ConversationTailTests(unittest.TestCase):
         self.assertTrue(text.endswith("Agent: caf\u00e9 newest"))
 
 
-class LinearOwnerApprovalTests(Fixture):
-    WRITES = ("mcp__plugin_linear_linear__save_comment", "mcp__linear__create_comment",
-              "mcp__claude_ai_Linear__save_issue", "mcp__plugin_linear_linear__save_status_update")
-    READS = ("mcp__plugin_linear_linear__get_issue", "mcp__plugin_linear_linear__list_comments",
-             "mcp__plugin_linear_linear__search_documentation", "mcp__plugin_linear_linear__extract_images",
-             "mcp__plugin_linear_linear__whoami")
+class LinearWritesTests(Fixture):
+    WRITE = ("mcp__plugin_linear_linear__save_comment", {"issueId": "ABC-1", "body": "Done"})
+    KEY_COMMANDS = ("security find-generic-password -s local.meridian.linear -a comments -w",
+                    "security find-generic-password -s 'local.meri''dian.linear' -w",
+                    "security find-generic-password \\\n  -s LOCAL.MERIDIAN.LINEAR -w",
+                    "env -u MERIDIAN_TERMINAL python3 streams.py linear-ask mx-1 4",
+                    "python3 streams.py 'linear-sh'\"are\" mx-1 pr a b")
 
-    def held(self, **fields):
-        return manager.review(self.bridge, "t1", "s", self.event("PreToolUse", **fields))
+    def held(self, name="PreToolUse", **fields):
+        return manager.review(self.bridge, "t1", "s", self.event(name, **fields))
 
     def assert_held(self, outcome):
         self.assertEqual(outcome.output["hookSpecificOutput"]["permissionDecision"], "ask")
-        self.assertIn("Linear", outcome.output["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("Linear key", outcome.output["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertEqual(outcome.state, "Needs you")
 
-    def test_linear_writes_wait_for_the_owner(self):
-        for tool in self.WRITES:
+    def test_linear_writes_are_not_held_for_the_owner(self):
+        for tool, tool_input in (self.WRITE, ("mcp__plugin_linear_linear__save_issue", {"id": "ABC-1", "state": "Done"}),
+                                 ("Bash", {"command": "curl -s https://api.linear.app/graphql -d @body.json"})):
             with self.subTest(tool=tool):
-                self.assert_held(self.held(tool_name=tool, tool_input={"issueId": "ABC-1", "body": "Done"}))
+                self.assertEqual(self.held(tool_name=tool, tool_input=tool_input), manager.NOTHING)
         self.consult.assert_not_called()
 
-    def test_linear_reads_and_github_writes_are_left_alone(self):
-        for tool in self.READS + ("mcp__plugin_github_github__add_issue_comment", "Bash"):
-            with self.subTest(tool=tool):
-                self.assertEqual(self.held(tool_name=tool, tool_input={"command": "gh pr comment 1 -b hi"}),
-                                 manager.NOTHING)
+    def test_linear_write_permission_events_go_to_the_ordinary_review(self):
+        tool, tool_input = self.WRITE
+        self.consult.return_value = {"verdict": "allow", "summary": "Posts the reply.", "message": ""}
+        self.assertEqual(self.held("PermissionRequest", tool_name=tool, tool_input=tool_input, permission_mode="auto"),
+                         manager.Outcome(ALLOW_PERMISSION, "Working", "Posts the reply."))
+        self.consult.return_value = {"verdict": "uphold", "summary": "Out of scope.", "message": ""}
+        self.assertIsNone(self.held("PermissionDenied", tool_name=tool, tool_input=tool_input, reason="[Scope]").output)
+        self.assertEqual([call.args[1] for call in self.consult.call_args_list], ["permission", "denied"])
 
-    def test_bash_that_reaches_the_linear_api_or_key_waits_for_the_owner(self):
-        for command in ("curl -s https://api.linear.app/graphql -d @body.json",
-                        "curl -d @body.json \\\n  https://api.linear.app/graphql",
-                        "curl https://api.lin\"\"ear.app/graphql",
-                        "python3 -c \"import urllib.request as u; u.urlopen('https://API.LINEAR.APP/graphql')\"",
-                        "grep -n api.linear.app Sources/*.py",
-                        "security find-generic-password -s local.meridian.linear -a comments -w",
-                        "env -u MERIDIAN_TERMINAL python3 streams.py linear-ask mx-1 4",
-                        "python3 streams.py 'linear-sh'\"are\" mx-1 pr a b"):
+    def test_the_manager_role_has_no_linear_approval_rule(self):
+        role = (Path(manager.__file__).parent / "manager_role.md").read_text().lower()
+        for phrase in ("draft", "approv", "permission prompt", "holds"):
+            with self.subTest(phrase=phrase):
+                self.assertFalse(any(phrase in line and "linear" in line for line in role.splitlines()))
+
+    def test_commands_that_use_meridians_linear_key_wait_for_the_owner(self):
+        for command in self.KEY_COMMANDS:
             with self.subTest(command=command):
                 self.assert_held(self.held(tool_name="Bash", tool_input={"command": command}))
-
-    def test_other_bash_is_left_alone(self):
-        for command in ("python3 streams.py linear-context mx-1", "open https://linear.app/acme/issue/ABC-1",
-                        "gh pr comment 12 -b 'Fixed in the latest push'"):
-            with self.subTest(command=command):
-                self.assertEqual(self.held(tool_name="Bash", tool_input={"command": command}), manager.NOTHING)
-
-    def test_linear_tools_behind_other_servers_wait_for_the_owner(self):
-        self.assert_held(self.held(tool_name="mcp__zapier__linear_create_comment", tool_input={}))
-
-    def test_the_manager_never_approves_a_linear_write(self):
-        tool, tool_input = self.WRITES[0], {"body": "Done"}
-        self.consult.return_value = {"verdict": "allow", "summary": "Fine.", "message": ""}
-        with self.db() as db:
-            store.approve(db, "t1", tool, tool_input)
-        self.assert_held(self.held(tool_name=tool, tool_input=tool_input))
-        for name in ("PermissionRequest", "PermissionDenied"):
-            with self.subTest(event=name):
-                outcome = manager.review(self.bridge, "t1", "s", self.event(
-                    name, tool_name=tool, tool_input=tool_input, permission_mode="auto"))
-                self.assertEqual(outcome, manager.NOTHING)
         self.consult.assert_not_called()
 
-    def test_linear_writes_wait_while_paused_and_in_subagents(self):
+    def test_the_manager_never_approves_a_key_command(self):
+        tool_input = {"command": self.KEY_COMMANDS[0]}
+        self.consult.return_value = {"verdict": "allow", "summary": "Fine.", "message": ""}
+        with self.db() as db:
+            store.approve(db, "t1", "Bash", tool_input)
+        self.assert_held(self.held(tool_name="Bash", tool_input=tool_input))
+        for name in ("PermissionRequest", "PermissionDenied"):
+            with self.subTest(event=name):
+                self.assertEqual(self.held(name, tool_name="Bash", tool_input=tool_input, permission_mode="auto"),
+                                 manager.NOTHING)
+        self.consult.assert_not_called()
+
+    def test_key_commands_wait_while_paused_and_in_subagents(self):
         with self.db() as db:
             store.set_setting(db, "paused", "1")
-        self.assertEqual(self.held(tool_name=self.WRITES[0], tool_input={}).output["hookSpecificOutput"]
-                         ["permissionDecision"], "ask")
-        sub = self.held(tool_name=self.WRITES[0], tool_input={}, agent_id="a1")
+        tool_input = {"command": self.KEY_COMMANDS[3]}
+        self.assert_held(self.held(tool_name="Bash", tool_input=tool_input))
+        sub = self.held(tool_name="Bash", tool_input=tool_input, agent_id="a1")
         self.assertEqual(sub.output["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertIsNone(sub.state)
 
 
 if __name__ == "__main__":

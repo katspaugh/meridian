@@ -16,15 +16,13 @@ import workstream_log
 Outcome = collections.namedtuple("Outcome", "output state detail")
 NOTHING = Outcome(None, None, None)
 REVIEWED_TOOLS = {"AskUserQuestion": "question", "ExitPlanMode": "plan"}
-# Linear syncs to Slack, so an agent's Linear writes are drafts until the owner approves each one.
-# Unknown Linear tools count as writes; only these read prefixes run without the owner.
-LINEAR_READS = ("get_", "list_", "search_", "extract_", "whoami")
-# Best effort: anything that names the Linear API, Meridian's Linear key or the bridge's posting
-# commands, once quotes and line continuations are gone. The bridge also refuses agent terminals, but an
-# agent can clear that marker, so both checks stay. A script file still slips through.
-LINEAR_BASH = re.compile(r"api\.linear\.app|local\.meridian\.linear|linear-(?:ask|share)", re.I)
-LINEAR_HELD = ("Linear posts sync to Slack, so Meridian holds every agent write to Linear for your approval. "
-               "Check the text before allowing it.")
+# Agents never use Meridian's own Linear key: a command that names its Keychain item or the bridge's
+# posting commands (which post with that key) waits for the owner, once quotes and line continuations
+# are gone. The bridge also refuses agent terminals, but an agent can clear that marker, so both checks
+# stay. Best effort: a script file still slips through. Claude's own Linear tools are not held.
+LINEAR_KEY = re.compile(r"local\.meridian\.linear|linear-(?:ask|share)", re.I)
+KEY_HELD = ("This command uses Meridian's own Linear key, from the Keychain or through the app's posting "
+            "commands. Agents never hold that key, so Meridian holds the command for you.")
 TRIGGERS = {"PermissionRequest": "permission", "PermissionDenied": "denied", "Stop": "stop"}
 APPROVED = "Approved by Meridian."
 CONTINUING = "Claude is continuing after auto mode blocked an action."
@@ -109,32 +107,23 @@ def after_approval(bridge, key, verdict, tool, stream=None):
         workstream_log.record(f"manager evidence verdict={verdict} failed type={type(exc).__name__}")
 
 
-def linear_write(tool, tool_input):
-    if tool == "Bash":
-        command = tool_input.get("command") if isinstance(tool_input, dict) else tool_input
-        return bool(LINEAR_BASH.search(re.sub(r"\\\n|[\\'\"`\s]", "", str(command or ""))))
-    parts = tool.split("__")
-    # A Linear tool behind another server (mcp__zapier__linear_create_comment) is gated too.
-    return (len(parts) >= 3 and parts[0] == "mcp" and "linear" in tool.lower()
-            and not parts[-1].lower().startswith(LINEAR_READS))
-
-
-def held_for_owner(event):
-    """The owner's gate on Linear writes, decided before and without the manager; None when it does not apply."""
+def key_access(event):
+    """The owner's gate on Meridian's Linear key, decided before and without the manager; None when it does not apply."""
     name = event.get("hook_event_name")
-    if name not in ("PreToolUse", "PermissionRequest", "PermissionDenied"):
+    if name not in ("PreToolUse", "PermissionRequest", "PermissionDenied") or event.get("tool_name") != "Bash":
         return None
-    tool = event.get("tool_name") or ""
-    if not linear_write(tool, event.get("tool_input")):
+    tool_input = event.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else tool_input
+    if not LINEAR_KEY.search(re.sub(r"\\\n|[\\'\"`\s]", "", str(command or ""))):
         return None
     if name != "PreToolUse":
         return NOTHING  # The owner answers the prompt; the manager never approves it.
-    return Outcome(pre_tool("ask", permissionDecisionReason=LINEAR_HELD), "Needs you",
-                   f"Approve or reject the agent's Linear draft ({tool}).")
+    return Outcome(pre_tool("ask", permissionDecisionReason=KEY_HELD), "Needs you",
+                   "Approve or reject the agent's command that uses Meridian's Linear key.")
 
 
 def review(bridge, key, sid, event):
-    held = held_for_owner(event)
+    held = key_access(event)
     if held is not None:
         return status(held, bool(event.get("agent_id")))
     name = event.get("hook_event_name")
@@ -359,6 +348,9 @@ def _stream_lines(row):
         if task.get("status") == "blocked":
             lines.append(f"  Blocked because: {task.get('blockedReason') or 'not given'}")
             lines.append(f"  To unblock: {task.get('unblockAction') or 'not given'}")
+            if task.get("prerequisitesClosed"):
+                lines.append(f"  Every task it waits on is closed ({', '.join(task['prerequisitesClosed'])}); "
+                             "the agent may need telling to recheck it")
     for sub in row.get("subStreams") or []:
         lines.append(f"Sub-workstream {sub['id']} [{sub['state']}] {sub['title']}: {sub['detail']}")
     return lines

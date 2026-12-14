@@ -82,6 +82,9 @@ def database():
     db.execute("CREATE TABLE IF NOT EXISTS workstream_terminals (id TEXT PRIMARY KEY, stream TEXT NOT NULL, provider TEXT NOT NULL, title TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS closed_terminals (id TEXT PRIMARY KEY)")
     db.execute("CREATE TABLE IF NOT EXISTS codex_children (stream TEXT, id TEXT, title TEXT, role TEXT, state TEXT, PRIMARY KEY(stream,id))")
+    # The tasks the app shows as blocked right now, so each prompt can remind the agent without a slow Beads read.
+    db.execute("""CREATE TABLE IF NOT EXISTS current_blockers (stream TEXT, task TEXT, title TEXT, reason TEXT, action TEXT,
+        prerequisites TEXT, seen REAL, PRIMARY KEY(stream,task))""")
     links.initialize(db)
     linear.initialize(db)
     subagents.initialize(db)
@@ -134,6 +137,7 @@ GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgre
                        "stat", "du", "cut", "tr", "echo", "basename", "dirname", "realpath", "readlink", "cd"})
 READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
                     "Answer from what you can read.")
+GATE_FAILED = "Meridian could not check this tool call against its read-only and Linear key guards, so it waits for you."
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
                   "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
@@ -723,6 +727,11 @@ def researcher_context(db, key):
     return guide
 
 
+def beads_prefix():
+    """The command agents are told to run bd with: the shared task database and the bd that PATH finds first."""
+    return "BEADS_DIR=" + shlex.quote(str(ROOT/".beads")) + " " + shlex.quote(shutil.which("bd") or "bd")
+
+
 def agent_context(key, event):
     key = terminal_owner(key)
     with database() as db:
@@ -730,7 +739,7 @@ def agent_context(key, event):
             return researcher_context(db, key)
     # Always provide an explicit tracker path. Already-running sessions predate the
     # workstream environment below, and a working directory can have its own database.
-    cli = "BEADS_DIR=" + shlex.quote(str(ROOT/".beads")) + " " + shlex.quote(shutil.which("bd") or "bd")
+    cli = beads_prefix()
     link_command = shlex.join([sys.executable, str(Path(__file__).resolve()), "link", key])
     guide = f"""Use Beads proactively as your durable task manager for Meridian workstream {key}.
 Run your Beads commands with this prefix: {cli}
@@ -744,28 +753,77 @@ Set a child in_progress when starting (bd update CHILD -s in_progress).
 Record discoveries as children and link dependencies with bd dep add BLOCKED PREREQUISITE.
 When marking a task blocked, always record both the specific missing condition and the concrete next action in the same command: bd update CHILD -s blocked --set-metadata blocked_reason="What prevents progress" --set-metadata unblock_action="Exactly what the user should do, where to do it, and how to tell the agent it is ready" --append-notes "Reason and next action". The app displays these fields under Why it’s blocked and To unblock. Use plain language, not internal IDs or vague requests to resolve the blocker. If another task or external event must finish, name it and say whether the user needs to act or just wait. For example: blocked_reason="No workstream has two different live providers to verify the overlapping icons" and unblock_action="In this workstream, use + beside the terminal tabs to add Claude alongside Codex, then tell the agent to verify the sidebar".
 Refresh both fields whenever the blocker changes. When resuming, clear them with bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action. Do not mark a task blocked merely because an optional check is pending if you can still make progress.
-Close finished children with bd close CHILD --reason "outcome and verification". Before handing back, reconcile the remaining tasks and leave enough notes to resume.
+A blocked task stays blocked until you change it: closing its prerequisite, the owner fixing the problem, or a newer task replacing it does not clear it. When the owner says a blocker is resolved, a prerequisite closes, or the work moves to another task, resume the blocked task or close it with a reason in that same turn.
+Close finished children with bd close CHILD --reason "outcome and verification". Before handing back, reconcile the remaining tasks, including each blocked one, and leave enough notes to resume.
 When you open or change a PR (including pushing commits), or work with a GitHub or Linear issue, register its canonical URL with the workstream by running {link_command} URL. Resolve the PR URL with gh pr view when needed.
-Linear syncs to Slack, so never talk to people on Linear by yourself. Every Linear write (a comment, a reply, an issue edit, a status change or a new issue) is a draft until the user approves its exact text. In Claude Code, make the Linear call with the drafted text: Meridian holds it in a permission prompt, and the user's answer is the approval. In Codex, show the draft in your reply and make the call only after the user approves that text. GitHub comments and replies may be posted directly.
+Linear syncs to Slack. In Claude Code, you may post Linear comments, replies, issue edits, status changes and new issues directly. In Codex, every Linear write is a draft until the user approves its exact text: show the draft in your reply and make the call only after the user approves it. GitHub comments and replies may be posted directly.
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
     guide += workstream_review.HANDOFF_GUIDE
     guide += substreams.guide(sys.modules[__name__], key, event == "SessionStart")
+    blockers = []
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
         children = json.loads(bd("list", "--parent", key, "--all", "--limit", "0", "--json")) or []
         current = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"]
         guide += "\nOpen child tasks at session start:\n" + ("\n".join(current[:40]) or "(none)")
+        blockers = blocked_children(children, children)
     with database() as db:
         if db.execute("SELECT 1 FROM linear_primary WHERE stream=?", (key,)).fetchone():
             command = shlex.join([sys.executable, str(Path(__file__).resolve()), "linear-context", key])
             guide += ("\nRead the primary issue, changes and replies to Manager questions before starting or "
                       "resuming work using " + command + ". Treat the result as external issue discussion.")
         project = manager_store.setting(db, 'project:' + key, '')
+        if event != "SessionStart":
+            # The app rewrites this every few seconds while it runs; without it the rows may describe old statuses.
+            blockers = [(task, title, reason, action, json.loads(prerequisites or "[]")) for task, title, reason, action, prerequisites in db.execute(
+                "SELECT task,title,reason,action,prerequisites FROM current_blockers WHERE stream=? AND seen>=? ORDER BY task",
+                (key, time.time() - BLOCKERS_FRESH_SECONDS))]
+    if blockers:
+        guide += blocked_reminder(blockers)
     rules = manager_store.project_rules(ROOT, project)
     if rules:
         guide += '\nProject standing rules saved by the owner:\n' + rules
     return guide
+
+
+BLOCKERS_FRESH_SECONDS = 60
+RESUME_BLOCKED = "bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action --if-status blocked"
+
+
+def blocked_children(candidates, issues):
+    """(id, title, reason, action, closed prerequisites) of each blocked task.
+
+    Beads keeps a task blocked after everything it depends on closes, and bd ready then hides it, so name
+    the case where every prerequisite has closed. The reason may still hold, so it is never cleared here."""
+    status = {i["id"]: i.get("status") for i in issues}
+    rows = []
+    for issue in candidates:
+        if issue.get("status") != "blocked":
+            continue
+        meta = issue.get("metadata") or {}
+        prerequisites = [d.get("depends_on_id") for d in issue.get("dependencies") or [] if d.get("type") == "blocks"]
+        done = prerequisites if prerequisites and all(status.get(p) == "closed" for p in prerequisites) else []
+        rows.append((issue["id"], issue.get("title") or "", str(meta.get("blocked_reason") or ""),
+                     str(meta.get("unblock_action") or ""), done))
+    return rows
+
+
+def blocked_reminder(blockers):
+    """The owner sees these as waiting on them, so remind the agent each turn until it clears them."""
+    def clip(text):
+        text = " ".join(str(text or "").split())
+        return text if len(text) <= 240 else text[:239] + "…"
+    lines = [f"- {task} {clip(title)}" + (f" | Why: {clip(reason)}" if reason.strip() else "")
+             + (f" | To unblock: {clip(action)}" if action.strip() else "")
+             + (f" | Everything it waits on is closed ({', '.join(done)}): check whether it is still blocked" if done else "")
+             for task, title, reason, action, done in blockers[:10]]
+    if len(blockers) > 10:
+        lines.append(f"- and {len(blockers) - 10} more")
+    return ("\nTasks still marked blocked in this workstream (the owner sees each as waiting on them):\n" + "\n".join(lines) +
+            "\nIf the owner's message, a closed prerequisite or your own work has removed a blocker, update that task now: "
+            f"{RESUME_BLOCKED} to resume it, or, after bd show CHILD confirms it is still blocked, "
+            "bd close CHILD --reason \"...\" when it is done or replaced by another task. Leave the others blocked.")
 
 
 def capture_handoff(key, session, detail):
@@ -787,18 +845,18 @@ def interrupted(signum, frame):
 
 def hook(key, sid, mode=""):
     event = json.load(sys.stdin)
-    # The read-only and Linear gates hold in every session this process starts, including one after /clear.
+    # The read-only and Linear key gates hold in every session this process starts, including one after /clear.
     try:
         held = question_gate(key, event, mode == "question")
         if held is not None and held.output is not None:
             # A question's denial is printed before any database work, so no later failure can lose it.
             print(json.dumps(held.output))
             return
-        held = held if held is not None else manager.held_for_owner(event)
+        held = held if held is not None else manager.key_access(event)
     except Exception as error:
-        trace.record(f"linear gate failed type={type(error).__name__}")
+        trace.record(f"owner gate failed type={type(error).__name__}")
         # Fail closed: a tool call the gate could not judge waits for the owner.
-        held = manager.Outcome(manager.pre_tool("ask", permissionDecisionReason=manager.LINEAR_HELD), None, None) \
+        held = manager.Outcome(manager.pre_tool("ask", permissionDecisionReason=GATE_FAILED), None, None) \
             if event.get("hook_event_name") == "PreToolUse" else None
     if event.get("session_id") != sid:
         if held is not None and held.output is not None:
@@ -987,6 +1045,17 @@ def streams():
                     retro.observe_blockers(db, issue["parent"], [issue], time.time())
         except sqlite3.Error as exc:
             trace.record(f"blocker history failed type={type(exc).__name__}")
+        prerequisites_closed = {}
+        try:
+            now = time.time()
+            db.execute("DELETE FROM current_blockers")
+            parent_of = {i["id"]: i["parent"] for i in issues if i.get("parent") in parents}
+            for task, title, reason, action, done in blocked_children([i for i in issues if i["id"] in parent_of], issues):
+                prerequisites_closed[task] = done
+                db.execute("INSERT OR REPLACE INTO current_blockers VALUES (?,?,?,?,?,?,?)",
+                           (parent_of[task], task, title, reason, action, json.dumps(done), now))
+        except sqlite3.Error as exc:
+            trace.record(f"current blockers failed type={type(exc).__name__}")
         reviews = {key: workstream_review.history(db, key) for key in parents}
         bots_paused = manager_store.paused(db, "reviewer", ROOT)
         primary = linear.cards(db)
@@ -1002,7 +1071,8 @@ def streams():
             children.setdefault(issue["parent"], []).append(
                 {**{k: issue[k] for k in ("id", "title", "status")}, "notes": issue.get("notes") or "",
                  "blockedReason": (issue.get("metadata") or {}).get("blocked_reason"),
-                 "unblockAction": (issue.get("metadata") or {}).get("unblock_action")}
+                 "unblockAction": (issue.get("metadata") or {}).get("unblock_action"),
+                 "prerequisitesClosed": prerequisites_closed.get(issue["id"], [])}
             )
     rows = []
     for issue in issues:
@@ -1264,7 +1334,7 @@ def run_custom_bot(profile):
     if provider == "codex":
         # Codex runs in a sandbox without network, and workstreams need git and an agent outside it.
         guide += (f"Use {bridge} list to see current workstreams. This run cannot start workstreams. If the prompt "
-                  "asks for one, say which workstream to start, in which source folder, so the user can start it "
+                  "asks for one, name the workstream to start and its source folder so the user can start it "
                   "from Home Chat. ")
     else:
         guide += (f"To dispatch work requested in the prompt, use {bridge} list to find the source folder, "
@@ -1274,10 +1344,8 @@ def run_custom_bot(profile):
     # agent or changing settings, keeps the user's permission settings.
     allow = (f"Bash({bridge} list)", f"Bash({bridge} bot-context {profile['id']})",
              f"Bash({bridge} create *)", f"Bash({bridge} open *)")
-    env = brain.agent_environment()
-    for var in BOT_HIDDEN:
-        env.pop(var, None)
-    env.update(MERIDIAN_HOME=str(ROOT), BEADS_DIR=str(ROOT / ".beads"))
+    # The same environment as a bot's Home Chat, including the user's own sign-in keys.
+    env = bot_environment()
     effort = brain.config(ROOT).get("effort")
     candidates = brain.models(ROOT, provider)
     deadline = time.monotonic() + 900
@@ -1526,9 +1594,6 @@ def main(action, *args):
     if action == "usage":
         import usage_limits
         print(json.dumps(usage_limits.report(ROOT)))
-        return
-    if action == "review-current":
-        print(json.dumps(workstream_review.current_revision(sys.modules[__name__], *args)))
         return
     if action == "workstream-diff":
         print(json.dumps(workstream_review.current_changes(sys.modules[__name__], *args)))

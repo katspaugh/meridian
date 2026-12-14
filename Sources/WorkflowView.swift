@@ -101,7 +101,8 @@ struct WorkflowView: View {
     let actions: WorkflowActions
 
     var body: some View {
-        HSplitView {
+        SidePanelSplit(widthKey: "workflowPanelWidth", defaultWidth: 290,
+                       showsPanel: panelVisible && selected != nil, range: 250...340, mainMinWidth: 380) {
             VStack(spacing: 0) {
                 HStack {
                     Spacer()
@@ -122,12 +123,11 @@ struct WorkflowView: View {
                     WorkflowGraph(store: store, manager: manager, selected: $selected)
                 }
             }
-            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
-            if panelVisible, let node = selected {
+        } panel: {
+            if let node = selected {
                 WorkflowPanel(node: node, store: store, manager: manager, streams: streams, actions: actions,
                               select: { selected = $0 })
                     .id(node)
-                    .frame(minWidth: 250, idealWidth: 290, maxWidth: 340, maxHeight: .infinity)
             }
         }
         .task(id: "\(store.period.rawValue) \(store.project)") { await store.load() }

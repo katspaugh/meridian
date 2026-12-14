@@ -147,6 +147,80 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertIn('--set-metadata unblock_action=', context)
         self.assertIn('--unset-metadata unblock_action', context)
 
+    def test_every_prompt_reminds_the_agent_of_blocked_tasks_until_they_are_cleared(self):
+        key = self.register(provider="claude", sid="sid")
+        self.child.update(status="blocked", metadata={
+            "blocked_reason": "The VPN is disconnected",
+            "unblock_action": "Connect NordLayer, then tell the agent",
+        })
+        streams.streams()
+        for event in ("SessionStart", "UserPromptSubmit"):
+            context = streams.agent_context(key, event)
+            self.assertIn("mx-example.1 Implement change", context)
+            self.assertIn("The VPN is disconnected", context)
+            self.assertIn("Connect NordLayer, then tell the agent", context)
+            self.assertIn("bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action "
+                          "--if-status blocked to resume it", context)
+        self.child.update(status="in_progress", metadata={})
+        streams.streams()
+        context = streams.agent_context(key, "UserPromptSubmit")
+        self.assertNotIn("The VPN is disconnected", context)
+        self.assertNotIn("still marked blocked", context)
+
+    def block_child(self):
+        self.child.update(status="blocked", metadata={"blocked_reason": "The VPN is disconnected"})
+        streams.streams()
+
+    def test_session_start_reads_blockers_from_beads_not_the_cache(self):
+        key = self.register(provider="claude", sid="sid")
+        self.block_child()
+        self.child.update(status="in_progress", metadata={})
+        context = streams.agent_context(key, "SessionStart")
+        self.assertIn("mx-example.1 [in_progress]", context)
+        self.assertNotIn("still marked blocked", context)
+
+    def test_prompt_skips_blockers_the_app_has_not_refreshed_lately(self):
+        key = self.register(provider="claude", sid="sid")
+        self.block_child()
+        with streams.database() as db:
+            db.execute("UPDATE current_blockers SET seen=?", (time.time() - streams.BLOCKERS_FRESH_SECONDS - 1,))
+        self.assertNotIn("still marked blocked", streams.agent_context(key, "UserPromptSubmit"))
+
+    def test_blocker_reminder_survives_a_blocker_history_failure(self):
+        key = self.register(provider="claude", sid="sid")
+        with patch.object(streams.retro, "observe_blockers", side_effect=streams.sqlite3.OperationalError("locked")):
+            self.block_child()
+        self.assertIn("The VPN is disconnected", streams.agent_context(key, "UserPromptSubmit"))
+
+    def test_blocked_task_whose_prerequisites_closed_is_flagged_but_stays_blocked(self):
+        key = self.register(provider="claude", sid="sid")
+        prerequisite = dict(id="mx-example.2", parent="mx-example", title="Merge quarantine PR", status="closed")
+        self.issues.append(prerequisite)
+        self.child.update(dependencies=[{"depends_on_id": "mx-example", "type": "parent-child"},
+                                        {"depends_on_id": "mx-example.2", "type": "blocks"}])
+        self.block_child()
+        task = streams.streams()[0]['tasks'][0]
+        self.assertEqual(task['status'], "blocked")
+        self.assertEqual(task['prerequisitesClosed'], ["mx-example.2"])
+        self.assertIn("Every task it waits on is closed", "\n".join(streams.manager._stream_lines(streams.streams()[0])))
+        self.assertIn("Everything it waits on is closed (mx-example.2)", streams.agent_context(key, "UserPromptSubmit"))
+        prerequisite["status"] = "open"
+        self.assertEqual(streams.streams()[0]['tasks'][0]['prerequisitesClosed'], [])
+        self.assertNotIn("Everything it waits on is closed", streams.agent_context(key, "UserPromptSubmit"))
+
+    def test_blocker_reminder_caps_tasks_and_clips_long_text(self):
+        rows = [(f"mx-x.{n}", "Title", "r" * 500, "", []) for n in range(12)]
+        text = streams.blocked_reminder(rows)
+        self.assertIn("- mx-x.9 Title", text)
+        self.assertNotIn("mx-x.10", text)
+        self.assertIn("- and 2 more", text)
+        self.assertIn("r" * 239 + "…", text)
+        self.assertNotIn("r" * 241, text)
+
+    def test_guide_says_blocked_tasks_stay_blocked_until_the_agent_changes_them(self):
+        context = streams.agent_context(self.parent['id'], "UserPromptSubmit")
+        self.assertIn("stays blocked until you change it", context)
+
     def test_all_launchers_use_shared_folder_and_beads_with_distinct_runtime_ids(self):
         for provider in streams.PROVIDERS:
             with self.subTest(provider=provider):
@@ -283,7 +357,8 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         profile = dict(id="custom-" + "0" * 32, name="Review", prompt="List pull requests.")
         (self.root / "manager").mkdir()
         (self.root / "manager" / "config.json").write_text('{"bot_agent": "codex", "codex_model": "m", "effort": "high"}')
-        with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
+        with patch.dict(os.environ, LINEAR_API_KEY="private", MERIDIAN_ISSUE="mx-1", CLAUDECODE="1"), \
+             patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
              patch.object(streams.manager.brain, "agent_reply", return_value=" Checked. ") as reply:
             self.assertEqual(streams.run_custom_bot(profile), "Checked.")
         (provider, prompt), options = reply.call_args.args, reply.call_args.kwargs
@@ -298,15 +373,21 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         # Only the commands the guide uses run without asking; manager-tell or settings would still ask.
         self.assertEqual(options["allow"], (f"Bash({bridge} list)", f"Bash({bridge} bot-context {profile['id']})",
                                             f"Bash({bridge} create *)", f"Bash({bridge} open *)"))
-        # Codex runs sandboxed without network, so it cannot start workstreams and is told so.
-        self.assertNotIn(bridge + " create", options["system"])
-        self.assertNotIn(bridge + " open", options["system"])
-        self.assertIn("cannot start workstreams", options["system"])
-        self.assertIn("Home Chat", options["system"])
+        # Codex runs sandboxed without network, so its scheduled runs only report.
+        self.assertEqual(options["system"], (
+            f"You are Review, running a scheduled Meridian task. "
+            f"If needed, read your prior results with {bridge} bot-context {profile['id']}. "
+            f"Use {bridge} list to see current workstreams. This run cannot start workstreams. If the prompt asks "
+            "for one, name the workstream to start and its source folder so the user can start it from Home Chat. "
+            "Keep the user's permissions in effect. Summarize the result and any missing access."))
         self.assertEqual(options["writable"], (str(self.root),))
         self.assertEqual(options["cwd"], streams.bot_profiles.chat_folder(self.root, profile["id"]))
+        # The same terminal environment as a Home Chat, without the calling session's identity.
         self.assertEqual(options["env"]["MERIDIAN_HOME"], str(self.root))
-        self.assertNotIn("LINEAR_API_KEY", options["env"])
+        self.assertEqual(options["env"]["BEADS_DIR"], str(self.root / ".beads"))
+        self.assertEqual(options["env"]["TERM"], "xterm-256color")
+        for var in ("LINEAR_API_KEY", "MERIDIAN_ISSUE", "CLAUDECODE"):
+            self.assertNotIn(var, options["env"])
         (self.root / "manager" / "config.json").write_text('{"bot_agent": "claude"}')
         with patch.object(streams.manager.brain.shutil, "which", side_effect=lambda tool: tool), \
              patch.object(streams.manager.brain, "agent_reply", return_value="Checked.") as reply:
@@ -910,9 +991,17 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertIn('planned steps', out['hookSpecificOutput']['additionalContext'])
         self.assertEqual(out['hookSpecificOutput']['hookEventName'], 'PostToolUse')
 
-    def test_linear_write_waits_for_the_owner_even_from_another_session(self):
+    def test_linear_write_gets_no_hook_prompt(self):
         key = self.register(provider="claude", state="Working", sid="sid")
         event = dict(hook_event_name="PreToolUse", tool_name="mcp__linear__save_comment", tool_input={"body": "Hi"})
+        for sid in ("sid", "after-clear"):
+            with self.subTest(session=sid):
+                self.assertEqual(self.run_hook(key, "sid", **dict(event, session_id=sid)).strip(), "")
+
+    def test_reading_the_linear_key_waits_for_the_owner_even_from_another_session(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash",
+                     tool_input={"command": "security find-generic-password -s local.meridian.linear -w"})
         for sid in ("sid", "after-clear"):
             with self.subTest(session=sid):
                 out = json.loads(self.run_hook(key, "sid", **dict(event, session_id=sid)))
@@ -920,12 +1009,21 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.review.assert_not_called()
         self.assertEqual(self.activity(key)[0], "Needs you")
 
-    def test_linear_gate_failure_still_waits_for_the_owner(self):
+    def test_key_gate_failure_still_waits_for_the_owner(self):
         key = self.register(provider="claude", state="Working", sid="sid")
-        with patch.object(streams.manager, "held_for_owner", side_effect=RuntimeError):
+        with patch.object(streams.manager, "key_access", side_effect=RuntimeError):
             out = json.loads(self.run_hook(key, "sid", hook_event_name="PreToolUse", tool_name="Bash",
                                            tool_input={"command": "ls"}))
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], streams.GATE_FAILED)
+
+    def test_question_gate_failure_still_waits_for_the_owner(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+        with patch.object(streams, "question_gate", side_effect=RuntimeError):
+            out = json.loads(self.run_hook(key, "sid", hook_event_name="PreToolUse", tool_name="Bash",
+                                           tool_input={"command": "ls"}))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], streams.GATE_FAILED)
 
     def test_only_the_app_can_post_to_linear_through_the_bridge(self):
         for action in ("linear-ask", "linear-share"):
@@ -958,10 +1056,11 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             env = streams.terminal_environment(MERIDIAN_TERMINAL="t")
         self.assertNotIn("LINEAR_API_KEY", env)
 
-    def test_agent_context_keeps_linear_posts_as_drafts(self):
+    def test_agent_context_lets_claude_post_to_linear_and_keeps_codex_drafts(self):
         context = streams.agent_context(self.parent['id'], "UserPromptSubmit")
-        self.assertIn("Linear", context)
-        self.assertIn("draft", context.lower())
+        self.assertIn("In Claude Code, you may post Linear", context)
+        self.assertIn("In Codex, every Linear write is a draft", context)
+        self.assertNotIn("holds it in a permission prompt", context)
         self.assertIn("GitHub", context)
 
 class WorktreeCreationTests(unittest.TestCase):
