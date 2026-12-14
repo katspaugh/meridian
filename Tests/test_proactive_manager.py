@@ -554,6 +554,8 @@ class ProactiveTests(Fixture):
 
     def test_ready_pull_request_posts_once_after_the_migration(self):
         self.legacy('PR #12 checks passed. Merge it?')
+        with self.db() as db:
+            store.set_setting(db, 'pr_green:w1:' + self.PR, '1')  # The old CI-only path had fired for this PR.
         msg, = self.poll()
         self.assertEqual((msg['kind'], msg['head']), ('ready', 'abc'))
         self.assertEqual(self.poll(), [msg])

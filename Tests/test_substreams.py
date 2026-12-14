@@ -817,23 +817,26 @@ class PullTests(PullCase):
 
     def test_denied_merge_offers_the_owner_merge_again(self):
         url = "https://github.com/o/r/pull/40"
-        item = self.merge_message(url)
+        head = "abc123"  # The same pull request head before and after the denial.
+        item = self.merge_message(url, head)
+        self.assertEqual(item["head"], head)
+        pull = dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE", head=head)
         with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING), \
                 patch.object(substreams.links, "repository", return_value="o/r"):
             self.assertTrue(streams.manager.message_action(streams, item["id"], item["revision"], "tell", 0))
             self.approve(url, time.time() - 1801)  # The click expired before the merge ran.
-            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")})
+            streams.manager.pull_messages(streams, {url: dict(pull)})
             with streams.database() as db:
                 self.assertFalse([m for m in manager_store.messages(db) if m["stream"] == self.epic and m["buttons"]])
             self.assertEqual(self.guard(self.epic, "gh pr merge 40 --squash"), "deny")
-            streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")})
+            streams.manager.pull_messages(streams, {url: dict(pull)})
             with streams.database() as db:
                 again = [m for m in manager_store.messages(db) if m["stream"] == self.epic and m["buttons"]]
-            self.assertEqual([m["buttons"][0]["label"] for m in again], ["Merge"])
+            self.assertEqual([(m["buttons"][0]["label"], m["head"]) for m in again], [("Merge", head)])
             self.assertTrue(streams.manager.message_action(streams, again[0]["id"], again[0]["revision"], "tell", 0))
             self.assertIsNone(self.guard(self.epic, "gh pr merge 40 --squash"))
 
-    def merge_message(self, url):
+    def merge_message(self, url, head=""):
         """A Merge button for the epic PR, as Meridian Manager posts it when its checks pass."""
         self.live.add(self.epic)
         self.set_state(self.epic, "Ready")
@@ -841,7 +844,8 @@ class PullTests(PullCase):
             manager_store.set_setting(db, "epic_pr:" + self.epic, url)
             manager_store.set_setting(db, "bot_paused:manager", "0")
             streams.links.save(db, self.epic, "pr", "o/r#40", url)
-        streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")})
+        streams.manager.pull_messages(streams, {url: dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE",
+                                                          head=head)})
         with streams.database() as db:
             return next(m for m in manager_store.messages(db) if m["stream"] == self.epic and m["buttons"])
 
