@@ -111,8 +111,9 @@ presented before.
   - It caps the saved list at the most recent 200 ids.
 
 - [ ] **Step 1: Implement `notifyReady`.**
-  - Request identifier: `"ready/\(message.id)/\(message.revision)"`. `put_message` upserts per `(stream, kind)`, so the id
-    stays the same across pushes and only `revision` changes.
+  - Request identifier: `"ready/\(message.id)/\(message.head)"` (amended during review: a text refresh on the same head
+    keeps the key, so it never notifies twice). `put_message` upserts per `(stream, kind)`, so the id stays the same
+    across pushes and only the head changes.
   - `userInfo`: `["stream": message.stream]`. The existing click handler routes `stream` to `destination`; confirm that it does.
   - Skip if authorization is not `.authorized`.
   - Never re-post an id already in `presentedReadyMessages`.
@@ -138,3 +139,10 @@ live behaviour as unverified.
   - a new push producing a second card.
   Paste output and attach screenshots under `Attachments`.
 - [ ] **Step 3: Gaps.** List anything that could not be observed live as unverified in the handoff.
+
+## Amended 2026-12-14 (review 182)
+
+- Reviewer passed counts only when the pull request's head commit has the reviewed tree (`workstream_review.head_tree`).
+  A head pushed from elsewhere and not fetched, an uncommitted file at review time, or a reviewed folder keeps the card back.
+- A stream shows one ready card. A second ready pull request stays unsignalled while another pull request's card is up,
+  and posts with its own notification once that card comes down.

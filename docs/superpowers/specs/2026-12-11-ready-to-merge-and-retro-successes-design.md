@@ -63,7 +63,8 @@ Unchanged:
 - How the Swift side learns about the new card to notify. It could use a distinct message kind or marker it already
   reads from `manager.state`, or a field on the message. Pick the smallest change that dedupes across restarts.
 - Where to compute `current_revision` cheaply. Call it only when gates 1–4 and 6 already pass.
-- Migrating the stored `pr_green:<stream>:<url>` keys to the per-head marker.
+- Migrating the stored `pr_green:<stream>:<url>` keys to the per-head marker. (Settled in review 178: a one-time
+  global migration deletes the old Merge cards instead; `pr_green:` keys are not read.)
 
 ## 2. Retro learns from successes
 

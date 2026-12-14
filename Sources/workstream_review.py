@@ -668,6 +668,25 @@ def current_revision(bridge, stream, packet=None):
                     local_evidence=[root / p for p in data.get("localPaths", [])])[0]
 
 
+def head_tree(bridge, stream, head):
+    """The git tree of commit `head` in the stream's worktree, or "" when it is unknown there.
+
+    A Reviewer revision of a workstream branch is the tree of its working files, so a pull request head whose
+    tree equals the reviewed revision carries exactly the reviewed code. A head pushed from elsewhere and not
+    fetched here gives "" and never matches."""
+    if not head:
+        return ""
+    issue, _ = bridge.terminal_issue(stream, allow_closed=True)
+    meta = issue["metadata"]
+    if not meta.get("worktreeRoot"):
+        return ""  # A folder's revision is a content hash, not a tree, so it can never name a head.
+    try:
+        return git(Path(meta["worktreeRoot"]).resolve(), "rev-parse", "--verify", "--quiet",
+                   head + "^{tree}").decode().strip()
+    except ValueError:
+        return ""
+
+
 def deliver(bridge):
     with bridge.database() as db:
         rows = db.execute("""SELECT r.id,r.owner,r.packet,r.stream,r.revision,r.session FROM workstream_reviews r

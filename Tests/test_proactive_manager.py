@@ -15,6 +15,12 @@ class ProactiveTests(Fixture):
     def setUp(self):
         super().setUp()
         self.rows[0]['reviewHistory'] = []  # As bridge.streams() rows carry it; ready_note fails closed without it.
+        # By default each polled head carries the reviewed tree; tests that push elsewhere override this.
+        # create=True only so these tests also run against Sources from before head_tree (scripts/probes/red-on-parent.sh).
+        tree = patch('workstream_review.head_tree', create=True,
+                     side_effect=lambda bridge, stream, head: (self.rows[0]['reviewHistory'] or [{}])[0].get('revision'))
+        self.head_tree = tree.start()
+        self.addCleanup(tree.stop)
 
     def item(self, **changes):
         return dict(dict(stream='w1', terminal='t1', kind='next', text='Tests pass. Ship it?', newSubject=False,
@@ -238,8 +244,8 @@ class ProactiveTests(Fixture):
         for missing in ('reviewHistory', 'terminals'):
             with self.subTest(missing=missing):
                 row = {k: v for k, v in self.rows[0].items() if k != missing}
-                self.assertIsNone(manager.ready_note(row, self.READY, lambda: 'r1'))
-        self.assertEqual(manager.ready_note(self.rows[0], self.READY, lambda: 'r1'),
+                self.assertIsNone(manager.ready_note(row, self.READY, lambda: 'r1', lambda: 'r1'))
+        self.assertEqual(manager.ready_note(self.rows[0], self.READY, lambda: 'r1', lambda: 'r1'),
                          'CI green, no conflicts, no Meridian review.')
 
     def test_not_ready_without_checks(self):
@@ -261,6 +267,21 @@ class ProactiveTests(Fixture):
             current.return_value = 'r1'
             msg, = self.poll()
         self.assertEqual(msg['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
+
+    def test_reviewed_tree_must_be_the_pull_request_heads(self):
+        """A push from elsewhere leaves this worktree at the reviewed tree; its head is not the reviewed code."""
+        self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
+        with patch('workstream_review.current_revision', return_value='r1'):
+            msg, = self.poll()
+            self.head_tree.assert_called_with(self.bridge, 'w1', 'abc')
+            self.head_tree.side_effect = lambda bridge, stream, head: 'r1' if head == 'abc' else 'other-tree'
+            self.assertEqual(self.poll(head='def'), [])
+            self.assertEqual(self.poll(head='def'), [])
+            self.head_tree.side_effect = lambda bridge, stream, head: ''  # Not fetched here: unknown, never ready.
+            self.assertEqual(self.poll(head='ghi'), [])
+        with patch.object(manager, 'tell') as tell:
+            self.assertFalse(manager.message_action(self.bridge, msg['id'], msg['revision'], 'tell', 0))
+            tell.assert_not_called()
 
     def test_revision_failure_is_not_ready(self):
         self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
@@ -428,7 +449,10 @@ class ProactiveTests(Fixture):
             again, = self.poll()
             self.assertEqual(self.poll(), [again])
             self.assertEqual(current.call_count, 2)  # Every poll rechecks the tree against the review.
-            # A new head still gets a new revision, so the app notifies once for it.
+            # A new head that carries the reviewed tree (the fixture's head_tree stub says so) still gets a new
+            # revision, so the app notifies once for it. A head without the reviewed tree is covered by
+            # test_reviewed_tree_must_be_the_pull_request_heads.
+            self.assertEqual(self.head_tree.side_effect(self.bridge, 'w1', 'def'), 'r1')
             newer, = self.poll(head='def')
         self.assertEqual(again['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
         # Same head, same notification key ready/<id>/<head>: the text changes, the revision does not.
@@ -466,6 +490,36 @@ class ProactiveTests(Fixture):
         self.assertEqual([m['pull'] for m in self.messages()], [self.PR])
         manager.pull_messages(self.bridge, {self.PR: self.READY, other: dict(self.READY, failed=1)})
         self.assertEqual([m['pull'] for m in self.messages()], [self.PR])
+
+    def test_two_ready_pull_requests_in_one_stream_lose_no_signal(self):
+        """A stream holds one ready card. A second ready PR waits unsignalled and posts once the first comes down."""
+        other = 'https://github.com/o/r/pull/13'
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
+        both = {self.PR: self.READY, other: dict(self.READY, head='fff')}
+        manager.pull_messages(self.bridge, both)
+        first, = self.messages()
+        self.assertEqual((first['pull'], first['head']), (self.PR, 'abc'))
+        self.assertEqual(self.setting('pr_ready:w1:' + self.PR), 'abc')
+        self.assertIsNone(self.setting('pr_ready:w1:' + other))  # Not shown, so not signalled.
+        manager.pull_messages(self.bridge, both)
+        self.assertEqual(self.messages(), [first])
+        # The shown PR stops being ready: the waiting one takes the card, with a new head to notify on.
+        manager.pull_messages(self.bridge, {self.PR: dict(self.READY, failed=1), other: both[other]})
+        second, = self.messages()
+        self.assertEqual((second['pull'], second['head']), (other, 'fff'))
+        self.assertEqual(self.setting('pr_ready:w1:' + other), 'fff')
+        # The other way round: a waiting PR that stops being ready leaves the shown card up.
+        manager.pull_messages(self.bridge, {self.PR: dict(self.READY, failed=1), other: both[other]})
+        self.assertEqual(self.messages(), [second])
+
+    def test_a_waiting_pull_request_going_unready_leaves_the_shown_card(self):
+        other = 'https://github.com/o/r/pull/13'
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
+        manager.pull_messages(self.bridge, {self.PR: self.READY, other: dict(self.READY, head='fff')})
+        first, = self.messages()
+        manager.pull_messages(self.bridge, {self.PR: self.READY, other: dict(self.READY, head='fff', failed=1)})
+        self.assertEqual(self.messages(), [first])
+        self.assertIsNone(self.setting('pr_ready:w1:' + other))
 
     def pause(self, value):
         with self.db() as db:

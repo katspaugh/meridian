@@ -868,10 +868,12 @@ def ci_green(pull):
     return pull.get('state') == 'OPEN' and total > 0 and pull.get('finished') == total and pull.get('failed') == 0
 
 
-def ready_note(row, pull, current_revision):
+def ready_note(row, pull, current_revision, head_tree):
     """The card's second line when the pull request is ready to merge; None while any gate fails.
 
-    `current_revision` runs git and opens its own connection, so it is called last and only when it decides."""
+    `current_revision` and `head_tree` run git and open their own connection, so they are called last and only
+    when they decide. A passing review counts only when the pull request's head carries the reviewed tree, so
+    a push from elsewhere that leaves this worktree untouched is not called reviewed."""
     if not ci_green(pull):
         return None
     # GitHub reports UNKNOWN until it has computed mergeability; only a known MERGEABLE passes.
@@ -892,7 +894,7 @@ def ready_note(row, pull, current_revision):
     if latest.get('status') != 'Passed' or not latest.get('revision'):
         return None
     try:
-        if current_revision() != latest['revision']:
+        if current_revision() != latest['revision'] or head_tree() != latest['revision']:
             return None
     except Exception as exc:
         workstream_log.record(f'manager ready revision failed type={type(exc).__name__}')
@@ -1015,8 +1017,11 @@ def pull_messages(bridge, found):
 
     def revision(row):
         return lambda: workstream_review.current_revision(bridge, row['id'])
+
+    def tree(row, head):
+        return lambda: workstream_review.head_tree(bridge, row['id'], head)
     # Readiness runs git for the review revision, so no transaction is open here.
-    decided = [(row, url, key, head, ready_note(row, pull, revision(row)))
+    decided = [(row, url, key, head, ready_note(row, pull, revision(row), tree(row, head)))
                for row, url, pull, key, head in candidates]
     with transaction(bridge) as db:
         paused = store.paused(db)
@@ -1037,22 +1042,23 @@ def pull_messages(bridge, found):
                 continue
             text = 'PR #' + url.rstrip('/').split('/')[-1] + ' is ready to merge. ' + note
             terminal, buttons = ready_buttons(row, url)
-            if head:
-                if previous == head:
-                    restore_ready(db, withdrawn_key, head)
-                    card = ready_card(db, row['id'], url)
-                    # A restored or open card states what was just checked and offers Merge only through a
-                    # terminal that is there now, never its old text or buttons. Same head, so no new notification.
-                    if card is not None and (card.get('text'), card.get('terminal'), card.get('buttons')) != (
-                            text, terminal, buttons):
-                        refresh_ready_card(db, card, text, terminal, buttons)
-                    continue
-                store.set_setting(db, key, head)
-            else:
-                # Without a head, keep the not-ready to ready transition rule.
-                store.set_setting(db, key, '1')
-                if previous == '1':
-                    continue
+            if head and previous == head:
+                restore_ready(db, withdrawn_key, head)
+                card = ready_card(db, row['id'], url)
+                # A restored or open card states what was just checked and offers Merge only through a
+                # terminal that is there now, never its old text or buttons. Same head, so no new notification.
+                if card is not None and (card.get('text'), card.get('terminal'), card.get('buttons')) != (
+                        text, terminal, buttons):
+                    refresh_ready_card(db, card, text, terminal, buttons)
+                continue
+            if not head and previous == '1':
+                continue  # Without a head, keep the not-ready to ready transition rule.
+            if any(m['stream'] == row['id'] and m['kind'] == 'ready' and m.get('pull') != url
+                   for m in store.messages(db)):
+                # A stream holds one ready card. While another pull request's card is up, this one stays
+                # unsignalled and posts, with its own notification, once that card comes down.
+                continue
+            store.set_setting(db, key, head or '1')
             store.set_setting(db, withdrawn_key, '')
             accept_messages(db, {'messages': [dict(stream=row['id'], terminal=terminal, kind='ready', text=text,
                                                    buttons=buttons, newSubject=True, head=head, pull=url)]},

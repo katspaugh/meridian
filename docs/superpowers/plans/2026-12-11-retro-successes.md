@@ -66,7 +66,7 @@ row, so no new table is needed. `accept` treats them as known evidence. The prop
   - `test_first_pass_merged_stream_is_a_success`: `build_input(...)["successes"]` has one entry. It carries the request text and the provider.
   - `test_rejected_then_passed_is_not_a_success`
   - `test_unmerged_or_other_author_or_review_buddy_is_not_a_success`
-  - `test_success_is_sent_once`: after a successful `run(manual=True)`, the review id is in `retro_assessed` and the next `build_input` has none. After a failing consult it is still pending.
+  - `test_success_is_sent_once` (superseded 2026-12-14 by `test_success_stays_for_the_window_but_only_new_input_consults`: a read success is resent for 30 days, and only new input consults): after a successful `run(manual=True)`, the review id is in `retro_assessed`. After a failing consult it is still pending.
   - `test_success_only_run_consults`: no findings or blockers, two successes. The mocked consult is called once.
   - `test_success_only_project_rule_is_accepted`: a project with successes and no findings or blockers. A
     `project_rule` citing two of its successes is accepted, and `_bases["rules"]` contains that project.

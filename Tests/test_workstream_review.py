@@ -256,18 +256,54 @@ class ReviewerTests(unittest.TestCase):
         review.tick(bridge)
         self.complete_pair()
         self.assertEqual(self.history()[0]["status"], "Passed")
-        pull = dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")
+        # The reviewed tree is committed and pushed as the pull request head.
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", "after")
+        head = self.git("rev-parse", "HEAD")
+        pull = dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE", head=head)
         revision = lambda: review.current_revision(bridge, self.stream)
+        tree = lambda: review.head_tree(bridge, self.stream, pull["head"])
         row = next(r for r in bridge.streams() if r["id"] == self.stream)
         self.assertEqual(row["reviewHistory"][0]["status"], "Passed")
+        self.assertEqual(review.head_tree(bridge, self.stream, head), row["reviewHistory"][0]["revision"])
         self.assertFalse([t for t in row["terminals"] if t["state"] == "Working"])
-        self.assertEqual(bridge.manager.ready_note(row, pull, revision), "CI green, no conflicts, Reviewer passed.")
+        self.assertEqual(bridge.manager.ready_note(row, pull, revision, tree), "CI green, no conflicts, Reviewer passed.")
+        # Someone else pushes to the pull request; this worktree stays at the reviewed tree.
+        pushed = self.git("commit-tree", "-p", head, "-m", "remote", self.git("rev-parse", "HEAD~1^{tree}"))
+        pull["head"] = pushed
+        self.assertIsNone(bridge.manager.ready_note(row, pull, revision, tree))
+        pull["head"] = "0" * 40  # A head this clone has never fetched.
+        self.assertEqual(review.head_tree(bridge, self.stream, pull["head"]), "")
+        self.assertIsNone(bridge.manager.ready_note(row, pull, revision, tree))
+        pull["head"] = head
         (self.folder / "src").write_text("edited after the review\n")
         row = next(r for r in bridge.streams() if r["id"] == self.stream)
-        self.assertIsNone(bridge.manager.ready_note(row, pull, revision))
+        self.assertIsNone(bridge.manager.ready_note(row, pull, revision, tree))
         # Only the revision gate failed: the reviewed revision still passes every other gate on this row.
-        self.assertEqual(bridge.manager.ready_note(row, pull, lambda: row["reviewHistory"][0]["revision"]),
+        self.assertEqual(bridge.manager.ready_note(row, pull, lambda: row["reviewHistory"][0]["revision"], tree),
                          "CI green, no conflicts, Reviewer passed.")
+
+    def test_head_tree_names_only_heads_this_worktree_knows(self):
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(review.head_tree(bridge, self.stream, head), self.git("rev-parse", "HEAD^{tree}"))
+        self.assertEqual(review.head_tree(bridge, self.stream, ""), "")
+        self.assertEqual(review.head_tree(bridge, self.stream, "0" * 40), "")  # Pushed elsewhere, not fetched.
+        # A reviewed folder (no workstream branch) has a content hash as its revision: no head can carry it.
+        del self.env.parent["metadata"]["worktreeRoot"]
+        self.assertEqual(review.head_tree(bridge, self.stream, head), "")
+
+    def test_untracked_file_at_review_keeps_the_pushed_head_from_counting_as_reviewed(self):
+        # The reviewed revision is the whole working tree; a head without the uncommitted file is not that code.
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", "after")
+        (self.folder / "scratch.log").write_text("not committed\n")
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.complete_pair(code="PASS\nVerified.")
+        row = next(r for r in bridge.streams() if r["id"] == self.stream)
+        self.assertEqual(row["reviewHistory"][0]["status"], "Passed")
+        pull = dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE", head=self.git("rev-parse", "HEAD"))
+        self.assertIsNone(bridge.manager.ready_note(row, pull, lambda: review.current_revision(bridge, self.stream),
+                                                    lambda: review.head_tree(bridge, self.stream, pull["head"])))
 
     def test_pull_messages_reads_a_real_stream_row(self):
         # The streams producer's row: two review rounds newest first, and an owner terminal with a Working subagent.
@@ -282,10 +318,12 @@ class ReviewerTests(unittest.TestCase):
         self.queue()
         review.tick(bridge)
         self.complete_pair(code="PASS\nVerified.")
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", "fixed")
+        abc123 = self.git("rev-parse", "HEAD")  # The pushed head carries the reviewed tree.
         url = "https://github.com/example/project/pull/12"
         check = dict(__typename="CheckRun", name="ci", status="COMPLETED", conclusion="SUCCESS")
         pull = bridge.links.summarize(dict(title="Fix", state="OPEN", isDraft=False, statusCheckRollup=[check],
-                                           headRefOid="abc123", mergeable="MERGEABLE", reviewDecision=""))
+                                           headRefOid=abc123, mergeable="MERGEABLE", reviewDecision=""))
         with bridge.database() as db:
             bridge.links.collect(db, self.stream, url)
             db.execute("INSERT INTO codex_children VALUES (?,?,?,?,?)", (self.owner, "child", "Check", "Agent", "Working"))
@@ -307,8 +345,8 @@ class ReviewerTests(unittest.TestCase):
             db.execute("DELETE FROM codex_children")
         (card,), head = poll()
         self.assertEqual(card["text"], "PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.")
-        self.assertEqual(head, "abc123")
-        self.assertEqual(poll(), ([card], "abc123"))  # A second poll on the same head and tree keeps the card up.
+        self.assertEqual(head, abc123)
+        self.assertEqual(poll(), ([card], abc123))  # A second poll on the same head and tree keeps the card up.
         # An edit after the passing review leaves the head and review history as they were; the real git
         # revision differs, so the next poll withdraws the card, and reverting the edit brings it back.
         (self.folder / "src").write_text("edited after the review\n")
@@ -321,11 +359,11 @@ class ReviewerTests(unittest.TestCase):
         with patch.object(review.manager, "tell") as tell:
             self.assertFalse(bridge.manager.message_action(bridge, card["id"], card["revision"], "tell", 0))
             tell.assert_not_called()
-        self.assertEqual(poll(), ([], "abc123"))
+        self.assertEqual(poll(), ([], abc123))
         (self.folder / "src").write_text("fixed\n")
         (back,), _ = poll()
         # Same id, revision and head: the app's ready/<id>/<head> key already notified, so no second notification.
-        self.assertEqual((back["id"], back["revision"], back["head"]), (card["id"], card["revision"], "abc123"))
+        self.assertEqual((back["id"], back["revision"], back["head"]), (card["id"], card["revision"], abc123))
 
     def test_no_reviewer_installed_skips_review(self):
         self.agents = set()
