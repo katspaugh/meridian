@@ -1,4 +1,91 @@
 import SwiftUI
+import AppKit
+
+enum TerminalTabDirection: Equatable {
+    case next, previous
+
+    var step: Int { self == .next ? 1 : -1 }
+
+    /// Matches Ctrl+Tab (next) and Ctrl+Shift+Tab (previous), ignoring lock keys such as Caps Lock.
+    static func from(_ event: NSEvent) -> Self? {
+        guard event.type == .keyDown, isTabKey(event) else { return nil }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if modifiers == .control { return .next }
+        if modifiers == [.control, .shift] { return .previous }
+        return nil
+    }
+
+    private static func isTabKey(_ event: NSEvent) -> Bool {
+        if event.keyCode == 48 { return true }
+        guard let chars = event.charactersIgnoringModifiers else { return false }
+        return chars == "\t" || chars == "\u{19}"
+    }
+}
+
+/// Intercepts Ctrl+Tab / Ctrl+Shift+Tab for the hosting window before AppKit's key-view
+/// navigation or Ghostty's own tab bindings consume the event.
+@MainActor
+struct WorkstreamTabKeyMonitor: NSViewRepresentable {
+    let handle: (TerminalTabDirection) -> Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator(handle: handle) }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.handle = handle
+        context.coordinator.attach(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var handle: (TerminalTabDirection) -> Bool
+        private weak var view: NSView?
+        private var monitor: Any?
+
+        init(handle: @escaping (TerminalTabDirection) -> Bool) {
+            self.handle = handle
+        }
+
+        func attach(to view: NSView) {
+            self.view = view
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                return self.process(event)
+            }
+        }
+
+        func process(_ event: NSEvent) -> NSEvent? {
+            guard let window = view?.window,
+                  event.window === window,
+                  window.attachedSheet == nil,
+                  let direction = TerminalTabDirection.from(event) else {
+                return event
+            }
+            return handle(direction) ? nil : event
+        }
+
+        func stop() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+    }
+}
 
 struct WorkstreamTerminalBar: View {
     let terminals: [WorkstreamTerminal]
@@ -9,6 +96,15 @@ struct WorkstreamTerminalBar: View {
     let select: (WorkstreamTerminal) -> Void
     let add: (String) -> Void
     let close: (WorkstreamTerminal) -> Void
+
+    /// The adjacent terminal tab to switch to, wrapping around at either end.
+    static func adjacentTerminal(in terminals: [WorkstreamTerminal], selectedID: String?,
+                                 direction: TerminalTabDirection) -> WorkstreamTerminal? {
+        guard terminals.count > 1 else { return nil }
+        let current = terminals.firstIndex { $0.id == selectedID } ?? 0
+        let next = (current + direction.step + terminals.count) % terminals.count
+        return terminals[next]
+    }
 
     var body: some View {
         HStack(spacing: 4) {

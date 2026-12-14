@@ -638,14 +638,29 @@ struct MainWindowView: View {
         }
     }
 
+    private func selectWorkstreamTerminal(_ terminal: WorkstreamTerminal, in stream: Stream) {
+        rememberTerminal(terminal.id, in: stream)
+        agentSelection = nil
+        selectTerminal(stream, agent: nil)
+    }
+
+    @discardableResult
+    private func switchWorkstreamTerminal(_ direction: TerminalTabDirection) -> Bool {
+        guard pane == .workstream, let stream = selected, stream.terminals.count > 1 else { return false }
+        guard !switching else { return true }
+        guard let next = WorkstreamTerminalBar.adjacentTerminal(
+            in: stream.terminals, selectedID: selectedTerminal(stream)?.id, direction: direction
+        ) else { return false }
+        selectWorkstreamTerminal(next, in: stream)
+        return true
+    }
+
     private func terminalBar(_ stream: Stream) -> some View {
         WorkstreamTerminalBar(terminals: stream.terminals, selectedID: selectedTerminal(stream)?.id ?? "",
                               switching: switching, canAdd: !store.busy && !switching && stream.state != "Done",
                               allowsAdd: !stream.isQuestion,
                               select: { terminal in
-            rememberTerminal(terminal.id, in: stream)
-            agentSelection = nil
-            selectTerminal(stream, agent: nil)
+            selectWorkstreamTerminal(terminal, in: stream)
         }, add: { provider in addTerminal(provider, to: stream) },
                               close: { terminal in closeTerminal(terminal, in: stream) })
     }
@@ -1005,6 +1020,12 @@ struct MainWindowView: View {
         .focusedSceneValue(\.closeWorkstreamTerminal, closeTerminalAction)
         .focusedSceneValue(\.newQuestion, { newWorkstream(question: true) })
         .focusedSceneValue(\.openManagerChat, manager.state?.bots.contains { $0.id == "manager" } == true ? { openBot("manager") } : nil)
+        .background(
+            WorkstreamTabKeyMonitor(handle: switchWorkstreamTerminal)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        )
         .task {
             WorkstreamLog.record("terminal appearance load begin")
             appearance = await GhosttyAppearance.load()
