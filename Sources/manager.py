@@ -958,13 +958,17 @@ def restore_ready(db, withdrawn_key, head):
 
 
 def retire_legacy_card(db, stream, url):
-    """Upgrade: remove the open card the old CI-only path posted, so its Merge button no longer acts. Deleted
-    rather than hidden: a hidden 'next' row would swallow the stream's next model card without newSubject."""
+    """Upgrade: remove the open card the old CI-only path posted for this pull request, so its Merge button no
+    longer acts. Only a 'next' card with the old text whose stored Merge action targets this URL, and whose Open
+    (if any) does too. Deleted rather than hidden: a hidden 'next' row would swallow the stream's next model card
+    without newSubject."""
     text = 'PR #' + url.rstrip('/').split('/')[-1] + ' checks passed. Merge it?'
     for m in store.messages(db):
-        merges = [b['value'] for b in m.get('buttons', []) if b.get('action') == 'tell']
-        if (m['stream'] == stream and m['kind'] == 'next' and m.get('text') == text
-                and all(value == MERGE_PROMPT + url for value in merges)):
+        buttons = m.get('buttons', [])
+        merges = [b.get('value') for b in buttons if b.get('action') == 'tell']
+        opens = [b.get('value') for b in buttons if b.get('action') == 'open']
+        if (m['stream'] == stream and m['kind'] == 'next' and m.get('text') == text and merges
+                and all(value == MERGE_PROMPT + url for value in merges) and all(value == url for value in opens)):
             db.execute('DELETE FROM manager_messages WHERE id=? AND revision=?', (m['id'], m['revision']))
 
 
@@ -995,8 +999,6 @@ def pull_messages(bridge, found):
                     continue
                 key = 'pr_ready:' + row['id'] + ':' + url
                 previous = store.setting(db, key)
-                if previous is None:
-                    retire_legacy_card(db, row['id'], url)
                 pull = found.get(url)
                 if not isinstance(pull, dict):
                     # No details this poll (lookup failed or missing): nothing says the card is still true.
@@ -1007,9 +1009,12 @@ def pull_messages(bridge, found):
                     if ready_card(db, row['id'], url) is not None:
                         candidates.append((row, url, pull, '', head))
                     continue
-                if previous is None and store.setting(db, 'pr_green:' + row['id'] + ':' + url) == '1':
-                    # Upgrade: the old CI-only card already fired for this pull request while its checks stay green.
-                    green = ci_green(pull)
+                marker = store.setting(db, 'pr_green:' + row['id'] + ':' + url) if previous is None else None
+                if marker is not None:
+                    # Upgrade, once per pull request the old CI-only path watched: retire its card, and setting
+                    # pr_ready ends the migration. A green head it already fired for stays quiet.
+                    retire_legacy_card(db, row['id'], url)
+                    green = marker == '1' and ci_green(pull)
                     store.set_setting(db, key, (head or '1') if green else '0')
                     if green:
                         continue

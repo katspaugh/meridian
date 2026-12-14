@@ -517,15 +517,19 @@ class ProactiveTests(Fixture):
         back, = self.poll()
         self.assertEqual((back['id'], back['revision'], back['head']), (msg['id'], msg['revision'], 'abc'))
 
-    def legacy(self, text, value=None):
+    def legacy(self, text, value=None, marker='1', merge=True, open_url=None):
         """The card the old CI-only path posted, through the same accept_messages call it used."""
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=self.PR + '0', kind='pr')]
         with self.db() as db:
-            buttons = [dict(label='Merge', action='tell', terminal='t1', value=value or manager.MERGE_PROMPT + self.PR),
-                       dict(label='Open', action='open', terminal='', value=self.PR),
+            buttons = [dict(label='Open', action='open', terminal='', value=open_url or self.PR),
                        dict(label='Later', action='later', terminal='', value='')]
+            if merge:
+                buttons.insert(0, dict(label='Merge', action='tell', terminal='t1',
+                                       value=value or manager.MERGE_PROMPT + self.PR))
             manager.accept_messages(db, {'messages': [dict(stream='w1', terminal='t1', kind='next', text=text,
                                                            buttons=buttons, newSubject=True)]}, self.rows, 'sweep')
-            store.set_setting(db, 'pr_green:w1:' + self.PR, '1')
+            if marker is not None:
+                store.set_setting(db, 'pr_green:w1:' + self.PR, marker)
             return store.messages(db)[0]
 
     def test_upgrade_retires_the_old_checks_passed_card(self):
@@ -548,6 +552,42 @@ class ProactiveTests(Fixture):
                     db.execute("DELETE FROM manager_settings WHERE key LIKE 'pr_%'")
                 kept = self.legacy(text, value)
                 self.assertEqual(self.poll(), [kept])
+
+    def test_legacy_card_survives_without_a_pr_green_marker(self):
+        # A fresh stream never ran the old CI-only path, so there is no migration and nothing to retire.
+        kept = self.legacy('PR #12 checks passed. Merge it?', marker=None)
+        self.assertIn(kept, self.poll())
+        self.assertIn(kept, self.poll(head='def'))
+
+    def test_legacy_card_survives_without_a_merge_for_this_pull_request(self):
+        # Open goes to another linked pull request (an unlinked URL would be dropped on accept), or no Merge.
+        for changes in (dict(open_url=self.PR + '0'), dict(merge=False)):
+            with self.subTest(**changes):
+                with self.db() as db:
+                    db.execute('DELETE FROM manager_messages')
+                    db.execute("DELETE FROM manager_settings WHERE key LIKE 'pr_%'")
+                kept = self.legacy('PR #12 checks passed. Merge it?', **changes)
+                self.assertEqual([(b['action'], b['value']) for b in kept['buttons'] if b['action'] != 'later'],
+                                 [('tell', manager.MERGE_PROMPT + self.PR)] * changes.get('merge', True)
+                                 + [('open', changes.get('open_url', self.PR))])
+                self.assertEqual(self.poll(), [kept])
+
+    def test_legacy_card_is_retired_only_by_the_migration_poll(self):
+        self.legacy('Tests pass. Ship it?')
+        self.assertEqual(len(self.poll(finished=1)), 1)  # Migration poll: not green, so pr_ready becomes '0'.
+        with self.db() as db:
+            self.assertEqual(store.setting(db, 'pr_ready:w1:' + self.PR), '0')
+        late = self.legacy('PR #12 checks passed. Merge it?')  # Same text and Merge, but after the migration.
+        self.assertIn(late, self.poll(finished=1))
+        self.assertIn(late, self.poll())
+
+    def test_upgrade_from_red_marker_retires_the_card_and_signals_when_ready(self):
+        old = self.legacy('PR #12 checks passed. Merge it?', marker='0')
+        self.assertEqual(self.poll(finished=1), [])
+        self.assertFalse(manager.message_action(self.bridge, old['id'], old['revision'], 'tell', 0))
+        msg, = self.poll()
+        self.assertEqual((msg['kind'], msg['head']), ('ready', 'abc'))
+        self.assertEqual(self.poll(), [msg])
 
     def test_without_head_keeps_transition_rule(self):
         green = dict(self.READY)
