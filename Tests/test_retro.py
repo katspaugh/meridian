@@ -561,20 +561,46 @@ class RetroSuccessTests(RetroFixture):
         successes = retro.build_input(self.bridge, 0)["successes"]
         self.assertEqual([(s["review"], s["stream"], s["project"]) for s in successes], [(mine, "w1", self.project)])
 
-    def test_success_is_sent_once(self):
+    def test_success_stays_for_the_window_but_only_new_input_consults(self):
         first = self.success("w1", 500)
         self.consult.side_effect = FileNotFoundError("agent")
         with patch.object(retro.time, "time", return_value=WEEK * 3):
             self.assertNotEqual(retro.run(self.bridge, True)["error"], "")
-        self.assertEqual(self.query("SELECT review FROM retro_assessed"), [])
-        self.assertEqual([s["review"] for s in retro.build_input(self.bridge, 0)["successes"]], [first])
+        self.assertEqual(self.query("SELECT review FROM retro_assessed"), [])  # A failed run reads nothing.
         self.run_with({"proposals": []}, now=WEEK * 4)
         self.assertEqual([s["review"] for s in self.sent(self.consult.call_args)["successes"]], [first])
-        self.assertEqual(self.query("SELECT review FROM retro_assessed"), [(first,)])
-        self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
+        self.assertEqual(self.query("SELECT review,time FROM retro_assessed"), [(first, WEEK * 4)])
+        data = retro.build_input(self.bridge, 0, WEEK * 5)
+        self.assertEqual(([s["review"] for s in data["successes"]], data["_new_successes"]), ([first], 0))
+        # Only successes an earlier run read: no consult.
         self.consult.reset_mock()
         self.run_with({"proposals": []}, now=WEEK * 5)
         self.consult.assert_not_called()
+        self.assertIn("no new review findings", self.query("SELECT summary FROM manager_events")[-1][0])
+        # A new finding brings the read success along, and its window still counts from the first reading.
+        self.changes("w2", 600)
+        self.run_with({"proposals": []}, now=WEEK * 6)
+        sent = self.sent(self.consult.call_args)
+        self.assertEqual(([s["review"] for s in sent["successes"]], {f["stream"] for f in sent["findings"]}), ([first], {"w2"}))
+        self.assertEqual(self.query("SELECT time FROM retro_assessed WHERE review=?", (first,)), [(WEEK * 4,)])
+        edge = WEEK * 4 + retro.SUCCESS_WINDOW
+        self.assertEqual([s["review"] for s in retro.build_input(self.bridge, 0, edge)["successes"]], [first])
+        self.assertEqual(retro.build_input(self.bridge, 0, edge + 1)["successes"], [])
+
+    def test_successes_from_different_runs_back_one_rule(self):
+        third = str((self.root / "third").resolve())
+        with self.db() as db:
+            for stream in ("s1", "s2"):
+                store.set_setting(db, "project:" + stream, third)
+        s1 = self.success("s1", 500)
+        self.run_with({"proposals": []}, now=WEEK * 3)
+        s2 = self.success("s2", WEEK * 3 + 10)
+        rule = dict(kind="project_rule", project=third, rule="Ship a rollback test with each migration.",
+                    rationale="Both passed review with one.",
+                    evidence=[dict(stream="s1", review=s1), dict(stream="s2", review=s2)])
+        self.assertEqual(self.run_with({"proposals": [rule]}, now=WEEK * 5), {"proposals": 1, "error": ""})
+        self.assertEqual([s["review"] for s in self.sent(self.consult.call_args)["successes"]], [s2, s1])
+        self.assertEqual(self.proposals(), [("project_rule", third, "Ship a rollback test with each migration.", "pending")])
 
     def test_successes_beyond_the_cap_wait_for_the_next_run(self):
         reviews = [self.success("w%d" % i, 100 + i) for i in range(retro.MAX_SUCCESSES + 2)]
@@ -582,7 +608,9 @@ class RetroSuccessTests(RetroFixture):
         self.assertEqual([s["review"] for s in self.sent(self.consult.call_args)["successes"]],
                          reviews[2:][::-1])
         self.run_with({"proposals": []}, now=WEEK * 4)
-        self.assertEqual([s["review"] for s in self.sent(self.consult.call_args)["successes"]], reviews[:2][::-1])
+        # Unread successes come first; read ones still inside their window fill the rest of the cap.
+        self.assertEqual([s["review"] for s in self.sent(self.consult.call_args)["successes"]],
+                         reviews[:2][::-1] + reviews[2:][::-1][:retro.MAX_SUCCESSES - 2])
 
     def test_success_only_run_consults(self):
         self.success("w1", 500)
@@ -679,11 +707,13 @@ class RetroSuccessTests(RetroFixture):
         self.merged("w5")
         data = retro.build_input(self.bridge, 0)
         self.assertEqual([s["review"] for s in data["successes"]], [good])
-        # Dropped successes are retired with the run, so they never hold a place under the cap.
-        self.assertLessEqual({good, missing, broken, wrong, empty}, set(data["_assessed"]))
+        # Dropped successes are retired at once, so they never hold a place under the cap.
+        self.assertEqual((good in data["_assessed"], set(data["_retired"])), (True, {missing, broken, wrong, empty}))
         self.run_with({"proposals": []})
-        self.assertEqual(len(self.query("SELECT review FROM retro_assessed")), 5)
-        self.assertEqual(retro.build_input(self.bridge, 0)["successes"], [])
+        self.assertEqual(sorted(self.query("SELECT review,time FROM retro_assessed")),
+                         sorted([(good, WEEK * 3)] + [(r, retro.RETIRED) for r in (missing, broken, wrong, empty)]))
+        data = retro.build_input(self.bridge, 0, WEEK * 4)
+        self.assertEqual(([s["review"] for s in data["successes"]], data["_retired"]), ([good], []))
 
 
 def blocked(task, reason, action="Tell the agent", status="blocked"):
