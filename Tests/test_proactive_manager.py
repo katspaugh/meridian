@@ -265,7 +265,8 @@ class ProactiveTests(Fixture):
             return 'r1'
         with patch('workstream_review.current_revision', side_effect=current):
             self.assertEqual(len(self.poll()), 1)
-        self.assertEqual(seen, [(False, True)])
+            self.assertEqual(len(self.poll()), 1)  # The recheck of a signalled head is also outside both.
+        self.assertEqual(seen, [(False, True)] * 2)
 
     def test_revision_is_rechecked_on_every_poll_of_a_signalled_head(self):
         self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
@@ -306,7 +307,7 @@ class ProactiveTests(Fixture):
         self.assertGreater(again['revision'], msg['revision'])
 
     def test_new_head_bumps_revision_of_an_open_card(self):
-        # The notification key is ready/<id>/<revision>, so a new push must bump the revision
+        # A new push bumps the revision and names a new head, the app's notification key ready/<id>/<head>,
         # even when the owner left the previous card open.
         msg, = self.poll()
         self.assertEqual(self.poll(), [msg])
@@ -403,7 +404,7 @@ class ProactiveTests(Fixture):
             current.return_value = 'r1'
             back, = self.poll()
         # The restored card carries freshly computed text, never its old second line, at the same revision:
-        # the app keys notifications on ready/<id>/<revision>, and head abc already notified.
+        # the app keys notifications on ready/<id>/<head>, and head abc already notified.
         self.assertEqual((back['id'], back['revision'], back['head']), (msg['id'], msg['revision'], 'abc'))
         self.assertEqual(back['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
         self.assertEqual([b['label'] for b in back['buttons']], ['Merge', 'Open', 'Later'])
@@ -418,7 +419,7 @@ class ProactiveTests(Fixture):
             # A new head still gets a new revision, so the app notifies once for it.
             newer, = self.poll(head='def')
         self.assertEqual(again['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
-        # Same head, same notification key ready/<id>/<revision>: the text changes, the revision does not.
+        # Same head, same notification key ready/<id>/<head>: the text changes, the revision does not.
         self.assertEqual((again['id'], again['revision']), (msg['id'], msg['revision']))
         self.assertEqual((newer['id'], newer['head']), (msg['id'], 'def'))
         self.assertGreater(newer['revision'], msg['revision'])
