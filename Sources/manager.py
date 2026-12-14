@@ -959,19 +959,19 @@ def restore_ready(db, withdrawn_key, head):
     store.set_setting(db, withdrawn_key, '')
 
 
-def retire_legacy_card(db, stream, url):
-    """Upgrade: remove the open card the old CI-only path posted for this pull request, so its Merge button no
-    longer acts. Only a 'next' card with the old text whose stored Merge action targets this URL, and whose Open
-    (if any) does too. Deleted rather than hidden: a hidden 'next' row would swallow the stream's next model card
-    without newSubject."""
-    text = 'PR #' + url.rstrip('/').split('/')[-1] + ' checks passed. Merge it?'
-    for m in store.messages(db):
-        buttons = m.get('buttons', [])
-        merges = [b.get('value') for b in buttons if b.get('action') == 'tell']
-        opens = [b.get('value') for b in buttons if b.get('action') == 'open']
-        if (m['stream'] == stream and m['kind'] == 'next' and m.get('text') == text and merges
-                and all(value == MERGE_PROMPT + url for value in merges) and all(value == url for value in opens)):
-            db.execute('DELETE FROM manager_messages WHERE id=? AND revision=?', (m['id'], m['revision']))
+def migrate_ready_cards(db):
+    """Once, on the first poll after upgrade: delete every 'next' card that offers MERGE_PROMPT. Only the old
+    CI-only path ever put MERGE_PROMPT on a 'next' card, so its Merge buttons stop acting. Deleted rather than
+    hidden: a hidden 'next' row would swallow the stream's next model card without newSubject. Pull requests
+    that pass every gate afterwards get an ordinary ready card."""
+    if store.setting(db, 'ready_migrated') is not None:
+        return
+    for message_id, revision, body in db.execute("SELECT id,revision,body FROM manager_messages WHERE kind='next'").fetchall():
+        buttons = store.loads(body, {}).get('buttons', [])
+        if any(b.get('action') == 'tell' and str(b.get('value') or '').startswith(MERGE_PROMPT) for b in buttons
+               if isinstance(b, dict)):
+            db.execute('DELETE FROM manager_messages WHERE id=? AND revision=?', (message_id, revision))
+    store.set_setting(db, 'ready_migrated', '1')
 
 
 def pull_messages(bridge, found):
@@ -988,6 +988,7 @@ def pull_messages(bridge, found):
         rows = bridge.streams()
     candidates = []
     with transaction(bridge) as db:
+        migrate_ready_cards(db)
         paused = store.paused(db)
         # The parent agent merges its sub-workstreams' pull requests; the owner gets no Merge button for them,
         # even where a parent has also collected the link.
@@ -1011,15 +1012,6 @@ def pull_messages(bridge, found):
                     if ready_card(db, row['id'], url) is not None:
                         candidates.append((row, url, pull, '', head))
                     continue
-                marker = store.setting(db, 'pr_green:' + row['id'] + ':' + url) if previous is None else None
-                if marker is not None:
-                    # Upgrade, once per pull request the old CI-only path watched: retire its card, and setting
-                    # pr_ready ends the migration. A green head it already fired for stays quiet.
-                    retire_legacy_card(db, row['id'], url)
-                    green = marker == '1' and ci_green(pull)
-                    store.set_setting(db, key, (head or '1') if green else '0')
-                    if green:
-                        continue
                 signalled = bool(head) and previous == head
                 if signalled:
                     # Watch a signalled head only while its card is up or withdrawn, so it can come down or back.
