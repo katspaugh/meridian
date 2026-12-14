@@ -8,6 +8,6 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 git archive "$base" Sources | tar -x -C "$dir"
 cp -R Tests "$dir/"
-echo "Sources from $(git rev-parse --short "$base"); Tests from $(git rev-parse --short HEAD)"
+echo "Sources from $(git rev-parse --short "$base"); Tests from the working tree (HEAD $(git rev-parse --short HEAD))"
 cd "$dir" && python3 -m unittest "$@" 2>&1
 echo "exit=$?"

@@ -305,6 +305,35 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(bridge.manager.ready_note(row, pull, lambda: review.current_revision(bridge, self.stream),
                                                     lambda: review.head_tree(bridge, self.stream, pull["head"])))
 
+    def test_uncommitted_handoff_evidence_still_lets_the_pushed_head_count_as_reviewed(self):
+        # Local evidence and Attachments sit uncommitted in the reviewed tree; the pushed head never holds them.
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", "after")
+        (self.folder / "run.log").write_text("ok\n")
+        (self.folder / "after.png").write_bytes(b"fixture")
+        (self.folder / "scratch.txt").write_text("not evidence\n")
+        self.packet = dict(self.packet, localEvidence=["run.log"], attachments=["after.png"])
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.complete_pair(code="PASS\nVerified.")
+        row = next(r for r in bridge.streams() if r["id"] == self.stream)
+        self.assertEqual(row["reviewHistory"][0]["status"], "Passed")
+        head = self.git("rev-parse", "HEAD")
+        pull = dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE", head=head)
+        note = lambda: bridge.manager.ready_note(row, pull, lambda: review.current_revision(bridge, self.stream),
+                                                 lambda: review.head_tree(bridge, self.stream, pull["head"]))
+        # scratch.txt is not handoff evidence, so the head still lacks reviewed content.
+        self.assertIsNone(note())
+        (self.folder / "scratch.txt").unlink()
+        self.started = []
+        self.queue()
+        review.tick(bridge)
+        self.complete_pair(code="PASS\nVerified.")
+        row = next(r for r in bridge.streams() if r["id"] == self.stream)
+        self.assertEqual(row["reviewHistory"][0]["status"], "Passed")
+        self.assertEqual(note(), "CI green, no conflicts, Reviewer passed.")
+        self.assertEqual(self.git("status", "--porcelain").splitlines(), ["?? after.png", "?? run.log"])  # Nothing staged.
+
     def test_pull_messages_reads_a_real_stream_row(self):
         # The streams producer's row: two review rounds newest first, and an owner terminal with a Working subagent.
         self.queue()

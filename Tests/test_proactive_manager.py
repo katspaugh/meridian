@@ -512,6 +512,19 @@ class ProactiveTests(Fixture):
         manager.pull_messages(self.bridge, {self.PR: dict(self.READY, failed=1), other: both[other]})
         self.assertEqual(self.messages(), [second])
 
+    def test_later_on_the_shown_card_releases_the_waiting_pull_request(self):
+        other = 'https://github.com/o/r/pull/13'
+        self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
+        both = {self.PR: self.READY, other: dict(self.READY, head='fff')}
+        manager.pull_messages(self.bridge, both)
+        first, = self.messages()
+        self.assertTrue(manager.message_action(self.bridge, first['id'], first['revision'], 'later', 2))
+        self.assertEqual(self.messages(), [])
+        manager.pull_messages(self.bridge, both)
+        second, = self.messages()
+        self.assertEqual((second['pull'], second['head']), (other, 'fff'))
+        self.assertGreater(second['revision'], first['revision'])
+
     def test_a_waiting_pull_request_going_unready_leaves_the_shown_card(self):
         other = 'https://github.com/o/r/pull/13'
         self.rows[0]['links'] = [dict(url=self.PR, kind='pr'), dict(url=other, kind='pr')]
