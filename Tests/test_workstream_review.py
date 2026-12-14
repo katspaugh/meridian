@@ -334,6 +334,21 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(note(), "CI green, no conflicts, Reviewer passed.")
         self.assertEqual(self.git("status", "--porcelain").splitlines(), ["?? after.png", "?? run.log"])  # Nothing staged.
 
+    def test_head_tree_adds_back_only_the_literal_evidence_paths(self):
+        # A glob, an absolute path or ".." in a handoff path must not pull other uncommitted files into the head.
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", "after")
+        head = self.git("rev-parse", "HEAD")
+        (self.folder / "scratch.txt").write_text("not evidence\n")
+        self.queue()
+        packet = Path(self.history()[0]["diff"]).parent / "handoff.json"
+        data = json.loads(packet.read_text())
+        for paths in (["*"], [":(glob)*"], ["scr*"], [str(self.folder / "scratch.txt")], ["../" + self.folder.name + "/scratch.txt"]):
+            with self.subTest(paths=paths):
+                packet.write_text(json.dumps(dict(data, localPaths=paths, attachmentPaths=[])))
+                self.assertEqual(review.head_tree(bridge, self.stream, head), self.git("rev-parse", "HEAD^{tree}"))
+        packet.write_text(json.dumps(dict(data, localPaths=["scratch.txt"], attachmentPaths=[])))
+        self.assertNotEqual(review.head_tree(bridge, self.stream, head), self.git("rev-parse", "HEAD^{tree}"))
+
     def test_pull_messages_reads_a_real_stream_row(self):
         # The streams producer's row: two review rounds newest first, and an owner terminal with a Working subagent.
         self.queue()

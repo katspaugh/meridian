@@ -689,21 +689,25 @@ def head_tree(bridge, stream, head):
     if row:
         try:
             data = json.loads((Path(row[0]) / "handoff.json").read_text())
-            evidence = [p for p in data.get("localPaths", []) + data.get("attachmentPaths", []) if isinstance(p, str)]
+            # Plain relative paths only: a glob or ".." must never widen what is added back.
+            evidence = [p for p in data.get("localPaths", []) + data.get("attachmentPaths", [])
+                        if isinstance(p, str) and p and not p.startswith("/") and ".." not in Path(p).parts]
         except (OSError, ValueError):
             evidence = []
     try:
         tree = git(root, "rev-parse", "--verify", "--quiet", head + "^{tree}").decode().strip()
         # Only evidence files the reviewed snapshot could have held: untracked and not ignored.
-        extra = git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", *evidence).decode().split("\0") if evidence else []
-        extra = [p for p in extra if p]
+        literal = dict(os.environ, GIT_LITERAL_PATHSPECS="1")
+        listed = git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", *evidence,
+                     env=literal).decode().split("\0") if evidence else []
+        extra = [p for p in listed if p in set(evidence)]
         if not extra:
             return tree
         with tempfile.TemporaryDirectory() as temp:
             objects = Path(temp) / "objects"
             objects.mkdir()
             original = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects").decode().strip()
-            env = dict(os.environ, GIT_INDEX_FILE=str(Path(temp) / "index"), GIT_OBJECT_DIRECTORY=str(objects),
+            env = dict(literal, GIT_INDEX_FILE=str(Path(temp) / "index"), GIT_OBJECT_DIRECTORY=str(objects),
                        GIT_ALTERNATE_OBJECT_DIRECTORIES=json.dumps(original, ensure_ascii=False))
             git(root, "read-tree", head, env=env)
             git(root, "add", "--", *extra, env=env)
