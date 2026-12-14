@@ -308,9 +308,16 @@ class ReviewerTests(unittest.TestCase):
         (card,), head = poll()
         self.assertEqual(card["text"], "PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.")
         self.assertEqual(head, "abc123")
-        with bridge.database() as db:
-            self.assertEqual(json.loads(bridge.manager_store.setting(db, "pr_verified:" + self.stream + ":" + url)),
-                             ["abc123", row["reviewHistory"][0]["revision"]])
+        self.assertEqual(poll(), ([card], "abc123"))  # A second poll on the same head and tree keeps the card up.
+        # An edit after the passing review leaves the head and review history as they were; the real git
+        # revision differs, so the next poll withdraws the card, and reverting the edit brings it back.
+        (self.folder / "src").write_text("edited after the review\n")
+        row = next(r for r in bridge.streams() if r["id"] == self.stream)
+        self.assertEqual([h["status"] for h in row["reviewHistory"]], ["Passed", "Changes requested"])
+        self.assertEqual(poll(), ([], "abc123"))
+        (self.folder / "src").write_text("fixed\n")
+        (back,), _ = poll()
+        self.assertEqual((back["id"], back["revision"]), (card["id"], card["revision"]))
 
     def test_no_reviewer_installed_skips_review(self):
         self.agents = set()

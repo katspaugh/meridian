@@ -926,16 +926,9 @@ def withdraw_ready(db, stream, url, withdrawn_key):
     store.set_setting(db, withdrawn_key, json.dumps([card['id'], card['revision'], card.get('head', '')]))
 
 
-def reviewed_revision(row):
-    """The newest review's revision, as ready_note compares it with current_revision(); '' without a review."""
-    history = row.get('reviewHistory')
-    latest = history[0] if isinstance(history, list) and history and isinstance(history[0], dict) else {}
-    return latest.get('revision') if isinstance(latest.get('revision'), str) else ''
-
-
 def refresh_ready_text(db, card, text):
-    """Restate a card's text in place. Same revision, so the app's ready/<id>/<revision> key does not notify again
-    for a head that already notified."""
+    """Restate a card's text in place. Same revision and head, so the app does not notify again for a head that
+    already notified."""
     row = db.execute('SELECT body FROM manager_messages WHERE id=? AND revision=?', (card['id'], card['revision'])).fetchone()
     if row is None:
         return
@@ -961,8 +954,8 @@ def pull_messages(bridge, found):
     withdraws it, so a card saying Reviewer passed never offers Merge for a different head. A paused Manager posts
     and restores nothing but still withdraws.
 
-    pr_verified records the head and review revision that a full check, including current_revision(), passed.
-    Git is skipped only while both still match; any other change rechecks every gate."""
+    Every poll rechecks every gate, including current_revision() for a reviewed stream, so an edit to the
+    working tree after a passing review withdraws the card even while the head and review stay the same."""
     import workstream_review
     with bridge.bridge_lock():
         rows = bridge.streams()
@@ -985,11 +978,9 @@ def pull_messages(bridge, found):
                 head = pull.get('head') if isinstance(pull.get('head'), str) else ''
                 key = 'pr_ready:' + row['id'] + ':' + url
                 previous = store.setting(db, key)
-                verified = store.loads(store.setting(db, 'pr_verified:' + row['id'] + ':' + url), [])
-                cheap = bool(head) and previous == head and verified == [head, reviewed_revision(row)]
                 if paused:
                     if ready_card(db, row['id'], url) is not None:
-                        candidates.append((row, url, pull, '', head, cheap))
+                        candidates.append((row, url, pull, '', head))
                     continue
                 if previous is None and store.setting(db, 'pr_green:' + row['id'] + ':' + url) == '1':
                     # Upgrade: the old CI-only card already fired for this pull request while its checks stay green.
@@ -1003,16 +994,13 @@ def pull_messages(bridge, found):
                     withdrawn = store.loads(store.setting(db, 'pr_withdrawn:' + row['id'] + ':' + url), [])
                     if ready_card(db, row['id'], url) is None and withdrawn[2:] != [head]:
                         continue
-                candidates.append((row, url, pull, key, head, cheap))
+                candidates.append((row, url, pull, key, head))
 
-    def revision(row, cheap):
-        if cheap:
-            # current_revision() matched this review revision for this head; rechecking runs only the other gates.
-            return lambda: reviewed_revision(row)
+    def revision(row):
         return lambda: workstream_review.current_revision(bridge, row['id'])
     # Readiness runs git for the review revision, so no transaction is open here.
-    decided = [(row, url, key, head, ready_note(row, pull, revision(row, cheap)))
-               for row, url, pull, key, head, cheap in candidates]
+    decided = [(row, url, key, head, ready_note(row, pull, revision(row)))
+               for row, url, pull, key, head in candidates]
     with transaction(bridge) as db:
         paused = store.paused(db)
         for row, url, key, head, note in decided:
@@ -1030,8 +1018,6 @@ def pull_messages(bridge, found):
                 if not head:
                     store.set_setting(db, key, '0')
                 continue
-            # The note passed every gate on this row's review revision, so record what was verified.
-            store.set_setting(db, 'pr_verified:' + row['id'] + ':' + url, json.dumps([head, reviewed_revision(row)]))
             text = 'PR #' + url.rstrip('/').split('/')[-1] + ' is ready to merge. ' + note
             if head:
                 if previous == head:

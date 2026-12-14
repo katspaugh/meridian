@@ -267,20 +267,19 @@ class ProactiveTests(Fixture):
             self.assertEqual(len(self.poll()), 1)
         self.assertEqual(seen, [(False, True)])
 
-    def test_revision_is_skipped_once_head_was_signalled(self):
+    def test_revision_is_rechecked_on_every_poll_of_a_signalled_head(self):
         self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r1')]
         with patch('workstream_review.current_revision', return_value='r1') as current:
-            self.poll()
-            self.poll()
-            self.assertEqual(current.call_count, 1)
-            self.assertEqual(json.loads(self.setting('pr_verified:w1:' + self.PR)), ['abc', 'r1'])
-            # A different review revision on the same head is not what was verified: git runs again.
-            self.rows[0]['reviewHistory'] = [dict(status='Passed', revision='r2')] + self.rows[0]['reviewHistory']
-            current.return_value = 'r2'
-            self.poll()
+            msg, = self.poll()
+            self.assertEqual(self.poll(), [msg])
             self.assertEqual(current.call_count, 2)
-            self.poll()
-            self.assertEqual(current.call_count, 2)
+            # The tree changed after the review, with the same head and review: the card comes down.
+            current.return_value = 'r1-edited'
+            self.assertEqual(self.poll(), [])
+            self.assertEqual(current.call_count, 3)
+            current.return_value = 'r1'
+            back, = self.poll()
+        self.assertEqual((back['id'], back['revision']), (msg['id'], msg['revision']))
 
     def test_not_ready_while_agent_working(self):
         self.rows[0]['terminals'][0]['state'] = 'Working'
@@ -388,14 +387,12 @@ class ProactiveTests(Fixture):
             current.return_value = 'r2'
             back, = self.poll()
         self.assertEqual((back['id'], back['revision']), (msg['id'], msg['revision']))
-        # git ran when the head was signalled and for each poll after the review revision changed from r1.
+        # git runs only for a Passed newest review: the first poll and the three polls after r2 passed.
         self.assertEqual(current.call_count, 4)
-        self.assertEqual(json.loads(self.setting('pr_verified:w1:' + self.PR)), ['abc', 'r2'])
 
     def test_restored_card_rechecks_a_review_that_arrived_after_the_signal(self):
         msg, = self.poll()
         self.assertTrue(msg['text'].endswith('no Meridian review.'))
-        self.assertEqual(json.loads(self.setting('pr_verified:w1:' + self.PR)), ['abc', ''])
         with patch('workstream_review.current_revision', return_value='r0') as current:
             self.rows[0]['reviewHistory'] = [dict(status='Reviewing', revision='r1')]
             self.assertEqual(self.poll(), [])
@@ -417,7 +414,7 @@ class ProactiveTests(Fixture):
         with patch('workstream_review.current_revision', return_value='r1') as current:
             again, = self.poll()
             self.assertEqual(self.poll(), [again])
-            self.assertEqual(current.call_count, 1)  # Once for the new review revision, then skipped while both match.
+            self.assertEqual(current.call_count, 2)  # Every poll rechecks the tree against the review.
             # A new head still gets a new revision, so the app notifies once for it.
             newer, = self.poll(head='def')
         self.assertEqual(again['text'], 'PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.')
