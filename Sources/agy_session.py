@@ -219,10 +219,20 @@ def last_reply(transcript):
     return ""
 
 
-def interrupted(transcript):
-    """agy runs no Stop hook when the owner cancels a turn; its transcript ends with a canceled step."""
+def canceled_since(transcript, started):
+    """agy runs no Stop hook when the owner cancels a turn; its transcript ends with a canceled step. Whether that
+    step was canceled in the turn that began at `started`: agy dates each step
+    to the second ("created_at", UTC), so a canceled step from before that turn, even one written late, is
+    told apart; a step without a date never counts."""
     found = steps(transcript)
-    return bool(found) and found[-1].get("status") == "CANCELED"
+    if not found or found[-1].get("status") != "CANCELED":
+        return False
+    try:
+        created = datetime.fromisoformat(str(found[-1].get("created_at")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return False
+    # created_at drops the fraction of a second that `started` keeps.
+    return created >= int(started or 0) - 1
 
 
 # Tools that run a command or type into one, such as run_command and send_command_input.
@@ -385,8 +395,8 @@ def watch(db, key, launch, log, offset, seen):
         # previous turn's canceled step after the next turn has started.
         interrupt = state[2] in canceled and canceled[state[2]] >= (state[5] or 0)
     else:
-        # Without a log, each transcript version is judged once: a canceled step is old news once seen.
-        interrupt = stamp is not None and stamp != seen and interrupted(state[1])
+        # Without a log, each transcript version is judged once, and only a step canceled in this turn counts.
+        interrupt = stamp is not None and stamp != seen and canceled_since(state[1], state[5])
     if interrupt:
         # Only while the same process is still on the same turn.
         marked = db.execute("UPDATE activity SET state='Ready',detail='Turn interrupted.' WHERE id=? "

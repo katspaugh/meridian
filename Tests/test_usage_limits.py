@@ -105,9 +105,11 @@ class AntigravityRunTests(unittest.TestCase):
         bin.mkdir()
         self.answer = Path(self.temp.name) / "answer.json"
         self.delay = Path(self.temp.name) / "delay"
-        agy = bin / "agy"
-        agy.write_text(f'#!/bin/sh\nsleep "$(cat {self.delay})"\ncat {self.answer}\n')
-        agy.chmod(0o755)
+        self.agy = bin / "agy"
+        # One process, so ending it ends the whole stand-in run.
+        self.agy.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(float(open({str(self.delay)!r}).read()))\n"
+                            f"print(open({str(self.answer)!r}).read(), end='')\n")
+        self.agy.chmod(0o755)
         self.answer.write_text(AntigravityUsageTests.reply([{"name": "Gemini Models", "buckets": [
             {"window": "5h", "remaining_fraction": 0.75, "reset_time": "2099-01-01T10:00:00Z"}]}]))
         self.delay.write_text("0")
@@ -117,37 +119,49 @@ class AntigravityRunTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def test_a_stale_marker_never_kills_the_program_that_reused_its_process_id(self):
-        import subprocess, time
-        # A run's marker outlived it, and its process ID now belongs to an unrelated program.
+    def unrelated(self):
+        """A program that is not agy, as one that reused a finished run's process ID would be."""
+        import subprocess
         other = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(other.wait)
         self.addCleanup(other.kill)
-        (self.root / "agy-usage.pid").write_text(f"{other.pid} {time.time() - 120}")
+        return other
+
+    def stand_ins(self):
+        """Process IDs of stand-in agy runs still going."""
+        import subprocess
+        found = subprocess.run(["pgrep", "-f", str(self.agy)], capture_output=True, text=True).stdout
+        return [int(pid) for pid in found.split()]
+
+    def test_a_marker_past_its_limit_never_signals_the_program_holding_its_process_id(self):
+        import time
+        other = self.unrelated()
+        (self.root / "agy-usage.pid").write_text(f"{other.pid} {time.time() - usage.AGY_LIMIT - usage.AGY_GRACE - 1}")
         result = usage.report(self.root)
+        time.sleep(0.2)
         self.assertIsNone(other.poll())
+        # The stale marker is dropped and a fresh run answers.
         self.assertEqual([w["percent"] for w in result["agy"]["windows"]], [25.0])
 
-    def test_a_run_past_its_limit_is_stopped(self):
+    def test_a_fresh_marker_naming_another_program_only_delays_the_reading(self):
+        import time
+        other = self.unrelated()
+        (self.root / "agy-usage.pid").write_text(f"{other.pid} {time.time() - 10}")
+        self.assertEqual(usage.report(self.root)["agy"]["status"], "Loading")
+        self.assertIsNone(other.poll())
+        self.assertEqual(self.stand_ins(), [])
+
+    def test_the_watcher_ends_a_run_past_its_limit(self):
         import time
         self.delay.write_text("30")
-        with patch.object(usage, "AGY_WAIT", 0.3):
-            usage.report(self.root)
-        pid, _ = (self.root / "agy-usage.pid").read_text().split()
-        self.assertTrue(usage.usage_run(int(pid), time.time()))
-        # The same run, seen by a refresh after the limit.
-        with patch.object(usage.time, "time", return_value=time.time() + usage.AGY_LIMIT + 1), \
-             patch.object(usage, "usage_run", return_value=True):
-            self.assertIsNone(usage.AgyUsage(self.root).running())
-        import os, signal
-        # This test started the run, so it is reaped here; waitpid returns once the run has ended.
-        for _ in range(50):
-            done, status = os.waitpid(int(pid), os.WNOHANG)
-            if done:
-                break
-            time.sleep(0.1)
-        else:
-            self.fail("the run past its limit is still going")
-        self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+        with patch.object(usage, "AGY_WAIT", 0.3), patch.object(usage, "AGY_LIMIT", 1.0):
+            self.assertEqual(usage.report(self.root)["agy"]["status"], "Loading")
+            self.assertEqual(len(self.stand_ins()), 1)
+            time.sleep(2.0)
+            self.assertEqual(self.stand_ins(), [])
+        # The cut-off run left no answer; the next refresh starts afresh, and agy answers in time.
+        self.delay.write_text("0")
+        self.assertEqual([w["percent"] for w in usage.report(self.root)["agy"]["windows"]], [25.0])
 
     def test_a_prompt_answer_is_read_in_the_same_refresh(self):
         result = usage.report(self.root)

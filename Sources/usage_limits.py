@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 
@@ -196,23 +197,18 @@ def antigravity_windows(text):
     return dict(windows=windows, measured=time.time(), hint="This Antigravity account did not report usage limits.")
 
 
-def usage_run(pid, started):
-    """Whether `pid` is still the `agy usage --json` run started at `started`: same command, started within
-    a few seconds of it."""
+# Runs `agy usage --json` into a file and kills it past the limit (subprocess.run kills its child, then reaps it).
+WATCHER = """
+import subprocess, sys
+with open(sys.argv[2], "w") as output:
     try:
-        line = subprocess.run(["ps", "-o", "etime=,command=", "-p", str(pid)], capture_output=True, text=True,
-                              timeout=5).stdout.split()
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if len(line) < 4 or Path(line[-3]).name != "agy" or line[-2:] != ["usage", "--json"]:
-        return False
-    # ps gives the elapsed time as [[dd-]hh:]mm:ss.
-    days, _, clock = line[0].rpartition("-")
-    seconds = 0
-    for part in clock.split(":"):
-        seconds = seconds * 60 + int(part)
-    seconds += int(days or 0) * 86400
-    return abs(time.time() - seconds - started) < 5
+        subprocess.run(["agy", "usage", "--json"], stdout=output, stderr=subprocess.DEVNULL,
+                       stdin=subprocess.DEVNULL, timeout=float(sys.argv[1]))
+    except subprocess.TimeoutExpired:
+        pass
+"""
+# How long after its limit a run's marker is still trusted, for the watcher to end it and exit.
+AGY_GRACE = 5.0
 
 
 class AgyUsage:
@@ -237,14 +233,14 @@ class AgyUsage:
                 return None
         except ChildProcessError:
             pass
-        if not usage_run(pid, started):
-            # That run ended, and its process ID may now belong to another program, which is left alone.
-            return None
-        if time.time() - started > AGY_LIMIT:
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGKILL)
+        if time.time() - started > AGY_LIMIT + AGY_GRACE:
+            # Its watcher has ended agy by now. Whatever holds that process ID is another program: never signal it.
             self.marker.unlink(missing_ok=True)
             self.output.unlink(missing_ok=True)
+            return None
+        try:
+            os.kill(pid, 0)
+        except OSError:
             return None
         return pid
 
@@ -253,9 +249,11 @@ class AgyUsage:
             return  # An earlier refresh's run is still going; its answer serves a later refresh.
         if self.marker.exists():
             self.collect()  # One finished after its refresh had moved on.
-        with self.output.open("w") as output:
-            self.process = subprocess.Popen(["agy", "usage", "--json"], stdout=output, stderr=subprocess.DEVNULL,
-                                            stdin=subprocess.DEVNULL, start_new_session=True)
+        # The watcher is agy's parent, so it alone ends an overrun: a child's process ID cannot be reused before
+        # its parent collects it, and nothing else ever signals a process ID read back from the marker.
+        self.process = subprocess.Popen([sys.executable, "-c", WATCHER, str(AGY_LIMIT), str(self.output)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
         self.marker.write_text(f"{self.process.pid} {self.started}")
 
     def collect(self):

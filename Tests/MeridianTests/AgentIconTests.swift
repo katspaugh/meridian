@@ -47,15 +47,19 @@ func everyAgentHasItsOwnArtwork(provider: String) throws {
     #expect(colours(try #require(AgentIcon.artwork("claude"))).blue == 0)
 }
 
-/// Opens the real + menu for half a second, so it runs only with MERIDIAN_UI_TESTS=1.
-@MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["MERIDIAN_UI_TESTS"] == "1"))
-func plusMenuShowsAntigravitysLogo() throws {
+/// What the menu held while open. The timer that reads it fires on the main run loop while the menu tracks,
+/// so nothing crosses threads.
+private final class SeenItems: @unchecked Sendable { var items: [NSMenuItem] = [] }
+
+/// The items of the first menu in `view`, read while it is open for half a second. SwiftUI fills a menu only
+/// while it is open, so this shows it on screen briefly; the tests using it run only with MERIDIAN_UI_TESTS=1.
+@MainActor
+private func openMenuItems<Content: View>(_ view: Content) throws -> [NSMenuItem] {
     _ = NSApplication.shared
-    let host = NSHostingView(rootView: WorkstreamTerminalBar(terminals: [], selectedID: "", switching: false,
-                                                             canAdd: true, select: { _ in }, add: { _ in },
-                                                             close: { _ in }))
+    let host = NSHostingView(rootView: view)
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 60), styleMask: [.borderless],
                           backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false  // ARC owns it; closing must not release it a second time.
     window.contentView = host
     host.layoutSubtreeIfNeeded()
     RunLoop.main.run(until: Date().addingTimeInterval(0.3))
@@ -64,10 +68,7 @@ func plusMenuShowsAntigravitysLogo() throws {
     }
     let button = try #require(popup(in: host))
     let menu = try #require(button.menu)
-    // SwiftUI fills the menu only while it is open.
-    // The timer fires on the main run loop while the menu tracks, so nothing here crosses threads.
-    final class Seen: @unchecked Sendable { var items: [NSMenuItem] = [] }
-    let seen = Seen()
+    let seen = SeenItems()
     nonisolated(unsafe) let open = menu
     let timer = Timer(timeInterval: 0.5, repeats: false) { _ in
         seen.items = open.items
@@ -77,13 +78,39 @@ func plusMenuShowsAntigravitysLogo() throws {
     window.orderFrontRegardless()
     button.performClick(nil)
     window.close()
-    let items = seen.items
+    for item in seen.items {
+        let image = item.image.map { "\($0.size) template: \($0.isTemplate) colours: \(colours($0))" } ?? "none"
+        print("menu item \"\(item.title)\" image:", image)
+    }
+    return seen.items
+}
+
+private let uiTests = ProcessInfo.processInfo.environment["MERIDIAN_UI_TESTS"] == "1"
+
+@MainActor @Test(.enabled(if: uiTests))
+func plusMenuShowsAntigravitysLogo() throws {
+    let items = try openMenuItems(WorkstreamTerminalBar(terminals: [], selectedID: "", switching: false, canAdd: true,
+                                                        select: { _ in }, add: { _ in }, close: { _ in }))
     #expect(items.map(\.title).contains("Claude"))
-    let item = try #require(items.first { $0.title == "Antigravity" })
-    let image = try #require(item.image)
+    let image = try #require(items.first { $0.title == "Antigravity" }?.image)
     #expect(image.size == NSSize(width: 16, height: 16))
     #expect(!image.isTemplate)
     let found = colours(image)
-    print("Antigravity menu item image:", image.size, "template:", image.isTemplate, "colours:", found)
     #expect(found.painted > 300 && found.warm >= 15 && found.blue >= 150)
+}
+
+/// The icon Antigravity's menu item had before its logo (5370908's AgentIcon), rebuilt in a menu of its own.
+@MainActor @Test(.enabled(if: uiTests))
+func theEarlierPlaceholderAlsoReachedTheMenu() throws {
+    let items = try openMenuItems(Menu {
+        Button {} label: {
+            Label { Text("Antigravity") } icon: {
+                Image(systemName: "a.circle").frame(width: 16, height: 16).accessibilityHidden(true)
+            }
+        }
+    } label: { Image(systemName: "plus") }.menuStyle(.borderlessButton).fixedSize())
+    // A monochrome symbol drawn in the menu's text colour: present, but none of the logo's colours.
+    let image = try #require(items.first { $0.title == "Antigravity" }?.image)
+    #expect(image.isTemplate)
+    #expect(colours(image).painted > 0 && colours(image).warm == 0)
 }
