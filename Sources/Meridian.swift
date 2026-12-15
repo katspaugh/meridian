@@ -296,7 +296,48 @@ struct StreamTerminal: View {
 }
 
 @MainActor
-private final class WorkstreamTerminalView: TerminalView {
+final class WorkstreamTerminalView: TerminalView {
+    private var dropTypes: [NSPasteboard.PasteboardType] = []
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        dropTypes = registeredDraggedTypes
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func setSurfaceVisible(_ visible: Bool) {
+        // SwiftUI's opacity(0) and allowsHitTesting(false) leave hidden ZStack tabs
+        // registered as AppKit drag destinations, so drops land in the last tab.
+        isHidden = !visible
+        if visible {
+            if !dropTypes.isEmpty, registeredDraggedTypes.isEmpty {
+                registerForDraggedTypes(dropTypes)
+            }
+        } else {
+            if !registeredDraggedTypes.isEmpty {
+                dropTypes = registeredDraggedTypes
+            }
+            unregisterDraggedTypes()
+        }
+        super.setSurfaceVisible(visible)
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        isHidden ? [] : super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        isHidden ? [] : super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        isHidden ? false : super.performDragOperation(sender)
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if event.type == .keyDown, modifiers == .command,
@@ -326,6 +367,7 @@ private struct ConnectedTerminal: View {
         let streamID = options.streamID
         WorkstreamLog.record("stream=\(streamID) terminal controller setup begin")
         let state = TerminalViewState(controller: TerminalController(configSource: .generated(options.appearance), theme: TerminalTheme()))
+        state.isSurfaceVisible = options.visible
         state.makePlatformView = { WorkstreamTerminalView(frame: .zero) }
         if let socket = options.socket {
             let session = DtachConnection(path: socket, streamID: streamID, onDisconnect: disconnected)
@@ -893,6 +935,7 @@ struct MainWindowView: View {
                                             .opacity(visible ? 1 : 0)
                                             .allowsHitTesting(visible)
                                             .accessibilityHidden(!visible)
+                                            .zIndex(visible ? 1 : 0)
                                     }
                                 }
                                 if let terminal {
