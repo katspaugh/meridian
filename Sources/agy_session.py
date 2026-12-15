@@ -352,6 +352,8 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None):
 def watch(db, key, launch, log, offset, seen):
     """Mark a turn the owner canceled, and show the hooks' state once agy's trust question is answered. Returns the
     log offset and transcript version read so far."""
+    # agy writes its log from start-up; until it can be read, the transcript is all there is.
+    log = log if log and os.access(log, os.R_OK) else None
     canceled, offset = cancellations(log, offset) if log else ({}, offset)
     state = db.execute("SELECT a.state,a.transcript,a.session,a.detail,l.turns,l.started FROM activity a "
                        "JOIN agy_terminals l ON l.id=a.id WHERE a.id=? AND l.launch=?", (key, launch)).fetchone()
@@ -379,7 +381,8 @@ def watch(db, key, launch, log, offset, seen):
         return offset, stamp
     if log:
         # agy logs every cancel, with its time: only one after the current turn started counts, so a cancel read
-        # late never ends the turn the owner started next.
+        # late never ends the turn the owner started next. The transcript is not read here: agy can write the
+        # previous turn's canceled step after the next turn has started.
         interrupt = state[2] in canceled and canceled[state[2]] >= (state[5] or 0)
     else:
         # Without a log, each transcript version is judged once: a canceled step is old news once seen.

@@ -196,6 +196,25 @@ def antigravity_windows(text):
     return dict(windows=windows, measured=time.time(), hint="This Antigravity account did not report usage limits.")
 
 
+def usage_run(pid, started):
+    """Whether `pid` is still the `agy usage --json` run started at `started`: same command, started within
+    a few seconds of it."""
+    try:
+        line = subprocess.run(["ps", "-o", "etime=,command=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=5).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if len(line) < 4 or Path(line[-3]).name != "agy" or line[-2:] != ["usage", "--json"]:
+        return False
+    # ps gives the elapsed time as [[dd-]hh:]mm:ss.
+    days, _, clock = line[0].rpartition("-")
+    seconds = 0
+    for part in clock.split(":"):
+        seconds = seconds * 60 + int(part)
+    seconds += int(days or 0) * 86400
+    return abs(time.time() - seconds - started) < 5
+
+
 class AgyUsage:
     """One `agy usage --json` run for the footer, started before the Claude and Codex readings and read after
     them. Its output goes to a file in Meridian's folder, so a run that outlives one refresh serves the next."""
@@ -218,9 +237,8 @@ class AgyUsage:
                 return None
         except ChildProcessError:
             pass
-        try:
-            os.kill(pid, 0)
-        except OSError:
+        if not usage_run(pid, started):
+            # That run ended, and its process ID may now belong to another program, which is left alone.
             return None
         if time.time() - started > AGY_LIMIT:
             with contextlib.suppress(OSError):

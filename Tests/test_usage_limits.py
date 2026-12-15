@@ -117,6 +117,38 @@ class AntigravityRunTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_a_stale_marker_never_kills_the_program_that_reused_its_process_id(self):
+        import subprocess, time
+        # A run's marker outlived it, and its process ID now belongs to an unrelated program.
+        other = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(other.kill)
+        (self.root / "agy-usage.pid").write_text(f"{other.pid} {time.time() - 120}")
+        result = usage.report(self.root)
+        self.assertIsNone(other.poll())
+        self.assertEqual([w["percent"] for w in result["agy"]["windows"]], [25.0])
+
+    def test_a_run_past_its_limit_is_stopped(self):
+        import time
+        self.delay.write_text("30")
+        with patch.object(usage, "AGY_WAIT", 0.3):
+            usage.report(self.root)
+        pid, _ = (self.root / "agy-usage.pid").read_text().split()
+        self.assertTrue(usage.usage_run(int(pid), time.time()))
+        # The same run, seen by a refresh after the limit.
+        with patch.object(usage.time, "time", return_value=time.time() + usage.AGY_LIMIT + 1), \
+             patch.object(usage, "usage_run", return_value=True):
+            self.assertIsNone(usage.AgyUsage(self.root).running())
+        import os, signal
+        # This test started the run, so it is reaped here; waitpid returns once the run has ended.
+        for _ in range(50):
+            done, status = os.waitpid(int(pid), os.WNOHANG)
+            if done:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the run past its limit is still going")
+        self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+
     def test_a_prompt_answer_is_read_in_the_same_refresh(self):
         result = usage.report(self.root)
         self.assertEqual([(w["label"], w["percent"]) for w in result["agy"]["windows"]], [("5h", 25.0)])

@@ -508,6 +508,25 @@ class WatchTests(unittest.TestCase):
         offset, seen = agy_session.watch(self.db, "t", "launch", None, offset, seen)
         self.assertEqual(self.state(), ("Working", "Working."))
 
+    def test_while_agys_log_cannot_be_read_a_cancel_in_the_transcript_counts_once(self):
+        self.log.unlink()
+        self.transcript.write_text(step("USER_INPUT", "go") + "\n" + step("GENERIC", status="CANCELED") + "\n")
+        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
+        self.state("Working")
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        self.assertEqual(self.state(), ("Working", "Working."))
+
+    def test_with_a_readable_log_only_a_logged_cancel_ends_the_turn(self):
+        # The canceled step in the transcript is the previous turn's, written after this turn started; agy's log,
+        # which records every cancel, has none for this turn.
+        self.transcript.write_text(step("USER_INPUT", "go") + "\n" + step("GENERIC", status="CANCELED") + "\n")
+        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        self.assertEqual(self.state(), ("Working", "Working."))
+        self.log.write_text(self.line(self.started + 2))
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
+
     def test_a_cancel_in_the_log_counts_once(self):
         self.transcript.write_text(step("USER_INPUT", "go") + "\n")
         self.log.write_text(self.line(self.started + 2))
