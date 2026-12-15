@@ -122,6 +122,16 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertIn("<!-- meridian-review\nRequest: ", context)
         self.assertNotIn(key, context)
 
+    def test_agent_context_mentions_shared_links_at_session_start_only(self):
+        self.parent["metadata"].update(repository="/src/app", sharedLinks=[".env", "node_modules"],
+                                       worktreeSetupNote="Could not fetch main from origin.")
+        key = self.register()
+        context = streams.agent_context(key, "SessionStart")
+        self.assertIn("original checkout at /src/app: .env, node_modules.", context)
+        self.assertIn("Could not fetch main from origin. Tell the owner in your first reply.", context)
+        prompt = streams.agent_context(key, "UserPromptSubmit")
+        self.assertNotIn("Meridian linked", prompt)
+
     def test_blocker_details_reach_app_and_update_when_resolved(self):
         self.child.update(status="blocked", notes="Older progress notes", metadata={
             "blocked_reason": "No mixed-provider workstream",

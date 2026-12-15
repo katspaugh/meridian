@@ -144,7 +144,9 @@ class CreateTests(SubstreamTestCase):
         (self.checkout / "f").write_text("f\n")
         git(self.checkout, "add", "f")
         git(self.checkout, "commit", "-qm", "feature")
-        foreign = streams.create_stream("Foreign", str(self.checkout), "", "claude")
+        # New workstreams start from origin's main; one opened at a commit off main, like a PR, cannot be an epic.
+        foreign = streams.create_stream("Foreign", str(self.checkout), "", "claude",
+                                        start_commit=git(self.checkout, "rev-parse", "HEAD"))
         with self.assertRaisesRegex(ValueError, "This workstream did not start from main, so it cannot be an epic. "
                                                "Start a new workstream from main."):
             self.create(foreign)

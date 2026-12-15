@@ -37,6 +37,7 @@ import bot_profiles
 import soul_bots
 import workstream_review
 import workflow_data
+import worktree_setup
 import retro
 import substreams
 
@@ -158,18 +159,26 @@ def workstream_folder(folder, start_commit=None):
         raise ValueError(probe.stderr.strip() or "Cannot inspect the selected Git repository.")
     repository = Path(probe.stdout.strip()).resolve()
     relative = folder.relative_to(repository)
-    try:
-        commit = run(["git", "-C", str(repository), "rev-parse", "--verify", (start_commit or "HEAD") + "^{commit}"])
-    except ValueError as error:
-        if start_commit:
+    base_ref = note = None
+    if start_commit:
+        try:
+            commit = run(["git", "-C", str(repository), "rev-parse", "--verify", start_commit + "^{commit}"])
+        except ValueError as error:
             raise ValueError("The pull request head changed during checkout. Try opening it again.") from error
-        raise ValueError("The repository needs an initial commit before creating a workstream.") from error
+    else:
+        # A new task starts from the freshly fetched default branch, not whatever the checkout has checked out.
+        commit, base_ref, note = worktree_setup.base(repository)
+        if not commit:
+            raise ValueError("The repository needs an initial commit before creating a workstream.")
     if relative != Path('.'):
         try:
             kind = run(["git", "-C", str(repository), "cat-file", "-t", f"{commit}:{relative.as_posix()}"])
         except ValueError:
             kind = None
         if kind != "tree":
+            if base_ref:
+                raise ValueError(f"The selected subfolder is not on {base_ref} yet. "
+                                 "Push it first or choose the repository root.")
             raise ValueError("The selected subfolder is not committed. Commit it first or choose the repository root.")
     name = uuid.uuid4().hex[:12]
     branch = "meridian/" + name
@@ -178,6 +187,9 @@ def workstream_folder(folder, start_commit=None):
     run(["git", "-C", str(repository), "worktree", "add", "-b", branch, str(checkout), commit])
     metadata.update(folder=str(checkout / relative), worktreeRoot=str(checkout),
                     worktreeBranch=branch, worktreeBase=commit, repository=str(repository))
+    shared = worktree_setup.link_shared(repository, checkout)  # Never raises; returns only links Git ignores.
+    extra = dict(worktreeBaseRef=base_ref, worktreeSetupNote=note, sharedLinks=shared)
+    metadata.update({name: value for name, value in extra.items() if value})
     return metadata
 
 
@@ -380,6 +392,8 @@ def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_
              'refs/pull/' + number + '/head'], timeout=90)
     # An automatic opening passes fixed text, so GitHub's body never reaches the agent unasked.
     brief = url + '\n\n' + (brief if brief is not None else item.get('body') or '')
+    if not commit:
+        worktree_setup.refresh(folder)  # An issue starts from the default branch; fetch it outside the lock.
     with bridge_lock():
         existing = linked_stream(url)
         if existing:
@@ -797,6 +811,10 @@ In these examples, replace bd with the command prefix above."""
         children = json.loads(bd("list", "--parent", key, "--all", "--limit", "0", "--json")) or []
         current = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"]
         guide += "\nOpen child tasks at session start:\n" + ("\n".join(current[:40]) or "(none)")
+        try:
+            guide += worktree_setup.guide(json.loads(bd("show", key, "--json"))[0].get("metadata") or {})
+        except (ValueError, IndexError) as error:  # The setup note is a courtesy; never block the session on it.
+            trace.record(f"worktree guide failed type={type(error).__name__}")
         blockers = blocked_children(children, children)
     with database() as db:
         if db.execute("SELECT 1 FROM linear_primary WHERE stream=?", (key,)).fetchone():
@@ -2092,6 +2110,9 @@ def main(action, *args):
             trace.record("handing terminal to tmux")
             os.execvp("tmux", LEGACY_TMUX + ["attach-session", "-t", "=" + key])
         raise ValueError("The terminal exited. Start it again to resume the workstream.")
+    if action == "create" and "--question" not in args and len(args) > 1:
+        # Fetch before bridge.lock: the app's refresh and every agent hook wait on it.
+        worktree_setup.refresh(Path(args[1]).expanduser())
     with bridge_lock():
         if action == "list":
             print(json.dumps(streams()))

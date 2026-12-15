@@ -2,6 +2,7 @@
 import difflib
 import hashlib
 import json
+from pathlib import Path
 import re
 import shlex
 import sys
@@ -12,6 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
 import manager_store
+import worktree_setup
 
 ISSUE = re.compile(r"[a-z][a-z0-9]*-[1-9]\d*", re.I)
 ISSUE_PATH = re.compile(r"/(?:([\w-]+)/)?issue/([a-z][a-z0-9]*-[1-9]\d*)(?:/[^/]*)?/?", re.I)
@@ -292,6 +294,9 @@ def command(bridge, action, args, api):
         if not ref:
             raise ValueError("Enter a Linear issue identifier or URL.")
         issue = fetch(api, ref[1], ref[0])
+        if action == "linear-start":
+            # A new workstream fetches origin's default branch; do it before bridge.lock.
+            worktree_setup.refresh(Path(args[1]).expanduser())
         with bridge.bridge_lock():
             rows = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []
             # Once hydrated, a legacy bare reference is bound to an immutable issue ID.
