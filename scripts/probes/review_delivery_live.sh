@@ -30,17 +30,42 @@ fake="" sleeper=""
 cleanup() { [ -n "$fake" ] && rm -f "$fake"; [ -n "$sleeper" ] && kill "$sleeper" 2>/dev/null; true; }
 trap cleanup EXIT
 last_poll=$(date +%s)
-# poll CONDITION SECONDS WHAT: wait for a shell condition with a wall-clock deadline; abort on a sleep gap.
+# poll CONDITION SECONDS WHAT: wait for a shell condition with a wall-clock deadline. The sleep-gap and deadline
+# checks run after every evaluation, a successful one included, so a condition met after the Mac slept still aborts.
 poll() {
     deadline=$(( $(date +%s) + $2 )); last_poll=$(date +%s)
-    while ! eval "$1"; do
+    while :; do
+        if eval "$1"; then met=1; else met=0; fi
         t=$(date +%s)
         [ $((t - last_poll)) -gt 30 ] && { echo "$(now) aborted: one poll took $((t - last_poll)) s (the Mac slept?)"; exit 1; }
         [ "$t" -gt "$deadline" ] && { echo "$(now) timed out after $2 s waiting for: $3"; exit 1; }
+        [ "$met" = 1 ] && return 0
         last_poll=$t; sleep 2
     done
 }
 state() { q "SELECT state FROM activity WHERE id='$key'"; }
+# answered: the review's message reached the agent and the agent replied after it (Claude transcript or Codex rollout).
+answered() {
+    "$py" - "$1" "$(q "SELECT transcript FROM activity WHERE id='$key'")" "$seeded" <<'PY'
+import glob, json, os, sys
+marker, transcript, seeded = sys.argv[1], sys.argv[2], float(sys.argv[3])
+if transcript and os.path.exists(transcript):
+    rows = [json.loads(line) for line in open(transcript) if line.strip()]
+    at = [i for i, r in enumerate(rows) if r.get("type") == "user" and marker in json.dumps(r)]
+    sys.exit(0 if at and any(r.get("type") == "assistant" for r in rows[at[-1] + 1:]) else 1)
+for path in glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/rollout-*.jsonl")):
+    if os.path.getmtime(path) < seeded:
+        continue
+    seen = False
+    for line in open(path):
+        payload = (json.loads(line).get("payload") or {})
+        if payload.get("type") == "message" and marker in json.dumps(payload) and payload.get("role") == "user":
+            seen = True
+        elif seen and payload.get("type") == "message" and payload.get("role") == "assistant":
+            sys.exit(0)
+sys.exit(1)
+PY
+}
 requested() { q "SELECT COUNT(*) FROM workstream_reviewers WHERE review=$review AND status='Changes requested'"; }
 
 pid=$(pgrep -f "$app/Contents/MacOS/Meridian" | head -1)
@@ -82,12 +107,12 @@ if [ "$mode" = fail ]; then
     rm -f "$fake"; fake=""; kill "$sleeper"; sleeper=""
     echo "$(now) duplicate registry entry removed"
 fi
-poll '[ "$(q "SELECT delivered FROM workstream_reviews WHERE id='$review'")" != 0 ] || [ "$(q "SELECT COUNT(*) FROM workstream_reviewers WHERE review='$review' AND status='"'Passed'"'")" = 2 ]' 900 "delivery of review $review"
+poll '[ "$(q "SELECT delivered FROM workstream_reviews WHERE id='$review'")" = 1 ]' 900 "delivered=1 for review $review"
 delivered=$(q "SELECT delivered FROM workstream_reviews WHERE id=$review")
 statuses=$(q "SELECT group_concat(provider||':'||status) FROM workstream_reviewers WHERE review=$review")
 echo "$(now) review $review created $(q "SELECT datetime(created,'unixepoch','localtime') FROM workstream_reviews WHERE id=$review") delivered=$delivered reviewers=$statuses"
 echo "tell recorded: $(q "SELECT datetime(tell_time,'unixepoch','localtime') FROM manager_terminals WHERE terminal='$key'")"
-sleep 5
+poll 'answered "Meridian review $review:"' 300 "the agent to receive review $review and reply to it"
 poll '[ "$(state)" = Review ]' 300 "the agent to finish its reply to the findings"
 sleep 3
 echo "user_prompt_time before Enter: $(q "SELECT datetime(user_prompt_time,'unixepoch','localtime') FROM manager_terminals WHERE terminal='$key'")"

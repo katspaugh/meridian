@@ -87,6 +87,22 @@ class ConfirmedTests(unittest.TestCase):
         self.assertFalse(peer_message.confirmed("not json\n", to, text))
 
 
+    def test_calls_need_unique_ids_matched_by_their_results(self):
+        to, text = "uds:/tmp/cc-socks/1.sock", "Fix it."
+        def strip_ids(line):
+            row = json.loads(line)
+            for block in row.get("message", {}).get("content", []):
+                block.pop("id", None)
+                block.pop("tool_use_id", None)
+            return json.dumps(row)
+        no_ids = "\n".join(strip_ids(line) for line in stream((to, text, OK)).splitlines())
+        self.assertFalse(peer_message.confirmed(no_ids, to, text))
+        # Two calls sharing one id: one result cannot vouch for both.
+        twice = stream((to, text, OK), (to, text, OK)).replace("toolu_1", "toolu_0")
+        self.assertFalse(peer_message.confirmed(twice, to, text))
+        self.assertEqual(len(peer_message._calls(twice)), 2)
+
+
 class SendTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())

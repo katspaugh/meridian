@@ -157,10 +157,33 @@ class TellTests(Fixture):
         self.set_activity("t1", "Needs you")
         self.assertFalse(manager.tell(self.bridge, "t1", "hello"))
 
-    def peer(self, *outcomes, effect=None):
+    def peer(self, *outcomes, effect=None, reachable=True):
+        found = patch.object(manager.peer_message, "reachable", return_value=reachable)
+        found.start()
+        self.addCleanup(found.stop)
         send = patch.object(manager.peer_message, "send", side_effect=effect or list(outcomes))
         self.addCleanup(send.stop)
         return send.start()
+
+    def test_unreachable_session_runs_no_courier_and_notes_no_tell(self):
+        send = self.peer(reachable=False)
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO manager_terminals(terminal, tell_text, tell_time) VALUES ('t1','Manager nudge',1)")
+        self.assertFalse(manager.tell(self.bridge, "t1", "Fix it.", prefer_peer=True))
+        send.assert_not_called()
+        self.run.assert_not_called()
+        with self.db() as db:
+            self.assertEqual(db.execute("SELECT tell_text, tell_time FROM manager_terminals WHERE terminal='t1'").fetchone(),
+                             ("Manager nudge", 1))
+            self.assertEqual(manager.store.setting(db, "peer_sent:t1"), None)
+
+    def test_peer_send_is_remembered_for_its_late_arrival(self):
+        self.peer("sent")
+        self.assertTrue(manager.tell(self.bridge, "t1", "Fix it.", prefer_peer=True))
+        with self.db() as db:
+            self.assertFalse(manager.store.note_user_prompt(
+                db, "t1", '<cross-session-message from="uds:/x" from-name="Meridian reviewer" from-mode="prompting">\n'
+                          'Fix it.\n</cross-session-message>', now=time.time() + 3600))
 
     def test_peer_first_for_claude_without_typing(self):
         send = self.peer("sent")

@@ -524,9 +524,17 @@ def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_pe
             failed = float(store.setting(db, "peer_failed:" + terminal) or 0)
         if time.time() - failed < PEER_RETRY:
             return False  # Nothing is sent, so the recorded tell is left for whatever was last sent.
+        if not peer_message.reachable(session):
+            # No courier can run, so nothing is noted either: the recorded tell stays whatever was last sent.
+            workstream_log.error(f"peer message to {terminal} unsent; left pending")
+            with transaction(bridge) as db:
+                store.set_setting(db, "peer_failed:" + terminal, str(time.time()))
+            return False
     if not user_initiated:
         with transaction(bridge) as db:
             store.note_tell(db, terminal, text)
+            if peer:
+                store.note_peer(db, terminal, text)
     if peer:
         outcome = peer_message.send(session, text)
         if outcome != "sent":

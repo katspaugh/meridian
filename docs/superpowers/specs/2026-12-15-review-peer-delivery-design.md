@@ -57,8 +57,11 @@ message that cannot be confirmed stays pending (the review shows as awaiting del
 
 - In `deliver()`, look up the owner terminal's provider. For `claude`, use peer delivery only; when it fails the
   review stays pending (see Confirmation). For any other provider, call `manager.tell()` as today.
-- **Retries:** a failed peer delivery is retried at most once a minute per terminal. A throttled tick sends nothing and
-  leaves the recorded tell alone.
+- **Retries:** a failed peer delivery is retried at most once a minute per terminal. A throttled tick, or one where the
+  session has no unique address or the `claude` CLI is missing, runs no courier and leaves the recorded tell alone.
+- **Late arrival:** every peer message Meridian sends is remembered per terminal for 24 hours. When its exact body
+  reaches the agent's UserPromptSubmit hook, however late (behind a long turn, after other tells), it is not taken for
+  the owner speaking; each remembered message is matched once.
 - **Manager context:** the manager's transcript excerpt shows a peer message as one line,
   `Peer message from <name>: <body>`, with the name's and body's line breaks flattened so no part of it reads as the
   user or the agent. Subagent hand-backs, which are also peer rows, stay hidden.

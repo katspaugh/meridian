@@ -63,16 +63,20 @@ def _events(stdout):
 
 
 def _calls(stdout):
-    """[(input, result text or None)] for each SendMessage call in a courier's stream-json output."""
-    calls, results = {}, {}
+    """[(input, result text or None)] for each SendMessage call in a courier's stream-json output.
+    A result counts only for a call with its own id; a call without one, or sharing one, has no result."""
+    calls, results, seen = [], {}, {}
     for block in _events(stdout):
         if block.get("type") == "tool_use" and block.get("name") == "SendMessage":
-            calls[block.get("id")] = block.get("input") or {}
-        elif block.get("type") == "tool_result":
+            key = block.get("id")
+            calls.append((key, block.get("input") or {}))
+            seen[key] = seen.get(key, 0) + 1
+        elif block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
             content = block.get("content")
             texts = [c.get("text", "") for c in content if isinstance(c, dict)] if isinstance(content, list) else [content]
-            results[block.get("tool_use_id")] = "".join(t for t in texts if isinstance(t, str))
-    return [(arguments, results.get(key)) for key, arguments in calls.items()]
+            results.setdefault(block["tool_use_id"], []).append("".join(t for t in texts if isinstance(t, str)))
+    return [(arguments, results[key][0] if isinstance(key, str) and key and seen[key] == 1
+             and len(results.get(key, ())) == 1 else None) for key, arguments in calls]
 
 
 def _succeeded(result):
@@ -96,6 +100,11 @@ def confirmed(stdout, to, text):
         return False
     arguments, result = calls[0]
     return arguments.get("to") == to and arguments.get("message") == text and _succeeded(result)
+
+
+def reachable(session, sessions=SESSIONS):
+    """Whether a courier could run now: the session has one live address and the claude CLI is installed."""
+    return bool(address(session, sessions) and shutil.which("claude"))
 
 
 def send(session, text, *, timeout=TIMEOUT, sessions=SESSIONS):

@@ -74,6 +74,19 @@ class ManagerStoreTests(unittest.TestCase):
         store.note_tell(self.db, "t2", "Meridian review 3: changes requested.", now=100)
         self.assertTrue(store.note_user_prompt(self.db, "t2", self.wrapped("Meridian review 3: changes requested.") + " extra", now=110))
 
+    def test_late_peer_message_is_not_the_user_even_after_another_tell(self):
+        review = "Meridian review 3: changes requested.\nRead it."
+        store.add_nudge(self.db, "t1")
+        store.note_peer(self.db, "t1", review, now=100)
+        store.note_tell(self.db, "t1", review, now=100)
+        store.note_tell(self.db, "t1", "Manager nudge.", now=150)  # Another tell went out meanwhile.
+        # Queued behind a long turn, the message arrives an hour later: still not the owner, and only once.
+        self.assertFalse(store.note_user_prompt(self.db, "t1", self.wrapped(review), now=3700))
+        self.assertEqual(store.nudges(self.db, "t1"), 1)
+        self.assertTrue(store.note_user_prompt(self.db, "t1", self.wrapped(review), now=3710))
+        store.note_peer(self.db, "t2", review, now=100)
+        self.assertTrue(store.note_user_prompt(self.db, "t2", self.wrapped(review), now=100 + store.PEER_WINDOW + 1))
+
     def test_bash_fingerprint_ignores_the_description(self):
         store.approve(self.db, "t1", "Bash", {"command": "make dist", "description": "Build it"}, now=0)
         self.assertTrue(store.approved(self.db, "t1", "Bash", {"command": "make dist", "description": "Package"}, now=1))

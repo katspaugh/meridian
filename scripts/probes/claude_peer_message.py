@@ -10,7 +10,11 @@ and sends it peer messages from one-shot `claude -p` couriers. It reports whethe
   5. a draft typed while a just-submitted prompt's UserPromptSubmit hooks still run survives (no message involved);
   6. (--dialog) a draft typed while busy survives a permission dialog being answered (no message involved);
   7. (--denial) a draft survives a peer message whose edit auto mode denies and a hook asks to retry;
-  8. (--stop-block) a draft survives a peer message whose turn a Stop hook sends back once, as Meridian's does.
+  8. (--stop-block) a draft typed while busy survives a later peer message whose turn a Stop hook sends back once,
+     as Meridian's does (round 2 of the live check, minus the denial);
+  9. (--timeouts) peer_message.send() killed by real timeouts from 4 to 16 s: "sent" must mean the message arrived and
+     "unsent" that it did not ("unknown" may go either way).
+Cases 7 and 9 exit with status 3 when the path they target was not exercised (no denial; no timeout hit).
 Turns are synchronised on logged Stop hooks; the UserPromptSubmit hook sleeps like Meridian's own hooks. A case whose
 synchronisation fails (a turn that never starts or stops, or a "busy" turn that ended before the draft was typed)
 stops the probe with a non-zero exit instead of reporting on the wrong turn.
@@ -113,6 +117,8 @@ def main():
     parser.add_argument("--stop-block", action="store_true",
                         help="only case 8: a draft, then a peer message whose first Stop a hook blocks with a reason, "
                              "as Meridian's Stop review did in round 2 of the live check")
+    parser.add_argument("--timeouts", action="store_true",
+                        help="only case 9: real courier timeouts through Sources/peer_message.send")
     parser.add_argument("--receiver-model", default="haiku",
                         help="model of the receiving session (default haiku; round 2 ran on opus)")
     options = parser.parse_args()
@@ -142,7 +148,7 @@ def main():
                     *(["--permission-mode", "default"] if options.dialog else ["--permission-mode", "auto"])],
                    cwd=recv, stdin=subprocess.DEVNULL, check=True)
     send = courier
-    if options.courier_module:
+    if options.courier_module or options.timeouts:
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Sources"))
         import peer_message
         send = lambda to, text, cwd: (0, f"peer_message.send -> {peer_message.send(sid, text)}")
@@ -204,7 +210,7 @@ def main():
         entry = registry(name)
         print(f"receiver {name} pid={entry['pid']} session={entry['sessionId']} socket={entry['messagingSocketPath']}")
         print(f"receiver model {options.receiver_model}; UserPromptSubmit hook sleeps {options.slow_hook}s; courier:",
-              "Sources/peer_message.send" if options.courier_module else "inline")
+              "Sources/peer_message.send" if options.courier_module or options.timeouts else "inline")
         time.sleep(3)
 
         if options.dialog:
@@ -251,13 +257,21 @@ def main():
             print("  queue operations carrying the draft:", queued("DRAFT-SEVEN"))
             print("  prompts since the case began:", [p[:90] for p in prompts(hooks)[count:]])
             print("  Enter then submits the draft intact:", *enter_submits("DRAFT-SEVEN"))
+            if not events(hooks, "PermissionDenied"):
+                print("NOT EXERCISED: auto mode denied nothing, so the denial path was not tested")
+                sys.exit(3)
             return
 
         if options.stop_block:
-            print("8. draft typed while idle, then a peer message whose turn a Stop hook sends back once")
+            print("8. draft typed while busy, then a peer message whose turn a Stop hook sends back once")
+            done, count = start("Count slowly from 1 to 100 in words, one per line. Do not use tools.")
+            time.sleep(options.slow_hook + 2)
             keys(sock, b"DRAFT-EIGHT")
-            time.sleep(1)
-            done, count = stops(hooks), len(prompts(hooks))
+            need(stops(hooks) == done, "the counting turn ended before the draft was typed")
+            need(wait(lambda: stops(hooks) > done, 180), "the counting turn never stopped")
+            need(len(prompts(hooks)) == count + 1, f"the draft was submitted with the turn: {prompts(hooks)[count:]!r}")
+            time.sleep(2)
+            done = stops(hooks)
             flag.write_text("1")
             print("  courier:", send(name, "Meridian review 8: changes requested.\nReply with the single word ACK8.",
                                      work))
@@ -267,6 +281,31 @@ def main():
             print("  prompts since the case began:", [p[:90] for p in prompts(hooks)[count:]])
             print("  queue operations carrying the draft:", queued("DRAFT-EIGHT"))
             print("  Enter then submits the draft intact:", *enter_submits("DRAFT-EIGHT"))
+            return
+
+        if options.timeouts:
+            print("9. peer_message.send killed by real timeouts")
+            bad, hit = [], 0
+            for limit in range(4, 17, 2):
+                text = f"Peer probe 9.{limit}: sent with a {limit} s timeout.\nReply with the single word ACK."
+                done, count = stops(hooks), len(prompts(hooks))
+                began = time.time()
+                outcome = peer_message.send(sid, text, timeout=limit)
+                took = time.time() - began
+                hit += took >= limit
+                arrived = wait(lambda: any(f"probe 9.{limit}:" in p for p in prompts(hooks)[count:]), 45)
+                if arrived:
+                    need(wait(lambda: stops(hooks) > done, 180), "the message's turn never stopped")
+                ok = outcome == "unknown" or (outcome == "sent") == arrived
+                bad += [] if ok else [limit]
+                print(f"  timeout {limit:2d} s: returned after {took:4.1f} s, outcome={outcome}, arrived={arrived}, "
+                      f"consistent={ok}")
+                time.sleep(2)
+            print("  runs killed by their timeout:", hit)
+            need(not bad, f"outcome contradicted delivery at timeouts {bad}")
+            if not hit:
+                print("NOT EXERCISED: every courier finished within its timeout")
+                sys.exit(3)
             return
 
         print("1. draft typed while idle, then a peer message")

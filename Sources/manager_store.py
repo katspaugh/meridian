@@ -10,6 +10,7 @@ import peer_message
 APPROVAL_TTL = 600
 CONSULTS_PER_HOUR = 30
 TELL_WINDOW = 120
+PEER_WINDOW = 24 * 3600  # How long a sent peer message is recognised when it reaches the agent late.
 MAX_NUDGES = 3
 
 
@@ -190,8 +191,35 @@ def launch_brief(db, terminal, text):
     return bool(row and row[0].strip() == text)
 
 
+def _peers(db, terminal, now):
+    try:
+        sent = json.loads(setting(db, "peer_sent:" + terminal) or "[]")
+    except ValueError:
+        sent = []
+    return [entry for entry in sent if isinstance(entry, list) and len(entry) == 2 and now - entry[1] < PEER_WINDOW]
+
+
+def note_peer(db, terminal, text, now=None):
+    """Remember a peer message sent to this terminal: it may reach the agent long after the tell window, behind a
+    long turn or after other tells, and must not be taken for the owner speaking."""
+    now = clock(now)
+    set_setting(db, "peer_sent:" + terminal, json.dumps((_peers(db, terminal, now) + [[text.strip(), now]])[-10:]))
+
+
+def _take_peer(db, terminal, text, now):
+    sent = _peers(db, terminal, now)
+    for i, entry in enumerate(sent):
+        if entry[0] == text.strip():
+            set_setting(db, "peer_sent:" + terminal, json.dumps(sent[:i] + sent[i + 1:]))
+            return True
+    return False
+
+
 def record_user_prompt_time(db, terminal, prompt, now=None):
     now = clock(now)
+    carried = peer_message.body(prompt)
+    if carried is not None and _take_peer(db, terminal, carried, now):
+        return False  # A peer message Meridian sent, however late it arrived.
     row = db.execute("SELECT tell_text, tell_time, user_prompt_time FROM manager_terminals WHERE terminal=?",
                      (terminal,)).fetchone()
     # A peer message carrying a tell arrives wrapped; only its body is compared, never the sender name.
