@@ -1042,11 +1042,14 @@ def agy_event(event, result=...):
             manager_store.note_user_prompt(db, key, str(event.get("lastUserInput") or ""))
             db.execute("UPDATE agy_terminals SET turns=turns+1,started=? WHERE id=?", (time.time(), key))
             first = turns == 0
+            marker = agy_session.turn_marker(launch, turns + 1)
         elif name != "Stop":
             return {}
     if name == "PreInvocation":
         # agy keeps injected system messages in the conversation, as Claude keeps added context.
         guide = agent_context(key, "SessionStart" if first else "UserPromptSubmit")
+        # Names the turn in the transcript, so the supervisor can tell this turn's canceled step from an earlier one's.
+        guide += "\n\n" + marker
         return {"injectSteps": [{"systemMessage": {"systemMessage": guide}}]}
     def current(db):
         # The process and turn this Stop belongs to are still the terminal's.

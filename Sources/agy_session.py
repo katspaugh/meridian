@@ -5,6 +5,7 @@ agy reads hooks only from its customization roots. Meridian adds one entry, "mer
 which passes the bridge and a launch token in the environment.
 """
 from datetime import datetime
+import hashlib
 import json
 import os
 import re
@@ -219,20 +220,53 @@ def last_reply(transcript):
     return ""
 
 
-def canceled_since(transcript, started):
-    """agy runs no Stop hook when the owner cancels a turn; its transcript ends with a canceled step. Whether that
-    step was canceled in the turn that began at `started`: agy dates each step
-    to the second ("created_at", UTC), so a canceled step from before that turn, even one written late, is
-    told apart; a step without a date never counts."""
-    found = steps(transcript)
-    if not found or found[-1].get("status") != "CANCELED":
-        return False
+def turn_marker(launch, turn):
+    """A line Meridian adds to the guidance it injects at the start of each turn, naming that turn. agy keeps the
+    injected message as a step in the transcript, so later steps can be told apart by turn. The launch token is new
+    for every agy process; only a digest of it reaches the model. The brackets keep turn 1 from matching turn 10."""
+    return f"[Meridian turn {hashlib.sha256(str(launch).encode()).hexdigest()[:12]}.{turn}]"
+
+
+def injected_index(transcript, marker, chunk=TAIL):
+    """The step number of the system message carrying `marker`, read back from the end of the transcript; None
+    until agy has written it. A reply that quotes the marker is not that message, so the search goes on past it."""
+    needle = marker.encode()
     try:
-        created = datetime.fromisoformat(str(found[-1].get("created_at")).replace("Z", "+00:00")).timestamp()
-    except ValueError:
+        with open(transcript, "rb") as file:
+            position, rest = os.fstat(file.fileno()).st_size, b""
+            while position > 0:
+                size = min(chunk, position)
+                position -= size
+                file.seek(position)
+                data = file.read(size) + rest
+                lines = data.split(b"\n")
+                # The first piece may start mid-record: keep it for the next read, unless the file starts there.
+                rest, lines = (b"", lines) if position == 0 else (lines[0], lines[1:])
+                for line in reversed(lines):
+                    if needle not in line:
+                        continue
+                    try:
+                        step = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(step, dict) and step.get("type") == "SYSTEM_MESSAGE" \
+                            and isinstance(step.get("step_index"), int):
+                        return step["step_index"]
+    except (OSError, TypeError):
+        return None
+    return None
+
+
+def canceled_in_turn(transcript, marker):
+    """agy runs no Stop hook when the owner cancels a turn; its transcript ends with a canceled step. Whether that
+    step belongs to the turn `marker` names: agy numbers steps in order, so it must come after the system message
+    carrying the marker. A canceled step from an earlier turn, written late or left in a resumed conversation,
+    has a lower number; before the marker is written, nothing counts."""
+    found = steps(transcript)
+    if not found or found[-1].get("status") != "CANCELED" or not isinstance(found[-1].get("step_index"), int):
         return False
-    # created_at drops the fraction of a second that `started` keeps.
-    return created >= int(started or 0) - 1
+    mark = injected_index(transcript, marker)
+    return mark is not None and found[-1]["step_index"] > mark
 
 
 # Tools that run a command or type into one, such as run_command and send_command_input.
@@ -396,7 +430,7 @@ def watch(db, key, launch, log, offset, seen):
         interrupt = state[2] in canceled and canceled[state[2]] >= (state[5] or 0)
     else:
         # Without a log, each transcript version is judged once, and only a step canceled in this turn counts.
-        interrupt = stamp is not None and stamp != seen and canceled_since(state[1], state[5])
+        interrupt = stamp is not None and stamp != seen and canceled_in_turn(state[1], turn_marker(launch, state[4]))
     if interrupt:
         # Only while the same process is still on the same turn.
         marked = db.execute("UPDATE activity SET state='Ready',detail='Turn interrupted.' WHERE id=? "

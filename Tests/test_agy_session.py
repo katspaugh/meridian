@@ -18,13 +18,15 @@ with tempfile.TemporaryDirectory() as home:
 import agy_session
 
 
-def utc(when):
-    """A Unix time as agy writes it in a step's created_at."""
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+def step(kind, content="", status="DONE", index=0, **extra):
+    return json.dumps(dict(step_index=index, source="MODEL", type=kind, status=status, content=content, **extra))
 
 
-def step(kind, content="", status="DONE", **extra):
-    return json.dumps(dict(step_index=0, source="MODEL", type=kind, status=status, content=content, **extra))
+def injected(marker, index):
+    """The system message agy writes for Meridian's injected guidance, as it appears in transcript_full.jsonl."""
+    text = ("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nThe following "
+            "system message was injected by a PreInvocation hook:\nUse Beads proactively.\n\n" + marker + "\n</SYSTEM_MESSAGE>")
+    return json.dumps(dict(step_index=index, source="SYSTEM_SDK", type="SYSTEM_MESSAGE", status="DONE", content=text))
 
 
 class HookInstallTests(unittest.TestCase):
@@ -115,16 +117,30 @@ class TranscriptTests(unittest.TestCase):
         path = self.write(step("USER_INPUT", "y" * agy_session.TAIL), step("PLANNER_RESPONSE", "Short."))
         self.assertEqual(agy_session.last_reply(path), "Short.")
 
-    def test_a_step_canceled_in_this_turn_means_the_owner_interrupted(self):
-        started = 1797283390.9
-        canceled = lambda when: step("GENERIC", status="CANCELED", created_at=utc(when))
-        self.assertTrue(agy_session.canceled_since(self.write(step("PLANNER_RESPONSE", "x"), canceled(started + 3)), started))
-        # created_at has whole seconds: a step in the turn's first second counts.
-        self.assertTrue(agy_session.canceled_since(self.write(canceled(started)), started))
-        self.assertFalse(agy_session.canceled_since(self.write(canceled(started + 3), step("USER_INPUT", "next")), started))
-        # An earlier turn's step, and one agy left undated, never count.
-        self.assertFalse(agy_session.canceled_since(self.write(canceled(started - 8)), started))
-        self.assertFalse(agy_session.canceled_since(self.write(step("GENERIC", status="CANCELED")), started))
+    def test_a_step_canceled_after_this_turns_marker_means_the_owner_interrupted(self):
+        mark, before = agy_session.turn_marker("L", 2), agy_session.turn_marker("L", 1)
+        canceled = lambda index: step("GENERIC", status="CANCELED", index=index)
+        self.assertTrue(agy_session.canceled_in_turn(self.write(injected(mark, 5), canceled(6)), mark))
+        # The last step must be the canceled one.
+        self.assertFalse(agy_session.canceled_in_turn(self.write(injected(mark, 5), canceled(6), step("USER_INPUT", index=7)), mark))
+        # A cancel from the turn before: before this turn's marker, or with only the earlier marker written.
+        self.assertFalse(agy_session.canceled_in_turn(self.write(injected(mark, 5), canceled(4)), mark))
+        self.assertFalse(agy_session.canceled_in_turn(self.write(injected(before, 1), canceled(2)), mark))
+        # A reply quoting the marker is not the injected message; the real one earlier still counts.
+        quoted = step("PLANNER_RESPONSE", "I saw " + mark, index=7)
+        self.assertTrue(agy_session.canceled_in_turn(self.write(injected(mark, 5), quoted, canceled(8)), mark))
+        self.assertFalse(agy_session.canceled_in_turn(self.write(quoted, canceled(8)), mark))
+        # Turn 1 is not turn 10, and an undated step never counts.
+        ten = agy_session.turn_marker("L", 10)
+        self.assertFalse(agy_session.canceled_in_turn(self.write(injected(ten, 5), canceled(6)), agy_session.turn_marker("L", 1)))
+        self.assertFalse(agy_session.canceled_in_turn(self.write(injected(mark, 5), json.dumps(
+            dict(type="GENERIC", status="CANCELED"))), mark))
+
+    def test_the_marker_is_found_past_a_long_reply(self):
+        mark = agy_session.turn_marker("L", 3)
+        path = self.write(injected(mark, 5), step("PLANNER_RESPONSE", "x" * (agy_session.TAIL * 3), index=6),
+                          step("GENERIC", status="CANCELED", index=7))
+        self.assertTrue(agy_session.canceled_in_turn(path, mark))
 
     def test_canceled_conversations_are_read_from_complete_log_lines(self):
         log = Path(self.temp.name) / "agy.log"
@@ -197,6 +213,8 @@ class HookEventTests(unittest.TestCase):
         guide = output["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("Meridian workstream mx-agy", guide)
         self.assertIn("Open child tasks at session start", guide)
+        launch = os.environ["MERIDIAN_AGY_LAUNCH"]
+        self.assertTrue(guide.endswith("\n\n" + agy_session.turn_marker(launch, 1)), guide[-200:])
         self.assertEqual(self.activity(), ("conv-1", "Working", "Antigravity is working on your request.", str(self.transcript)))
         # Later model calls in the same turn add nothing; the next turn gets the per-prompt guidance.
         self.assertEqual(streams.agy_event(self.event("PreInvocation", invocationNum=1)), {})
@@ -211,6 +229,31 @@ class HookEventTests(unittest.TestCase):
         self.assertEqual(self.activity()[1:3], ("Review", "Fixed the bug."))
         guide = streams.agy_event(self.event("PreInvocation", invocationNum=0))["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertNotIn("Open child tasks at session start", guide)
+        self.assertTrue(guide.endswith(agy_session.turn_marker(launch, 2)))
+
+    def test_the_supervisor_reads_turns_by_the_marker_the_hook_injects(self):
+        """Hook and supervisor together: agy writes each injected guidance as a system message, and only a step
+        canceled after the current turn's own guidance ends that turn."""
+        def guidance(index):
+            text = streams.agy_event(self.event("PreInvocation", invocationNum=0))["injectSteps"][0]["systemMessage"]["systemMessage"]
+            return json.dumps(dict(step_index=index, source="SYSTEM_SDK", type="SYSTEM_MESSAGE", status="DONE",
+                                   content="<SYSTEM_MESSAGE>\n" + text + "\n</SYSTEM_MESSAGE>")) + "\n"
+        def watch():
+            with streams.database() as db:
+                agy_session.watch(db, "mx-agy", "launch-1", None, 0, None)
+            return self.activity()[1:3]
+        lines = guidance(0) + step("USER_INPUT", "one", index=1) + "\n"
+        # Esc in turn 1, the next prompt right away, and agy writing turn 1's canceled step only afterwards.
+        turn_two = guidance(2)
+        self.transcript.write_text(lines + step("GENERIC", status="CANCELED", index=3) + "\n")
+        self.assertEqual(watch(), ("Working", "Antigravity is working on your request."))
+        # Turn 2's guidance and prompt arrive; then the owner cancels turn 2 too.
+        self.transcript.write_text(lines + step("GENERIC", status="CANCELED", index=3) + "\n" + turn_two.replace(
+            '"step_index": 2', '"step_index": 4') + step("USER_INPUT", "two", index=5) + "\n")
+        self.assertEqual(watch(), ("Working", "Antigravity is working on your request."))
+        with self.transcript.open("a") as file:
+            file.write(step("GENERIC", status="CANCELED", index=6) + "\n")
+        self.assertEqual(watch(), ("Ready", "Turn interrupted."))
 
     def test_a_nested_agy_run_never_takes_over_the_terminal(self):
         streams.agy_event(self.event("PreInvocation", invocationNum=0))
@@ -511,51 +554,89 @@ class WatchTests(unittest.TestCase):
     def line(when, text="Cancelling in-progress response for conversation conv"):
         return time.strftime("I%m%d %H:%M:%S", time.localtime(when)) + ".%06d     42 server.go:1] " % int(when % 1 * 1e6) + text + "\n"
 
-    def canceled(self, offset):
-        """A canceled step agy dated `offset` seconds after the current turn started."""
-        return step("GENERIC", status="CANCELED", created_at=utc(self.started + offset))
+    def turn(self, number, first_index):
+        """The transcript lines of turn `number`: its injected marker, then the owner's prompt."""
+        return injected(agy_session.turn_marker("launch", number), first_index) + "\n" + step(
+            "USER_INPUT", "go", index=first_index + 1) + "\n"
+
+    def canceled(self, index, when=None):
+        """A canceled step, dated as agy dates steps (UTC, whole seconds)."""
+        when = time.time() if when is None else when
+        return step("GENERIC", status="CANCELED", index=index,
+                    created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))) + "\n"
+
+    def next_turn(self):
+        """The owner starts turn 2, as the PreInvocation hook records it."""
+        self.db.execute("UPDATE agy_terminals SET turns=2,started=? WHERE id='t'", (time.time(),))
+        self.state("Working")
 
     def test_without_a_log_a_cancel_in_the_transcript_counts_once(self):
-        self.transcript.write_text(step("USER_INPUT", "go") + "\n" + self.canceled(2) + "\n")
+        self.transcript.write_text(self.turn(1, 1) + self.canceled(3))
         offset, seen = agy_session.watch(self.db, "t", "launch", None, 0, None)
         self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
-        # The next turn starts before agy writes its prompt: the canceled step is still last.
-        self.state("Working")
+        # The next turn starts before agy writes its marker: the canceled step is still last.
+        self.next_turn()
         offset, seen = agy_session.watch(self.db, "t", "launch", None, offset, seen)
         self.assertEqual(self.state(), ("Working", "Working."))
 
     def test_while_agys_log_cannot_be_read_a_cancel_in_the_transcript_counts_once(self):
         self.log.unlink()
-        self.transcript.write_text(step("USER_INPUT", "go") + "\n" + self.canceled(2) + "\n")
+        self.transcript.write_text(self.turn(1, 1) + self.canceled(3))
         offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
         self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
-        self.state("Working")
+        self.next_turn()
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        self.assertEqual(self.state(), ("Working", "Working."))
+
+    def late_cancel_from_turn_one(self, gap):
+        """Esc in turn 1, the owner's next prompt `gap` seconds later, and agy writing turn 1's canceled step only
+        after turn 2 started: whatever the clock says, the step belongs to turn 1."""
+        self.log.unlink()
+        self.transcript.write_text(self.turn(1, 1))
+        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        # Turn 2 starts 0.95 s into a second; agy dates turn 1's canceled step `gap` seconds earlier, to the second.
+        start = int(self.started) + 0.95
+        self.db.execute("UPDATE agy_terminals SET turns=2,started=? WHERE id='t'", (start,))
+        with self.transcript.open("a") as file:
+            file.write(self.canceled(3, start - gap))
+        os.utime(self.transcript, ns=(time.time_ns(), time.time_ns() + 1_000_000))
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        self.assertEqual(self.state(), ("Working", "Working."))
+        # Then agy writes turn 2's marker and prompt: still no cancel in turn 2.
+        with self.transcript.open("a") as file:
+            file.write(self.turn(2, 4))
+        os.utime(self.transcript, ns=(time.time_ns(), time.time_ns() + 2_000_000))
         agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
         self.assertEqual(self.state(), ("Working", "Working."))
 
     def test_without_a_log_a_late_written_cancel_from_the_turn_before_leaves_this_turn_alone(self):
-        # The owner pressed Esc, then started this turn; agy wrote the earlier turn's canceled step afterwards,
-        # as a new transcript version.
+        self.late_cancel_from_turn_one(5)
+
+    def test_without_a_log_a_cancel_from_the_turn_before_in_the_same_second_leaves_this_turn_alone(self):
+        self.late_cancel_from_turn_one(0.2)
+
+    def test_without_a_log_a_cancel_from_the_turn_before_in_the_preceding_second_leaves_this_turn_alone(self):
+        self.late_cancel_from_turn_one(1.1)
+
+    def test_without_a_log_a_cancel_in_the_next_turn_still_counts(self):
         self.log.unlink()
-        self.transcript.write_text(step("USER_INPUT", "go") + "\n")
-        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
-        with self.transcript.open("a") as file:
-            file.write(self.canceled(-5) + "\n")
-        os.utime(self.transcript, ns=(time.time_ns(), time.time_ns() + 1_000_000))
-        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
-        self.assertEqual(self.state(), ("Working", "Working."))
+        self.db.execute("UPDATE agy_terminals SET turns=2 WHERE id='t'")
+        self.transcript.write_text(self.turn(1, 1) + self.canceled(3) + self.turn(2, 4) + self.canceled(6))
+        agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
 
     def test_without_a_log_a_resumed_conversation_ending_in_an_old_cancel_keeps_working(self):
-        # A conversation canceled in an earlier session, resumed, and prompted again.
+        # A conversation canceled under an earlier agy process (another launch token), resumed, and prompted again.
         self.log.unlink()
-        self.transcript.write_text(step("USER_INPUT", "go") + "\n" + self.canceled(-3600) + "\n")
+        old = injected(agy_session.turn_marker("earlier-launch", 1), 1) + "\n" + self.canceled(2)
+        self.transcript.write_text(old)
         agy_session.watch(self.db, "t", "launch", self.log, 0, None)
         self.assertEqual(self.state(), ("Working", "Working."))
 
     def test_with_a_readable_log_only_a_logged_cancel_ends_the_turn(self):
         # The canceled step in the transcript is dated in this turn, but agy's log, which records every cancel, has
         # none yet; the log decides.
-        self.transcript.write_text(step("USER_INPUT", "go") + "\n" + self.canceled(2) + "\n")
+        self.transcript.write_text(self.turn(1, 1) + self.canceled(3))
         offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
         self.assertEqual(self.state(), ("Working", "Working."))
         self.log.write_text(self.line(self.started + 2))

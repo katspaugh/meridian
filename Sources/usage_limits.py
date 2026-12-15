@@ -233,14 +233,13 @@ class AgyUsage:
                 return None
         except ChildProcessError:
             pass
-        if time.time() - started > AGY_LIMIT + AGY_GRACE:
-            # Its watcher has ended agy by now. Whatever holds that process ID is another program: never signal it.
-            self.marker.unlink(missing_ok=True)
-            self.output.unlink(missing_ok=True)
-            return None
         try:
             os.kill(pid, 0)
         except OSError:
+            return None  # Finished: start() collects its answer, however old.
+        if time.time() - started > AGY_LIMIT + AGY_GRACE:
+            # Its watcher has ended agy and exited by now, so whatever holds that process ID is another program:
+            # it is never signaled, and the run's output is collected as a finished one's.
             return None
         return pid
 

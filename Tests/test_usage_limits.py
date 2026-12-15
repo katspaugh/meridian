@@ -110,6 +110,8 @@ class AntigravityRunTests(unittest.TestCase):
         self.agy.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(float(open({str(self.delay)!r}).read()))\n"
                             f"print(open({str(self.answer)!r}).read(), end='')\n")
         self.agy.chmod(0o755)
+        # Slow stand-ins outlive their refresh by design; end them with the test (their watchers then exit).
+        self.addCleanup(self.end_stand_ins)
         self.answer.write_text(AntigravityUsageTests.reply([{"name": "Gemini Models", "buckets": [
             {"window": "5h", "remaining_fraction": 0.75, "reset_time": "2099-01-01T10:00:00Z"}]}]))
         self.delay.write_text("0")
@@ -127,6 +129,15 @@ class AntigravityRunTests(unittest.TestCase):
         self.addCleanup(other.kill)
         return other
 
+    def end_stand_ins(self):
+        """End this test's own stand-ins: stand_ins() matches only its temporary bin/agy path."""
+        import os
+        for pid in self.stand_ins():
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
     def stand_ins(self):
         """Process IDs of stand-in agy runs still going."""
         import subprocess
@@ -142,6 +153,30 @@ class AntigravityRunTests(unittest.TestCase):
         self.assertIsNone(other.poll())
         # The stale marker is dropped and a fresh run answers.
         self.assertEqual([w["percent"] for w in result["agy"]["windows"]], [25.0])
+
+    def finished_answer(self, pid, age):
+        """A run that answered after its refresh moved on: its marker, `age` seconds old, and its output."""
+        import time
+        (self.root / "agy-usage.pid").write_text(f"{pid} {time.time() - age}")
+        (self.root / "agy-usage.out").write_text(AntigravityUsageTests.reply([{"name": "Gemini Models", "buckets": [
+            {"window": "5h", "remaining_fraction": 0.5, "reset_time": "2099-01-01T10:00:00Z"}]}]))
+
+    def test_a_finished_answer_is_read_however_long_ago_it_came(self):
+        import subprocess
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        self.finished_answer(gone.pid, usage.AGY_LIMIT + usage.AGY_GRACE + 600)
+        self.delay.write_text("30")  # The next run is slow, so the reading shown is the finished one's.
+        with patch.object(usage, "AGY_WAIT", 0.3):
+            self.assertEqual([w["percent"] for w in usage.report(self.root)["agy"]["windows"]], [50.0])
+
+    def test_a_finished_answer_is_read_even_when_its_process_id_was_reused(self):
+        other = self.unrelated()
+        self.finished_answer(other.pid, usage.AGY_LIMIT + usage.AGY_GRACE + 1)
+        self.delay.write_text("30")
+        with patch.object(usage, "AGY_WAIT", 0.3):
+            self.assertEqual([w["percent"] for w in usage.report(self.root)["agy"]["windows"]], [50.0])
+        self.assertIsNone(other.poll())
 
     def test_a_fresh_marker_naming_another_program_only_delays_the_reading(self):
         import time
