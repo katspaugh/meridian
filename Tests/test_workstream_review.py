@@ -222,7 +222,17 @@ class ReviewerTests(unittest.TestCase):
             tell.assert_called_once()
             self.assertEqual(tell.call_args.args[1], self.owner)
             self.assertEqual(tell.call_args.kwargs["expected_session"], "extra-session")
+            self.assertIs(tell.call_args.kwargs["prefer_peer"], True)
+            first = tell.call_args.args[2].splitlines()[0]
+            self.assertEqual(first, f"Meridian review {self.history()[0]['id']}: changes requested by Codex reviewer.")
         self.assertEqual(self.history()[0]["status"], "Changes requested")
+        self.assertFalse(self.history()[0]["awaitingDelivery"])
+        with bridge.database() as db:
+            db.execute("UPDATE workstream_reviews SET delivered=0")
+        with patch.object(review.manager, "tell", return_value=False) as tell:
+            review.tick(bridge)  # A failed peer delivery stays pending and shows as awaiting delivery.
+            tell.assert_called_once()
+        self.assertTrue(self.history()[0]["awaitingDelivery"])
         (self.folder / "src").write_text("fixed\n")
         self.queue()
         review.tick(bridge)

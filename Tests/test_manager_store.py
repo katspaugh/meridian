@@ -57,6 +57,23 @@ class ManagerStoreTests(unittest.TestCase):
         self.assertEqual(store.user_prompt_age(self.db, "t1", now=230), 10)
         self.assertEqual(store.nudges(self.db, "t1"), 0)
 
+    def wrapped(self, text, name="Meridian reviewer"):
+        return (f'<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="{name}" from-mode="prompting">\n'
+                f"{text}\n</cross-session-message>")
+
+    def test_peer_message_carrying_the_tell_is_not_the_user(self):
+        store.add_nudge(self.db, "t1")
+        store.note_tell(self.db, "t1", "Meridian review 3: changes requested.\nRead it.", now=100)
+        self.assertFalse(store.note_user_prompt(self.db, "t1", self.wrapped("Meridian review 3: changes requested.\nRead it."), now=110))
+        self.assertEqual(store.nudges(self.db, "t1"), 1)
+
+    def test_other_peer_messages_still_count_as_the_user(self):
+        store.note_tell(self.db, "t1", "Meridian review 3: changes requested.", now=100)
+        self.assertTrue(store.note_user_prompt(self.db, "t1", self.wrapped("Something else.", name="Meridian reviewer"), now=110))
+        # The body decides, never the sender name a peer chooses for itself.
+        store.note_tell(self.db, "t2", "Meridian review 3: changes requested.", now=100)
+        self.assertTrue(store.note_user_prompt(self.db, "t2", self.wrapped("Meridian review 3: changes requested.") + " extra", now=110))
+
     def test_bash_fingerprint_ignores_the_description(self):
         store.approve(self.db, "t1", "Bash", {"command": "make dist", "description": "Build it"}, now=0)
         self.assertTrue(store.approved(self.db, "t1", "Bash", {"command": "make dist", "description": "Package"}, now=1))

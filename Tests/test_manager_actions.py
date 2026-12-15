@@ -157,6 +157,57 @@ class TellTests(Fixture):
         self.set_activity("t1", "Needs you")
         self.assertFalse(manager.tell(self.bridge, "t1", "hello"))
 
+    def peer(self, *outcomes, effect=None):
+        send = patch.object(manager.peer_message, "send", side_effect=effect or list(outcomes))
+        self.addCleanup(send.stop)
+        return send.start()
+
+    def test_peer_first_for_claude_without_typing(self):
+        send = self.peer("sent")
+        self.assertTrue(manager.tell(self.bridge, "t1", "Meridian review 3: \x1b[1mchanges\x07.\nRead it.", prefer_peer=True))
+        send.assert_called_once_with("s", "Meridian review 3: [1mchanges.\nRead it.")
+        self.run.assert_not_called()
+        with self.db() as db:  # Noted before the send, so the hook it triggers is not taken for the owner.
+            self.assertFalse(store.note_user_prompt(db, "t1", "Meridian review 3: [1mchanges.\nRead it."))
+
+    def test_peer_is_never_tried_for_codex_or_without_prefer_peer(self):
+        send = self.peer("sent", "sent")
+        self.terminal("c1", "codex", "Review")
+        self.assertTrue(manager.tell(self.bridge, "c1", "Fix it.", prefer_peer=True))
+        self.assertTrue(manager.tell(self.bridge, "t1", "Fix it."))
+        send.assert_not_called()
+        self.assertEqual(len(self.typed()), 4)
+
+    def test_failed_peer_never_pastes_into_claude(self):
+        # Typing would reach whatever the owner is writing: the delivery stays pending instead.
+        for outcome in ("unsent", "unknown"):
+            self.peer(outcome)
+            self.assertFalse(manager.tell(self.bridge, "t1", "Fix it.", prefer_peer=True, expected_session="s"))
+        self.run.assert_not_called()
+
+    def test_failed_peer_waits_a_minute_before_another_courier(self):
+        send = self.peer("unknown", "sent")
+        self.assertFalse(manager.tell(self.bridge, "t1", "Fix it.", prefer_peer=True))
+        self.assertFalse(manager.tell(self.bridge, "t1", "Fix it.", prefer_peer=True))  # The 5 s reviewer tick.
+        self.assertEqual(send.call_count, 1)
+        with self.db() as db:  # The throttled tick sent nothing, so it does not replace the recorded tell.
+            db.execute("UPDATE manager_terminals SET tell_text='Manager nudge', tell_time=1 WHERE terminal='t1'")
+        self.assertFalse(manager.tell(self.bridge, "t1", "Fix it.", prefer_peer=True))
+        with self.db() as db:
+            self.assertEqual(db.execute("SELECT tell_text, tell_time FROM manager_terminals WHERE terminal='t1'").fetchone(),
+                             ("Manager nudge", 1))
+        with patch.object(manager.time, "time", return_value=time.time() + 61):
+            self.assertTrue(manager.tell(self.bridge, "t1", "Fix it.", prefer_peer=True))
+        self.assertEqual(send.call_count, 2)
+        self.run.assert_not_called()
+
+    def test_peer_send_holds_the_tell_lock(self):
+        inner = []
+        self.peer(effect=lambda *a: inner.append(manager.tell(self.bridge, "t1", "Other bot.")) or "sent")
+        self.assertTrue(manager.tell(self.bridge, "t1", "Fix it.", prefer_peer=True))
+        self.assertEqual(inner, [False])
+        self.run.assert_not_called()
+
     def test_tell_types_only_into_an_idle_codex_or_claude(self):
         self.terminal("c1", "codex", "Working")
         for terminal, state in (("t1", "Ready"), ("t1", "Review"), ("c1", "Ready"), ("c1", "Review")):

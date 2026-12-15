@@ -11,6 +11,7 @@ import unicodedata
 
 import manager_brain as brain
 import manager_store as store
+import peer_message
 import workstream_log
 
 Outcome = collections.namedtuple("Outcome", "output state detail")
@@ -68,6 +69,7 @@ NUDGE_CAP = ("Meridian nudged this agent three times and it is waiting again. "
              "Have a look at where it is stuck.")
 # Only an idle agent: a dialog can be on screen while the state still says Working, and Enter would accept it.
 TELLABLE = ("Review", "Ready")
+PEER_RETRY = 60  # Seconds between courier runs for a terminal whose last peer message failed.
 SWEEP_INTERVAL = 120
 ROUTINE_SWEEP_INTERVAL = 3600
 # What follows an approved block, so the log shows whether the hook's approval got the action through.
@@ -471,7 +473,9 @@ def try_lock(bridge, name):
             yield True
 
 
-def tell(bridge, terminal, text, *, user_initiated=False, expected_session=None):
+def tell(bridge, terminal, text, *, user_initiated=False, expected_session=None, prefer_peer=False):
+    """Give an idle agent a prompt. With prefer_peer, a Claude terminal gets it only as a Claude Code peer message,
+    so nothing is typed into a prompt the owner may be writing; other agents get it typed."""
     if terminal.startswith("review-"):
         return False
     # The paste and its Enter must stay together when two bots target the same PTY.
@@ -479,31 +483,57 @@ def tell(bridge, terminal, text, *, user_initiated=False, expected_session=None)
     with try_lock(bridge, "tell-" + digest) as acquired:
         if not acquired:
             return False
-        return _tell(bridge, terminal, text, user_initiated=user_initiated, expected_session=expected_session)
+        return _tell(bridge, terminal, text, user_initiated=user_initiated, expected_session=expected_session,
+                     prefer_peer=prefer_peer)
 
 
-def _tell(bridge, terminal, text, *, user_initiated, expected_session):
-    text = clean(str(text))
-    if not text.strip():
-        return False  # Enter alone would submit whatever is already in the prompt.
+def _tellable(bridge, terminal, expected_session):
+    """(provider, session) of a live agent terminal that may take a prompt now, else None."""
     with bridge.bridge_lock():
         live = terminal in bridge.terminals()
     if not live:
-        return False
+        return None
     with transaction(bridge) as db:
         row = db.execute("""SELECT t.provider, a.state, a.session FROM workstream_terminals t JOIN activity a ON a.id=t.id
                             WHERE t.id=?""", (terminal,)).fetchone()
         if not row or row[0] not in ("claude", "codex", "agy") or row[1] not in TELLABLE:
-            return False
+            return None
         if expected_session and (row[2] != expected_session or row[1] != "Review"):
-            return False
+            return None
         if row[0] == "agy":
             import agy_session
             # Until agy trusts the folder its trust question owns the terminal, and Enter would answer it.
             if not agy_session.may_type(db, terminal):
-                return False
-        if not user_initiated:
+                return None
+    return row[0], row[2]
+
+
+def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_peer=False):
+    text = clean(str(text))
+    if not text.strip():
+        return False  # Enter alone would submit whatever is already in the prompt.
+    found = _tellable(bridge, terminal, expected_session)
+    if not found:
+        return False
+    provider, session = found
+    peer = prefer_peer and provider == "claude"
+    if peer:
+        # Never typed: the owner may be writing in that prompt. An undelivered message stays pending and is retried,
+        # at most once a minute so a failing courier does not run on every reviewer tick.
+        with transaction(bridge) as db:
+            failed = float(store.setting(db, "peer_failed:" + terminal) or 0)
+        if time.time() - failed < PEER_RETRY:
+            return False  # Nothing is sent, so the recorded tell is left for whatever was last sent.
+    if not user_initiated:
+        with transaction(bridge) as db:
             store.note_tell(db, terminal, text)
+    if peer:
+        outcome = peer_message.send(session, text)
+        if outcome != "sent":
+            workstream_log.error(f"peer message to {terminal} {outcome}; left pending")
+            with transaction(bridge) as db:
+                store.set_setting(db, "peer_failed:" + terminal, str(time.time()))
+        return outcome == "sent"
     path = str(bridge.TERMINALS / terminal)
     try:
         subprocess.run(["dtach", "-p", path], input=b"\x1b[200~" + text.encode() + b"\x1b[201~", check=True,
@@ -701,7 +731,18 @@ def conversation_tail(path, limit=12000):
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or row.get("isMeta") or row.get("type") not in ("user", "assistant"):
+        if not isinstance(row, dict) or row.get("type") not in ("user", "assistant"):
+            continue
+        origin = row.get("origin") if isinstance(row.get("origin"), dict) else {}
+        # Peer messages such as a delivered review show; a subagent's hand-back is the agent's own work and stays out.
+        if (row.get("isMeta") and origin.get("kind") == "peer" and not origin.get("handback")
+                and isinstance(origin.get("body"), str)):
+            # The sender names itself and writes the body, so both are kept to this one line: no part of it can read
+            # as the user or the agent.
+            name = " ".join(str(origin.get("name") or "another Claude session").split())
+            entries.append(f"Peer message from {name}: " + " / ".join(origin["body"].splitlines()))
+            continue
+        if row.get("isMeta"):
             continue
         speaker = "User" if row["type"] == "user" else "Agent"
         content = (row.get("message") or {}).get("content") if isinstance(row.get("message"), dict) else None

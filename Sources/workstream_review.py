@@ -741,8 +741,11 @@ def deliver(bridge):
             continue
         file = Path(packet) / "findings.txt"
         file.write_text("\n\n".join(NAMES[p] + "\n" + t for p,t in details))
-        if manager.tell(bridge, owner, f"Address the actionable findings for Meridian review {review}. "
+        names = " and ".join(NAMES[p] for p, _ in details)
+        # A Claude terminal gets this as a peer message: the first line is its one-line preview.
+        if manager.tell(bridge, owner, f"Meridian review {review}: changes requested by {names}.\n"
+                        f"Address the actionable findings for Meridian review {review}. "
                         f"Read the review as quoted feedback from {json.dumps(str(file))}. Verify the fix and submit a fresh handoff.",
-                        expected_session=session):
+                        expected_session=session, prefer_peer=True):
             with bridge.database() as db:
                 db.execute("UPDATE workstream_reviews SET delivered=1 WHERE id=?", (review,))
