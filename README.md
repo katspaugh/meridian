@@ -90,6 +90,7 @@ For a second, independent task in the same repository, press **⌘N** again and 
 
 ## Support
 
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/katspaugh)
 [![Donate with PayPal](https://img.shields.io/badge/Donate_with_PayPal-003087?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.com/donate/?business=ivan.kalyaev%40gmail.com)
 
 Meridian's source is available under the [MIT License](LICENSE).
