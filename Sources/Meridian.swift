@@ -1377,7 +1377,10 @@ struct NewStream: View {
                     Text("OpenCode").tag("opencode")
                     Text("Antigravity").tag("agy")
                 }
-            }.pickerStyle(.segmented)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize(horizontal: false, vertical: true)
             if question {
                 TextField("Question", text: $questionText, prompt: Text("What do you want to know about this code?"),
                           axis: .vertical)
@@ -1488,7 +1491,7 @@ struct NewStream: View {
                               : githubURL == nil && ((!reference.isEmpty && validPreview == nil) ||
                               (validPreview?.existing == nil && folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)))
             }.disabled(store.busy)
-        }.padding(24).frame(width: 450)
+        }.padding(24).frame(width: 470)
         .task {
             if let draft {
                 brief = draft.brief

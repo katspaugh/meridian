@@ -86,12 +86,13 @@ enum SetupCheck {
         if !signedIn.isEmpty {
             return .ok(names(signedIn) + (signedIn.count == 1 ? " is" : " are") + " signed in.")
         }
-        if agents.contains(where: { $0.cli == "opencode" }) {
-            return .ok("OpenCode is installed. Choose a model in its terminal.")
+        let accounts = agents.filter { $0.cli != "opencode" }
+        if !accounts.isEmpty {
+            let verb = accounts.count == 1 ? " reports that it is signed out." : " report that they are signed out."
+            return .signedOut(names(accounts) + verb + " Sign in, or continue if you use an API key.")
         }
         if !agents.isEmpty {
-            let verb = agents.count == 1 ? " reports that it is signed out." : " report that they are signed out."
-            return .signedOut(names(agents) + verb + " Sign in, or continue if you use an API key.")
+            return .ok("OpenCode 2 is installed. Choose a model in its terminal.")
         }
         if let hidden { return .missing(hiddenMessage(hidden)) }
         return .missing("Install Claude Code, Codex, or OpenCode 2.")
@@ -123,8 +124,14 @@ enum SetupCheck {
         let agents = found.compactMap(\.agent)
         let hidden = agents.isEmpty ? found.compactMap(\.hidden).first : nil
         let (githubStatus, githubPath) = await github
-        let agentItem = signIn || agents.isEmpty ? agentStatus(agents, hidden: hidden)
-            : .ok(agents.map(\.name).joined(separator: " and ") + " found. Checking sign-in…")
+        let agentItem: SetupStatus
+        if agents.isEmpty, locate("opencode", in: path) != nil {
+            agentItem = .missing("Meridian needs OpenCode 2. Check your installation or update the CLI.")
+        } else if signIn || agents.allSatisfy({ $0.cli == "opencode" }) {
+            agentItem = agentStatus(agents, hidden: hidden)
+        } else {
+            agentItem = .ok(agents.map(\.name).joined(separator: " and ") + " found. Checking sign-in…")
+        }
         return SetupReport(items: [
             .commandLineTools: tools,
             .agent: agentItem,
@@ -151,7 +158,16 @@ enum SetupCheck {
             return (nil, probe ? await loginShellPath(cli, runner: runner) : nil)
         }
         let signedIn: Bool
-        if !signIn || cli == "opencode" {
+        if cli == "opencode" {
+            // Match the bridge's launch check, including the local pass that opens the setup gate.
+            let pattern = #"^(?:opencode\s+)?v?2\.\d+\.\d+(?:[-+]\S+)?$"#
+            guard let output = await runner(executable, ["--version"], environment), output.status == 0,
+                  output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil else {
+                return (nil, nil)
+            }
+            signedIn = false
+        } else if !signIn {
             signedIn = false
         } else if cli == "claude" {
             let output = await runner(executable, ["auth", "status"], environment)

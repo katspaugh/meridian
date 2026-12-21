@@ -199,7 +199,7 @@ struct SetupSheet: View {
         case (.commandLineTools, _):
             Button("Install") { Self.run("/usr/bin/xcode-select", ["--install"]) }
         case (.agent, .signedOut):
-            let agents = report.agents.filter { !$0.signedIn }
+            let agents = report.agents.filter { !$0.signedIn && $0.cli != "opencode" }
             if agents.count == 1, let agent = agents.first {
                 Button("Sign in") { Self.signIn(agent) }
             } else {

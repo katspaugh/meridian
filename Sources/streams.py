@@ -29,6 +29,7 @@ import subagents
 import agent_navigation
 import codex_session
 import agy_session
+import opencode_session
 import pipeline_tracker as tracker
 import manager
 import manager_store
@@ -742,15 +743,22 @@ def run_terminal(key, command):
     # Let the foreground program interpret Ctrl+C without interrupting this supervisor.
     signal.signal(signal.SIGINT, lambda signum, frame: None)
     tty = termios.tcgetattr(0) if os.isatty(0) else None
+    # An interrupted OpenCode startup must still be restartable. Explicit Close records its own tombstone.
+    retry = provider == "opencode"
     try:
-        subprocess.run(command, check=False)
+        result = subprocess.run(command, check=False)
+        if provider == "opencode":
+            with database() as db:
+                retry = result.returncode != 0 or opencode_session.pending_brief(db, key)
+            if retry:
+                return  # Keep Start terminal available to retry the first prompt.
         if provider != 'shell' and not question and use_shell(key):
             if tty is not None:
                 termios.tcsetattr(0, termios.TCSANOW, tty)
                 print('\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[0m', end='', flush=True)
             subprocess.run([os.environ.get('SHELL') or '/bin/zsh', '-l'], check=False)
     finally:
-        if not question:
+        if not question and not retry:
             mark_terminal_closed(key)
 
 
@@ -796,6 +804,9 @@ def terminal_exited(key):
         return  # Never closed, even when Build this closed the question: a reopened question resumes it.
     if provider == 'shell' or issue['status'] == 'closed':
         mark_terminal_closed(key)
+    elif provider == "opencode":
+        # The supervisor already handles normal shell fallback. Preserve resumable sessions on a crash.
+        return
     elif use_shell(key):
         launch(key)
 
@@ -1724,6 +1735,8 @@ def launch(key, *, created=None):
                 cwd=folder,env=env,stdin=subprocess.DEVNULL)
             return
         if provider in ("agy", "opencode"):
+            if provider == "agy" and not shutil.which("agy"):
+                raise ValueError("Install the Antigravity CLI (agy) and check the workstream folder.")
             if question:
                 raise ValueError("Questions run on Claude Code or Codex. Start this question again with one of them.")
             with database() as db:
@@ -1735,8 +1748,6 @@ def launch(key, *, created=None):
                 version = run([provider, "--version"], env=env, timeout=10)
                 if not re.fullmatch(r"(?:opencode\s+)?v?2\.\d+\.\d+(?:[-+]\S+)?", version, re.I):
                     raise ValueError("Update the OpenCode CLI to version 2 to start this terminal.")
-            if provider == "agy" and not shutil.which("agy"):
-                raise ValueError("Install the Antigravity CLI (agy) and check the workstream folder.")
             # Before the process starts, so a broken hooks file is reported here rather than in the terminal.
             if provider == "agy":
                 agy_session.install_hooks()
@@ -2103,7 +2114,6 @@ def main(action, *args):
                               read_only=read_only, prompt=prompt)
         return
     if action == "opencode-run":
-        import opencode_session
         key, = args
         issue, provider = terminal_issue(key)
         with database() as db:
@@ -2116,7 +2126,6 @@ def main(action, *args):
         opencode_session.start(sys.modules[__name__], key, guide, prompt)
         return
     if action == "opencode-event":
-        import opencode_session
         opencode_session.event(sys.modules[__name__], *args, json.load(sys.stdin))
         return
     if action == "agy-run":

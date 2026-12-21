@@ -54,6 +54,48 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
         #expect(report(agent: SetupCheck.agentStatus([agent], hidden: nil)).ready)
     }
 
+    @Test func openCodeKeepsTheSignedOutWarning() {
+        let agents = [SetupAgent(cli: "opencode", path: "/bin/opencode", signedIn: false),
+                      SetupAgent(cli: "codex", path: "/bin/codex", signedIn: false)]
+        #expect(SetupCheck.agentStatus(agents, hidden: nil).detail ==
+                "Codex reports that it is signed out. Sign in, or continue if you use an API key.")
+    }
+
+    @Test func openCodeVersionGatesBothSetupPasses() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cli = folder.appendingPathComponent("opencode")
+        for version in ["1.18.2", "opencode v2.5.1", "3.2.1", "2.5.1-beta.1", "invalid"] {
+            try Data("#!/bin/sh\necho '\(version)'\n".utf8).write(to: cli)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+            for signIn in [false, true] {
+                let found = await SetupCheck.run(signIn: signIn, path: [folder.path])
+                #expect(found.items[.agent]?.isOK == ["opencode v2.5.1", "2.5.1-beta.1"].contains(version))
+            }
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MERIDIAN_OPENCODE_TESTS"] == "1"))
+    func installedOpenCodeAlonePassesFromItsHomeBin() async throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let bin = home.appendingPathComponent(".opencode/bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: home) }
+        let real = try #require(SetupCheck.locate("opencode", in: SetupCheck.bridgePath(ProcessInfo.processInfo.environment)))
+        try fm.createSymbolicLink(atPath: bin.appendingPathComponent("opencode").path, withDestinationPath: real)
+        for helper in SetupCheck.helperNames {
+            try fm.createSymbolicLink(atPath: bin.appendingPathComponent(helper).path,
+                                      withDestinationPath: "/Applications/Meridian.app/Contents/Helpers/" + helper)
+        }
+        let path = SetupCheck.bridgePath(["HOME": home.path]).filter { $0.hasPrefix(home.path) }
+        let result = await SetupCheck.run(signIn: false, path: path)
+        #expect(result.ready)
+        #expect(result.agents.map(\.cli) == ["opencode"])
+        print("OpenCode-only setup with ~/.opencode/bin linked to", real, "ready", result.ready)
+    }
+
     @Test func testSearchPathMatchesTheBridge() {
         let path = SetupCheck.bridgePath(["PATH": "/usr/bin:/bin", "HOME": "/tmp/someone"])
         #expect(path == ["/usr/bin", "/bin", "/tmp/someone/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/tmp/someone/.opencode/bin"])

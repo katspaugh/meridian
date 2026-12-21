@@ -166,6 +166,14 @@ def start_revision(meta, root):
         history = worktree_setup.output(root, "reflog", "show", "--format=%H%x09%gs", meta["worktreeBranch"]) or ""
         base = next((line.split("\t")[0] for line in reversed(history.splitlines()) if "\tbranch: Created from " in line), None)
     if upstream:
+        # A direct push advances the tracking ref to HEAD. Comparing against it would hide every
+        # committed change. Keep the stream base on its own branch, never on a switched PR checkout.
+        branch = meta.get("worktreeBranch")
+        if (base and base != upstream and not meta.get("epicBranch")
+                and upstream == worktree_setup.output(root, "rev-parse", "HEAD")
+                and (not branch or branch == worktree_setup.output(root, "symbolic-ref", "--short", "HEAD"))
+                and worktree_setup.git(root, "merge-base", "--is-ancestor", base, "HEAD").returncode == 0):
+            return base
         # Keep a later creation point only on the current line of development. After a
         # checkout or merge the two bases can be siblings, in which case use the PR-side fork point.
         if (base and base != upstream and not meta.get("epicBranch")

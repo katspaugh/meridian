@@ -1,9 +1,21 @@
 """One private OpenCode v2 server and resumable conversation per workstream terminal."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 import uuid
+
+
+def pending_brief(db, key):
+    """Only new, unacknowledged briefs need replay. Older sessions have no pending record."""
+    return db.execute("""SELECT 1 FROM activity a JOIN manager_settings s
+                         ON s.key='opencode_brief:' || a.id AND instr(s.value, a.session || ':')=1
+                         WHERE a.id=?""", (key,)).fetchone() is not None
+
+
+def receipt(sid, text):
+    return sid + ":" + hashlib.sha256(text.strip().encode()).hexdigest()
 
 
 def start(bridge, key, guide, prompt):
@@ -36,12 +48,16 @@ def start(bridge, key, guide, prompt):
         row = db.execute("SELECT session FROM activity WHERE id=?", (key,)).fetchone()
         resume = row and row[0]
         sid = resume or "ses_" + uuid.uuid4().hex
+        send = prompt and (not resume or pending_brief(db, key))
+        if send:
+            bridge.manager_store.set_setting(db, "opencode_brief:" + key, receipt(sid, prompt))
         bridge.manager_store.set_setting(db, "opencode_launch:" + key, launch)
-        db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,'Ready','Opening OpenCode.',NULL)", (key, sid))
+        db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,'Opening OpenCode.',NULL)",
+                   (key, sid, "Working" if send else "Ready"))
     env.update(MERIDIAN_OC_LAUNCH=launch, MERIDIAN_OC_SESSION=sid, MERIDIAN_OC_BRIDGE=str(Path(bridge.__file__).resolve()),
                MERIDIAN_OC_PYTHON=sys.executable)
     args = ["opencode", "--standalone", "--session", sid]
-    if prompt and not resume:
+    if send:
         args += ["--prompt", prompt]
     os.execvpe(args[0], args, env)
 
@@ -61,6 +77,9 @@ def event(bridge, key, sid, launch, message):
         if not current(db):
             return
         if message.get("prompt"):
+            # Only the matching user inbox event acknowledges delivery. A session ID alone proves nothing.
+            db.execute("DELETE FROM manager_settings WHERE key=? AND value=?",
+                       ("opencode_brief:" + key, receipt(sid, message["prompt"])))
             bridge.manager_store.note_user_prompt(db, key, message["prompt"])
         if state == "Review":
             state, detail = bridge.capture_handoff(key, sid, detail, current=current)

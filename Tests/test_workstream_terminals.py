@@ -308,6 +308,29 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         with streams.database() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM workstream_terminals WHERE provider='opencode'").fetchone()[0], 0)
 
+    def test_only_the_expected_brief_in_the_current_launch_acknowledges_delivery(self):
+        key = self.register(provider="opencode", sid=None)
+        with patch.object(streams.os, "execvpe") as execute:
+            def launch():
+                streams.opencode_session.start(streams, key, "guide", "Initial brief")
+                _, args, env = execute.call_args.args
+                return args, env["MERIDIAN_OC_SESSION"], env["MERIDIAN_OC_LAUNCH"]
+
+            args, sid, first = launch()
+            self.assertIn("--prompt", args)
+            args, resumed, second = launch()
+            self.assertEqual(sid, resumed)
+            self.assertIn("--prompt", args)
+            prompt = dict(state="Working", detail="Received", prompt="Initial brief")
+            streams.opencode_session.event(streams, key, sid, first, prompt)
+            streams.opencode_session.event(streams, key, sid, second, dict(prompt, prompt="Something else"))
+            args, resumed, third = launch()
+            self.assertIn("--prompt", args)
+            streams.opencode_session.event(streams, key, sid, third, prompt)
+            args, resumed, _ = launch()
+            self.assertEqual(sid, resumed)
+            self.assertNotIn("--prompt", args)
+
     def test_opencode_late_reply_does_not_review_another_session_or_closed_tab(self):
         import opencode_session
         key = self.register(provider="opencode", sid="ses_current")

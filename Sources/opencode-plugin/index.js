@@ -59,7 +59,7 @@ export default {
             case "permission.replied":
             case "form.replied":
             case "form.cancelled":
-              pending.delete(data.requestID ?? data.id)
+              pending.delete(data.requestID ?? data.id ?? data.form?.id)
               if (!pending.size) await report("Working", "OpenCode is working.")
               break
             case "session.execution.succeeded":

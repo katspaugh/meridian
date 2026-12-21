@@ -98,6 +98,16 @@ class ReviewerTests(unittest.TestCase):
         self.assertIn('+after', diff)
         self.assertNotIn('upstream', diff)
 
+    def test_capture_after_direct_push_includes_the_committed_implementation(self):
+        meta = self.env.parent["metadata"]
+        meta.update(worktreeBaseRef="origin/main", worktreeBranch=self.git("branch", "--show-current"))
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", "implementation")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.queue()
+        diff = Path(self.history()[0]["diff"]).read_text()
+        self.assertIn("+after", diff)
+        self.assertIn("-before", diff)
+
     def test_worktree_created_on_pr_head_keeps_its_newer_base(self):
         meta = self.env.parent['metadata']
         meta['worktreeBaseRef'] = 'origin/trunk'

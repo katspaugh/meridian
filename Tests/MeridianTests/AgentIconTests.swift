@@ -115,3 +115,52 @@ func theEarlierPlaceholderAlsoReachedTheMenu() throws {
     #expect(image.isTemplate)
     #expect(colours(image).painted > 0 && colours(image).warm == 0)
 }
+
+@MainActor @Test(.enabled(if: uiTests))
+func openCodeSelectionSurvivesQuestionToggle() throws {
+    _ = NSApplication.shared
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("claude", forKey: "newStreamProvider")
+    let sheet = NewStream(store: Store(), folder: "/tmp", recentFolders: ["/tmp", "/a", "/b", "/c"], created: { _, _, _ in })
+        .defaultAppStorage(defaults)
+    let host = NSHostingView(rootView: sheet)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.borderless],
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    window.orderFrontRegardless()
+    defer { window.close() }
+    func control<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        view as? T ?? view.subviews.lazy.compactMap { control(type, in: $0) }.first
+    }
+    func selection() throws -> (String?, NSRect, NSRect) {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        window.setContentSize(host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        let picker = try #require(control(NSSegmentedControl.self, in: host))
+        let field = try #require(control(NSTextField.self, in: host))
+        let frame = picker.convert(picker.bounds, to: host)
+        let folder = field.convert(field.bounds, to: host)
+        let labels = (0..<picker.segmentCount).compactMap { picker.label(forSegment: $0) }
+        print("New workstream picker", labels, picker.selectedSegment, "frame", frame, "field", folder)
+        return (labels.indices.contains(picker.selectedSegment) ? labels[picker.selectedSegment] : nil, frame, folder)
+    }
+    let initial = try selection()
+    #expect(initial.0 == "Claude Code")
+    for (index, label) in [(2, "OpenCode"), (3, "Antigravity"), (1, "Codex CLI"), (2, "OpenCode")] {
+        let picker = try #require(control(NSSegmentedControl.self, in: host))
+        picker.selectedSegment = index
+        picker.sendAction(picker.action, to: picker.target)
+        let current = try selection()
+        #expect(current.0 == label)
+        #expect(current.1 == initial.1)
+        #expect(current.2 == initial.2)
+    }
+    let toggle = try #require(control(NSSwitch.self, in: host))
+    toggle.performClick(nil)
+    #expect(["Claude Code", "Codex CLI"].contains(try selection().0 ?? ""))
+    toggle.performClick(nil)
+    #expect(try selection().0 == "OpenCode")
+}
