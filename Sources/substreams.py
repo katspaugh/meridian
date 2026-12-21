@@ -152,7 +152,7 @@ def guide(bridge, key, session_start, *, metadata=None):
         return ""
     text = (f"\nPrefer sub-workstreams over Task-tool subagents for parallel work that changes code. "
             "Each gets its own worktree, terminal and pull request that the owner can watch. Start one with "
-            f"{command(bridge, 'substream', key)} \"Title\" \"Brief with the acceptance criteria\" [claude|codex]. "
+            f"{command(bridge, 'substream', key)} \"Title\" \"Brief with the acceptance criteria\" [claude|codex|agy|opencode]. "
             f"Up to {LIMIT} can be active at once. " + epic_text(bridge, key)
             + " Keep using subagents for short searches and reading.")
     if not children_keys:
@@ -326,7 +326,7 @@ def sub_terminal(bridge, db, stream):
     """The sub-workstream's agent terminal to type into: its first while open, else its newest open one that runs."""
     open_terminals = [t for t, in db.execute(
         """SELECT t.id FROM workstream_terminals t WHERE t.stream=? AND t.id NOT LIKE 'review-%'
-           AND t.provider IN ('claude','codex','agy') AND NOT EXISTS (SELECT 1 FROM closed_terminals c WHERE c.id=t.id)
+           AND t.provider IN ('claude','codex','agy','opencode') AND NOT EXISTS (SELECT 1 FROM closed_terminals c WHERE c.id=t.id)
            ORDER BY t.id=? DESC, t.rowid DESC""", (stream, stream))]
     if open_terminals[:1] == [stream]:
         return stream

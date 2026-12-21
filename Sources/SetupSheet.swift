@@ -216,7 +216,8 @@ struct SetupSheet: View {
                 } else {
                     copyButton("Copy install command", item: item, text: Self.claudeInstall)
                         .help("Copies the Claude Code install command. Paste it into Terminal.")
-                    Link("Install Codex instead", destination: Self.codexInstructions).font(.callout)
+                    Link("Install Codex", destination: Self.codexInstructions).font(.callout)
+                    Link("Install OpenCode", destination: URL(string: "https://opencode.ai/docs/")!).font(.callout)
                 }
             }
         case (.github, .signedOut):

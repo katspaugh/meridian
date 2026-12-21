@@ -386,6 +386,7 @@ func workflowProviderName(_ provider: String) -> String {
     case "claude": "Claude"
     case "codex": "Codex"
     case "agy": "Antigravity"
+    case "opencode": "OpenCode"
     case "unknown": "Unknown"
     default: provider
     }

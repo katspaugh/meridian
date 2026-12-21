@@ -22,7 +22,7 @@ import worktree_setup
 
 NAMES = {"claude": "Fable reviewer", "codex": "Codex reviewer"}
 # Agents whose implementation terminals hand changes to the reviewers above.
-IMPLEMENTERS = ("claude", "codex", "agy")
+IMPLEMENTERS = ("claude", "codex", "agy", "opencode")
 RULES = ("Review the change against the request. Identify concrete correctness regressions and missing "
          "verification of requested behavior. Cite the file and line or the specific evidence. "
          "Distinguish observed results from claims. Write in the language of the request. "

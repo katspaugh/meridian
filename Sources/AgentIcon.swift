@@ -5,7 +5,7 @@ struct AgentIcon: View {
 
     /// The asset catalog image that marks an agent's terminals and menu items.
     static func assetName(_ provider: String) -> String {
-        ["codex": "Codex", "agy": "Antigravity"][provider] ?? "Claude"
+        ["codex": "Codex", "agy": "Antigravity", "opencode": "OpenCode"][provider] ?? "Claude"
     }
 
     static func artwork(_ provider: String) -> NSImage? {

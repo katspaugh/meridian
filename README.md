@@ -21,7 +21,7 @@ Select **Workflow** above **Bots** in the sidebar to see the whole factory on on
 *Illustrated with example data.*
 
 - **Intake.** Work arrives from **⌘N**, from **Scout**, which routes new GitHub and Linear feedback to the right workstream, and from **Review buddy**, which picks up review requests addressed to you.
-- **Implement.** A Claude Code or Codex agent works in the workstream's own worktree and records its plan as tasks. A large task can be split into sub-workstreams, each with its own terminal, branch and pull request.
+- **Implement.** A workstream agent works in the workstream's own worktree and records its plan as tasks. A large task can be split into sub-workstreams, each with its own terminal, branch and pull request.
 - **Review.** When an agent hands off an implementation, the Fable and Codex reviewers check it against the request. If either one requests changes, the work goes back to **Implement**. That is the red arc.
 - **Merged.** You merge the pull request. Reviewers only comment.
 - **Questions.** **⌘⇧N** asks the read-only **Researcher**. Click **Build this** on an answer to start a workstream from it.
@@ -43,7 +43,7 @@ Meridian adds accepted rules to the instructions that the project's agents, the 
 
 ## Install Meridian
 
-You'll need macOS 26 or later and one agent CLI: [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. You can also run the Antigravity CLI (`agy`) in workstream terminals alongside them, as described in [Working with workstreams](docs/workstreams.md#local-setup-and-troubleshooting). Meridian checks the rest on first launch and helps you set it up. Bots run on the agent you choose in **Settings → Bots → Bot agent**.
+You'll need macOS 26 or later and one agent CLI: [Claude Code](https://code.claude.com/docs/en/quickstart), [Codex CLI](https://developers.openai.com/codex/cli/), or [OpenCode 2](https://opencode.ai/docs/). For Codex, use a version with app-server Unix sockets and remote TUI support. The project has tested 0.162.1. You can also run the Antigravity CLI (`agy`) in workstream terminals alongside them, as described in [Working with workstreams](docs/workstreams.md#local-setup-and-troubleshooting). Meridian checks the rest on first launch and helps you set it up. Bots run on Claude Code or Codex, as selected in **Settings → Bots → Bot agent**.
 
 In Terminal, run:
 

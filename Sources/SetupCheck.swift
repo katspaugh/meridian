@@ -54,7 +54,7 @@ enum SetupError: LocalizedError, Equatable {
 }
 
 enum SetupCheck {
-    static let agentNames = ["claude": "Claude Code", "codex": "Codex"]
+    static let agentNames = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode"]
     static let helperNames = ["bd", "dtach"]
 
     /// The last known Command Line Tools result. The bridge runs `/usr/bin/python3`, which is a stub
@@ -77,7 +77,7 @@ enum SetupCheck {
     static func bridgePath(_ environment: [String: String]) -> [String] {
         let home = environment["HOME"] ?? NSHomeDirectory()
         let own = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-        return own + [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+        return own + [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", home + "/.opencode/bin"]
     }
 
     static func agentStatus(_ agents: [SetupAgent], hidden: String?) -> SetupStatus {
@@ -86,12 +86,15 @@ enum SetupCheck {
         if !signedIn.isEmpty {
             return .ok(names(signedIn) + (signedIn.count == 1 ? " is" : " are") + " signed in.")
         }
+        if agents.contains(where: { $0.cli == "opencode" }) {
+            return .ok("OpenCode is installed. Choose a model in its terminal.")
+        }
         if !agents.isEmpty {
             let verb = agents.count == 1 ? " reports that it is signed out." : " report that they are signed out."
             return .signedOut(names(agents) + verb + " Sign in, or continue if you use an API key.")
         }
         if let hidden { return .missing(hiddenMessage(hidden)) }
-        return .missing("Install Claude Code or Codex, then sign in.")
+        return .missing("Install Claude Code, Codex, or OpenCode 2.")
     }
 
     static func hiddenMessage(_ path: String) -> String {
@@ -111,11 +114,12 @@ enum SetupCheck {
         let environment = ProcessInfo.processInfo.environment.merging(["PATH": path.joined(separator: ":")]) { _, new in new }
         // The login shell probe takes up to its timeout, so it runs only when its answer is shown:
         // for agents when none is on the PATH, and for GitHub in the full run.
-        let probeAgents = !["claude", "codex"].contains { locate($0, in: path) != nil }
+        let probeAgents = !["claude", "codex", "opencode"].contains { locate($0, in: path) != nil }
         async let claude = agent("claude", path: path, environment: environment, signIn: signIn, probe: probeAgents, runner: runner)
         async let codex = agent("codex", path: path, environment: environment, signIn: signIn, probe: probeAgents, runner: runner)
+        async let openCode = agent("opencode", path: path, environment: environment, signIn: signIn, probe: probeAgents, runner: runner)
         async let github = github(path: path, environment: environment, signIn: signIn, runner: runner)
-        let found = await [claude, codex]
+        let found = await [claude, codex, openCode]
         let agents = found.compactMap(\.agent)
         let hidden = agents.isEmpty ? found.compactMap(\.hidden).first : nil
         let (githubStatus, githubPath) = await github
@@ -147,7 +151,7 @@ enum SetupCheck {
             return (nil, probe ? await loginShellPath(cli, runner: runner) : nil)
         }
         let signedIn: Bool
-        if !signIn {
+        if !signIn || cli == "opencode" {
             signedIn = false
         } else if cli == "claude" {
             let output = await runner(executable, ["auth", "status"], environment)

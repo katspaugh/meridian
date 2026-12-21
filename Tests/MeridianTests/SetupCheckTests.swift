@@ -46,12 +46,17 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
             Issue.record("An agent the bridge cannot see is missing"); return
         }
         #expect(hidden == "Found in /Users/me/.npm/bin, which Meridian can't see. Link it into ~/.local/bin.")
-        #expect(SetupCheck.agentStatus([], hidden: nil) == .missing("Install Claude Code or Codex, then sign in."))
+        #expect(SetupCheck.agentStatus([], hidden: nil) == .missing("Install Claude Code, Codex, or OpenCode 2."))
+    }
+
+    @Test func openCodeAlonePassesTheAgentCheck() {
+        let agent = SetupAgent(cli: "opencode", path: "/bin/opencode", signedIn: false)
+        #expect(report(agent: SetupCheck.agentStatus([agent], hidden: nil)).ready)
     }
 
     @Test func testSearchPathMatchesTheBridge() {
         let path = SetupCheck.bridgePath(["PATH": "/usr/bin:/bin", "HOME": "/tmp/someone"])
-        #expect(path == ["/usr/bin", "/bin", "/tmp/someone/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"])
+        #expect(path == ["/usr/bin", "/bin", "/tmp/someone/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/tmp/someone/.opencode/bin"])
     }
 
     @MainActor @Test func testBridgeIsGatedUntilToolsExist() async {
@@ -109,7 +114,7 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
     @MainActor @Test func testLaunchShowsTheSheetWhenLocalChecksFail() async {
         let previous = SetupCheck.passed
         defer { SetupCheck.passed = previous }
-        let model = SetupModel { _ in report(agent: .missing("Install Claude Code or Codex, then sign in.")) }
+        let model = SetupModel { _ in report(agent: .missing("Install Claude Code, Codex, or OpenCode 2.")) }
         await model.launch()
         #expect(model.presented && !model.passed)
     }

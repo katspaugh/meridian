@@ -282,7 +282,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             with self.subTest(provider=provider):
                 key = self.register(key="term-" + provider, provider=provider)
                 with patch.object(streams.shutil, "which", side_effect=lambda name: "/bin/" + name), \
-                     patch.object(streams.shutil, "copyfile"), patch.object(streams, "run") as run:
+                     patch.object(streams.shutil, "copyfile"), patch.object(streams, "run", return_value="opencode v2.5.1") as run:
                     streams.launch(key)
                 args = run.call_args.args[0]
                 options = run.call_args.kwargs
@@ -291,13 +291,35 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                 self.assertEqual(options['env']['MERIDIAN_TERMINAL'], key)
                 self.assertEqual(options['env']['BEADS_DIR'], str(self.root / '.beads'))
                 self.assertIn(str(streams.TERMINALS / key), args)
-                if provider == 'codex':
-                    self.assertEqual(args[-2:], ['codex-run', key])
+                if provider in ('codex', 'opencode'):
+                    self.assertEqual(args[-2:], [provider + '-run', key])
                 if provider == 'agy':
                     self.assertEqual(args[-2:], ['agy-run', key])
                     self.assertIn('meridian', json.loads((self.root / 'gemini' / 'hooks.json').read_text()))
                 if provider == 'claude':
                     self.assertIn(key, args[args.index('--settings') + 1])
+
+    def test_opencode_unsupported_cli_leaves_no_new_tab(self):
+        with patch.object(streams.shutil, "which", return_value="/bin/opencode"), \
+             patch.object(streams, "run", return_value="opencode v1.2.1") as run:
+            with self.assertRaisesRegex(ValueError, "version 2"):
+                streams.add_terminal(self.parent["id"], "opencode")
+        self.assertEqual(run.call_args.args[0], ["opencode", "--version"])
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM workstream_terminals WHERE provider='opencode'").fetchone()[0], 0)
+
+    def test_opencode_late_reply_does_not_review_another_session_or_closed_tab(self):
+        import opencode_session
+        key = self.register(provider="opencode", sid="ses_current")
+        reply = dict(state="Review", detail="Finished")
+        with streams.database() as db:
+            streams.manager_store.set_setting(db, "opencode_launch:" + key, "new")
+        with patch.object(streams, "capture_handoff") as capture:
+            opencode_session.event(streams, key, "ses_previous", "new", reply)
+            opencode_session.event(streams, key, "ses_current", "old", reply)
+            streams.mark_terminal_closed(key)
+            opencode_session.event(streams, key, "ses_current", "new", reply)
+            capture.assert_not_called()
 
     def guide_of(self, args):
         if "--append-system-prompt" in args:
@@ -474,7 +496,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                 key = self.register(key="color-" + provider, provider=provider)
                 with patch.dict(os.environ, NO_COLOR="1", CODEX_CI="1"), \
                      patch.object(streams.shutil, "which", side_effect=lambda name: "/bin/" + name), \
-                     patch.object(streams.shutil, "copyfile"), patch.object(streams, "run") as run:
+                     patch.object(streams.shutil, "copyfile"), patch.object(streams, "run", return_value="opencode v2.5.1") as run:
                     streams.launch(key)
                 env = run.call_args.kwargs['env']
                 self.assertIsNone(env.get('NO_COLOR'))
@@ -1157,7 +1179,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
     def test_agent_context_lets_claude_post_to_linear_and_keeps_codex_drafts(self):
         context = streams.agent_context(self.parent['id'], "UserPromptSubmit")
         self.assertIn("In Claude Code, you may post Linear", context)
-        self.assertIn("In Codex or Antigravity, every Linear write is a draft", context)
+        self.assertIn("In Codex, Antigravity, or OpenCode, every Linear write is a draft", context)
         self.assertNotIn("holds it in a permission prompt", context)
         self.assertIn("GitHub", context)
 

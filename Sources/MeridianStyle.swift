@@ -112,6 +112,7 @@ extension Stream {
             case "codex": return "Codex"
             case "claude": return "Claude"
             case "agy": return "Antigravity"
+            case "opencode": return "OpenCode"
             default: return "Terminal"
             }
         }.joined(separator: " + ")

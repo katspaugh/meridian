@@ -26,11 +26,11 @@ private func colours(_ image: NSImage) -> (painted: Int, warm: Int, blue: Int) {
     return result
 }
 
-@Test(arguments: ["claude", "codex", "agy"])
+@Test(arguments: ["claude", "codex", "agy", "opencode"])
 func everyAgentHasItsOwnArtwork(provider: String) throws {
     let image = try #require(AgentIcon.artwork(provider))
     #expect(image.size == NSSize(width: 16, height: 16))
-    for other in ["claude", "codex", "agy"] where other != provider {
+    for other in ["claude", "codex", "agy", "opencode"] where other != provider {
         #expect(image.tiffRepresentation != AgentIcon.artwork(other)?.tiffRepresentation)
     }
 }
@@ -92,6 +92,7 @@ func plusMenuShowsAntigravitysLogo() throws {
     let items = try openMenuItems(WorkstreamTerminalBar(terminals: [], selectedID: "", switching: false, canAdd: true,
                                                         select: { _ in }, add: { _ in }, close: { _ in }))
     #expect(items.map(\.title).contains("Claude"))
+    #expect(items.first { $0.title == "OpenCode" }?.image != nil)
     let image = try #require(items.first { $0.title == "Antigravity" }?.image)
     #expect(image.size == NSSize(width: 16, height: 16))
     #expect(!image.isTemplate)

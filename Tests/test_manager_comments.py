@@ -462,7 +462,7 @@ class CommentTests(Fixture):
         self.rows[0]['links'] = [dict(url=url)]
         with patch.object(manager, 'tell', return_value=True) as tell:
             self.follow()
-        self.assertIn('In Codex or Antigravity, draft', tell.call_args.args[2])
+        self.assertIn('In Codex, Antigravity, or OpenCode, draft', tell.call_args.args[2])
         self.assertIn('in Claude Code, you may post it directly', tell.call_args.args[2])
         self.assertIn('Comment: ' + item['url'], tell.call_args.args[2])
 

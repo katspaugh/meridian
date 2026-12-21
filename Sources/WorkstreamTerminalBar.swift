@@ -124,6 +124,9 @@ struct WorkstreamTerminalBar: View {
                 Button { add("codex") } label: {
                     Label { Text("Codex") } icon: { AgentIcon(provider: "codex") }
                 }
+                Button { add("opencode") } label: {
+                    Label { Text("OpenCode") } icon: { AgentIcon(provider: "opencode") }
+                }
                 Button { add("agy") } label: {
                     Label { Text("Antigravity") } icon: { AgentIcon(provider: "agy") }
                 }

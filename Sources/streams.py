@@ -54,7 +54,7 @@ ROOT, previous_root = meridian_paths.data_root()
 # The bundled bd must win over any other copy: every Meridian terminal shares one task database.
 if helper_dir():
     os.environ["PATH"] = os.pathsep.join([str(helper_dir()), os.environ["PATH"]])
-os.environ["PATH"] += os.pathsep + os.pathsep.join(map(str, [Path.home()/".local/bin", "/opt/homebrew/bin", "/usr/local/bin"]))
+os.environ["PATH"] += os.pathsep + os.pathsep.join(map(str, [Path.home()/".local/bin", "/opt/homebrew/bin", "/usr/local/bin", Path.home()/".opencode/bin"]))
 SOCKET, TERMINALS, previous_terminals = meridian_paths.terminal_paths(ROOT, previous_root)
 LEGACY_TMUX = ["tmux", "-L", SOCKET]
 
@@ -108,9 +108,9 @@ def bridge_lock():
         yield
 
 
-PROVIDERS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "shell": "Terminal"}
+PROVIDERS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "opencode": "OpenCode", "shell": "Terminal"}
 # Agents that run in a workstream terminal. Questions, reviews and bots run only on Claude Code or Codex.
-AGENTS = ("claude", "codex", "agy")
+AGENTS = ("claude", "codex", "agy", "opencode")
 KINDS = ("build", "question")
 RESEARCHER_GUIDE = """You are Meridian's Researcher. The owner asked a question about this codebase; answer it.
 Read the code, its Git history and its documentation. Cite files and lines for your claims, separate what you
@@ -221,12 +221,12 @@ def question_folder(folder):
     return metadata
 
 
-AGY_REVIEW = "Review requests and their sub-workstreams run on Claude Code or Codex."
+RESTRICTED_REVIEW = "Review requests and their sub-workstreams run on Claude Code or Codex."
 
 
 def review_chain(db, stream):
     """Whether `stream`, or a stream it was split from, checks out a pull request under review. Its own
-    .agents hooks would run there, and agy cannot skip them as Claude Code does with --setting-sources."""
+    project settings may contain hooks or plugins. Only the supported review agents may run there."""
     seen = set()
     while stream and stream not in seen:
         if manager_reviews.review_stream(db, stream):
@@ -242,12 +242,12 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
         raise ValueError("Unknown agent.")
     if kind not in KINDS:
         raise ValueError("Unknown workstream kind.")
-    if kind == "question" and provider == "agy":
+    if kind == "question" and provider not in ("claude", "codex"):
         raise ValueError("Questions run on Claude Code or Codex, which Meridian can keep read-only.")
-    if provider == "agy" and (extra_metadata or {}).get("parentStream"):
+    if provider in ("agy", "opencode") and (extra_metadata or {}).get("parentStream"):
         with database() as db:
             if review_chain(db, extra_metadata["parentStream"]):
-                raise ValueError(AGY_REVIEW)
+                raise ValueError(RESTRICTED_REVIEW)
     folder = Path(folder).expanduser().resolve()
     if not folder.is_dir():
         raise ValueError("Choose an existing folder.")
@@ -685,16 +685,16 @@ def researcher_settings(payload=None):
 
 def add_terminal(parent, provider):
     if provider not in PROVIDERS:
-        raise ValueError("Choose a plain terminal, Claude, Codex, or Antigravity.")
+        raise ValueError("Choose a plain terminal, Claude, Codex, Antigravity, or OpenCode.")
     issue, _ = terminal_issue(parent, allow_closed=True)
     if issue["id"] != parent or issue["status"] == "closed":
         raise ValueError("Reopen this workstream before adding a terminal.")
     if issue["metadata"].get("kind") == "question":
         raise ValueError("Questions are read-only and take no other terminals. Use Build this to start a workstream that can change files.")
-    if provider == "agy":
+    if provider in ("agy", "opencode"):
         with database() as db:
             if review_chain(db, parent):
-                raise ValueError(AGY_REVIEW)
+                raise ValueError(RESTRICTED_REVIEW)
     key = "term-" + uuid.uuid4().hex[:16]
     with database() as db:
         count = db.execute("SELECT count(*) FROM workstream_terminals WHERE stream=? AND provider=?", (parent, provider)).fetchone()[0]
@@ -838,7 +838,7 @@ Refresh both fields whenever the blocker changes. When resuming, clear them with
 A blocked task stays blocked until you change it: closing its prerequisite, the owner fixing the problem, or a newer task replacing it does not clear it. When the owner says a blocker is resolved, a prerequisite closes, or the work moves to another task, resume the blocked task or close it with a reason in that same turn.
 Close finished children with bd close CHILD --reason "outcome and verification". Before handing back, reconcile the remaining tasks, including each blocked one, and leave enough notes to resume.
 When you open or change a PR (including pushing commits), or work with a GitHub or Linear issue, register its canonical URL with the workstream by running {link_command} URL. Resolve the PR URL with gh pr view when needed.
-Linear syncs to Slack. In Claude Code, you may post Linear comments, replies, issue edits, status changes and new issues directly. In Codex or Antigravity, every Linear write is a draft until the user approves its exact text: show the draft in your reply and make the call only after the user approves it. GitHub comments and replies may be posted directly.
+Linear syncs to Slack. In Claude Code, you may post Linear comments, replies, issue edits, status changes and new issues directly. In Codex, Antigravity, or OpenCode, every Linear write is a draft until the user approves its exact text: show the draft in your reply and make the call only after the user approves it. GitHub comments and replies may be posted directly.
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
     guide += workstream_review.HANDOFF_GUIDE
@@ -1252,8 +1252,8 @@ def streams(*, created=None):
             runtime[key] = workstream_review.prompt_state(state, detail), detail
             if providers.get(key) == "shell":
                 continue
-            if providers.get(key) == "agy":
-                # agy reports no subagents to Meridian, and its transcript is not Claude's.
+            if providers.get(key) in ("agy", "opencode"):
+                # Neither provider supplies Claude-style subagent transcripts.
                 agents[key] = []
                 continue
             if providers.get(key) == "codex":
@@ -1368,6 +1368,15 @@ def terminal_environment(**extra):
     # A tool shell marks itself non-interactive; a Meridian PTY is an interactive terminal.
     # An agy hook's launch token belongs to the one agy process Meridian started with it.
     for name in ("NO_COLOR", "CODEX_CI", *agy_session.ENVIRONMENT):
+        env.pop(name, None)
+    field = env.pop("MERIDIAN_OC_CONFIG_FIELD", None)
+    previous = env.pop("MERIDIAN_OC_PREVIOUS_CONFIG", None)
+    if field in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"):
+        if previous is None:
+            env.pop(field, None)
+        else:
+            env[field] = previous
+    for name in ("MERIDIAN_OC_LAUNCH", "MERIDIAN_OC_SESSION", "MERIDIAN_OC_BRIDGE", "MERIDIAN_OC_PYTHON"):
         env.pop(name, None)
     # Agents never hold the Linear key: their Linear writes go through tools the owner approves.
     env.pop("LINEAR_API_KEY", None)
@@ -1714,20 +1723,28 @@ def launch(key, *, created=None):
                  sys.executable,str(Path(__file__).resolve()),"codex-run",key, *startup],
                 cwd=folder,env=env,stdin=subprocess.DEVNULL)
             return
-        if provider == "agy":
-            if not shutil.which("agy"):
-                raise ValueError("Install the Antigravity CLI (agy) and check the workstream folder.")
+        if provider in ("agy", "opencode"):
             if question:
                 raise ValueError("Questions run on Claude Code or Codex. Start this question again with one of them.")
             with database() as db:
                 if review_chain(db, issue["id"]):
-                    raise ValueError(AGY_REVIEW)
+                    raise ValueError(RESTRICTED_REVIEW)
+            if provider == "opencode":
+                if not shutil.which(provider):
+                    raise ValueError("Install the OpenCode 2 CLI to start this terminal.")
+                version = run([provider, "--version"], env=env, timeout=10)
+                if not re.fullmatch(r"(?:opencode\s+)?v?2\.\d+\.\d+(?:[-+]\S+)?", version, re.I):
+                    raise ValueError("Update the OpenCode CLI to version 2 to start this terminal.")
+            if provider == "agy" and not shutil.which("agy"):
+                raise ValueError("Install the Antigravity CLI (agy) and check the workstream folder.")
             # Before the process starts, so a broken hooks file is reported here rather than in the terminal.
-            agy_session.install_hooks()
+            if provider == "agy":
+                agy_session.install_hooks()
             with database() as db:
-                db.execute("INSERT OR IGNORE INTO activity VALUES (?,NULL,'Ready','Opening Antigravity.',NULL)", (key,))
+                db.execute("INSERT OR IGNORE INTO activity VALUES (?,NULL,'Ready',?,NULL)",
+                           (key, f"Opening {PROVIDERS[provider]}."))
             run(["dtach", "-n", str(TERMINALS / key), "-r", "winch", sys.executable, str(Path(__file__).resolve()),
-                 "terminal-run", key, sys.executable, str(Path(__file__).resolve()), "agy-run", key],
+                 "terminal-run", key, sys.executable, str(Path(__file__).resolve()), provider + "-run", key],
                 cwd=folder, env=env, stdin=subprocess.DEVNULL)
             return
         claude = shutil.which("claude")
@@ -2084,6 +2101,23 @@ def main(action, *args):
         with database() as db:
             codex_session.run(key, db, terminal_directory(), ROOT/".beads", guide, capture_handoff,
                               read_only=read_only, prompt=prompt)
+        return
+    if action == "opencode-run":
+        import opencode_session
+        key, = args
+        issue, provider = terminal_issue(key)
+        with database() as db:
+            if provider != "opencode" or manager_store.is_question(db, issue["id"]) or review_chain(db, issue["id"]):
+                raise ValueError("OpenCode requires a build workstream.")
+            prompt = None
+            if key == issue["id"]:
+                prompt = linear.initial_prompt(db, key) or substreams.initial_prompt(db, key) or first_prompt(issue)
+        guide = agent_context(key, "SessionStart", metadata=issue["metadata"])
+        opencode_session.start(sys.modules[__name__], key, guide, prompt)
+        return
+    if action == "opencode-event":
+        import opencode_session
+        opencode_session.event(sys.modules[__name__], *args, json.load(sys.stdin))
         return
     if action == "agy-run":
         key, = args

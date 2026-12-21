@@ -1373,7 +1373,10 @@ struct NewStream: View {
                 Text("Claude Code").tag("claude")
                 Text("Codex CLI").tag("codex")
                 // Questions stay read-only only on Claude Code and Codex.
-                if !question { Text("Antigravity").tag("agy") }
+                if !question {
+                    Text("OpenCode").tag("opencode")
+                    Text("Antigravity").tag("agy")
+                }
             }.pickerStyle(.segmented)
             if question {
                 TextField("Question", text: $questionText, prompt: Text("What do you want to know about this code?"),

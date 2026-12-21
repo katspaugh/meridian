@@ -497,7 +497,8 @@ def _tellable(bridge, terminal, expected_session):
     with transaction(bridge) as db:
         row = db.execute("""SELECT t.provider, a.state, a.session, a.detail FROM workstream_terminals t JOIN activity a ON a.id=t.id
                             WHERE t.id=?""", (terminal,)).fetchone()
-        if not row or row[0] not in ("claude", "codex", "agy") or workstream_review.prompt_state(row[1], row[3]) not in TELLABLE:
+        if (not row or row[0] not in ("claude", "codex", "agy", "opencode")
+                or workstream_review.prompt_state(row[1], row[3]) not in TELLABLE):
             return None
         if expected_session and (row[2] != expected_session or row[1] != "Review"):
             return None
@@ -887,7 +888,7 @@ def message_action(bridge, message_id, revision, action, index=None, owner=True)
         button = buttons[index]
         if action == 'tell':
             terminal = next((t for t in row.get('terminals', []) if t['id'] == button['terminal']), None)
-            if not terminal or terminal.get('state') not in TELLABLE or terminal.get('provider') not in ('claude', 'codex', 'agy'):
+            if not terminal or terminal.get('state') not in TELLABLE or terminal.get('provider') not in ('claude', 'codex', 'agy', 'opencode'):
                 return False
         if action == 'save':
             if store.project_key(row) != item['project']:
@@ -979,7 +980,7 @@ def ready_buttons(row, url, keep=''):
     """The ready card's terminal and buttons from the row's current terminals, in the form accept_messages stores.
     A card keeps the terminal it names while that one is live, so a tab going busy and idle never changes the
     card's buttons (and revision) under the owner's click."""
-    agents = [t for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex', 'agy')]
+    agents = [t for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex', 'agy', 'opencode')]
     kept = [t for t in agents if t['id'] == keep and t.get('live')]
     # Otherwise Merge goes to an agent that can take it now, so an offline first tab never hides a live one.
     ready = [t for t in agents if t.get('live') and t.get('state') in TELLABLE]
