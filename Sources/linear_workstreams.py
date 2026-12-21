@@ -288,7 +288,7 @@ def share(db, api, stream, pr, verified, remaining):
         raise ValueError("Linear could not save the review handoff.")
 
 
-def command(bridge, action, args, api):
+def command(bridge, action, args, api, *, start=False):
     if action in ("linear-preview", "linear-start"):
         ref = reference(args[0])
         if not ref:
@@ -317,10 +317,16 @@ def command(bridge, action, args, api):
                 key = found["id"]
                 if found["status"] == "closed":
                     bridge.bd("reopen", key)
+            elif start:
+                created = bridge.create_stream(issue["title"], folder, issue["url"], provider, issue["id"],
+                                               return_issue=True)
+                key = created["id"]
             else:
                 key = bridge.create_stream(issue["title"], folder, issue["url"], provider, issue["id"])
             with bridge.database() as db:
                 save(db, key, issue)
+            if start and not found:
+                return bridge.start_created(created)
         return key
 
     stream = args[0]

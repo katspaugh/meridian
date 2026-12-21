@@ -131,6 +131,33 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertIn("Could not fetch main from origin. Tell the owner in your first reply.", context)
         prompt = streams.agent_context(key, "UserPromptSubmit")
         self.assertNotIn("Meridian linked", prompt)
+        self.assertEqual([call.args[0] for call in streams.bd.call_args_list], ["show", "list"])
+
+    def test_codex_startup_reads_parent_once_and_keeps_context(self):
+        key = self.register()
+        self.parent["metadata"].update(sharedLinks=["node_modules"], repository="/repo")
+        with patch.object(streams.codex_session, "run") as run:
+            streams.main("codex-run", key)
+        guide = run.call_args.args[4]
+        self.assertIn("node_modules", guide)
+        self.assertIn(self.child["title"], guide)
+        self.assertEqual([call.args[0] for call in streams.bd.call_args_list], ["show", "list"])
+
+    def test_supervisor_rechecks_closed_terminal_without_beads(self):
+        key = self.register()
+        streams.mark_terminal_closed(key)
+        with patch.object(streams.subprocess, "run") as run, self.assertRaisesRegex(ValueError, "closed"):
+            streams.run_terminal(key, ["codex"])
+        run.assert_not_called()
+        streams.bd.assert_not_called()
+
+    def test_new_build_metadata_cannot_override_a_question(self):
+        key = self.register(self.parent["id"])
+        with streams.database() as db:
+            streams.manager_store.mark_question(db, key)
+        with patch.object(streams.codex_session, "run") as run, self.assertRaisesRegex(ValueError, "build"):
+            streams.main("codex-run", key, json.dumps(self.parent["metadata"]))
+        run.assert_not_called()
 
     def test_blocker_details_reach_app_and_update_when_resolved(self):
         self.child.update(status="blocked", notes="Older progress notes", metadata={
@@ -950,6 +977,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         with patch.object(streams.signal, 'signal'), patch.object(streams.os, 'isatty', return_value=False), \
              patch.object(streams.subprocess, 'run', side_effect=execute):
             streams.run_terminal(key, ['claude'])
+        streams.bd.assert_not_called()
         self.assertEqual(commands[0], ['claude'])
         self.assertEqual(commands[1][-1], '-l')
         self.assertNotIn(key, [t['id'] for t in streams.streams()[0]['terminals']])
@@ -1148,10 +1176,82 @@ class WorktreeCreationTests(unittest.TestCase):
             self.created.append(dict(id=key, title=args[args.index('--title') + 1], status='open', metadata=metadata,
                                      external_ref=args[args.index('--external-ref') + 1] if '--external-ref' in args else '',
                                      description=args[args.index('--description') + 1] if '--description' in args else ''))
-            return key
+            return json.dumps(self.created[-1]) if '--json' in args else key
         if args[0] == 'show':
             return json.dumps([next(i for i in self.created if i['id'] == args[1])])
         return json.dumps(self.created)
+
+    def start(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            streams.main('start', *args)
+        return json.loads(out.getvalue())
+
+    def test_start_creates_and_launches_with_one_beads_call(self):
+        with streams.database() as db:
+            db.execute("INSERT INTO current_blockers VALUES ('other','child','Step',NULL,NULL,'[]',0)")
+        live = set()
+        run = streams.run
+
+        def launch(args, **kwargs):
+            if args[0] != "dtach":
+                return run(args, **kwargs)
+            key = args[args.index("codex-run") + 1]
+            with streams.database() as db:
+                self.assertEqual(streams.manager_store.setting(db, "project:" + key), str(self.repo))
+            with patch.object(streams.codex_session, "run") as codex:
+                streams.main(*args[args.index("codex-run"):])
+                self.assertIn("Open child tasks at session start:\n(none)", codex.call_args.args[4])
+            live.add(key)
+
+        with patch.object(streams, "terminals", side_effect=lambda: live.copy()), \
+                patch.object(streams, "legacy_sessions", return_value=set()), \
+                patch.object(streams.shutil, "which", return_value="/bin/agent"), \
+                patch.object(streams, "run", side_effect=launch):
+            result = self.start("create", "", str(self.repo), "", "codex")
+            self.assertEqual([call.args[0] for call in streams.bd.call_args_list], ["create"])
+            key = self.created[0]["id"]
+            self.assertEqual(live, {key})
+            self.assertEqual(result["stream"]["terminals"][0]["terminalSocket"], str(streams.TERMINALS / key))
+            with streams.database() as db:
+                self.assertEqual(db.execute("SELECT stream FROM current_blockers").fetchall(), [("other",)])
+            self.assertEqual(result, dict(id=key, stream=streams.streams()[0]))
+
+    def test_failed_launch_returns_new_workstream_and_error(self):
+        with patch.object(streams, "terminals", return_value=set()), \
+                patch.object(streams, "legacy_sessions", return_value=set()), \
+                patch.object(streams.shutil, "which", return_value=None):
+            result = self.start("create", "", str(self.repo), "", "codex")
+        self.assertIn("Reinstall Meridian", result["error"])
+        self.assertEqual(result["id"], self.created[0]["id"])
+        self.assertFalse(result["stream"]["live"])
+        self.assertTrue(Path(result["stream"]["folder"]).is_dir())
+
+    def test_start_existing_github_match_does_not_launch(self):
+        with patch.object(streams, "linked_stream", return_value="mx-existing"), \
+                patch.object(streams, "launch") as launch:
+            result = self.start("github-open", "https://github.com/example/project/issues/1", "", "codex")
+        self.assertEqual(result, dict(id="mx-existing", existing=True))
+        launch.assert_not_called()
+
+    def test_start_linear_saves_prompt_before_launch_and_reuses_match(self):
+        issue = dict(id="issue-id", title="Fix the toolbar", identifier="APP-1",
+                     url="https://linear.app/team/issue/APP-1", description="Narrow window",
+                     discussion=[], status="Todo", assignee="Kim")
+        def launch(key, *, created):
+            with streams.database() as db:
+                self.assertIn(issue["description"], streams.linear.initial_prompt(db, key))
+
+        with patch.object(streams.linear, "fetch", return_value=issue), \
+                patch.object(streams, "launch", side_effect=launch) as started, \
+                patch.object(streams, "terminals", return_value=set()), \
+                patch.object(streams, "legacy_sessions", return_value=set()):
+            args = ["APP-1", str(self.repo), "codex", "", issue["id"], "0"]
+            result = streams.linear.command(streams, "linear-start", args, None, start=True)
+            self.assertEqual(result["stream"]["primary"]["id"], issue["id"])
+            args[3] = result["id"]
+            self.assertEqual(streams.linear.command(streams, "linear-start", args, None, start=True), result["id"])
+            started.assert_called_once()
 
     def test_each_provider_gets_a_distinct_worktree_and_branch(self):
         (self.repo / 'app' / 'file.txt').write_text('uncommitted\n')

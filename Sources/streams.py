@@ -237,7 +237,7 @@ def review_chain(db, stream):
 
 
 def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
-                  kind="build", from_question=None, origin="manual", extra_metadata=None):
+                  kind="build", from_question=None, origin="manual", extra_metadata=None, return_issue=False):
     if provider not in AGENTS:
         raise ValueError("Unknown agent.")
     if kind not in KINDS:
@@ -260,14 +260,10 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
         metadata["fromQuestion"] = from_question
     metadata.update(extra_metadata or {})
     try:
-        key = bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
-                 "--metadata", json.dumps(metadata), "--silent",
-                 *(["--description", brief] if brief else []),
-                 *(["--external-ref", reference.strip()] if reference.strip() else []))
-        if kind == "question":
-            with database() as db:
-                manager_store.mark_question(db, key)
-        return key
+        result = bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
+                    "--metadata", json.dumps(metadata), "--json" if return_issue else "--silent",
+                    *(["--description", brief] if brief else []),
+                    *(["--external-ref", reference.strip()] if reference.strip() else []))
     except Exception as error:
         if metadata.get("worktreeRoot"):
             try:
@@ -281,11 +277,18 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
             except ValueError as cleanup:
                 raise ValueError(f"{error}\nWorktree cleanup needs attention: {metadata['worktreeRoot']}\n{cleanup}") from error
         raise
+    # Once Beads has saved the issue, a reporting failure must never remove its checkout.
+    if return_issue:
+        result = json.loads(result)
+    if kind == "question":
+        with database() as db:
+            manager_store.mark_question(db, result["id"] if return_issue else result)
+    return result
 
 
-def create_action(args):
+def create_action(args, *, return_issue=False):
     """create TITLE FOLDER REFERENCE [PROVIDER [LINEAR_ID]] [--question] [--brief TEXT] [--from-question ID]"""
-    positional, options = [], {}
+    positional, options = [], dict(return_issue=return_issue)
     items = iter(args)
     for arg in items:
         if arg == "--question":
@@ -308,7 +311,8 @@ def create_action(args):
         raise ValueError("Build this starts a workstream from a question.")
     if positional and not positional[0].strip():
         positional[0] = question["title"]
-    key = create_stream(*positional, **options)
+    created = create_stream(*positional, **options)
+    key = created["id"] if return_issue else created
     # The new workstream exists from here on; a failed link or close must not lose it.
     try:
         bd("update", source, "--set-metadata", "builtAs=" + key)
@@ -321,7 +325,7 @@ def create_action(args):
             close_terminal(source)
     except Exception as error:  # A busy database or a vanished terminal must not fail the new workstream.
         trace.record(f"question {source} stop failed type={type(error).__name__}")
-    return key
+    return created
 
 
 def build_from_question(key):
@@ -356,7 +360,8 @@ def linked_stream(url):
         return min(matches, key=lambda row: row['state'] == 'Done')['id']
 
 
-def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_create=None, origin="manual"):
+def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_create=None, origin="manual",
+                       start=False):
     """Return the workstream for a PR or issue, creating it if none is linked. With new_only, return None
     instead of an existing workstream, so a caller never mistakes it for one it created."""
     url = links.github_item(url)
@@ -398,10 +403,32 @@ def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_
         existing = linked_stream(url)
         if existing:
             return None if new_only else existing
-        key = create_stream(item['title'], folder, url, provider, start_commit=commit, brief=brief, origin=origin)
+        created = create_stream(item['title'], folder, url, provider, start_commit=commit, brief=brief, origin=origin,
+                                return_issue=start)
         if on_create:
-            on_create(key)
-        return key
+            on_create(created["id"] if start else created)
+        return start_created(created) if start else created
+
+
+def print_start(result):
+    print(json.dumps(dict(id=result, existing=True) if isinstance(result, str) else result))
+
+
+def start_created(issue):
+    """Launch and return the new row under the creation lock. A launch failure still leaves a usable stream."""
+    key = issue["id"]
+    result = dict(id=key)
+    try:
+        launch(key, created=issue)
+    except Exception as error:
+        trace.record(f"launch failed type={type(error).__name__}")
+        result["error"] = str(error)
+    try:
+        result["stream"], = streams(created=issue)
+    except Exception as error:
+        # The app can recover with a normal refresh. Never ask it to repeat creation.
+        trace.record(f"new workstream snapshot failed type={type(error).__name__}")
+    return result
 
 
 def register_original(db, issue):
@@ -418,19 +445,27 @@ def terminal_owner(key):
     return row[0] if row else key
 
 
-def terminal_issue(key, allow_closed=False):
+def registered_provider(db, key, parent, allow_closed=False):
+    row = db.execute("SELECT provider FROM workstream_terminals WHERE id=? AND stream=?", (key, parent)).fetchone()
+    if not allow_closed and db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone():
+        raise ValueError("This terminal is closed.")
+    if not row:
+        raise ValueError("Unknown terminal.")
+    return row[0]
+
+
+def terminal_issue(key, allow_closed=False, *, created=None):
     parent = terminal_owner(key)
-    issue = json.loads(bd("show", parent, "--json"))[0]
+    issue = created if created is not None else json.loads(bd("show", parent, "--json"))[0]
     if issue.get("parent") or not (issue.get("metadata") or {}).get("folder"):
         raise ValueError("Not a workstream.")
     with database() as db:
         register_original(db, issue)
-        row = db.execute("SELECT provider FROM workstream_terminals WHERE id=? AND stream=?", (key, parent)).fetchone()
-        if not allow_closed and db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone():
-            raise ValueError("This terminal is closed.")
-    if not row:
-        raise ValueError("Unknown terminal.")
-    return issue, row[0]
+        provider = registered_provider(db, key, parent, allow_closed)
+        if created is not None:
+            # The first session can start before the sidebar has ever listed this workstream.
+            manager_store.set_setting(db, "project:" + parent, manager_store.project_key(issue["metadata"]))
+    return issue, provider
 
 
 def denied_argument(arg, denied):
@@ -694,9 +729,12 @@ def use_shell(key):
 
 def run_terminal(key, command):
     """The PTY outlives its agent; the shell's exit ends the terminal itself."""
-    _, provider = terminal_issue(key)
-    # A question's agent never turns into a writable shell. It stays offline so Start terminal resumes it.
-    question = question_stream(key)
+    # launch already validated the issue and registered the terminal before starting dtach.
+    parent = terminal_owner(key)
+    with database() as db:
+        provider = registered_provider(db, key, parent)
+        # A question's agent never turns into a writable shell. Start terminal resumes it.
+        question = manager_store.is_question(db, parent)
     def stop(signum, frame):
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGHUP, stop)
@@ -776,7 +814,7 @@ def beads_prefix():
     return "BEADS_DIR=" + shlex.quote(str(ROOT/".beads")) + " " + shlex.quote(shutil.which("bd") or "bd")
 
 
-def agent_context(key, event):
+def agent_context(key, event, *, metadata=None, new_stream=False):
     key = terminal_owner(key)
     with database() as db:
         if manager_store.is_question(db, key):
@@ -804,17 +842,20 @@ Linear syncs to Slack. In Claude Code, you may post Linear comments, replies, is
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
     guide += workstream_review.HANDOFF_GUIDE
-    guide += substreams.guide(sys.modules[__name__], key, event == "SessionStart")
+    if event == "SessionStart" and metadata is None:
+        try:
+            metadata = json.loads(bd("show", key, "--json"))[0].get("metadata") or {}
+        except (ValueError, IndexError) as error:
+            trace.record(f"worktree guide failed type={type(error).__name__}")
+            metadata = {}
+    guide += substreams.guide(sys.modules[__name__], key, event == "SessionStart", metadata=metadata)
     blockers = []
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
-        children = json.loads(bd("list", "--parent", key, "--all", "--limit", "0", "--json")) or []
+        children = [] if new_stream else json.loads(bd("list", "--parent", key, "--all", "--limit", "0", "--json")) or []
         current = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"]
         guide += "\nOpen child tasks at session start:\n" + ("\n".join(current[:40]) or "(none)")
-        try:
-            guide += worktree_setup.guide(json.loads(bd("show", key, "--json"))[0].get("metadata") or {})
-        except (ValueError, IndexError) as error:  # The setup note is a courtesy; never block the session on it.
-            trace.record(f"worktree guide failed type={type(error).__name__}")
+        guide += worktree_setup.guide(metadata)
         blockers = blocked_children(children, children)
     with database() as db:
         if db.execute("SELECT 1 FROM linear_primary WHERE stream=?", (key,)).fetchone():
@@ -1165,8 +1206,9 @@ def terminals():
     return live
 
 
-def streams():
-    issues = json.loads(bd("list", "--all", "--limit", "0", "--json")) or []
+def streams(*, created=None):
+    """Render the sidebar, or just a newly created issue while its terminal starts."""
+    issues = [created] if created is not None else json.loads(bd("list", "--all", "--limit", "0", "--json")) or []
     attached = terminals()
     live = attached | legacy_sessions()
     with database() as db:
@@ -1183,6 +1225,8 @@ def streams():
                     metadata[field] = str(ROOT / Path(value).relative_to(previous_root))
             register_original(db, issue)
         registry = list(db.execute("SELECT id,stream,provider,title FROM workstream_terminals ORDER BY rowid"))
+        if created is not None:
+            registry = [entry for entry in registry if entry[1] == created["id"]]
         closed = {row[0] for row in db.execute("SELECT id FROM closed_terminals")}
         last_messages = dict(db.execute("""SELECT t.stream, MAX(m.user_prompt_time)
             FROM workstream_terminals t JOIN manager_terminals m ON m.terminal=t.id
@@ -1198,6 +1242,8 @@ def streams():
                 manager_store.mark_question(db, issue['id'])
         sessions = {}
         for key, sid, state, detail, transcript in db.execute("SELECT id,session,state,detail,transcript FROM activity"):
+            if created is not None and key not in providers:
+                continue
             sessions[key] = sid
             runtime[key] = state, detail
             if providers.get(key) == "shell":
@@ -1223,7 +1269,9 @@ def streams():
         prerequisites_closed = {}
         try:
             now = time.time()
-            db.execute("DELETE FROM current_blockers")
+            # Only a complete snapshot can replace other streams' prompt reminders.
+            if created is None:
+                db.execute("DELETE FROM current_blockers")
             parent_of = {i["id"]: i["parent"] for i in issues if i.get("parent") in parents}
             for task, title, reason, action, done in blocked_children([i for i in issues if i["id"] in parent_of], issues):
                 prerequisites_closed[task] = done
@@ -1613,12 +1661,12 @@ def first_prompt(issue):
     return None
 
 
-def launch(key):
+def launch(key, *, created=None):
     if key.startswith('review-'):
         if key not in terminals():
             raise ValueError('This review is available in the workstream inspector.')
         return
-    issue, provider = terminal_issue(key)
+    issue, provider = terminal_issue(key, created=created)
     if issue["status"] == "closed":
         raise ValueError("Reopen this workstream first.")
     if key not in terminals() and key not in legacy_sessions():
@@ -1653,8 +1701,13 @@ def launch(key):
                 raise ValueError("Install Codex CLI and check the workstream folder.")
             with database() as db:
                 db.execute("INSERT OR IGNORE INTO activity VALUES (?,NULL,'Ready','Opening Codex.',NULL)", (key,))
+            # A brand-new build has no tasks yet. Hand off just its metadata to the first
+            # Codex process. Questions and Build this read their private prompt from Beads.
+            startup = []
+            if created is not None and not question and not issue["metadata"].get("fromQuestion"):
+                startup = [json.dumps(issue["metadata"])]
             run(["dtach","-n",str(TERMINALS/key),"-r","winch",sys.executable,str(Path(__file__).resolve()),"terminal-run",key,
-                 sys.executable,str(Path(__file__).resolve()),"codex-run",key],
+                 sys.executable,str(Path(__file__).resolve()),"codex-run",key, *startup],
                 cwd=folder,env=env,stdin=subprocess.DEVNULL)
             return
         if provider == "agy":
@@ -1763,6 +1816,13 @@ def called_by_app():
 
 
 def main(action, *args):
+    # Only the New workstream sheet asks for creation and launch together. Existing matches
+    # still return their ID so the sheet can select a live terminal or reopen one.
+    start = action == "start"
+    if start:
+        action, *args = args
+        if action not in ("create", "github-open", "linear-start"):
+            raise ValueError("Unknown workstream source.")
     if action == "settings":
         import app_settings
         verb, = args
@@ -1783,8 +1843,10 @@ def main(action, *args):
             if not key:
                 raise ValueError("Add your Linear API key in Meridian Settings (⌘,).")
             api = linear.Client(key)
-        result = linear.command(sys.modules[__name__], action, args, api)
-        if result is not None:
+        result = linear.command(sys.modules[__name__], action, args, api, start=start)
+        if start:
+            print_start(result)
+        elif result is not None:
             print(result if isinstance(result, str) else json.dumps(result))
         return
     if action == "usage":
@@ -1978,12 +2040,22 @@ def main(action, *args):
     if action == "terminal-run":
         return run_terminal(args[0], list(args[1:]))
     if action == "codex-run":
-        key, = args
-        issue, _ = terminal_issue(key)
+        key, *startup = args
+        if startup:
+            # Never take the terminal's permissions from a command-line argument.
+            with database() as db:
+                if registered_provider(db, key, key) != "codex" or manager_store.is_question(db, key):
+                    raise ValueError("Expected a new Codex build terminal.")
+            guide = agent_context(key, "SessionStart", metadata=json.loads(startup[0]), new_stream=True)
+            read_only, prompt = False, None
+        else:
+            issue, _ = terminal_issue(key)
+            guide = agent_context(key, "SessionStart", metadata=issue["metadata"])
+            read_only = issue["metadata"].get("kind") == "question"
+            prompt = first_prompt(issue) if key == issue["id"] else None
         with database() as db:
-            codex_session.run(key, db, terminal_directory(), ROOT/".beads", agent_context(key, "SessionStart"), capture_handoff,
-                              read_only=issue["metadata"].get("kind") == "question",
-                              prompt=first_prompt(issue) if key == issue["id"] else None)
+            codex_session.run(key, db, terminal_directory(), ROOT/".beads", guide, capture_handoff,
+                              read_only=read_only, prompt=prompt)
         return
     if action == "agy-run":
         key, = args
@@ -2047,7 +2119,11 @@ def main(action, *args):
         print(json.dumps(workflow_scores.summary(sys.modules[__name__], *args)))
         return
     if action == "github-open":
-        print(open_github_stream(*args))
+        result = open_github_stream(*args, start=start)
+        if start:
+            print_start(result)
+        else:
+            print(result)
         return
     if action == "review-threads":
         print(json.dumps(links.review_threads(*args)))
@@ -2117,7 +2193,10 @@ def main(action, *args):
         if action == "list":
             print(json.dumps(streams()))
         elif action == "create":
-            print(create_action(args))
+            if start:
+                print_start(start_created(create_action(args, return_issue=True)))
+            else:
+                print(create_action(args))
         elif action == "bot-terminal":
             bot, = args
             print(manager_terminal(bot))
@@ -2144,7 +2223,7 @@ if __name__ == "__main__":
             trace.begin(action, sys.argv[2])
         elif action in ("manager-sweep", "manager-chat"):
             trace.begin(action, "-")
-        elif action == "create" or (action == "list" and os.getenv("MERIDIAN_TRACE_REFRESH") == "1"):
+        elif action in ("create", "start") or (action == "list" and os.getenv("MERIDIAN_TRACE_REFRESH") == "1"):
             trace.begin(action, "-")
         main(*sys.argv[1:])
         trace.record("finished")

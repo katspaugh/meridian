@@ -138,7 +138,7 @@ def queued(db, parent):
     return db.execute("SELECT count(*) FROM substream_events WHERE parent=? AND delivered IS NULL", (parent,)).fetchone()[0]
 
 
-def guide(bridge, key, session_start):
+def guide(bridge, key, session_start, *, metadata=None):
     """The part of an agent's context that explains its place in an epic."""
     with bridge.database() as db:
         sub, children_keys = link(db, key), kids(db, key)
@@ -148,7 +148,7 @@ def guide(bridge, key, session_start):
                 f"open it with gh pr create --base {epic}, never against the default branch. "
                 "Do not use AskUserQuestion or plan mode: end your turn with the question as text and your manager "
                 "will answer. Do not create sub-workstreams or merge pull requests.")
-    if not children_keys and not offer(bridge, key, refresh=session_start):
+    if not children_keys and not offer(bridge, key, refresh=session_start, metadata=metadata):
         return ""
     text = (f"\nPrefer sub-workstreams over Task-tool subagents for parallel work that changes code. "
             "Each gets its own worktree, terminal and pull request that the owner can watch. Start one with "
@@ -721,13 +721,13 @@ def duties(bridge, key):
             "sub-workstream's are merged after the owner presses Merge. Escalate to the owner only what you cannot decide.")
 
 
-def offer(bridge, key, refresh=False):
+def offer(bridge, key, refresh=False, *, metadata=None):
     """Whether this workstream may start sub-workstreams. Cached, so a prompt never has to run bd."""
     with bridge.database() as db:
         cached = manager_store.setting(db, "substream_offer:" + key)
     if cached is not None and not refresh:
         return cached == "1"
-    meta = issue(bridge, key).get("metadata") or {}
+    meta = metadata if metadata is not None else issue(bridge, key).get("metadata") or {}
     root = meta.get("worktreeRoot")
     allowed = bool(root and meta.get("worktreeBranch") and not meta.get("parentStream")
                    and links.repository(root, "origin"))

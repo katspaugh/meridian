@@ -180,7 +180,7 @@ enum Bridge {
             p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             p.arguments = [Bundle.main.url(forResource: "streams", withExtension: "py")!.path] + args
             let action = args[0]
-            let traced = traceRefresh || ["create", "open", "view-agent"].contains(action)
+            let traced = traceRefresh || ["start", "create", "open", "view-agent"].contains(action)
             let stream = ["open", "view-agent"].contains(action) ? args[1] : "-"
             let context = "action=\(action) stream=\(stream)"
             if traced { WorkstreamLog.record("\(context) spawning bridge") }
@@ -222,6 +222,12 @@ enum Bridge {
     @Published var loadError = ""
     @Published var pulls = [String: PullRequest]()
     private var refreshID = 0
+    private let run: ([String], Bool) async throws -> Data
+
+    init(run: @escaping ([String], Bool) async throws -> Data = { try await Bridge.run($0, traceRefresh: $1) }) {
+        self.run = run
+    }
+
     /// Merged pull requests no longer change, so only the others are looked up again.
     func refreshPulls(_ urls: [URL]) async {
         let pending = urls.map(\.absoluteString).filter { pulls[$0]?.state != "MERGED" }
@@ -236,7 +242,7 @@ enum Bridge {
         refreshID += 1
         let id = refreshID
         do {
-            let data = try await Bridge.run(["list"], traceRefresh: traced)
+            let data = try await run(["list"], traced)
             guard id == refreshID else { return }
             rows = try JSONDecoder().decode([Stream].self, from: data)
             loadError = ""
@@ -247,9 +253,36 @@ enum Bridge {
         busy = true
         defer { busy = false }
         do {
-            let result = try await Bridge.run(args)
+            let result = try await run(args, false)
             await refresh(traced: ["open", "create"].contains(args[0]))
             return String(decoding: result, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch { self.error = error.localizedDescription; return nil }
+    }
+
+    private struct StartResult: Decodable {
+        let id: String
+        let existing: Bool?
+        let stream: Stream?
+        let error: String?
+    }
+
+    func start(_ args: [String]) async -> (id: String, existing: Bool)? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        do {
+            let data = try await run(["start"] + args, true)
+            let result = try JSONDecoder().decode(StartResult.self, from: data)
+            if let stream = result.stream {
+                // A poll that read the list before creation must not remove the selected row.
+                refreshID += 1
+                rows = [stream] + rows.filter { $0.id != stream.id }
+            } else {
+                // Existing matches need their current tabs. Also recovers a failed first snapshot.
+                await refresh(traced: true)
+            }
+            error = result.error ?? ""
+            return (result.id, result.existing == true)
         } catch { self.error = error.localizedDescription; return nil }
     }
 }
@@ -1476,8 +1509,12 @@ struct NewStream: View {
                validPreview?.closed == true ? "1" : "0"]
             : ["create", "", folder, reference, provider])
         Task {
-            guard let id = await store.perform(args) else { retry += 1; return }
+            guard let (id, existing) = await store.start(args) else { retry += 1; return }
             let row = store.rows.first { $0.id == id }
+            if !existing {
+                created(id, row?.sourceFolder ?? folder, id)
+                return
+            }
             if row?.state == "Done" {
                 created(id, row?.sourceFolder ?? folder, nil)
                 return
