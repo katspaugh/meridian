@@ -100,6 +100,23 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             streams.codex_session.observe_prompts(db, codex, rollout, {'started': 130})
         self.assertEqual(streams.streams()[0]['lastUserMessage'], 125)
 
+    def test_full_list_reconciles_only_abandoned_orphan_workers(self):
+        self.register(self.parent['id'], state='Review')
+        with streams.database() as db:
+            db.executemany("INSERT INTO activity VALUES (?,'s','Working','Running',?)",
+                           [('orphan', str(self.root / 'missing')), ('connected', None),
+                            ('has-transcript', __file__)])
+        self.live.add('connected')
+        streams.streams(created=self.parent)
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT state FROM activity WHERE id='orphan'").fetchone(), ('Working',))
+        row, = streams.streams()
+        self.assertEqual(row['state'], 'Review')
+        self.assertEqual([t['id'] for t in row['terminals']], [self.parent['id']])
+        with streams.database() as db:
+            self.assertEqual(dict(db.execute("SELECT id,state FROM activity WHERE session='s'")),
+                             {'orphan': 'Offline', 'connected': 'Working', 'has-transcript': 'Working'})
+
     def test_existing_activity_migrates_without_changing_session_or_socket(self):
         with streams.database() as db:
             db.execute("INSERT INTO activity VALUES (?,?,?,?,NULL)", (self.parent['id'], "original-session", "Working", "Original"))

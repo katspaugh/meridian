@@ -53,6 +53,8 @@ class ScopeTests(Fixture):
             if path.startswith('notifications'):
                 return [dict(subject=dict(url='https://api.github.com/repos/other/repo/pulls/1')),
                         dict(subject=dict(url='https://api.github.com/repos/Via-PT/via-monorepo/issues/2'))]
+            if path == 'repos/via-pt/via-monorepo/pulls/7':
+                return dict(state='open')
             return []
         rows = [dict(links=[dict(url='https://github.com/katspaugh/meridian/pull/3'), dict(url=URL)])]
         with patch.object(comments, 'gh', side_effect=gh):

@@ -18,6 +18,7 @@ import uuid
 import bot_profiles
 import manager
 import manager_store
+import worktree_setup
 
 NAMES = {"claude": "Fable reviewer", "codex": "Codex reviewer"}
 # Agents whose implementation terminals hand changes to the reviewers above.
@@ -47,6 +48,15 @@ LABELS = {"request": "request", "evidence": "evidence", "files": "files",
 LISTS = {"files", "attachments", "localEvidence"}
 ACTIVE = ("Queued", "Reviewing")
 LIMIT = 2_000_000
+DIFF_TOO_LARGE = "The review diff exceeds 2 MB. Split the change before handing it back."
+CAPTURE_ERROR = "Reviewer could not capture this change: "
+
+
+def prompt_state(state, detail):
+    # Older running agent processes can keep publishing their cached stop result.
+    if state == "Needs you" and (detail or "").startswith(CAPTURE_ERROR):
+        return "Review"
+    return state
 
 
 def initialize(db):
@@ -145,18 +155,27 @@ def git(folder, *args, env=None):
 def start_revision(meta, root):
     """The commit the workstream's own changes are compared against."""
     base = meta.get("worktreeBase")
+    ref = meta.get("worktreeBaseRef") or ""
     if meta.get("epicBranch"):
-        # A sub-workstream may have merged newer epic work; review only its own change.
-        found = subprocess.run(["git", "-C", str(root), "merge-base", "HEAD", "refs/remotes/origin/" + meta["epicBranch"]],
-                               capture_output=True, text=True, timeout=90)
-        if not found.returncode and found.stdout.strip():
-            base = found.stdout.strip()
-    if not base:
-        history = git(root, "reflog", "show", "--format=%H%x09%gs", meta["worktreeBranch"]).decode().splitlines()
-        base = next((line.split("\t")[0] for line in reversed(history) if "\tbranch: Created from " in line), None)
-        if not base:
-            raise ValueError("Cannot determine the starting revision of this older workstream.")
-    return base
+        ref = "origin/" + meta["epicBranch"]
+    else:
+        ref = worktree_setup.output(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or ref
+    upstream = (worktree_setup.output(root, "merge-base", "HEAD", "refs/remotes/" + ref)
+                if ref.startswith("origin/") else None)
+    if not base and meta.get("worktreeBranch"):
+        history = worktree_setup.output(root, "reflog", "show", "--format=%H%x09%gs", meta["worktreeBranch"]) or ""
+        base = next((line.split("\t")[0] for line in reversed(history.splitlines()) if "\tbranch: Created from " in line), None)
+    if upstream:
+        # Keep a later creation point only on the current line of development. After a
+        # checkout or merge the two bases can be siblings, in which case use the PR-side fork point.
+        if (base and base != upstream and not meta.get("epicBranch")
+                and worktree_setup.git(root, "merge-base", "--is-ancestor", upstream, base).returncode == 0
+                and worktree_setup.git(root, "merge-base", "--is-ancestor", base, "HEAD").returncode == 0):
+            return base
+        return upstream
+    if base:
+        return base
+    raise ValueError("Cannot determine the starting revision of this older workstream.")
 
 
 def snapshot(meta, paths, *, revision_only=False, local_evidence=()):
@@ -256,7 +275,8 @@ def capture(bridge, owner, session, reply, current=None):
     try:
         handoff(bridge, owner, parse_handoff(content), expected_session=session, current=current)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
-        return "Needs you", f"Reviewer could not capture this change: {error}"
+        # Capture runs after the agent has stopped. Its prompt can still accept feedback.
+        return "Review", CAPTURE_ERROR + str(error)
     return "Review", body.strip() or "Implementation ready for review."
 
 
@@ -286,7 +306,7 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
         raise ValueError("Choose up to four local recordings or text logs.")
     revision, diff = snapshot(meta, payload.get("files", []), local_evidence=local_evidence)
     if len(diff.encode()) > LIMIT:
-        raise ValueError("The review diff exceeds 2 MB. Split the change before handing it back.")
+        raise ValueError(DIFF_TOO_LARGE)
     stream = issue["id"]
     rules = review_rules(bridge.ROOT, meta)
     implementer_provider, implementer_model = implementer(bridge, owner)

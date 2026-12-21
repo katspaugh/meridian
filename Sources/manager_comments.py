@@ -7,6 +7,7 @@ import os
 import random
 import re
 import subprocess
+import time
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
@@ -92,6 +93,8 @@ def initialize(db):
         (id TEXT PRIMARY KEY, payload TEXT NOT NULL, plan TEXT, done INTEGER NOT NULL DEFAULT 0)''')
     db.execute('''CREATE TABLE IF NOT EXISTS manager_comment_asks
         (comment TEXT PRIMARY KEY NOT NULL, ask INTEGER NOT NULL UNIQUE)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS manager_comment_attempts
+        (comment TEXT PRIMARY KEY, attempted REAL NOT NULL, reason TEXT)''')
 
 
 def stamp():
@@ -254,17 +257,21 @@ def repositories(root):
     return {item.strip().casefold() for item in value if isinstance(item, str) and item.strip()}
 
 
-def github(rows, since, scope=None):
+def github(rows, since, scope=None, pending=(), disposition=None):
     def watched(repo):
         return scope is None or repo.casefold() in scope
 
     me = gh('user')['login']
     targets = {}
-    for row in rows:
-        for link in row.get('links') or []:
-            match = GITHUB.match(link.get('url', ''))
-            if match and watched(match[1]):
-                targets[(match[1], match[3])] = match[2] == 'pull'
+    disposition = {} if disposition is None else disposition
+    by_pull = {}
+    for key, url in pending:
+        by_pull.setdefault(identity(url), []).append(key)
+    urls = [link.get('url', '') for row in rows for link in row.get('links') or []]
+    for url in urls + [url for _, url in pending]:
+        match = GITHUB.match(url)
+        if match and watched(match[1]):
+            targets[(match[1], match[3])] = match[2] == 'pull'
     # Read notifications as well as saved links, so unmatched work can reach the boss.
     failures = []
     try:
@@ -280,8 +287,23 @@ def github(rows, since, scope=None):
     found = []
     for (repo, number), pull in targets.items():
         target = f'https://github.com/{repo}/{"pull" if pull else "issues"}/{number}'
+        saved = by_pull.get(identity(target), [])
         endpoints = [(f'repos/{repo}/issues/{number}/comments?per_page=100', 'comment')]
         if pull:
+            try:
+                state = gh(f'repos/{repo}/pulls/{number}').get('state')
+            except Exception as exc:
+                failures.append((target, getattr(exc, 'kind', 'request')))
+                continue
+            if state == 'closed':  # GitHub REST includes merged PRs in this state.
+                disposition.update(dict.fromkeys(saved, 'retire'))
+                continue
+            if state != 'open':
+                failures.append((target, 'request'))
+                continue
+            for key in saved:
+                if not key.startswith('github:inline:'):
+                    disposition[key] = 'deliver'
             endpoints += [(f'repos/{repo}/pulls/{number}/comments?per_page=100', 'inline'),
                           (f'repos/{repo}/pulls/{number}/reviews?per_page=100', 'review')]
         for path, kind in endpoints:
@@ -290,12 +312,27 @@ def github(rows, since, scope=None):
             except Exception as exc:
                 failures.append((target, getattr(exc, 'kind', 'request')))
                 continue
+            replies = {}
+            if kind == 'inline':
+                threads = {}
+                for item in items:
+                    thread = item.get('in_reply_to_id') or item['id']
+                    threads[str(item['id'])] = thread
+                    if item.get('in_reply_to_id') and (item.get('user') or {}).get('login', '').casefold() == me.casefold():
+                        replies[thread] = max(replies.get(thread, ''), item.get('created_at') or '')
+                for key in saved:
+                    if key.startswith('github:inline:'):
+                        comment, _, version = key[len('github:inline:'):].partition(':')
+                        disposition[key] = 'retire' if replies.get(threads.get(comment), '') > version else 'deliver'
             for item in items:
                 when = item.get('updated_at') or item.get('submitted_at') or item.get('created_at') or ''
                 author = (item.get('user') or {}).get('login', '')
-                if when < since or author == me or not (item.get('body') or '').strip():
+                key = f'github:{kind}:{item["id"]}:{when}'
+                if when and replies.get(item.get('in_reply_to_id') or item['id'], '') > when:
                     continue
-                found.append(dict(id=f'github:{kind}:{item["id"]}:{when}', target=target,
+                if when < since or author.casefold() == me.casefold() or not (item.get('body') or '').strip():
+                    continue
+                found.append(dict(id=key, target=target,
                                   url=item.get('html_url') or target, author=author, body=item['body']))
     if failures:
         raise PartialFetch(found, failures)
@@ -366,10 +403,29 @@ def linear(rows, since):
         after = page['endCursor']
 
 
+DISCUSSION = "(id LIKE 'github:comment:%' OR id LIKE 'github:inline:%' OR id LIKE 'github:review:%')"
+
+
+def retire(db, key):
+    changed = db.execute('UPDATE manager_comments SET done=1 WHERE id=? AND done=0', (key,)).rowcount
+    for ask, in db.execute('SELECT ask FROM manager_comment_asks WHERE comment=?', (key,)).fetchall():
+        store.resolve_asks(db, ask_id=ask)
+    db.execute('DELETE FROM manager_comment_asks WHERE comment=?', (key,))
+    return changed
+
+
 def poll(bridge, rows, transaction):
     """Advance a provider checkpoint only after its complete response is stored."""
     scope = repositories(bridge.ROOT)
-    for name, fetch in (('github', lambda rows, since: github(rows, since, scope)), ('linear', linear)):
+    with transaction(bridge) as db:
+        pending = [(key, json.loads(payload)['target']) for key, payload in db.execute(
+            'SELECT id,payload FROM manager_comments WHERE done=0 AND ' + DISCUSSION)]
+    disposition = {}
+
+    def fetch_github(rows, since):
+        return github(rows, since, scope, pending, disposition)
+
+    for name, fetch in (('github', fetch_github), ('linear', linear)):
         key, now = 'comments_since_' + name, stamp()
         with transaction(bridge) as db:
             since = store.setting(db, key)
@@ -398,7 +454,15 @@ def poll(bridge, rows, transaction):
                 if store.setting(db, 'comments_error_' + name) != message:
                     store.record_event(db, '', '', 'comments', 'unavailable', message)
                 store.set_setting(db, 'comments_error_' + name, message)
+        if name == 'github':
+            with transaction(bridge) as db:
+                for key, _ in pending:
+                    if disposition.get(key) == 'retire':
+                        retire(db, key)
     poll_conflicts(bridge, rows, transaction)
+    # A failed PR lookup or unreadable thread is retried before its saved feedback can wake an agent.
+    return [key for key, target in pending if links.PR.fullmatch(target)
+            and key not in disposition]
 
 
 def recover_ambiguous(db):
@@ -540,12 +604,25 @@ def revisit_setup_asks(db, rows):
         store.resolve_asks(db, ask_id=ask)
 
 
-def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None, classify=True, review_only=False):
+def waiting(db, stream, terminal, keys, trigger, reason):
+    changed = db.executemany('UPDATE manager_comment_attempts SET reason=? WHERE comment=? AND reason IS NOT ?',
+                             [(reason, key, reason) for key in keys]).rowcount
+    if changed:
+        noun = 'feedback item' if trigger == 'comments' else 'review request'
+        subject = f'1 {noun} is' if len(keys) == 1 else f'{len(keys)} {noun}s are'
+        store.record_event(db, stream, terminal, trigger, 'waiting',
+                           f'{subject} waiting ({reason}). Delivery will retry.')
+
+
+def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None, classify=True, review_only=False,
+              *, batch=None, deferred=()):
+    batch = batch or ('all' if classify else 'planned')
     trigger = "reviews" if review_only else "comments"
     bot = "reviews" if review_only else "scout"
     with transaction(bridge) as db:
         if delivery_paused(db, review_only):
             return
+        focused = store.setting(db, 'focus')
         if not review_only:
             recover_ambiguous(db)
             clean_legacy_stream_asks(db, rows)
@@ -564,13 +641,27 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
         scope = (REVIEW_REQUEST + '%', int(review_only))
         if not review_only:
             revisit_setup_asks(db, rows)
-        queue = """SELECT id,payload,plan FROM manager_comments WHERE done=0 AND (id LIKE ?)=?
-                   AND id NOT IN (SELECT comment FROM manager_comment_asks) """
-        pending = (db.execute(queue + "AND plan IS NOT NULL ORDER BY rowid LIMIT 20", scope).fetchall()
-                   + db.execute(queue + "AND plan IS NULL ORDER BY rowid LIMIT 20", scope).fetchall())
+        queue = """SELECT c.id,c.payload,c.plan FROM manager_comments c
+                   LEFT JOIN manager_comment_attempts a ON a.comment=c.id WHERE c.done=0 AND (c.id LIKE ?)=?
+                   AND c.id NOT IN (SELECT comment FROM manager_comment_asks) """
+        if batch == 'before_poll':
+            # Check PR state and thread replies before sending saved GitHub discussion.
+            queue += 'AND NOT ' + DISCUSSION + ' '
+        if deferred:
+            queue += 'AND c.id NOT IN (SELECT value FROM json_each(?)) '
+            scope += (json.dumps(deferred),)
+        order = " ORDER BY COALESCE(a.attempted,0),c.rowid LIMIT 20"
+        pending = []
+        if batch != 'unplanned':
+            pending = db.execute(queue + "AND plan IS NOT NULL" + order, scope).fetchall()
+        if batch in ('all', 'unplanned'):
+            pending += db.execute(queue + "AND plan IS NULL" + order, scope).fetchall()
+        db.executemany("""INSERT INTO manager_comment_attempts(comment,attempted) VALUES (?,?)
+                          ON CONFLICT(comment) DO UPDATE SET attempted=excluded.attempted""",
+                       [(key, time.time()) for key, _, _ in pending])
     unplanned = [json.loads(payload) for _, payload, plan in pending if not plan]
     plans = {}
-    if unplanned and classify:
+    if unplanned:
         context = ('# Trigger: comment\nDecide which external comments need follow-up work. '
                    'Return plans with each comment id, action=ignore for acknowledgements, resolved feedback or chatter, '
                    'or action=follow for actionable requests, questions or review feedback. '
@@ -585,7 +676,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
             if isinstance(plan, dict) and isinstance(plan.get('id'), str) and plan.get('action') in ('ignore', 'follow'):
                 if plan['action'] == 'ignore' or isinstance(plan.get('message'), str) and plan['message'].strip():
                     plans[plan['id']] = plan
-    restarted, deliveries = set(), {}
+    deliveries = {}
     for key, payload, saved_plan in pending:
         item = json.loads(payload)
         matches = matching(rows, item['target'])
@@ -628,11 +719,15 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
         with bridge.bridge_lock():
             current = next((r for r in managed(bridge.streams()) if r['id'] == row['id']), None)
             if current is None:
+                with transaction(bridge) as db:
+                    waiting(db, row['id'], '', [key], trigger, 'workstream is unavailable')
                 continue
             if current.get('state') == 'Done':
                 try:
                     bridge.bd('reopen', row['id'])
                 except Exception:
+                    with transaction(bridge) as db:
+                        waiting(db, row['id'], '', [key], trigger, 'workstream could not reopen')
                     continue
                 with transaction(bridge) as db:
                     store.record_event(db, row['id'], '', trigger, 'reopen', 'Reopened for new feedback.', {'message': message})
@@ -646,30 +741,24 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
         # An idle agent in the same stream can accept feedback even when its sibling is working.
         terminal = min(terminals, key=lambda t: (
             not t.get('live', t.get('state') != 'Offline'),
-            t.get('state') not in ('Review', 'Ready'), t.get('id') in (exclude,), t['id']))
-        if terminal['id'] in restarted:
-            continue
+            t.get('state') not in ('Review', 'Ready'), t.get('id') in (exclude, focused), t['id']))
         action = 'restart' if not terminal.get('live', terminal.get('state') != 'Offline') else 'tell'
+        deliveries.setdefault((row['id'], terminal['id'], action), []).append((key, message))
+    for (stream, terminal, action), batch in deliveries.items():
+        message, summary = '', 'Restart for new comment feedback.'
         if action == 'tell':
-            deliveries.setdefault((row['id'], terminal['id']), []).append((key, message))
-            continue
+            message = (batch[0][1] if len(batch) == 1 else 'Follow up on these comments together:\n\n'
+                       + '\n\n'.join(f'{index}. {body}' for index, (_, body) in enumerate(batch, 1)))
+            summary = f'Follow up on {len(batch)} comment(s).'
         try:
-            reason = act_one(bridge, dict(terminal=terminal['id'], action='restart', message=''),
-                             row['id'], trigger, 'Restart for new comment feedback.', exclude)
-            if reason is None:
-                restarted.add(terminal['id'])
+            reason = act_one(bridge, dict(terminal=terminal, action=action, message=message), stream, trigger,
+                             summary, exclude)
         except Exception:
-            pass
-    for (stream, terminal), batch in deliveries.items():
-        message = (batch[0][1] if len(batch) == 1 else 'Follow up on these comments together:\n\n'
-                   + '\n\n'.join(f'{index}. {body}' for index, (_, body) in enumerate(batch, 1)))
-        try:
-            reason = act_one(bridge, dict(terminal=terminal, action='tell', message=message), stream, trigger,
-                             f'Follow up on {len(batch)} comment(s).', exclude)
-        except Exception:
-            continue
-        if reason is None:
-            with transaction(bridge) as db:
+            reason = 'terminal delivery failed'
+        with transaction(bridge) as db:
+            if reason:
+                waiting(db, stream, terminal, [key for key, _ in batch], trigger, reason)
+            elif action == 'tell':
                 db.executemany('UPDATE manager_comments SET done=1 WHERE id=?', [(key,) for key, _ in batch])
 
 
@@ -683,6 +772,7 @@ def watch(bridge, rows, transaction, brain, untrusted, act_one, exclude=None):
         except BlockingIOError:
             return
         # Deliver already classified feedback before slow network requests or model calls.
-        follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude, classify=False)
-        poll(bridge, rows, transaction)
-        follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude)
+        follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude, batch='before_poll')
+        deferred = poll(bridge, rows, transaction)
+        follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude, batch='planned', deferred=deferred)
+        follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude, batch='unplanned', deferred=deferred)

@@ -139,6 +139,80 @@ class CommentTests(Fixture):
         self.assertEqual(self.done(), 1)
         self.consult.assert_called_once()
 
+    def test_oldest_twenty_cannot_starve_idle_agent_and_wait_event_is_deduplicated(self):
+        self.linked()
+        self.set_activity('t1', 'Needs you')
+        idle = self.stream('w2', terminals=[self.terminal('t2', 'codex', 'Review', stream='w2')])
+        target = 'https://github.com/o/r/pull/42'
+        idle['links'] = [dict(url=target)]
+        self.rows.append(idle)
+        plan = dict(action='follow', message='Check this.')
+        for n in range(20):
+            self.seed(key=f'github:inline:{n}:old', plan=plan)
+        self.seed(key='github:inline:42:new', plan=plan, target=target)
+        for _ in range(3):
+            self.follow()
+        self.assertEqual(self.query('SELECT COUNT(*) FROM manager_comments WHERE done=0'), [(20,)])
+        self.assertEqual([e[3] for e in self.events()], ['waiting', 'tell'])
+        self.assertIn('20 feedback items are waiting', self.events()[0][4])
+        self.assertEqual(self.events()[1][1], 't2')
+
+    def test_legacy_size_failure_delivers_but_real_dialog_stays_blocked(self):
+        import workstream_review as review
+        self.seed(plan=dict(action='follow', message='Fix it.'))
+        self.linked()
+        with self.db() as db:
+            db.execute("UPDATE activity SET state='Needs you',detail=?", (review.CAPTURE_ERROR + review.DIFF_TOO_LARGE,))
+        self.follow()
+        self.assertEqual(self.done(), 1)
+        self.assertIn(b'Fix it.', self.typed()[0])
+
+    def test_retirement_precedes_delivery_and_only_affects_answered_thread(self):
+        old, reply = '2026-12-10T00:00:00Z', '2026-12-12T00:00:00Z'
+        closed = 'https://github.com/o/r/pull/42'
+        self.linked()
+        plan = dict(action='follow', message='Check it.')
+        self.seed(key='github:inline:1:2026-12-09T00:00:00Z', plan=plan)
+        self.seed(key='github:inline:2:' + old, plan=plan)
+        obsolete = self.seed(key='github:review:3:' + old, target=closed, plan=plan)
+        with self.db() as db:
+            comments.ask_for_setup(db, obsolete['id'], '', 'Need a stream', closed, 'scout')
+        def gh(path, paginate=False):
+            if path == 'user':
+                return dict(login='Owner')
+            if path.endswith('/pulls/12'):
+                return dict(state='open')
+            if path.endswith('/pulls/42'):
+                return dict(state='closed')
+            if '/pulls/12/comments?' in path:
+                return [dict(id=i, body='Fix', user=dict(login='reviewer'), updated_at=old) for i in (1, 2)] + [
+                    dict(id=4, body='Done', user=dict(login='owner'), created_at=reply, in_reply_to_id=1)]
+            return []
+        with patch.object(comments, 'gh', side_effect=gh), patch.object(comments, 'linear', return_value=[]):
+            comments.watch(self.bridge, self.rows, manager.transaction, manager.brain, manager.untrusted, manager._act_one)
+        self.assertEqual(self.query('SELECT COUNT(*) FROM manager_comments WHERE done=0'), [(0,)])
+        self.assertEqual(self.events()[-1][4], 'Follow up on 1 comment(s).')
+        self.assertEqual(self.query("SELECT COUNT(*) FROM manager_asks WHERE status='open'"), [(0,)])
+        self.assertEqual(self.query('SELECT comment FROM manager_comment_attempts'), [('github:inline:2:' + old,)])
+
+    def test_partial_github_outage_defers_only_unverified_discussion(self):
+        self.linked()
+        plan = dict(action='follow', message='Check it.')
+        self.seed(key='github:inline:1:old', plan=plan)
+        self.seed(key='github:review:2:old', plan=plan)
+        def gh(path, paginate=False):
+            if path == 'user':
+                return dict(login='owner')
+            if path.endswith('/pulls/12'):
+                return dict(state='open')
+            if '/pulls/12/comments?' in path:
+                raise comments.GitHubFailure('network')
+            return []
+        with patch.object(comments, 'gh', side_effect=gh), patch.object(comments, 'linear', return_value=[]):
+            comments.watch(self.bridge, self.rows, manager.transaction, manager.brain, manager.untrusted, manager._act_one)
+        self.assertEqual(self.query('SELECT id FROM manager_comments WHERE done=0'), [('github:inline:1:old',)])
+        self.assertEqual(self.events()[-1][4], 'Follow up on 1 comment(s).')
+
     def test_new_workstream_ask_resumes_saved_feedback_once(self):
         item = self.seed(); self.plan()
         self.follow(); self.follow()
@@ -451,6 +525,7 @@ class ProviderTests(unittest.TestCase):
             if path == 'user': return dict(login='me')
             if path.startswith('notifications'):
                 return [dict(subject=dict(url='https://api.github.com/repos/o/r/pulls/12'))]
+            if path == 'repos/o/r/pulls/12': return dict(state='open')
             return [dict(id=1, body='Please fix', updated_at='2026-11-16T12:00:00Z', user=dict(login='reviewer')),
                     dict(id=2, body='My reply', updated_at='2026-11-16T12:00:00Z', user=dict(login='me'))]
         with patch.object(comments, 'gh', side_effect=gh):
@@ -458,7 +533,8 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(len(result), 3)
         self.assertEqual(len({r['id'] for r in result}), 3)
         self.assertTrue(all(r['target'] == 'https://github.com/o/r/pull/12' for r in result))
-        self.assertTrue(all('/comments?' in p or '/reviews?' in p for p in paths[2:]))
+        self.assertEqual(paths[2], 'repos/o/r/pulls/12')
+        self.assertTrue(all('/comments?' in p or '/reviews?' in p for p in paths[3:]))
 
     def test_question_replies_use_only_the_workstream_thread_delivery(self):
         issue = dict(url="https://linear.app/team/issue/ENG-1/title", assignee=dict(id="me"))

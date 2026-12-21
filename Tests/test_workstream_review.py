@@ -80,6 +80,44 @@ class ReviewerTests(unittest.TestCase):
     def changes(self):
         return review.current_changes(bridge, self.stream)
 
+    def test_capture_after_switching_to_pr_branch_excludes_large_upstream_change(self):
+        meta = self.env.parent['metadata']
+        self.git('branch', 'meridian/original')
+        self.git('checkout', '-qb', 'pr-head')
+        (self.folder / 'upstream').write_text('upstream change\n' * 150_000)
+        self.git('add', 'upstream')
+        self.git('-c', 'user.email=t@example.invalid', '-c', 'user.name=Test', 'commit', '-qm', 'upstream')
+        self.git('update-ref', 'refs/remotes/origin/trunk', 'HEAD')
+        self.git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk')
+        self.assertGreater(len(self.git('diff', meta['worktreeBase'])), review.LIMIT)
+        # Older worktrees have only a branch creation reflog.
+        del meta['worktreeBase']
+        meta['worktreeBranch'] = 'meridian/original'
+        self.queue()
+        diff = Path(self.history()[0]['diff']).read_text()
+        self.assertIn('+after', diff)
+        self.assertNotIn('upstream', diff)
+
+    def test_worktree_created_on_pr_head_keeps_its_newer_base(self):
+        meta = self.env.parent['metadata']
+        meta['worktreeBaseRef'] = 'origin/trunk'
+        self.git('update-ref', 'refs/remotes/origin/trunk', 'HEAD')
+        self.git('-c', 'user.email=t@example.invalid', '-c', 'user.name=Test', 'commit', '-qam', 'PR work')
+        meta['worktreeBase'] = self.git('rev-parse', 'HEAD')
+        self.assertEqual(review.start_revision(meta, self.folder), meta['worktreeBase'])
+
+        # When upstream subsequently advances and is merged into that PR, its fork point wins.
+        self.git('checkout', '-qb', 'trunk', 'refs/remotes/origin/trunk')
+        (self.folder / 'upstream').write_text('unrelated\n')
+        self.git('add', 'upstream')
+        identity = ('-c', 'user.email=t@example.invalid', '-c', 'user.name=Test')
+        self.git(*identity, 'commit', '-qm', 'upstream')
+        upstream = self.git('rev-parse', 'HEAD')
+        self.git('update-ref', 'refs/remotes/origin/trunk', upstream)
+        self.git('checkout', '-qb', 'pr-head', meta['worktreeBase'])
+        self.git(*identity, 'merge', '-qm', 'merge upstream', 'trunk')
+        self.assertEqual(review.start_revision(meta, self.folder), upstream)
+
     def test_current_changes_write_a_diff_file_without_filemerge(self):
         (self.folder / "extra").write_text("included\n")
         index = self.git("diff", "--cached")
@@ -612,11 +650,11 @@ Local evidence: run.log
         self.assertEqual(Path(item["localEvidence"][0]).read_text(), "ok\n")
         self.assertNotIn("run.log", Path(item["diff"]).read_text())
 
-    def test_malformed_labeled_handoff_asks_for_the_owner(self):
+    def test_malformed_handoff_reports_capture_error_at_idle_prompt(self):
         for content in ("Request: Update src.", "Update src.\nEvidence: Ran it.", "Request: a\nRequest: b\nEvidence: c",
                         "Request:\nEvidence: Ran it.", "Request: a\nEvidence:", "Request: a\nEvidence:\nAttachments:\n- after.png"):
             state, detail = self.stop("Done.\n<!-- meridian-review\n" + content + "\n-->")
-            self.assertEqual(state, "Needs you")
+            self.assertEqual(state, "Review")
             self.assertIn("Reviewer could not capture this change", detail)
         self.assertEqual(self.history(), [])
 

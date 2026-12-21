@@ -25,6 +25,16 @@ Turn on **Scout** in the sidebar and connect the service you use. [GitHub and Li
 
 Scout watches discussions, inline comments and review summaries on linked PRs, plus issues and PRs in your GitHub notifications. Access to notifications requires the `repo` or `notifications` scope. Polling leaves their read status intact. For Linear, Scout checks linked issues, issues you created or are assigned to, and comments mentioning your user ID, within the key’s read access.
 
+Scout retires queued discussion when a PR closes or merges. A later reply from your GitHub account retires earlier feedback in the same inline thread. If delivery has to wait, Scout’s overview shows the reason and Scout retries other items in the queue.
+
+To retire feedback manually, list pending IDs and pass the ones you want to retire to the bridge. Both commands print JSON.
+
+```sh
+bridge=/Applications/Meridian.app/Contents/Resources/streams.py
+python3 "$bridge" scout-pending
+python3 "$bridge" scout-retire COMMENT_ID
+```
+
 Scout also checks open PRs you authored for merge conflicts. When GitHub confirms a conflict, the agent receives instructions to merge the base into the PR branch, resolve the conflict, run tests, and push. Each conflicting head commit is sent once. A conflict that clears before delivery is dropped. If GitHub is still computing mergeability, the decision carries over to another poll.
 
 For an unlinked conflict, Scout can start a PR workstream using a checkout and agent already known for that repository. If it needs a checkout, look for the PR in Scout’s overview.

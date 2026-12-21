@@ -489,14 +489,15 @@ def tell(bridge, terminal, text, *, user_initiated=False, expected_session=None,
 
 def _tellable(bridge, terminal, expected_session):
     """(provider, session) of a live agent terminal that may take a prompt now, else None."""
+    import workstream_review
     with bridge.bridge_lock():
         live = terminal in bridge.terminals()
     if not live:
         return None
     with transaction(bridge) as db:
-        row = db.execute("""SELECT t.provider, a.state, a.session FROM workstream_terminals t JOIN activity a ON a.id=t.id
+        row = db.execute("""SELECT t.provider, a.state, a.session, a.detail FROM workstream_terminals t JOIN activity a ON a.id=t.id
                             WHERE t.id=?""", (terminal,)).fetchone()
-        if not row or row[0] not in ("claude", "codex", "agy") or row[1] not in TELLABLE:
+        if not row or row[0] not in ("claude", "codex", "agy") or workstream_review.prompt_state(row[1], row[3]) not in TELLABLE:
             return None
         if expected_session and (row[2] != expected_session or row[1] != "Review"):
             return None

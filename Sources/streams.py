@@ -1242,10 +1242,14 @@ def streams(*, created=None):
                 manager_store.mark_question(db, issue['id'])
         sessions = {}
         for key, sid, state, detail, transcript in db.execute("SELECT id,session,state,detail,transcript FROM activity"):
-            if created is not None and key not in providers:
+            if key not in folders or key in closed:
+                # Only a complete inventory can establish that a recorded worker disappeared.
+                if (created is None and state == 'Working' and key not in live
+                        and (key not in providers or key in closed) and not (transcript and Path(transcript).is_file())):
+                    db.execute("UPDATE activity SET state='Offline',detail='Terminal is no longer registered.' WHERE id=?", (key,))
                 continue
             sessions[key] = sid
-            runtime[key] = state, detail
+            runtime[key] = workstream_review.prompt_state(state, detail), detail
             if providers.get(key) == "shell":
                 continue
             if providers.get(key) == "agy":
@@ -2001,6 +2005,30 @@ def main(action, *args):
             raise ValueError("Unknown bot.")
         print(json.dumps(dict(result, paused=not result["enabled"], asks=[a for a in state["asks"] if a["bot"] == bot],
                               events=[e for e in state["events"] if e["bot"] == bot])))
+        return
+    if action == "scout-pending":
+        if args:
+            raise ValueError("Use scout-pending without arguments.")
+        with database() as db:
+            print(json.dumps([dict(id=key, stream=stream, url=url, waiting=reason)
+                              for key, stream, url, reason in db.execute("""
+                SELECT c.id,json_extract(c.plan,'$.stream'),json_extract(c.payload,'$.url'),a.reason
+                FROM manager_comments c LEFT JOIN manager_comment_attempts a ON a.comment=c.id
+                WHERE done=0 AND c.id NOT LIKE 'github:review-request:%' ORDER BY c.rowid""")]))
+        return
+    if action == "scout-retire":
+        import manager_comments
+        if not args or any(key.startswith(manager_comments.REVIEW_REQUEST) for key in args):
+            raise ValueError("Use scout-retire ID [ID ...] with IDs from scout-pending.")
+        # Serialize with Scout so a retired row cannot still be in a worker's delivery batch.
+        with manager.try_lock(sys.modules[__name__], "comments") as acquired:
+            if not acquired:
+                raise ValueError("Scout is processing feedback. Retry after its current pass finishes.")
+            with database() as db:
+                count = sum(manager_comments.retire(db, key) for key in args)
+                if count:
+                    manager_store.record_event(db, '', '', 'comments', 'retired', f'Owner retired {count} feedback item(s).')
+                print(json.dumps(dict(retired=count)))
         return
     if action == "manager-state":
         print(json.dumps(manager.state(sys.modules[__name__])))
