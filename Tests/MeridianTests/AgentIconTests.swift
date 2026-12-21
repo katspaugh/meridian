@@ -155,12 +155,18 @@ func openCodeSelectionSurvivesQuestionToggle() throws {
         picker.sendAction(picker.action, to: picker.target)
         let current = try selection()
         #expect(current.0 == label)
-        #expect(current.1 == initial.1)
-        #expect(current.2 == initial.2)
+        try #require(current.1 == initial.1 && current.2 == initial.2)
     }
     let toggle = try #require(control(NSSwitch.self, in: host))
     toggle.performClick(nil)
-    #expect(["Claude Code", "Codex CLI"].contains(try selection().0 ?? ""))
+    let question = try selection()
+    #expect(["Claude Code", "Codex CLI"].contains(question.0 ?? ""))
+    // Question mode has two segments instead of four. It keeps the same top and left edges.
+    #expect(question.1.origin == initial.1.origin)
+    #expect(question.1.height == initial.1.height)
+    #expect(try #require(control(NSSegmentedControl.self, in: host)).segmentCount == 2)
     toggle.performClick(nil)
-    #expect(try selection().0 == "OpenCode")
+    let restored = try selection()
+    #expect(restored.0 == "OpenCode")
+    #expect(restored.1 == initial.1 && restored.2 == initial.2)
 }

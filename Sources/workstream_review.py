@@ -152,6 +152,27 @@ def git(folder, *args, env=None):
     return proc.stdout
 
 
+def pushed_base(root, branch, ref, base, head):
+    """Distinguish a local push from fast-forwarding this checkout to someone else's work."""
+    local = "refs/heads/" + branch if branch else "HEAD"
+    action = worktree_setup.output(root, "reflog", "show", "-1", "--format=%gs", local) or ""
+    if "Fast-forward" in action or not action.startswith(("commit", "cherry-pick", "rebase", "revert", "merge ")):
+        return head
+    # Find the remote tip immediately before this push, even if another fetch
+    # has since advanced the tracking ref. It can be a merge's second parent.
+    history = worktree_setup.output(root, "reflog", "show", "--format=%H", "refs/remotes/" + ref) or ""
+    tips = history.splitlines()
+    if head in tips:
+        index = tips.index(head) + 1
+        if index < len(tips):
+            previous = tips[index]
+            if (worktree_setup.git(root, "merge-base", "--is-ancestor", base, previous).returncode == 0
+                    and worktree_setup.git(root, "merge-base", "--is-ancestor", previous, head).returncode == 0):
+                return previous
+    # First push to a new tracking ref, or no usable tracking reflog.
+    return base
+
+
 def start_revision(meta, root):
     """The commit the workstream's own changes are compared against."""
     base = meta.get("worktreeBase")
@@ -166,14 +187,14 @@ def start_revision(meta, root):
         history = worktree_setup.output(root, "reflog", "show", "--format=%H%x09%gs", meta["worktreeBranch"]) or ""
         base = next((line.split("\t")[0] for line in reversed(history.splitlines()) if "\tbranch: Created from " in line), None)
     if upstream:
-        # A direct push advances the tracking ref to HEAD. Comparing against it would hide every
-        # committed change. Keep the stream base on its own branch, never on a switched PR checkout.
+        # A push and a fast-forward both leave HEAD at the tracking tip. Only a local
+        # implementation should be reviewed against the tip *before* that push.
         branch = meta.get("worktreeBranch")
         if (base and base != upstream and not meta.get("epicBranch")
                 and upstream == worktree_setup.output(root, "rev-parse", "HEAD")
                 and (not branch or branch == worktree_setup.output(root, "symbolic-ref", "--short", "HEAD"))
                 and worktree_setup.git(root, "merge-base", "--is-ancestor", base, "HEAD").returncode == 0):
-            return base
+            return pushed_base(root, branch, ref, base, upstream)
         # Keep a later creation point only on the current line of development. After a
         # checkout or merge the two bases can be siblings, in which case use the PR-side fork point.
         if (base and base != upstream and not meta.get("epicBranch")

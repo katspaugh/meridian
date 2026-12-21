@@ -108,6 +108,31 @@ class ReviewerTests(unittest.TestCase):
         self.assertIn("+after", diff)
         self.assertIn("-before", diff)
 
+    def test_fast_forward_and_subsequent_push_exclude_the_intervening_upstream_change(self):
+        meta = self.env.parent["metadata"]
+        branch = self.git("branch", "--show-current")
+        meta.update(worktreeBaseRef="origin/main", worktreeBranch=branch)
+        remote = self.env.root / "remote.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("checkout", "-qb", "someone-else")
+        (self.folder / "foreign").write_text("upstream only\n")
+        self.git("add", "foreign")
+        identity = ("-c", "user.email=t@example.invalid", "-c", "user.name=Test")
+        self.git(*identity, "commit", "-qm", "other work")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("checkout", "-q", branch)
+        self.git("merge", "--ff-only", "-q", "origin/main")
+        for pushed in (False, True):
+            if pushed:
+                self.git(*identity, "commit", "-qam", "implementation")
+                self.git("push", "-q", "origin", "HEAD:main")
+            with self.subTest(pushed=pushed):
+                _, diff = review.snapshot(meta, [])
+                self.assertIn("+after", diff)
+                self.assertNotIn("foreign", diff)
+
     def test_worktree_created_on_pr_head_keeps_its_newer_base(self):
         meta = self.env.parent['metadata']
         meta['worktreeBaseRef'] = 'origin/trunk'

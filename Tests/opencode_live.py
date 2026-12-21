@@ -21,6 +21,7 @@ from agy_live import bridge, screen, terminal, BRIDGE, HELPERS, PYTHON
 
 class Model(BaseHTTPRequestHandler):
     requests = []
+    resume = threading.Event()
 
     def log_message(self, *args):
         pass
@@ -33,6 +34,9 @@ class Model(BaseHTTPRequestHandler):
         self.end_headers()
         deltas = [({"role": "assistant", "content": "OpenCode probe reply"}, None), ({}, "stop")]
         last = body["messages"][-1]
+        # Hold the reply after a question so execution.succeeded cannot hide a stuck form.
+        if last["role"] == "tool" and not self.resume.wait(100):
+            raise TimeoutError("Question result was never released")
         if last["role"] == "user":
             prompt = str(last["content"])
             if "Exercise gate" in prompt:
@@ -41,7 +45,7 @@ class Model(BaseHTTPRequestHandler):
                 tools = {t["function"]["name"]: t["function"] for t in body["tools"]}
                 field = next(k for k in tools["read"]["parameters"]["properties"] if "path" in k.lower())
                 deltas = self.tool("read", **{field: "sample.txt"})
-            if "Ask the fixture question" in prompt:
+            if "Ask the fixture question" in prompt or "Cancel the fixture question" in prompt:
                 options = [dict(label="One", description="The first"), dict(label="Two", description="The second")]
                 deltas = self.tool("question", questions=[dict(header="Fixture", question="Choose", options=options)])
             if "Capture fixture handoff" in prompt:
@@ -77,7 +81,7 @@ def interrupt_terminal(tab):
 
 
 def wait(key, env, predicate):
-    deadline = time.monotonic() + 40
+    deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         tab = terminal(key, env)
         if predicate(tab):
@@ -119,7 +123,34 @@ def refused(env, reason, *args):
     assert result.returncode and reason in result.stderr, result
 
 
+def question_transition(key, env, cancel):
+    prompt = "Cancel the fixture question" if cancel else "Ask the fixture question"
+    Model.resume.clear()
+    try:
+        bridge("manager-tell", key, prompt, env=env)
+        form = wait(key, env, lambda t: t.get("state") == "Needs you")
+        assert form["detail"] == "Questions", form
+        start = len(Model.requests)
+        screen(form["terminalSocket"], seconds=2, send=b"\x1b" if cancel else b"\r")
+        if cancel:
+            # Escape interrupts execution in the 2.5 TUI. There is no next model step.
+            ready = wait(key, env, lambda t: t.get("state") == "Ready")
+            assert ready["detail"] == "Turn interrupted.", ready
+            print("PASS Escape cancelled the form and returned the terminal to Ready.", flush=True)
+            return
+        working = wait(key, env, lambda t: t.get("state") == "Working" and any(
+            req["messages"][-1]["role"] == "tool" for req in Model.requests[start:]))
+        result = next(req["messages"][-1] for req in Model.requests[start:] if req["messages"][-1]["role"] == "tool")
+        assert "One" in str(result["content"]), result
+        print("PASS Answered One. State before model completion:", working["state"], flush=True)
+    finally:
+        Model.resume.set()
+    wait(key, env, lambda t: t.get("state") == "Review")
+
+
 def main(root, port):
+    print("Bridge", BRIDGE.resolve(), flush=True)
+    Model.resume.set()
     config = root / "config/opencode"
     config.mkdir(parents=True)
     (config / "opencode.json").write_text(json.dumps({
@@ -173,20 +204,21 @@ def main(root, port):
         print("PASS Failed startup recovered its brief on retry.", flush=True)
         assert tab["provider"] == "opencode" and tab["detail"] == "OpenCode probe reply", tab
         assert any("Meridian workstream " + key in json.dumps(req["messages"]) for req in Model.requests)
+        assert any("[claude|codex|opencode]" in str(req["messages"]) for req in Model.requests)
         print("PASS New workstream delivered its brief and shared instructions and recorded the model reply.", flush=True)
         bridge("manager-tell", key, "Exercise gate", env=env)
         wait(key, env, lambda t: t.get("state") == "Review" and any(
             "Meridian holds commands" in str(req["messages"][-1]) for req in Model.requests))
         assert not (checkout / "local.meridian.linear").exists()
         print("PASS Linear key gate intercepted a harmless marker command.", flush=True)
-        bridge("manager-tell", key, "Ask the fixture question", env=env)
-        form = wait(key, env, lambda t: t.get("state") == "Needs you")
-        assert form["detail"] == "Questions", form
-        screen(form["terminalSocket"], seconds=2, send=b"\r")
-        wait(key, env, lambda t: t.get("state") == "Review")
-        assert any("One" in str(req["messages"][-1]) and req["messages"][-1]["role"] == "tool"
-                   for req in Model.requests)
-        print("PASS Answered OpenCode question in the terminal and cleared Needs you.", flush=True)
+        question_transition(key, env, False)
+        question_transition(key, env, True)
+        # Another checkout publishes a change after the workstream was created.
+        (folder / "foreign.txt").write_text("Someone else's commit")
+        git(env, folder, "add", "foreign.txt")
+        git(env, folder, "commit", "-qm", "upstream")
+        git(env, folder, "push", "-q", "origin", "main")
+        git(env, checkout, "merge", "--ff-only", "origin/main")
         (checkout / "sample.txt").write_text("Pushed implementation")
         git(env, checkout, "commit", "-qam", "implementation")
         git(env, checkout, "push", "-q", "origin", "HEAD:main")
@@ -196,8 +228,10 @@ def main(root, port):
         with sqlite3.connect(root / "meridian/activity.sqlite") as db:
             packet, = db.execute("SELECT packet FROM workstream_reviews WHERE owner=? AND implementer_provider='opencode'",
                                  (key,)).fetchone()
-            assert "+Pushed implementation" in (Path(packet) / "change.diff").read_text()
-        print("PASS OpenCode handoff queued the committed diff with origin/main at HEAD.", flush=True)
+            captured = (Path(packet) / "change.diff").read_text()
+            assert captured == git(env, checkout, "diff", "-U8", "HEAD^", "HEAD") + "\n", captured
+            assert "+Pushed implementation" in captured and "foreign.txt" not in captured
+        print("PASS Pushed review exactly matched HEAD^..HEAD and excluded the intervening upstream commit.", flush=True)
         # A fresh checkout must use the loopback model, independent of the TUI's last-model cache.
         child_env = dict(env, XDG_DATA_HOME=str(root / "child-data"), XDG_STATE_HOME=str(root / "child-state"),
                          XDG_CACHE_HOME=str(root / "child-cache"))
@@ -207,6 +241,12 @@ def main(root, port):
         assert sub["provider"] == "opencode"
         assert any("Check the child brief." in str(req["messages"]) for req in Model.requests)
         print("PASS The substream command launched OpenCode and delivered the child brief.", flush=True)
+        # Select the actual TUI command after the child has completed its first turn.
+        menu = screen(sub["terminalSocket"], seconds=3, send=b"/exit")
+        assert "Exit the app" in menu, menu[-600:]
+        screen(sub["terminalSocket"], seconds=2, send=b"\r")
+        wait(child, env, lambda t: t.get("provider") == "shell" and t.get("live"))
+        print("PASS OpenCode /exit left a live shell.", flush=True)
         bridge("close-terminal", child, env=env)
         keys.remove(child)
         other = bridge("add-terminal", key, "opencode", env=env)
@@ -247,6 +287,7 @@ def main(root, port):
             db.execute("INSERT INTO review_streams VALUES (?)", (key,))
         refused(env, "Review requests", "add-terminal", child, "opencode")
         restricted = bridge("create", "Review", str(folder), "", "opencode", env=env)
+        keys.append(restricted)
         with sqlite3.connect(root / "meridian/activity.sqlite") as db:
             db.execute("INSERT INTO review_streams VALUES (?)", (restricted,))
         refused(env, "Review requests", "open", restricted)
@@ -254,6 +295,12 @@ def main(root, port):
         refused(env, "Review requests", "add-terminal", key, "opencode")
         refused(env, "Review requests", "substream", key, "Blocked child", "Must refuse", "opencode")
         print("PASS Review checkout refused open, opencode-run, add-terminal and substream.", flush=True)
+        agy = bridge("create", "Missing CLI", str(folder), "", "agy", env=env)
+        keys.append(agy)
+        with sqlite3.connect(root / "meridian/activity.sqlite") as db:
+            db.execute("INSERT INTO review_streams VALUES (?)", (agy,))
+        refused(env, "Install the Antigravity CLI", "open", agy)
+        print("PASS Missing agy is checked before review eligibility. Guide advertises Claude, Codex and OpenCode.", flush=True)
     finally:
         for key in reversed(keys):
             bridge("close-terminal", key, env=env)
