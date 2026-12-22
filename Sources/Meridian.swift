@@ -342,13 +342,45 @@ final class WorkstreamTerminalView: TerminalView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override var acceptsFirstResponder: Bool {
+        !isHidden && super.acceptsFirstResponder
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        guard !isHidden else { return false }
+        return super.becomeFirstResponder()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, !isHidden {
+            requestFocusIfVisible()
+        }
+    }
+
+    /// Acquires first responder on the next runloop turn only if this terminal is still visible.
+    /// Checking `!isHidden` before calling `makeFirstResponder` prevents a stale queued focus
+    /// request from a newly hidden tab from forcing the visible terminal to resign first responder.
+    func requestFocusIfVisible() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isHidden, let window = self.window, window.attachedSheet == nil else { return }
+            if window.firstResponder !== self {
+                window.makeFirstResponder(self)
+            }
+        }
+    }
+
     override func setSurfaceVisible(_ visible: Bool) {
         // SwiftUI's opacity(0) and allowsHitTesting(false) leave hidden ZStack tabs
         // registered as AppKit drag destinations, so drops land in the last tab.
+        let wasHidden = isHidden
         isHidden = !visible
         if visible {
             if !dropTypes.isEmpty, registeredDraggedTypes.isEmpty {
                 registerForDraggedTypes(dropTypes)
+            }
+            if wasHidden {
+                requestFocusIfVisible()
             }
         } else {
             if window?.firstResponder === self {
@@ -424,6 +456,15 @@ private struct ConnectedTerminal: View {
         return state
     }
 
+    private func focusIfVisible() {
+        guard options.visible else { return }
+        if let view = terminal.attachedPlatformView as? WorkstreamTerminalView {
+            view.requestFocusIfVisible()
+        } else {
+            terminal.requestFocus()
+        }
+    }
+
     var body: some View {
         TerminalSurfaceView(context: terminal)
             .onAppear {
@@ -433,12 +474,12 @@ private struct ConnectedTerminal: View {
                     else { disconnected() }
                 }
                 terminal.isSurfaceVisible = options.visible
-                if options.visible { terminal.requestFocus() }
+                focusIfVisible()
             }
-            .onChange(of: options.focusRequest) { if options.visible { terminal.requestFocus() } }
+            .onChange(of: options.focusRequest) { focusIfVisible() }
             .onChange(of: options.visible) {
                 terminal.isSurfaceVisible = options.visible
-                if options.visible { terminal.requestFocus() }
+                focusIfVisible()
             }
             .onDisappear { terminal.onClose = nil }
     }
@@ -483,6 +524,10 @@ struct MainWindowView: View {
     private var selectedTerminalID: String? { selected.flatMap(selectedTerminal)?.id }
     private var liveWorkstreamTerminalIDs: Set<String> {
         Set(store.rows.flatMap(\.terminals).filter(\.live).map(\.id))
+    }
+    private var selectedStreamLiveTerminalIDs: [String] {
+        guard pane == .workstream, let stream = selected, stream.state != "Done" else { return [] }
+        return stream.terminals.filter(\.live).map(\.id)
     }
     private var activeWorkstreamTerminalID: String? {
         guard pane == .workstream, let stream = selected, stream.state != "Done",
@@ -965,7 +1010,9 @@ struct MainWindowView: View {
                     let showingWorkstream = pane == .workstream && selected != nil
                     let currentTerminal = selected.flatMap(selectedTerminal)
                     let workstreamEntries = mountedTerminals.workstreamTerminals(
-                        from: store.rows, activeID: activeWorkstreamTerminalID
+                        from: store.rows,
+                        preferredIDs: selectedStreamLiveTerminalIDs,
+                        activeID: activeWorkstreamTerminalID
                     )
                     let botEntries = mountedBots.bots(
                         from: manager.state?.bots ?? [], activeID: activeBotID
@@ -1031,7 +1078,8 @@ struct MainWindowView: View {
                                 }
                             }
                             // Pull requests are listed under Pull request in the inspector.
-                            // Keep the issue bar's height while hidden so switching panes never resizes mounted terminals.
+                            // Keep the issue bar's height while on another pane so switching to Bots or Workflow
+                            // and back does not resize the selected stream's terminals.
                             if let stream = selected {
                                 let issues = stream.links.filter { $0.kind == "github-issue" }
                                 if !issues.isEmpty {
@@ -1053,7 +1101,7 @@ struct MainWindowView: View {
                         .opacity(showingWorkstream ? 1 : 0)
                         .allowsHitTesting(showingWorkstream)
                         .accessibilityHidden(!showingWorkstream)
-                        .zIndex(showingWorkstream ? 1 : 0)
+                        .zIndex(1)
 
                         ForEach(botEntries) { bot in
                             let visible = pane == .meridian && selectedBot?.id == bot.id
@@ -1064,7 +1112,7 @@ struct MainWindowView: View {
                                 .opacity(visible ? 1 : 0)
                                 .allowsHitTesting(visible)
                                 .accessibilityHidden(!visible)
-                                .zIndex(visible ? 2 : 0)
+                                .zIndex(2)
                         }
 
                         if pane == .workflow {
@@ -1174,6 +1222,9 @@ struct MainWindowView: View {
         .onChange(of: activeWorkstreamTerminalID, initial: true) { _, _ in
             reconcileMountedWorkstreams()
         }
+        .onChange(of: selectedStreamLiveTerminalIDs) { _, _ in
+            reconcileMountedWorkstreams()
+        }
         .onChange(of: liveWorkstreamTerminalIDs) { _, _ in
             reconcileMountedWorkstreams()
         }
@@ -1262,7 +1313,11 @@ struct MainWindowView: View {
     }
 
     private func reconcileMountedWorkstreams() {
-        mountedTerminals.reconcile(liveIDs: liveWorkstreamTerminalIDs, activeID: activeWorkstreamTerminalID)
+        mountedTerminals.reconcile(
+            liveIDs: liveWorkstreamTerminalIDs,
+            preferredIDs: selectedStreamLiveTerminalIDs,
+            activeID: activeWorkstreamTerminalID
+        )
     }
 
     private func reconcileMountedBots() {

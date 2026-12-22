@@ -22,22 +22,41 @@ struct MountedTerminals: Equatable {
 
     func contains(_ id: String) -> Bool { mounted.contains(id) }
 
-    /// Records `activeID` (when live) as mounted and prunes any ID that is no longer live.
-    /// Evicts the least-recently-used non-active terminal if the cache exceeds `limit`.
-    mutating func reconcile(liveIDs: Set<String>, activeID: String?) {
+    /// Records `preferredIDs` (such as live sibling tabs of the active stream) and `activeID` when live,
+    /// prunes any ID that is no longer live, and evicts the least-recently-used non-protected terminal
+    /// if the cache exceeds `limit`.
+    mutating func reconcile(liveIDs: Set<String>, preferredIDs: [String] = [], activeID: String?) {
         mounted.removeAll { !liveIDs.contains($0) }
         recent.removeAll { !liveIDs.contains($0) }
 
-        if let activeID, liveIDs.contains(activeID) {
-            if !mounted.contains(activeID) {
-                mounted.append(activeID)
+        var toMount: [String] = []
+        for id in preferredIDs where liveIDs.contains(id) && !toMount.contains(id) {
+            toMount.append(id)
+        }
+        if let activeID, liveIDs.contains(activeID), !toMount.contains(activeID) {
+            toMount.append(activeID)
+        }
+
+        for id in toMount {
+            if !mounted.contains(id) {
+                mounted.append(id)
             }
+            if id != activeID {
+                recent.removeAll { $0 == id }
+                recent.append(id)
+            }
+        }
+        if let activeID, liveIDs.contains(activeID) {
             recent.removeAll { $0 == activeID }
             recent.append(activeID)
         }
 
+        let protected = Set(toMount)
         while mounted.count > limit {
-            guard let candidate = recent.first(where: { $0 != activeID }) ?? recent.first else { break }
+            let candidate = recent.first(where: { !protected.contains($0) })
+                ?? recent.first(where: { $0 != activeID })
+                ?? recent.first
+            guard let candidate else { break }
             mounted.removeAll { $0 == candidate }
             recent.removeAll { $0 == candidate }
         }
@@ -49,9 +68,12 @@ struct MountedTerminals: Equatable {
         recent.removeAll { $0 == id }
     }
 
-    /// Stable IDs to render right now, including a newly selected live `activeID` before `.onChange` persists it.
-    func idsToMount(liveIDs: Set<String>, activeID: String?) -> [String] {
+    /// Stable IDs to render right now, including newly selected live IDs before `.onChange` persists them.
+    func idsToMount(liveIDs: Set<String>, preferredIDs: [String] = [], activeID: String?) -> [String] {
         var ids = mounted.filter { liveIDs.contains($0) }
+        for id in preferredIDs where liveIDs.contains(id) && !ids.contains(id) {
+            ids.append(id)
+        }
         if let activeID, liveIDs.contains(activeID), !ids.contains(activeID) {
             ids.append(activeID)
         }
@@ -67,14 +89,19 @@ struct MountedWorkstreamTerminal: Identifiable {
 }
 
 extension MountedTerminals {
-    func workstreamTerminals(from streams: [Stream], activeID: String?) -> [MountedWorkstreamTerminal] {
+    func workstreamTerminals(
+        from streams: [Stream],
+        preferredIDs: [String] = [],
+        activeID: String?
+    ) -> [MountedWorkstreamTerminal] {
         var byID: [String: MountedWorkstreamTerminal] = [:]
         for stream in streams {
             for terminal in stream.terminals where terminal.live {
                 byID[terminal.id] = MountedWorkstreamTerminal(streamID: stream.id, terminal: terminal)
             }
         }
-        return idsToMount(liveIDs: Set(byID.keys), activeID: activeID).compactMap { byID[$0] }
+        return idsToMount(liveIDs: Set(byID.keys), preferredIDs: preferredIDs, activeID: activeID)
+            .compactMap { byID[$0] }
     }
 
     func bots(from bots: [SoulBot], activeID: String?) -> [SoulBot] {
@@ -118,7 +145,6 @@ struct WorkstreamTerminalDeck: View {
                 .opacity(visible ? 1 : 0)
                 .allowsHitTesting(visible)
                 .accessibilityHidden(!visible)
-                .zIndex(visible ? 1 : 0)
         }
     }
 }

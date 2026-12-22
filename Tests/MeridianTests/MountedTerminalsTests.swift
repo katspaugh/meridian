@@ -40,12 +40,29 @@ struct MountedTerminalsTests {
         #expect(cache.mounted == ["d"])
     }
 
-    @Test func idsToMountIncludesNewlyActiveTerminalImmediatelyBeforeReconcile() {
-        var cache = MountedTerminals(limit: 4)
-        cache.reconcile(liveIDs: ["a", "b"], activeID: "a")
+    @Test func reconcilePreMountsSelectedStreamSiblingsAndProtectsThemOnEviction() {
+        var cache = MountedTerminals(limit: 3)
+        let allLive: Set<String> = ["a1", "a2", "b1", "c1"]
 
-        #expect(cache.idsToMount(liveIDs: ["a", "b"], activeID: "b") == ["a", "b"])
-        #expect(cache.idsToMount(liveIDs: ["a"], activeID: "b") == ["a"])
+        // Selecting stream A pre-mounts both live sibling tabs while leaving stream B unmounted.
+        cache.reconcile(liveIDs: allLive, preferredIDs: ["a1", "a2"], activeID: "a1")
+        #expect(cache.mounted == ["a1", "a2"])
+
+        // Visiting stream B keeps A's siblings mounted up to limit=3.
+        cache.reconcile(liveIDs: allLive, preferredIDs: ["b1"], activeID: "b1")
+        #expect(cache.mounted == ["a1", "a2", "b1"])
+
+        // Visiting stream C exceeds limit=3 and evicts a2 (least recently used, since a1 was active after a2).
+        cache.reconcile(liveIDs: allLive, preferredIDs: ["c1"], activeID: "c1")
+        #expect(cache.mounted == ["a1", "b1", "c1"])
+    }
+
+    @Test func idsToMountIncludesNewlyActiveAndPreferredTerminalsBeforeReconcile() {
+        var cache = MountedTerminals(limit: 4)
+        cache.reconcile(liveIDs: ["a", "b1", "b2"], activeID: "a")
+
+        #expect(cache.idsToMount(liveIDs: ["a", "b1", "b2"], preferredIDs: ["b1", "b2"], activeID: "b1") == ["a", "b1", "b2"])
+        #expect(cache.idsToMount(liveIDs: ["a"], preferredIDs: ["b1"], activeID: "b1") == ["a"])
     }
 
     @Test func botsFilterExcludesReviewerAndPausedOnDemandBots() {
@@ -68,19 +85,23 @@ struct MountedTerminalsTests {
     }
 
     @Test func switchingStreamsAndPanesKeepsSingleDtachConnectionAndSurfaceInstance() async throws {
-        let socketA = try CountingDtachSocket()
+        let socketA1 = try CountingDtachSocket()
+        let socketA2 = try CountingDtachSocket()
         let socketB = try CountingDtachSocket()
         defer {
-            socketA.close()
+            socketA1.close()
+            socketA2.close()
             socketB.close()
         }
 
         let model = MountedDeckModel(
             entries: [
-                .init(streamID: "stream-a", terminalID: "term-a", socket: socketA.path, live: true),
+                .init(streamID: "stream-a", terminalID: "term-a1", socket: socketA1.path, live: true),
+                .init(streamID: "stream-a", terminalID: "term-a2", socket: socketA2.path, live: true),
                 .init(streamID: "stream-b", terminalID: "term-b", socket: socketB.path, live: true),
             ],
             selectedStreamID: "stream-a",
+            selectedTerminalByStream: ["stream-a": "term-a1", "stream-b": "term-b"],
             showingWorkstream: true,
             completedStreams: []
         )
@@ -95,88 +116,164 @@ struct MountedTerminalsTests {
         defer { window.orderOut(nil) }
         window.layoutIfNeeded()
 
-        // 1. Only Stream A mounts initially (lazy mount).
-        let viewA = try await waitForSingleVisibleView(in: host, window: window) {
-            socketA.acceptCount == 1
+        // 1. Opening Stream A pre-mounts both live siblings (term-a1, term-a2) while Stream B stays unmounted.
+        let viewA1 = try await waitForSingleVisibleView(in: host, window: window, label: "step1-streamA") {
+            socketA1.acceptCount == 1 && socketA2.acceptCount == 1
         }
-        #expect(socketA.acceptCount == 1)
+        #expect(socketA1.acceptCount == 1)
+        #expect(socketA2.acceptCount == 1)
         #expect(socketB.acceptCount == 0)
-        #expect(Self.findViews(of: WorkstreamTerminalView.self, in: host).count == 1)
-
-        // Focus Stream A so we can verify hiding resigns first responder.
-        #expect(window.makeFirstResponder(viewA))
-        #expect(window.firstResponder === viewA)
-
-        // 2. Switch to Stream B: B mounts once, A stays mounted (hidden, no reconnect).
-        model.selectedStreamID = "stream-b"
-        let viewB = try await waitForSingleVisibleView(in: host, window: window) {
-            socketB.acceptCount == 1
-        }
-        #expect(viewB !== viewA)
-        #expect(viewA.isHidden)
-        #expect(viewA.registeredDraggedTypes.isEmpty)
-        #expect(!viewB.isHidden)
-        #expect(socketA.acceptCount == 1)
-        #expect(socketB.acceptCount == 1)
         #expect(Self.findViews(of: WorkstreamTerminalView.self, in: host).count == 2)
 
-        // 3. Switch away to another pane (Workflow / Bots): both terminals hide and resign first responder.
+        // Focus Stream A1 so we verify focus moves cleanly and returns even with a constant focusRequest UUID.
+        #expect(window.makeFirstResponder(viewA1))
+        #expect(window.firstResponder === viewA1)
+
+        // 2. Switch to Stream B: B mounts once, A's tabs stay mounted (hidden, no reconnect).
+        model.selectedStreamID = "stream-b"
+        let viewB = try await waitForSingleVisibleView(in: host, window: window, label: "step2-streamB") {
+            socketB.acceptCount == 1 && window.firstResponder !== viewA1
+        }
+        #expect(viewB !== viewA1)
+        #expect(viewA1.isHidden)
+        #expect(viewA1.registeredDraggedTypes.isEmpty)
+        #expect(!viewB.isHidden)
+        #expect(socketA1.acceptCount == 1)
+        #expect(socketA2.acceptCount == 1)
+        #expect(socketB.acceptCount == 1)
+        #expect(Self.findViews(of: WorkstreamTerminalView.self, in: host).count == 3)
+
+        // 3. Switch away to another pane (Workflow / Bots): all terminals hide and resign first responder.
         #expect(window.makeFirstResponder(viewB))
         model.showingWorkstream = false
-        for _ in 0..<40 {
-            window.layoutIfNeeded()
-            if viewA.isHidden, viewB.isHidden, window.firstResponder !== viewB { break }
-            try await Task.sleep(for: .milliseconds(25))
+        let hidAndResigned = await waitUntil(window: window) {
+            viewA1.isHidden && viewB.isHidden && window.firstResponder !== viewB
         }
-        #expect(viewA.isHidden)
-        #expect(viewB.isHidden)
-        #expect(window.firstResponder !== viewB)
-        #expect(socketA.acceptCount == 1)
+        #expect(hidAndResigned)
+        #expect(socketA1.acceptCount == 1)
+        #expect(socketA2.acceptCount == 1)
         #expect(socketB.acceptCount == 1)
 
-        // 4. Return to Stream A: exact same viewA instance becomes visible with zero new dtach accept().
+        // 4. Return to Stream A with the exact same constant focusRequest UUID:
+        // exact same viewA1 instance becomes visible AND retakes first responder with zero new dtach accept().
         model.selectedStreamID = "stream-a"
         model.showingWorkstream = true
-        let returnedA = try await waitForSingleVisibleView(in: host, window: window) {
-            !viewA.isHidden && viewB.isHidden
+        let returnedA1 = try await waitForSingleVisibleView(in: host, window: window, label: "step4-returnA1") {
+            !viewA1.isHidden && viewB.isHidden && window.firstResponder === viewA1
         }
-        #expect(returnedA === viewA)
-        #expect(socketA.acceptCount == 1)
+        #expect(returnedA1 === viewA1)
+        #expect(window.firstResponder === viewA1)
+        #expect(socketA1.acceptCount == 1)
+        #expect(socketA2.acceptCount == 1)
         #expect(socketB.acceptCount == 1)
 
-        // 5. Mark Stream A complete, then reopen it while dtach stays alive: still exact same viewA, zero reconnect.
+        // 5. Mark Stream A complete, then reopen it while dtach stays alive: still exact same viewA1, zero reconnect.
         model.completedStreams.insert("stream-a")
-        for _ in 0..<40 {
-            window.layoutIfNeeded()
-            if viewA.isHidden { break }
-            try await Task.sleep(for: .milliseconds(25))
+        let hidOnComplete = await waitUntil(window: window) {
+            viewA1.isHidden && window.firstResponder !== viewA1
         }
-        #expect(viewA.isHidden)
-        #expect(socketA.acceptCount == 1)
+        #expect(hidOnComplete)
+        #expect(socketA1.acceptCount == 1)
 
         model.completedStreams.remove("stream-a")
-        let reopenedA = try await waitForSingleVisibleView(in: host, window: window) {
-            !viewA.isHidden
+        let reopenedA1 = try await waitForSingleVisibleView(in: host, window: window, label: "step5-reopenA1") {
+            !viewA1.isHidden && window.firstResponder === viewA1
         }
-        #expect(reopenedA === viewA)
-        #expect(socketA.acceptCount == 1)
+        #expect(reopenedA1 === viewA1)
+        #expect(window.firstResponder === viewA1)
+        #expect(socketA1.acceptCount == 1)
 
         // 6. When Stream B exits (live == false), it is unmounted and pruned from the view hierarchy.
-        model.entries[1].live = false
-        for _ in 0..<40 {
-            window.layoutIfNeeded()
-            if Self.findViews(of: WorkstreamTerminalView.self, in: host).count == 1 { break }
-            try await Task.sleep(for: .milliseconds(25))
+        model.entries[2].live = false
+        let prunedB = await waitUntil(window: window) {
+            Self.findViews(of: WorkstreamTerminalView.self, in: host).count == 2
         }
-        let remaining = Self.findViews(of: WorkstreamTerminalView.self, in: host)
-        #expect(remaining.count == 1)
-        #expect(remaining[0] === viewA)
-        #expect(socketA.acceptCount == 1)
+        #expect(prunedB)
+        #expect(Self.findViews(of: WorkstreamTerminalView.self, in: host).contains { $0 === viewA1 })
+        #expect(!Self.findViews(of: WorkstreamTerminalView.self, in: host).contains { $0 === viewB })
+        #expect(socketA1.acceptCount == 1)
+        #expect(socketB.acceptCount == 1)
+    }
+
+    @Test func switchingBotsInManagerViewKeepsSingleDtachConnectionAndSurfaceInstance() async throws {
+        let managerSocket = try CountingDtachSocket()
+        let scoutSocket = try CountingDtachSocket()
+        defer {
+            managerSocket.close()
+            scoutSocket.close()
+        }
+
+        let managerBot = SoulBot(id: "manager", name: "Manager", description: "", enabled: true, due: false,
+                                 hasWorker: true, lastActivity: nil, errors: [], streams: [])
+        let scoutBot = SoulBot(id: "scout", name: "Scout", description: "", enabled: true, due: false,
+                               hasWorker: true, lastActivity: nil, errors: [], streams: [])
+        let model = MountedBotDeckModel(
+            bots: [managerBot, scoutBot],
+            sockets: ["manager": managerSocket.path, "scout": scoutSocket.path],
+            selectedBotID: "manager",
+            showingBots: true
+        )
+
+        let host = NSHostingView(rootView: MountedBotDeckView(model: model))
+        let frame = NSRect(x: -10000, y: -10000, width: 640, height: 360)
+        host.frame = frame
+
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        window.layoutIfNeeded()
+
+        // 1. Only Manager mounts initially.
+        let managerView = try await waitForSingleVisibleView(in: host, window: window, label: "bot1-manager") {
+            managerSocket.acceptCount == 1
+        }
+        #expect(managerSocket.acceptCount == 1)
+        #expect(scoutSocket.acceptCount == 0)
+
+        // 2. Switch to Scout: Scout mounts once, Manager stays mounted and hidden.
+        model.selectedBotID = "scout"
+        let scoutView = try await waitForSingleVisibleView(in: host, window: window, label: "bot2-scout") {
+            scoutSocket.acceptCount == 1
+        }
+        #expect(scoutView !== managerView)
+        #expect(managerView.isHidden)
+        #expect(managerSocket.acceptCount == 1)
+        #expect(scoutSocket.acceptCount == 1)
+
+        // 3. Switch away to Workflow (showingBots = false): both bot terminals hide and resign focus.
+        #expect(window.makeFirstResponder(scoutView))
+        model.showingBots = false
+        let hidBots = await waitUntil(window: window) {
+            managerView.isHidden && scoutView.isHidden && window.firstResponder !== scoutView
+        }
+        #expect(hidBots)
+
+        // 4. Return to Manager: exact same managerView becomes visible with zero new dtach accept().
+        model.selectedBotID = "manager"
+        model.showingBots = true
+        let returnedManager = try await waitForSingleVisibleView(in: host, window: window, label: "bot4-returnManager") {
+            !managerView.isHidden && scoutView.isHidden && window.firstResponder === managerView
+        }
+        #expect(returnedManager === managerView)
+        #expect(managerSocket.acceptCount == 1)
+        #expect(scoutSocket.acceptCount == 1)
+    }
+
+    private func waitUntil(window: NSWindow, condition: () -> Bool) async -> Bool {
+        for _ in 0..<80 {
+            window.layoutIfNeeded()
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        window.layoutIfNeeded()
+        return condition()
     }
 
     private func waitForSingleVisibleView(
         in host: NSView,
         window: NSWindow,
+        label: String,
         condition: () -> Bool
     ) async throws -> WorkstreamTerminalView {
         for _ in 0..<80 {
@@ -187,8 +284,12 @@ struct MountedTerminalsTests {
             }
             try await Task.sleep(for: .milliseconds(25))
         }
+        window.layoutIfNeeded()
         let visible = Self.findViews(of: WorkstreamTerminalView.self, in: host).filter { !$0.isHidden }
-        return try #require(visible.first)
+        let satisfied = condition()
+        #expect(visible.count == 1, "[\(label)] Expected exactly 1 visible WorkstreamTerminalView, found \(visible.count)")
+        #expect(satisfied, "[\(label)] Timed out waiting for terminal deck condition")
+        return try #require(visible.count == 1 && satisfied ? visible[0] : nil)
     }
 
     private static func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
@@ -213,20 +314,37 @@ private struct DeckEntry: Identifiable {
 private final class MountedDeckModel: ObservableObject {
     @Published var entries: [DeckEntry]
     @Published var selectedStreamID: String
+    @Published var selectedTerminalByStream: [String: String]
     @Published var showingWorkstream: Bool
     @Published var completedStreams: Set<String>
 
-    init(entries: [DeckEntry], selectedStreamID: String, showingWorkstream: Bool, completedStreams: Set<String>) {
+    init(
+        entries: [DeckEntry],
+        selectedStreamID: String,
+        selectedTerminalByStream: [String: String],
+        showingWorkstream: Bool,
+        completedStreams: Set<String>
+    ) {
         self.entries = entries
         self.selectedStreamID = selectedStreamID
+        self.selectedTerminalByStream = selectedTerminalByStream
         self.showingWorkstream = showingWorkstream
         self.completedStreams = completedStreams
     }
 
     var liveIDs: Set<String> { Set(entries.filter(\.live).map(\.terminalID)) }
 
+    var preferredIDs: [String] {
+        guard showingWorkstream, !completedStreams.contains(selectedStreamID) else { return [] }
+        return entries.filter { $0.streamID == selectedStreamID && $0.live }.map(\.terminalID)
+    }
+
     var activeID: String? {
         guard showingWorkstream, !completedStreams.contains(selectedStreamID) else { return nil }
+        if let chosen = selectedTerminalByStream[selectedStreamID],
+           entries.contains(where: { $0.streamID == selectedStreamID && $0.terminalID == chosen && $0.live }) {
+            return chosen
+        }
         return entries.first { $0.streamID == selectedStreamID && $0.live }?.terminalID
     }
 }
@@ -235,6 +353,8 @@ private final class MountedDeckModel: ObservableObject {
 private struct MountedDeckView: View {
     @ObservedObject var model: MountedDeckModel
     @State private var cache = MountedTerminals()
+    // Keep focusRequest constant so the test proves returning visibility itself restores first responder.
+    private let constantFocusRequest = UUID()
 
     var body: some View {
         let byID = Dictionary(uniqueKeysWithValues: model.entries.filter(\.live).map {
@@ -249,7 +369,11 @@ private struct MountedDeckView: View {
                 )
             )
         })
-        let mounted = cache.idsToMount(liveIDs: model.liveIDs, activeID: model.activeID).compactMap { byID[$0] }
+        let mounted = cache.idsToMount(
+            liveIDs: model.liveIDs,
+            preferredIDs: model.preferredIDs,
+            activeID: model.activeID
+        ).compactMap { byID[$0] }
         let isDone = model.completedStreams.contains(model.selectedStreamID)
         ZStack {
             WorkstreamTerminalDeck(
@@ -258,13 +382,73 @@ private struct MountedDeckView: View {
                 activeStreamID: isDone ? nil : model.selectedStreamID,
                 activeTerminalID: model.activeID,
                 showingWorkstream: model.showingWorkstream,
-                focusRequest: UUID(),
+                focusRequest: constantFocusRequest,
                 refreshBeforeConnect: false,
                 onDisconnect: { _ in },
                 onRequestClose: { _ in }
             )
         }
         .frame(width: 480, height: 320)
+        .onChange(of: model.activeID, initial: true) { _, _ in
+            cache.reconcile(liveIDs: model.liveIDs, preferredIDs: model.preferredIDs, activeID: model.activeID)
+        }
+        .onChange(of: model.preferredIDs) { _, _ in
+            cache.reconcile(liveIDs: model.liveIDs, preferredIDs: model.preferredIDs, activeID: model.activeID)
+        }
+        .onChange(of: model.liveIDs) { _, _ in
+            cache.reconcile(liveIDs: model.liveIDs, preferredIDs: model.preferredIDs, activeID: model.activeID)
+        }
+    }
+}
+
+@MainActor
+private final class MountedBotDeckModel: ObservableObject {
+    @Published var bots: [SoulBot]
+    let sockets: [String: String]
+    @Published var selectedBotID: String
+    @Published var showingBots: Bool
+
+    init(bots: [SoulBot], sockets: [String: String], selectedBotID: String, showingBots: Bool) {
+        self.bots = bots
+        self.sockets = sockets
+        self.selectedBotID = selectedBotID
+        self.showingBots = showingBots
+    }
+
+    var liveIDs: Set<String> { Set(bots.filter { $0.id != "reviewer" && ($0.hasWorker || $0.enabled) }.map(\.id)) }
+    var activeID: String? { showingBots && liveIDs.contains(selectedBotID) ? selectedBotID : nil }
+}
+
+@MainActor
+private struct MountedBotDeckView: View {
+    @ObservedObject var model: MountedBotDeckModel
+    @StateObject private var store = ManagerStore()
+    @State private var cache = MountedTerminals()
+    private let constantFocusRequest = UUID()
+
+    var body: some View {
+        let mounted = cache.bots(from: model.bots, activeID: model.activeID)
+        ZStack {
+            ForEach(mounted) { bot in
+                let visible = model.showingBots && model.selectedBotID == bot.id
+                ManagerView(
+                    store: store,
+                    bot: bot,
+                    streams: [],
+                    openStream: { _ in },
+                    openBlocker: { _, _ in },
+                    appearance: "",
+                    visible: visible,
+                    focusRequest: constantFocusRequest,
+                    loadSocket: { id in model.sockets[id]! }
+                )
+                .id(bot.id)
+                .opacity(visible ? 1 : 0)
+                .allowsHitTesting(visible)
+                .accessibilityHidden(!visible)
+            }
+        }
+        .frame(width: 640, height: 360)
         .onChange(of: model.activeID, initial: true) { _, _ in
             cache.reconcile(liveIDs: model.liveIDs, activeID: model.activeID)
         }

@@ -20,6 +20,10 @@ struct ManagerView: View {
     let appearance: String?
     var visible = true
     var focusRequest: UUID? = nil
+    var loadSocket: (String) async throws -> String = { botID in
+        let data = try await Bridge.run(["bot-terminal", botID])
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     @State private var socket: String?
     @State private var terminalError: String?
     @State private var launchID = UUID()
@@ -308,9 +312,9 @@ struct ManagerView: View {
         .task(id: launchID) {
             terminalError = nil
             do {
-                let data = try await Bridge.run(["bot-terminal", bot.id])
+                let path = try await loadSocket(bot.id)
                 guard !Task.isCancelled else { return }
-                socket = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                socket = path
             } catch {
                 if !Task.isCancelled { terminalError = error.localizedDescription }
             }
