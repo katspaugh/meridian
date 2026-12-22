@@ -105,6 +105,82 @@ struct WorkflowSummary: Decodable, Equatable {
     let scout: Scout?
 }
 
+/// When a standing rule reaches an agent. A rule without a scope is there from the start of every session.
+struct RuleScope: Codable, Hashable {
+    enum Phase: String, Codable, CaseIterable { case always, tool, handoff }
+    var paths: [String] = []
+    var commands: [String] = []
+    var phase: Phase
+
+    var summary: String {
+        if phase == .handoff { return "At handoff" }
+        let touched = paths.isEmpty ? nil : "touching " + paths.joined(separator: ", ")
+        let run = commands.isEmpty ? nil : "running " + commands.joined(separator: ", ")
+        let when = [touched, run].compactMap { $0 }
+        return when.isEmpty ? "With the first tool call" : "When " + when.joined(separator: " or ")
+    }
+}
+
+/// One standing rule. The bridge reads and writes a rule without a scope as plain text.
+struct StandingRule: Codable, Hashable, ExpressibleByStringLiteral {
+    var text: String
+    var scope: RuleScope?
+    private enum CodingKeys: String, CodingKey { case text }
+
+    init(text: String, scope: RuleScope? = nil) {
+        self.text = text
+        self.scope = scope
+    }
+
+    init(stringLiteral value: String) { self.init(text: value) }
+
+    init(from decoder: Decoder) throws {
+        if let text = try? decoder.singleValueContainer().decode(String.self) {
+            self.init(text: text)
+        } else {
+            self.init(text: try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .text),
+                      scope: try RuleScope(from: decoder))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        if let scope {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(text, forKey: .text)
+            try scope.encode(to: encoder)
+        } else {
+            var container = encoder.singleValueContainer()
+            try container.encode(text)
+        }
+    }
+}
+
+/// A scope being edited, with one pattern per line. Changing the phase keeps the patterns typed so far.
+struct ScopeDraft: Equatable {
+    var phase = RuleScope.Phase.always
+    var paths = ""
+    var commands = ""
+
+    init(_ scope: RuleScope? = nil) {
+        guard let scope else { return }
+        phase = scope.phase
+        paths = scope.paths.joined(separator: "\n")
+        commands = scope.commands.joined(separator: "\n")
+    }
+
+    var scope: RuleScope? {
+        switch phase {
+        case .always: nil
+        case .tool: RuleScope(paths: Self.lines(paths), commands: Self.lines(commands), phase: .tool)
+        case .handoff: RuleScope(phase: .handoff)
+        }
+    }
+
+    private static func lines(_ text: String) -> [String] {
+        text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+}
+
 struct RetroEvidence: Codable, Hashable {
     let stream: String
     let review: Int
@@ -117,6 +193,8 @@ struct RetroProposal: Decodable, Identifiable, Equatable {
     let kind, project, label, text, rationale, base, status: String
     let evidence: [RetroEvidence]
     let created: Double
+    /// The rule's scope; absent when it always applies.
+    var triggers: RuleScope? = nil
     var isRule: Bool { kind == "project_rule" }
 
     /// Whether the Standing rules panel shows it under a project filter. Reviewer proposals belong to every project.
@@ -142,7 +220,7 @@ struct RetroState: Decodable, Equatable {
 /// One entry of `rules-list`.
 struct ProjectRules: Decodable, Identifiable, Equatable {
     let project, label: String
-    let rules: [String]
+    let rules: [StandingRule]
     let chars: Int
     let overLimit: Bool
     var id: String { project }
@@ -194,8 +272,19 @@ struct RetroSettingsPayload: Encodable, Equatable {
 }
 
 struct RulesSavePayload: Encodable, Equatable {
-    let rules: [String]
-    let previousRules: [String]
+    let rules: [StandingRule]
+    let previousRules: [StandingRule]
+}
+
+/// The scope the owner saves a proposed rule with. It is always sent: null makes the rule always apply.
+struct RetroDecisionPayload: Encodable, Equatable {
+    let triggers: RuleScope?
+    enum CodingKeys: String, CodingKey { case triggers }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(triggers, forKey: .triggers)
+    }
 }
 
 /// A line diff for the Reviewer-instructions sheet.
@@ -235,33 +324,33 @@ struct LineDiff: Equatable {
 struct RulesEdit: Equatable {
     private(set) var editing: Int?
     private(set) var deleting: Int?
-    private(set) var editBase: [String] = []
-    private(set) var deleteBase: [String] = []
+    private(set) var editBase: [StandingRule] = []
+    private(set) var deleteBase: [StandingRule] = []
 
     var idle: Bool { editing == nil && deleting == nil }
 
-    mutating func beginEdit(_ index: Int, rules: [String]) {
+    mutating func beginEdit(_ index: Int, rules: [StandingRule]) {
         guard idle, rules.indices.contains(index) else { return }
         editing = index
         editBase = rules
     }
 
-    mutating func beginDelete(_ index: Int, rules: [String]) {
+    mutating func beginDelete(_ index: Int, rules: [StandingRule]) {
         guard idle, rules.indices.contains(index) else { return }
         deleting = index
         deleteBase = rules
     }
 
     /// The rules to save for the open edit, and the rules it began from.
-    func edited(_ draft: String) -> (rules: [String], previous: [String])? {
+    func edited(_ draft: String, scope: RuleScope? = nil) -> (rules: [StandingRule], previous: [StandingRule])? {
         guard let editing, editBase.indices.contains(editing) else { return nil }
         var rules = editBase
-        rules[editing] = draft
+        rules[editing] = StandingRule(text: draft, scope: scope)
         return (rules, editBase)
     }
 
     /// The rules to save for the pending delete, and the rules it began from.
-    func deleted() -> (rules: [String], previous: [String])? {
+    func deleted() -> (rules: [StandingRule], previous: [StandingRule])? {
         guard let deleting, deleteBase.indices.contains(deleting) else { return nil }
         return (deleteBase.enumerated().filter { $0.offset != deleting }.map(\.element), deleteBase)
     }
@@ -326,6 +415,7 @@ struct ReviewRequestsDraft: Equatable {
 struct RuleDraft: Equatable {
     var edit = RulesEdit()
     var text = ""
+    var scope = ScopeDraft()
 }
 
 /// Unsaved panel edits. The panel is rebuilt whenever it closes or shows another node, so its edits live here,
@@ -335,6 +425,8 @@ struct RuleDraft: Equatable {
     @Published var researcher = InstructionsDraft()
     @Published var requests: ReviewRequestsDraft?
     @Published var rules: [String: RuleDraft] = [:]
+    /// Scopes changed on Retro's proposal cards, by proposal.
+    @Published var proposals: [Int: ScopeDraft] = [:]
 }
 
 /// Whether Retro's Run now button can be pressed. The switch writes through ManagerStore, so its state comes
@@ -509,7 +601,7 @@ func retroRunNowEnabled(running: Bool, switchPending: Bool, botEnabled: Bool?, r
         }
     }
 
-    func saveRules(_ project: String, rules: [String], previous: [String]) async throws {
+    func saveRules(_ project: String, rules: [StandingRule], previous: [StandingRule]) async throws {
         try await change {
             let payload = RulesSavePayload(rules: rules, previousRules: previous)
             _ = try await bridge(["rules-save", project], try JSONEncoder().encode(payload))
@@ -517,10 +609,13 @@ func retroRunNowEnabled(running: Bool, switchPending: Bool, botEnabled: Bool?, r
         }
     }
 
-    func decide(_ proposal: RetroProposal, apply: Bool) async throws {
+    /// `scope` is the one shown on a proposed rule's card, which the owner may have changed.
+    func decide(_ proposal: RetroProposal, apply: Bool, scope: RuleScope? = nil) async throws {
         try await change {
             do {
-                let data = try await bridge(["retro-decide", String(proposal.id), apply ? "apply" : "no"], Data())
+                let input = apply && proposal.isRule ? try JSONEncoder().encode(RetroDecisionPayload(triggers: scope)) : Data()
+                let data = try await bridge(["retro-decide", String(proposal.id), apply ? "apply" : "no"], input)
+                drafts.proposals[proposal.id] = nil
                 retro = try Self.decode(RetroState.self, data)
             } catch {
                 // A refused Apply leaves the proposal pending; show the latest state with the message.

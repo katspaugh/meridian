@@ -388,12 +388,9 @@ def rules_path(root, project):
 
 
 def project_rules(root, project):
-    if not project:
-        return ''
-    try:
-        return rules_path(root, project).read_text(encoding='utf-8')[:8000]
-    except OSError:
-        return ''
+    """Every rule at once, scoped ones with their scope in words, for readers that get no rules later."""
+    import scoped_rules
+    return scoped_rules.document(rules_text(root, project))[:RULES_LIMIT]
 
 
 def save_rule(root, project, rule):
@@ -433,26 +430,30 @@ def render_rules(preamble, rules):
 
 def save_rules(root, project, rules, previous=None):
     import os
+    import scoped_rules
     import tempfile
     if not project:
         raise ValueError('Choose a project.')
-    if not isinstance(rules, list) or not all(isinstance(r, str) and '\0' not in r for r in rules):
+    if not isinstance(rules, list):
         raise ValueError('Expected a list of rule texts.')
-    preamble, current = parse_rules(rules_text(root, project))
+    rules = [scoped_rules.normalize(r) for r in rules]
+    preamble, current = parse_rules(rules_text(root, project))[0], scoped_rules.parse(rules_text(root, project))
     if previous is not None and previous != current:
         raise ValueError('These rules have changed. Reopen the panel to load the latest version.')
     path = rules_path(root, project)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as out:
-        out.write(render_rules(preamble, [r.strip() for r in rules if r.strip()]))
+        out.write(render_rules(preamble, [scoped_rules.join(r) for r in rules if scoped_rules.text_of(r)]))
     os.replace(out.name, path)
 
 
 def rules_summary(root, project):
     from pathlib import Path
+    import scoped_rules
     text = rules_text(root, project)
-    return dict(project=project, label=Path(project).name, rules=parse_rules(text)[1], chars=len(text),
-                over_limit=len(text) > RULES_LIMIT)
+    chars = len(scoped_rules.document(text))
+    return dict(project=project, label=Path(project).name, rules=scoped_rules.parse(text), chars=chars,
+                over_limit=chars > RULES_LIMIT)
 
 
 def tool_phrase(event):

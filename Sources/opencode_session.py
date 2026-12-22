@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 import uuid
 
+import scoped_rules
+
 
 def pending_brief(db, key):
     """Only new, unacknowledged briefs need replay. Older sessions have no pending record."""
@@ -62,13 +64,34 @@ def start(bridge, key, guide, prompt):
     os.execvpe(args[0], args, env)
 
 
+def running(bridge, db, key, sid, launch):
+    """Whether this OpenCode process and conversation are still the terminal's."""
+    if bridge.manager_store.setting(db, "opencode_launch:" + key) != launch:
+        return False
+    return db.execute("""SELECT 1 FROM activity a JOIN workstream_terminals t ON a.id=t.id
+        WHERE a.id=? AND a.session=? AND t.provider='opencode'
+        AND NOT EXISTS (SELECT 1 FROM closed_terminals WHERE id=a.id)""", (key, sid)).fetchone()
+
+
+def rules(bridge, key, sid, launch, message):
+    """The scoped standing rules for the plugin to add after a tool call or a handoff, or "". A child session has its
+    own context, so it is told apart by its ID."""
+    with bridge.database() as db:
+        if not running(bridge, db, key, sid, launch):
+            return ""
+        if message.get("compacted"):
+            scoped_rules.forget(db, key, str(message["compacted"]))
+        elif "handoff" in message:
+            return scoped_rules.handoff_rules(bridge.ROOT, db, key, sid, message["handoff"])
+        else:
+            return scoped_rules.tool_rules(bridge.ROOT, db, key, str(message.get("session") or sid), message.get("input"),
+                                           [message.get("cwd")])
+    return ""
+
+
 def event(bridge, key, sid, launch, message):
     def current(db):
-        if bridge.manager_store.setting(db, "opencode_launch:" + key) != launch:
-            return False
-        return db.execute("""SELECT 1 FROM activity a JOIN workstream_terminals t ON a.id=t.id
-            WHERE a.id=? AND a.session=? AND t.provider='opencode'
-            AND NOT EXISTS (SELECT 1 FROM closed_terminals WHERE id=a.id)""", (key, sid)).fetchone()
+        return running(bridge, db, key, sid, launch)
 
     state, detail = message["state"], message["detail"]
     if state not in ("Working", "Needs you", "Ready", "Review") or not isinstance(detail, str):

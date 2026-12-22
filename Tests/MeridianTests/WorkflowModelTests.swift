@@ -109,6 +109,51 @@ private func object(_ value: some Encodable) throws -> NSDictionary {
     #expect(try object(payload) == ["rules": ["Keep A"], "previousRules": ["Keep A", "Drop B"]])
 }
 
+@Test func scopedRulesDecodeBesidePlainOnesAndEncodeBack() throws {
+    let json = #"""
+    [{"project": "/p", "label": "p", "chars": 9, "over_limit": false, "rules":
+      ["Plain", {"text": "Scoped", "paths": ["Sources/*.swift"], "commands": ["git push"], "phase": "tool"}]}]
+    """#
+    let rules = try #require(try decode([ProjectRules].self, json).first).rules
+    let scope = RuleScope(paths: ["Sources/*.swift"], commands: ["git push"], phase: .tool)
+    #expect(rules == ["Plain", StandingRule(text: "Scoped", scope: scope)])
+    // A rule that always applies is still sent as plain text.
+    #expect(try object(RulesSavePayload(rules: rules, previousRules: ["Plain"])) == [
+        "rules": ["Plain", ["text": "Scoped", "paths": ["Sources/*.swift"], "commands": ["git push"], "phase": "tool"]],
+        "previousRules": ["Plain"]])
+}
+
+@Test func retroProposalScopeDecodesWhenPresent() throws {
+    let proposals = try decode(RetroState.self, retroWithProposals.replacingOccurrences(
+        of: #""kind": "project_rule","#,
+        with: #""kind": "project_rule", "triggers": {"paths": [], "commands": ["git push"], "phase": "tool"},"#)).pending
+    #expect(proposals.map(\.triggers) == [RuleScope(paths: [], commands: ["git push"], phase: .tool), nil])
+    #expect(try object(RetroDecisionPayload(triggers: nil)) == ["triggers": NSNull()])
+    #expect(try object(RetroDecisionPayload(triggers: RuleScope(phase: .handoff)))
+            == ["triggers": ["paths": [], "commands": [], "phase": "handoff"]])
+}
+
+@Test func scopeDraftKeepsOnlyWhatItsPhaseUses() {
+    #expect(ScopeDraft(nil) == ScopeDraft() && ScopeDraft().scope == nil)
+    var draft = ScopeDraft(RuleScope(paths: ["a", "b"], commands: ["c, d"], phase: .tool))
+    #expect(draft.paths == "a\nb" && draft.commands == "c, d")
+    draft.paths = " Sources/*.swift \n\n"
+    #expect(draft.scope == RuleScope(paths: ["Sources/*.swift"], commands: ["c, d"], phase: .tool))
+    draft.phase = .handoff
+    #expect(draft.scope == RuleScope(phase: .handoff))
+    draft.phase = .always
+    #expect(draft.scope == nil)
+    draft.phase = .tool  // Switching back finds the typed patterns again.
+    #expect(draft.scope?.paths == ["Sources/*.swift"])
+}
+
+@Test func scopeSummariesNameTheTriggers() {
+    #expect(RuleScope(paths: ["a", "b"], commands: ["c"], phase: .tool).summary == "When touching a, b or running c")
+    #expect(RuleScope(commands: ["c"], phase: .tool).summary == "When running c")
+    #expect(RuleScope(phase: .tool).summary == "With the first tool call")
+    #expect(RuleScope(phase: .handoff).summary == "At handoff")
+}
+
 @Test func lineDiffMarksAddedAndRemovedLines() {
     let diff = LineDiff(from: "Review.\nCite lines.\nBe brief.", to: "Review.\nCite file and line.\nBe brief.\nTest errors.")
     #expect(diff.lines.map(\.kind) == [.same, .removed, .added, .same, .added])

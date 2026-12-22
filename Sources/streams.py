@@ -40,6 +40,7 @@ import workstream_review
 import workflow_data
 import worktree_setup
 import retro
+import scoped_rules
 import substreams
 
 import meridian_paths
@@ -96,6 +97,7 @@ def database():
     workflow_data.initialize(db)
     substreams.initialize(db)
     agy_session.initialize(db)
+    scoped_rules.initialize(db)
     trace.record("activity database ready")
     return db
 
@@ -811,10 +813,10 @@ def terminal_exited(key):
         launch(key)
 
 
-def researcher_context(db, key):
+def researcher_context(db, key, provider=None):
     """A question session gets the Researcher instructions and the project rules, never handoff or Beads guidance."""
     guide = researcher_settings()["researcher_prompt"] + "\n" + READ_ONLY_NOTE
-    rules = manager_store.project_rules(ROOT, manager_store.setting(db, 'project:' + key, ''))
+    rules = scoped_rules.session_rules(ROOT, manager_store.setting(db, 'project:' + key, ''), provider)
     if rules:
         guide += '\nProject standing rules saved by the owner:\n' + rules
     return guide
@@ -826,10 +828,11 @@ def beads_prefix():
 
 
 def agent_context(key, event, *, metadata=None, new_stream=False):
-    key = terminal_owner(key)
+    terminal, key = key, terminal_owner(key)
     with database() as db:
+        provider = next(iter(db.execute("SELECT provider FROM workstream_terminals WHERE id=?", (terminal,)).fetchone() or ()), None)
         if manager_store.is_question(db, key):
-            return researcher_context(db, key)
+            return researcher_context(db, key, provider)
     # Always provide an explicit tracker path. Already-running sessions predate the
     # workstream environment below, and a working directory can have its own database.
     cli = beads_prefix()
@@ -881,7 +884,7 @@ In these examples, replace bd with the command prefix above."""
                 (key, time.time() - BLOCKERS_FRESH_SECONDS))]
     if blockers:
         guide += blocked_reminder(blockers)
-    rules = manager_store.project_rules(ROOT, project)
+    rules = scoped_rules.session_rules(ROOT, project, provider)
     if rules:
         guide += '\nProject standing rules saved by the owner:\n' + rules
     return guide
@@ -978,7 +981,9 @@ def hook(key, sid, mode=""):
                 db.execute('DELETE FROM manager_tools WHERE terminal=?', (key,))
     # First, with no connection open here: a review may consult the manager for minutes.
     try:
-        outcome = held if held is not None else substreams.hook_outcome(sys.modules[__name__], key, sid, event)
+        outcome = held if held is not None else valid and scoped_rules.claude_stop(sys.modules[__name__], key, sid, event) or None
+        if outcome is None:
+            outcome = substreams.hook_outcome(sys.modules[__name__], key, sid, event)
         if outcome is None:
             outcome = manager.review(sys.modules[__name__], key, sid, event)
     except Exception as error:
@@ -1026,8 +1031,9 @@ def hook(key, sid, mode=""):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": name, "additionalContext": agent_context(key, name)
             }}))
-    if outcome.output is not None:
-        print(json.dumps(outcome.output))
+    output = scoped_rules.claude_output(sys.modules[__name__], key, sid, event, outcome.output) if valid else outcome.output
+    if output is not None:
+        print(json.dumps(output))
     if name == "PostToolUse" and not event.get("agent_id"):
         # Its own connection, after the state update, so a wait on the run's
         # write lock never delays the state.
@@ -1095,9 +1101,11 @@ def agy_event(event, result=...):
                      "Approve or reject the agent's command; Meridian could not check it.")
                 return result
             show("Working", "Antigravity: " + agy_session.tool_phrase(event))
+            agy_session.queue_rules(ROOT, db, key, event)
             return {}
         if name == "PostToolUse":
             show("Working", "Antigravity is continuing.")
+            agy_session.queue_rules(ROOT, db, key, event)
             return {}
         if name == "PreInvocation":
             if event.get("invocationNum") != 0:
@@ -1105,7 +1113,8 @@ def agy_event(event, result=...):
                 if db.execute("SELECT 1 FROM activity WHERE id=? AND state='Needs you' AND detail<>?",
                               (key, agy_session.TRUST)).fetchone():
                     show("Working", "Antigravity is continuing.")
-                return {}
+                rules = scoped_rules.queued_rules(db, key, conversation)
+                return agy_session.inject(rules) if rules else {}
             # The start of a turn: the owner's prompt, or a message Meridian typed for them.
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
             show("Working", "Antigravity is working on your request.")
@@ -1113,20 +1122,26 @@ def agy_event(event, result=...):
             db.execute("UPDATE agy_terminals SET turns=turns+1,started=? WHERE id=?", (time.time(), key))
             first = turns == 0
             marker = agy_session.turn_marker(launch, turns + 1)
+            rules = scoped_rules.queued_rules(db, key, conversation)  # Matched just before a canceled turn ended.
         elif name != "Stop":
             return {}
     if name == "PreInvocation":
         # agy keeps injected system messages in the conversation, as Claude keeps added context.
         guide = agent_context(key, "SessionStart" if first else "UserPromptSubmit")
         # Names the turn in the transcript, so the supervisor can tell this turn's canceled step from an earlier one's.
-        guide += "\n\n" + marker
-        return {"injectSteps": [{"systemMessage": {"systemMessage": guide}}]}
+        guide += ("\n" + rules if rules else "") + "\n\n" + marker
+        return agy_session.inject(guide)
     def current(db):
         # The process and turn this Stop belongs to are still the terminal's.
         return db.execute("SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?",
                           (key, launch, turns)).fetchone() is not None
     state, detail = agy_session.outcome(event, agy_session.last_reply(event.get("transcriptPath")))
     if state == "Review":
+        with database() as db:
+            rules = scoped_rules.handoff_rules(ROOT, db, key, conversation, detail) if current(db) else ""
+            if rules:
+                agy_session.show(db, key, "Working", "Checking the project's handoff rules.")
+                return {"decision": "continue", "reason": rules}
         # No connection is open here: capturing a handoff snapshots the change with git. The review is queued
         # only if this turn is still the terminal's when it is written.
         state, detail = capture_handoff(key, conversation, detail, current)
@@ -2127,6 +2142,9 @@ def main(action, *args):
         return
     if action == "opencode-event":
         opencode_session.event(sys.modules[__name__], *args, json.load(sys.stdin))
+        return
+    if action == "opencode-rules":
+        print(json.dumps(dict(text=opencode_session.rules(sys.modules[__name__], *args, json.load(sys.stdin)))))
         return
     if action == "agy-run":
         key, = args

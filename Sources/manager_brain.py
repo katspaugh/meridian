@@ -83,6 +83,8 @@ def schema(trigger):
         evidence = {"type": "array", "items": _object({"stream": STRING, "review": INTEGER}, ["stream", "review"])}
         proposal = _object({"kind": {"type": "string", "enum": ["project_rule", "reviewer_instructions"]},
                             "project": STRING, "rule": STRING, "instructions": STRING, "rationale": STRING,
+                            "paths": STRINGS, "commands": STRINGS,
+                            "phase": {"type": "string", "enum": ["always", "tool", "handoff"]},
                             "evidence": evidence}, ["kind", "rationale", "evidence"])
         return _object({"proposals": {"type": "array", "items": proposal}}, ["proposals"])
     if trigger == "comment":

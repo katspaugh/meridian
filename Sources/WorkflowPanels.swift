@@ -540,7 +540,7 @@ private struct StandingRulesPanel: View {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionLabel("Proposed by Retro", count: pending.count)
                     ForEach(pending) { proposal in
-                        ProposalCard(proposal: proposal, store: store, streams: streams, actions: actions)
+                        ProposalCard(proposal: proposal, store: store, streams: streams, actions: actions, drafts: store.drafts)
                     }
                 }
             }
@@ -556,6 +556,54 @@ private struct StandingRulesPanel: View {
     }
 }
 
+/// Chooses when a rule applies. A rule that always applies shows only the menu.
+private struct ScopeEditor: View {
+    @Binding var draft: ScopeDraft
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Applies", selection: $draft.phase) {
+                Text("Always").tag(RuleScope.Phase.always)
+                Text("For certain files or commands").tag(RuleScope.Phase.tool)
+                Text("At handoff").tag(RuleScope.Phase.handoff)
+            }
+            .pickerStyle(.menu).fixedSize()
+            switch draft.phase {
+            case .always: EmptyView()
+            case .tool:
+                patterns("Files", text: $draft.paths, prompt: "Sources/*.swift",
+                         help: "Globs from the repository root, one per line. ** crosses folders.")
+                patterns("Commands", text: $draft.commands, prompt: "git push",
+                         help: "Regular expressions, one per line.")
+                note("Agents get this rule once per session, when a tool call matches either list. "
+                     + "With both empty, the first tool call brings it.")
+            case .handoff:
+                note("Agents get this rule once per session, when they hand off finished work.")
+            }
+        }
+        .font(.caption).controlSize(.small)
+    }
+
+    private func patterns(_ title: String, text: Binding<String>, prompt: String, help: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).foregroundStyle(.secondary)
+            TextEditor(text: text).font(.system(size: 11, design: .monospaced)).frame(height: 44)
+                .overlay(alignment: .topLeading) {
+                    if text.wrappedValue.isEmpty {
+                        Text(prompt).font(.system(size: 11, design: .monospaced)).foregroundStyle(.tertiary)
+                            .padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
+                .help(help).accessibilityLabel(title).accessibilityHint(help)
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 private struct ProposalCard: View {
     let proposal: RetroProposal
     @ObservedObject var store: WorkflowStore
@@ -564,6 +612,12 @@ private struct ProposalCard: View {
     @State private var busy = false
     @State private var error: String?
     @State private var reviewing = false
+    @ObservedObject var drafts: WorkflowDrafts
+
+    private var scope: Binding<ScopeDraft> {
+        Binding(get: { drafts.proposals[proposal.id] ?? ScopeDraft(proposal.triggers) },
+                set: { drafts.proposals[proposal.id] = $0 })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -571,6 +625,7 @@ private struct ProposalCard: View {
                 .font(.caption).fontWeight(.semibold).foregroundStyle(.purple)
             if proposal.isRule {
                 Text(proposal.text).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                ScopeEditor(draft: scope).disabled(busy)
             }
             if !proposal.rationale.isEmpty {
                 Text(proposal.rationale).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -588,6 +643,7 @@ private struct ProposalCard: View {
             .controlSize(.small).disabled(busy)
             if let error { PanelError(error) }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(Color.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.purple.opacity(0.25)))
@@ -603,7 +659,7 @@ private struct ProposalCard: View {
         Task {
             busy = true
             defer { busy = false }
-            do { try await store.decide(proposal, apply: apply) } catch { self.error = WorkflowStore.message(error) }
+            do { try await store.decide(proposal, apply: apply, scope: scope.wrappedValue.scope) } catch { self.error = WorkflowStore.message(error) }
         }
     }
 }
@@ -714,6 +770,10 @@ private struct ProjectRulesEditor: View {
         Binding(get: { drafts.rules[project.project]?.text ?? "" },
                 set: { drafts.rules[project.project, default: RuleDraft()].text = $0 })
     }
+    private var scope: Binding<ScopeDraft> {
+        Binding(get: { drafts.rules[project.project]?.scope ?? ScopeDraft() },
+                set: { drafts.rules[project.project, default: RuleDraft()].scope = $0 })
+    }
     @State private var error: String?
 
     var body: some View {
@@ -724,7 +784,7 @@ private struct ProjectRulesEditor: View {
                 Text("\(project.rules.count)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
             if project.overLimit {
-                Label("These rules exceed 8,000 characters. Agents and reviewers receive only the first 8,000.",
+                Label("These rules exceed 8,000 characters. Agents and reviewers receive only the first 8,000 at once.",
                       systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -736,10 +796,11 @@ private struct ProjectRulesEditor: View {
                     TextEditor(text: draft).font(.callout).frame(minHeight: 70, maxHeight: 180)
                         .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
                         .accessibilityLabel("Rule text")
+                    ScopeEditor(draft: scope)
                     HStack {
                         Button("Cancel") { edit.endEdit() }
                         Button("Save") {
-                            if let change = edit.edited(draft.wrappedValue) { save(change) { edit.endEdit() } }
+                            if let change = edit.edited(draft.wrappedValue, scope: scope.wrappedValue.scope) { save(change) { edit.endEdit() } }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -747,9 +808,20 @@ private struct ProjectRulesEditor: View {
                     .controlSize(.small)
                 } else {
                     HStack(alignment: .top, spacing: 6) {
-                        Text(rule).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(rule.text).font(.callout).textSelection(.enabled)
+                            if let scope = rule.scope {
+                                Label(scope.summary, systemImage: scope.phase == .handoff ? "flag.checkered" : "scope")
+                                    .font(.caption).foregroundStyle(.secondary).help("Agents get this rule only then")
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
-                        Button { draft.wrappedValue = rule; edit.beginEdit(index, rules: project.rules) } label: { Image(systemName: "pencil") }
+                        Button {
+                            draft.wrappedValue = rule.text
+                            scope.wrappedValue = ScopeDraft(rule.scope)
+                            edit.beginEdit(index, rules: project.rules)
+                        } label: { Image(systemName: "pencil") }
                             .accessibilityLabel("Edit rule").help("Edit")
                         Button { edit.beginDelete(index, rules: project.rules) } label: { Image(systemName: "trash") }
                             .accessibilityLabel("Delete rule").help("Delete")
@@ -778,7 +850,7 @@ private struct ProjectRulesEditor: View {
         }
     }
 
-    private func save(_ change: (rules: [String], previous: [String]), done: @escaping () -> Void) {
+    private func save(_ change: (rules: [StandingRule], previous: [StandingRule]), done: @escaping () -> Void) {
         Task {
             busy = true
             defer { busy = false }

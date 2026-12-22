@@ -73,9 +73,16 @@ Choose **7 days**, **30 days**, or **All**, and a project, at the top. Click a n
 | **Review** | The Fable and Codex reviewer switches, at least one on, and the Reviewer instructions. **Settings → Bots → Reviewer** links here. |
 | **Ask a question**, **Researcher** | The default agent for questions and the Researcher instructions. **Restore default…** brings back the built-in text after you confirm. |
 | **Retro** | The switch, the schedule (Weekly, Daily, or Off), how many change requests trigger an early run, and **Run now**. Retro runs on the bot agent chosen in **Settings → Bots → Bot agent**, like the other bots. |
-| **Standing rules** | Each project's rules, which you can edit or delete, and Retro's pending proposals. |
+| **Standing rules** | Each project's rules, which you can edit or delete, when each one applies, and Retro's pending proposals. |
 
-Retro never changes anything on its own. A proposed rule shows its full text, rationale, and the reviews behind it. Click **Save** to add it or **No** to reject it. A proposed change to the Reviewer instructions opens a line diff with **Apply** and **No**. The **From Manager** card and the purple badge on **Workflow** show pending proposals. If you edited the rules or instructions after Retro made a proposal, **Apply** is refused; run Retro again. Retro proposes only issues seen in at least two workstreams and doesn't repeat a proposal you rejected.
+A standing rule applies **Always** unless you give it a scope. Agents read a rule that always applies when a session starts and with each prompt. A scoped rule stays out of the session until it matters, and each session gets it once:
+
+- **For certain files or commands**: when a tool call touches a file that matches one of its globs, such as `Sources/*.swift`, or runs a command that matches one of its regular expressions, such as `git push`. Globs start at the repository root, `**` crosses folders, and a glob without `/` matches in any folder. The agent reads the rule right after that tool call, so it guides what comes next and does not stop the call itself.
+- **At handoff**: when the agent hands off finished work. Meridian sends the handoff back once with the rule, and the review starts from the agent's next handoff.
+
+Codex has no hooks for this, so Codex sessions start with every rule, and each scoped one says when it applies. Reviewers also read every rule that way.
+
+Retro never changes anything on its own. A proposed rule shows its full text, rationale, and the reviews behind it. Retro can propose a scope when a finding concerns only certain files, commands, or the handoff; change it on the card before you save. Click **Save** to add the rule or **No** to reject it. A proposed change to the Reviewer instructions opens a line diff with **Apply** and **No**. The **From Manager** card and the purple badge on **Workflow** show pending proposals. If you edited the rules or instructions after Retro made a proposal, **Apply** is refused; run Retro again. Retro proposes only issues seen in at least two workstreams and doesn't repeat a proposal you rejected.
 
 Merged counts workstreams whose pull requests you authored, since Meridian began recording merges. All settings stay in the Meridian data directory. Nothing is written into your repositories.
 
