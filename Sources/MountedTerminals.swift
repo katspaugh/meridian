@@ -41,9 +41,11 @@ struct MountedTerminals: Equatable {
             if !mounted.contains(id) {
                 mounted.append(id)
             }
-            if id != activeID {
-                recent.removeAll { $0 == id }
-                recent.append(id)
+            if id != activeID, !recent.contains(id) {
+                // Pre-mounted siblings that haven't been visited yet sit at the oldest end of `recent`
+                // so they are evicted before previously visited terminals, and selecting another tab
+                // never promotes an unvisited sibling ahead of a visited one.
+                recent.insert(id, at: 0)
             }
         }
         if let activeID, liveIDs.contains(activeID) {
@@ -145,6 +147,7 @@ struct WorkstreamTerminalDeck: View {
                 .opacity(visible ? 1 : 0)
                 .allowsHitTesting(visible)
                 .accessibilityHidden(!visible)
+                .zIndex(visible ? 1 : 0)
         }
     }
 }

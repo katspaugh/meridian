@@ -1101,7 +1101,7 @@ struct MainWindowView: View {
                         .opacity(showingWorkstream ? 1 : 0)
                         .allowsHitTesting(showingWorkstream)
                         .accessibilityHidden(!showingWorkstream)
-                        .zIndex(1)
+                        .zIndex(showingWorkstream ? 1 : 0)
 
                         ForEach(botEntries) { bot in
                             let visible = pane == .meridian && selectedBot?.id == bot.id
@@ -1112,7 +1112,7 @@ struct MainWindowView: View {
                                 .opacity(visible ? 1 : 0)
                                 .allowsHitTesting(visible)
                                 .accessibilityHidden(!visible)
-                                .zIndex(2)
+                                .zIndex(visible ? 2 : 0)
                         }
 
                         if pane == .workflow {
