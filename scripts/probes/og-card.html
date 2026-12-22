@@ -1,0 +1,99 @@
+<!doctype html>
+<!--
+  Reproducible template for site/assets/og-image.png (1200x630).
+  Render command (also verified automatically by scripts/probes/verify_site.py):
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+      --headless=new --disable-gpu --window-size=1200,630 \
+      --screenshot=site/assets/og-image.png "file://$PWD/scripts/probes/og-card.html"
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1200px; height: 630px; overflow: hidden;
+    background: #07090d;
+    color: #f3f1ec;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif;
+    position: relative;
+    display: flex;
+    align-items: center;
+    padding: 64px 72px;
+  }
+  .bg {
+    position: absolute; inset: 0;
+    background:
+      radial-gradient(ellipse 55% 65% at 80% 30%, rgba(192,132,252,0.18), transparent 65%),
+      radial-gradient(ellipse 55% 60% at 20% 80%, rgba(52,211,153,0.15), transparent 65%),
+      radial-gradient(rgba(255,255,255,0.065) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 22px 22px;
+  }
+  .frame {
+    position: relative; z-index: 2; width: 100%;
+    display: grid; grid-template-columns: 1.25fr 0.95fr; gap: 48px; align-items: center;
+  }
+  .brand { display: flex; align-items: center; gap: 14px; margin-bottom: 24px; }
+  .brand img { width: 44px; height: 44px; border-radius: 10px; }
+  .brand span { font-size: 24px; font-weight: 650; letter-spacing: -0.02em; color: #f5efe2; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 14px; border-radius: 999px;
+    border: 1px solid rgba(52,211,153,0.35);
+    background: rgba(52,211,153,0.1);
+    color: #34d399; font-size: 14px; font-weight: 600; margin-bottom: 20px;
+  }
+  h1 {
+    font-size: 48px; line-height: 1.08; font-weight: 700; letter-spacing: -0.035em;
+    margin-bottom: 20px; text-wrap: balance;
+  }
+  h1 span {
+    background: linear-gradient(95deg, #f5efe2, #c8f3e3 55%, #d9b8ff);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  p { font-size: 20px; line-height: 1.5; color: #a9b1be; max-width: 580px; }
+  .card {
+    border-radius: 18px; border: 1px solid rgba(255,255,255,0.14);
+    background: rgba(13, 18, 27, 0.92);
+    padding: 24px; box-shadow: 0 28px 80px rgba(0,0,0,0.6);
+  }
+  .row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 13px 14px; border-radius: 11px;
+    border: 1px solid rgba(255,255,255,0.08);
+    background: rgba(255,255,255,0.03);
+    margin-bottom: 10px;
+    font-size: 15px; font-weight: 600;
+  }
+  .row:last-child { margin-bottom: 0; }
+  .tag {
+    font-family: "SF Mono", Menlo, monospace; font-size: 12px; padding: 3px 9px;
+    border-radius: 999px;
+  }
+  .g { color: #34d399; background: rgba(52,211,153,0.14); }
+  .c { color: #38bdf8; background: rgba(56,189,248,0.14); }
+  .p { color: #c084fc; background: rgba(192,132,252,0.16); }
+  .w { color: #f5efe2; background: rgba(245,239,226,0.12); }
+</style>
+</head>
+<body>
+  <div class="bg"></div>
+  <div class="frame">
+    <div>
+      <div class="brand">
+        <img src="../../site/assets/icon.png" alt="">
+        <span>Meridian</span>
+      </div>
+      <div class="pill">Open Source · Native macOS 26+ · MIT</div>
+      <h1>Your personal agentic<br><span>software factory.</span></h1>
+      <p>Run dozens of autonomous coding agents without the mental fatigue. Isolated Git worktrees, persistent dtach sessions, dual reviewers, and a self-improving Retro loop.</p>
+    </div>
+    <div class="card">
+      <div class="row"><span>Workstreams &amp; dtach</span><span class="tag g">attached</span></div>
+      <div class="row"><span>Dual Reviewers</span><span class="tag c">Fable + Codex</span></div>
+      <div class="row"><span>Retro Standing Rules</span><span class="tag p">2 proposed</span></div>
+      <div class="row"><span>Sub-workstreams</span><span class="tag w">epic PR → main</span></div>
+    </div>
+  </div>
+</body>
+</html>
