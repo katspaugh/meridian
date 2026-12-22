@@ -17,8 +17,6 @@ import workstream_review
 LIMIT = 25_000
 SHARES = dict(line=300, tasks=5_000, status=2_500, diff=2_500, review=3_500, context=8_000, message=2_500)
 STATUSES = ("in_progress", "blocked", "open", "closed")
-# Custom statuses past this many share one group, so that a heading and a count fit in every group's equal share.
-STATUS_GROUPS = 50
 TASKS_PER_STATUS = 12
 UNAVAILABLE = "(unavailable)"
 # An agent's own records can put hundreds of kilobytes between two messages.
@@ -109,13 +107,23 @@ def task_summary(children):
     for child in children:
         groups.setdefault(child.get("status") or "open", []).append(child)
     groups = {status: tasks for status, tasks in groups.items() if tasks}
-    # Beads accepts custom statuses, any number of them.
-    for status in list(groups)[STATUS_GROUPS - 1:] if len(groups) > STATUS_GROUPS else ():
-        groups.setdefault("other statuses", []).extend(groups.pop(status))
     # The newest closed tasks say more about the current state than the first ones.
     groups.get("closed", []).sort(key=lambda task: task.get("closed_at") or "", reverse=True)
-    sizes = [len(task_group(status, tasks, SHARES["tasks"])) for status, tasks in groups.items()]
-    rooms = shares(sizes, SHARES["tasks"] - 2 * len(groups))
+    # The room each status needs for its heading and count, and the blank line after it. Beads' own statuses, which say
+    # what is under way, also keep some of their tasks.
+    least = {status: len(task_group(status, tasks, 500 if status in STATUSES else 0)) + 2 for status, tasks in groups.items()}
+    if sum(least.values()) > SHARES["tasks"]:
+        # Beads accepts custom statuses, any number of them. Those that do not fit share a last group.
+        room = SHARES["tasks"] - 60
+        for status in list(groups):
+            room -= least[status]
+            if room < 0:
+                groups.setdefault("other statuses", []).extend(groups.pop(status))
+        least["other statuses"] = 60
+    sizes = [len(task_group(status, tasks, SHARES["tasks"])) + 2 for status, tasks in groups.items()]
+    least = [min(size, least[status]) for size, status in zip(sizes, groups)]
+    extra = shares([size - low for size, low in zip(sizes, least)], SHARES["tasks"] - sum(least))
+    rooms = [low + more - 2 for low, more in zip(least, extra)]
     return "\n\n".join(task_group(*group, room) for group, room in zip(groups.items(), rooms)) or "(none)"
 
 
@@ -189,7 +197,9 @@ def codex_tail(session):
 
 def agy_tail(transcript):
     speakers = {"USER_INPUT": "User", "PLANNER_RESPONSE": "Agent"}
-    return "\n".join(message(f"{speakers[step['type']]}: {step['content']}") for step in agy_session.steps(transcript)
+    # agy wraps what was typed, and adds its own notes on the time and the settings.
+    typed = lambda text: re.sub(r"\A<USER_REQUEST>\n(.*)\n</USER_REQUEST>.*\Z", r"\1", text, flags=re.S)
+    return "\n".join(message(f"{speakers[step['type']]}: {typed(step['content'])}") for step in agy_session.steps(transcript)
                      if step.get("type") in speakers and isinstance(step.get("content"), str) and step["content"].strip())
 
 

@@ -156,6 +156,20 @@ class HandoffTests(unittest.TestCase):
             self.assertIn(f"{name} (1)\n- mx-example.{name} Step {name}", summary)
         self.assertNotIn("other statuses", summary)
 
+    def test_statuses_share_a_group_only_when_they_do_not_fit(self):
+        for count in (51, 120):
+            names = [f"s{i}" for i in range(count)]
+            self.children = [dict(id=f"mx-e.{i}", title="Do", status=name) for i, name in enumerate(names)]
+            with self.subTest(count=count):
+                summary = handoff.task_summary(self.children)
+                self.assertEqual(re.findall(r"^(\S+) \(1\)$", summary, re.M), names)
+                self.assertNotIn("other statuses", summary)
+        # A crowded status gives up its tasks before another one gives up its name.
+        self.children += [dict(id=f"mx-e.l{i}", title="t" * 80, status=f"long-{i}-" + "n" * 30) for i in range(10)]
+        summary = handoff.task_summary(self.children)
+        self.assertLessEqual(len(summary), handoff.SHARES["tasks"])
+        self.assertEqual(len(re.findall(r"^\S+ \(1\)$", summary, re.M)), 130)
+
     def test_the_most_recently_closed_tasks_are_listed(self):
         self.children = [dict(id=f"mx-example.{i}", title=f"Step {i}", status="closed", closed_at=f"2026-12-{i:02}T00:00:00Z")
                          for i in range(1, 31)]
@@ -250,6 +264,11 @@ class HandoffTests(unittest.TestCase):
         prompt = self.build(self.source("term-agy", "agy", transcript=path))
         self.assertIn("User: Rename it.\nAgent: Renamed.", prompt)
         self.assertNotIn("tool noise", prompt)
+        # What agy records around the typed text.
+        path = self.write("agy.jsonl", dict(type="USER_INPUT", content="<USER_REQUEST>\nRename it.\n</USER_REQUEST>\n"
+                                            "<ADDITIONAL_METADATA>\nThe time is noon.\n</ADDITIONAL_METADATA>"),
+                          dict(type="PLANNER_RESPONSE", content="Renamed."))
+        self.assertIn("<reference>\nUser: Rename it.\nAgent: Renamed.", self.build(self.source("term-agy2", "agy", transcript=path)))
 
     def test_one_long_message_keeps_its_speaker_and_the_turn_before_it(self):
         path = self.write("agy.jsonl", dict(type="USER_INPUT", content="Rename it."),
@@ -773,7 +792,8 @@ class BridgeProcessTests(unittest.TestCase):
             connection.sendall(bytes([0, 1, 4]) + bytes(7))  # One typed byte, 4
 
     def test_leaving_the_agent_and_then_its_shell_deletes_the_prompt(self):
-        """Nothing is stubbed on this path: the agent's process ends, its terminal becomes a shell, and the shell ends."""
+        """Nothing is stubbed on this path: the agent's process ends, its terminal becomes a shell, and the shell ends.
+        Not OpenCode: its stand-in never confirms the prompt, and such a tab stays, with its prompt, to be started again."""
         db = self.database()
         saved = lambda key: db.execute("SELECT count(*) FROM substream_briefs WHERE stream=?", (key,)).fetchone()[0]
         for provider in ("claude", "codex", "agy"):

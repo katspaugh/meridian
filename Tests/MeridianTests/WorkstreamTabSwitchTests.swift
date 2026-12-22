@@ -276,13 +276,14 @@ private final class RecordingResponderView: NSView {
     #expect(!WorkstreamTerminalBar.canHandOff(terminal("term-1", provider: "shell"), allowsAdd: true))
 }
 
-@Test(.enabled(if: ProcessInfo.processInfo.environment["MERIDIAN_UI_TESTS"] == "1"))
-@MainActor func tabContextMenuHandsOffToTheChosenAgent() throws {
+/// Right-clicks the only tab of a terminal bar and gives its menu to `check`.
+@MainActor private func withTabMenu(provider: String = "claude", canAdd: Bool = true, allowsAdd: Bool = true,
+                                    handOff: @escaping (WorkstreamTerminal, String) -> Void = { _, _ in },
+                                    check: (NSMenu) throws -> Void) throws {
     _ = NSApplication.shared
-    var chosen: [String] = []
     let host = NSHostingView(rootView: WorkstreamTerminalBar(
-        terminals: [terminal("a")], selectedID: "a", switching: false, canAdd: true,
-        select: { _ in }, add: { _ in }, close: { _ in }, handOff: { chosen.append($0.id + " " + $1) }))
+        terminals: [terminal("a", provider: provider)], selectedID: "a", switching: false, canAdd: canAdd, allowsAdd: allowsAdd,
+        select: { _ in }, add: { _ in }, close: { _ in }, handOff: handOff))
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 40), styleMask: [.borderless],
                           backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
@@ -297,12 +298,39 @@ private final class RecordingResponderView: NSView {
     let target = try #require(host.hitTest(NSPoint(x: 30, y: 20)))
     let menu = try #require(target.menu(for: click) ?? host.menu(for: click))
     menu.delegate?.menuNeedsUpdate?(menu)
-    let item = try #require(menu.items.first { $0.title == "Hand off to…" })
-    let submenu = try #require(item.submenu)
-    submenu.delegate?.menuNeedsUpdate?(submenu)
-    #expect(submenu.items.map(\.title) == ["Claude", "Codex", "OpenCode", "Antigravity"])
-    #expect(submenu.items.allSatisfy { $0.image != nil })
-    submenu.performActionForItem(at: 1)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-    #expect(chosen == ["a codex"])
+    try check(menu)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MERIDIAN_UI_TESTS"] == "1"))
+@MainActor func tabContextMenuHandsOffToTheChosenAgent() throws {
+    var chosen: [String] = []
+    try withTabMenu(handOff: { chosen.append($0.id + " " + $1) }) { menu in
+        let item = try #require(menu.items.first { $0.title == "Hand off to…" })
+        #expect(item.isEnabled)
+        let submenu = try #require(item.submenu)
+        submenu.delegate?.menuNeedsUpdate?(submenu)
+        #expect(submenu.items.map(\.title) == ["Claude", "Codex", "OpenCode", "Antigravity"])
+        #expect(submenu.items.allSatisfy { $0.image != nil })
+        submenu.performActionForItem(at: 1)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        #expect(chosen == ["a codex"])
+    }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MERIDIAN_UI_TESTS"] == "1"))
+@MainActor func tabContextMenuOffersNoHandOffWhereNoTerminalCanBeAdded() throws {
+    // A plain shell, and a workstream that never takes more terminals.
+    try withTabMenu(provider: "shell") { #expect($0.items.map(\.title) == ["Close Terminal"]) }
+    try withTabMenu(allowsAdd: false) { #expect($0.items.map(\.title) == ["Close Terminal"]) }
+    // While the app is busy: shown, but no agent can be chosen.
+    var chosen: [String] = []
+    try withTabMenu(canAdd: false, handOff: { chosen.append($0.id + " " + $1) }) { menu in
+        let submenu = try #require(menu.items.first { $0.title == "Hand off to…" }?.submenu)
+        submenu.delegate?.menuNeedsUpdate?(submenu)
+        submenu.update()
+        #expect(submenu.items.map(\.isEnabled) == [false, false, false, false])
+        for index in submenu.items.indices { submenu.performActionForItem(at: index) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        #expect(chosen.isEmpty)
+    }
 }

@@ -24,7 +24,7 @@ import threading
 import time
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[2] / folder) for folder in ("Tests", "Sources")]
-from agy_live import bridge, database, forget_trust, screen, terminal, HELPERS
+from agy_live import bridge, database, forget_trust, screen, terminal, BRIDGE, HELPERS
 from opencode_live import Model
 
 CHAIN = ["opencode", "codex", "agy", "claude"]
@@ -178,6 +178,11 @@ if __name__ == "__main__":
         folder.mkdir(mode=0o700)  # Refuses one that exists.
     else:
         folder = Path(tempfile.mkdtemp(prefix="mhl-", dir="/tmp"))
+    sources = Path(__file__).resolve().parents[2] / "Sources"
+    commit, changed = (subprocess.check_output(["git", "-C", str(sources), *args], text=True).split() for args in (
+        ["rev-parse", "HEAD"], ["status", "--short"]))
+    differ = [f.name for f in sources.glob("*.py") if f.read_bytes() != (BRIDGE.parent / f.name).read_bytes()]
+    print(f"commit {commit[0]}, uncommitted changes: {bool(changed)}, bridge modules that differ from Sources: {differ}", flush=True)
     before = trusted()
     try:
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:

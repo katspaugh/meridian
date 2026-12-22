@@ -1,5 +1,6 @@
 // Loaded into a throwaway copy of Meridian.app by handoff_app.sh. It works the app's own window from inside: opens the
-// workstream, right-clicks the first tab, chooses each agent under "Hand off to…", then types into whatever has focus.
+// workstream, adds a plain terminal, right-clicks the first tab, chooses each agent under "Hand off to…", then adds each
+// agent with the + menu. It types into whatever has focus after each agent opens.
 #import <Cocoa/Cocoa.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
@@ -85,6 +86,68 @@ static void type(NSWindow *window, NSString *text) {
     }
 }
 
+// The menu a right-click on the tab opens.
+static NSMenu *tabMenu(NSWindow *window, NSString *prefix) {
+    id tab = await(window, ^BOOL(NSString *l) { return [l hasPrefix:prefix]; }, prefix);
+    NSRect frame = [window convertRectFromScreen:[tab accessibilityFrame]];
+    NSPoint point = NSMakePoint(NSMidX(frame), NSMidY(frame));
+    NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:point modifierFlags:0
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+    NSMenu *menu = nil;
+    for (NSView *v = [window.contentView.superview hitTest:point]; v && !menu; v = v.superview) menu = [v menuForEvent:click];
+    if ([menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
+    return menu;
+}
+
+// SwiftUI fills the + menu only while it is open, so open it for a moment.
+static NSMenu *plusMenu(NSWindow *window) {
+    for (int i = 0; i < 100; i++) {
+        for (NSPopUpButton *button in views(window.contentView, NSPopUpButton.class)) {
+            if (!button.enabled) continue;
+            NSMenu *menu = button.menu;
+            NSTimer *timer = [NSTimer timerWithTimeInterval:0.5 repeats:NO block:^(NSTimer *t) { [menu cancelTracking]; }];
+            [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+            [button performClick:nil];
+            if ([menu itemWithTitle:@"Plain terminal"].enabled) return menu;
+        }
+        pump(0.2);
+    }
+    for (NSPopUpButton *button in views(window.contentView, NSPopUpButton.class))
+        say([NSString stringWithFormat:@"popup '%@' enabled %d", label(button), button.enabled]);
+    say(@"FAIL no enabled + menu");
+    exit(1);
+}
+
+// Chooses an item and waits until the terminal it opens is selected and has focus.
+static void choose(NSWindow *window, NSString *stream, NSMenu *menu, NSString *item, NSString *name) {
+    NSInteger index = [menu indexOfItemWithTitle:item];
+    if (index < 0) { say([@"FAIL no menu item " stringByAppendingString:item]); exit(1); }
+    NSString *before = selected(stream);
+    NSView *old = terminals(window).firstObject;
+    [menu performActionForItemAtIndex:index];
+    for (int i = 0; i < 900 && [selected(stream) isEqual:before]; i++) pump(0.2);
+    NSString *now = selected(stream);
+    // The new terminal appears, may be replaced once as the app connects to its live session, and takes focus. A busy
+    // Mac delays each step, so print the changes until it has kept focus for five seconds.
+    BOOL changed = now.length && ![now isEqual:before], focused = NO;
+    NSDate *start = NSDate.date, *since = nil;
+    NSString *shown = nil;
+    while (-start.timeIntervalSinceNow < 120 && !(since && -since.timeIntervalSinceNow > 5)) {
+        NSArray *visible = terminals(window);
+        BOOL isNew = visible.count == 1 && visible[0] != old;
+        focused = isNew && window.firstResponder == visible[0];
+        if (!focused) since = nil; else if (!since) since = NSDate.date;
+        NSString *state = [NSString stringWithFormat:@"visible terminals %lu%@, focus on %@", visible.count,
+            visible.count != 1 ? @"" : isNew ? @" (new)" : @" (earlier)",
+            focused ? @"the new terminal" : [window.firstResponder className]];
+        if (![state isEqual:shown]) say([NSString stringWithFormat:@"  %.1f s: %@", -start.timeIntervalSinceNow, state]);
+        shown = state;
+        pump(0.1);
+    }
+    say([NSString stringWithFormat:@"%@ selected %@, changed %d, new terminal visible with focus %d", name, now, changed, focused]);
+    if (!changed || !focused) { say([@"FAIL selection or focus for " stringByAppendingString:item]); exit(1); }
+}
+
 static void run(void) {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     NSString *stream = env[@"PROBE_STREAM"], *title = env[@"PROBE_TITLE"];
@@ -102,49 +165,22 @@ static void run(void) {
 #pragma clang diagnostic pop
     id row = await(window, ^BOOL(NSString *l) { return [l hasPrefix:title]; }, title);
     [row accessibilityPerformPress];
-    for (NSArray *agent in @[@[@"Codex", @"codex"], @[@"OpenCode", @"opencode"], @[@"Antigravity", @"agy"], @[@"Claude", @"claude"]]) {
-        id tab = await(window, ^BOOL(NSString *l) { return [l hasPrefix:@"Claude · "]; }, @"the first Claude tab");
-        NSRect frame = [window convertRectFromScreen:[tab accessibilityFrame]];
-        NSPoint point = NSMakePoint(NSMidX(frame), NSMidY(frame));
-        NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:point modifierFlags:0
-            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+    NSArray *names = @[@[@"Codex", @"codex"], @[@"OpenCode", @"opencode"], @[@"Antigravity", @"agy"], @[@"Claude", @"claude"]];
+    say(@"menu + → Plain terminal");
+    choose(window, stream, plusMenu(window), @"Plain terminal", @"shell");
+    NSArray *shell = [tabMenu(window, @"Terminal · ").itemArray valueForKey:@"title"];
+    say([NSString stringWithFormat:@"menu of the plain terminal's tab: [%@]", [shell componentsJoinedByString:@", "]]);
+    if (![shell isEqual:@[@"Close Terminal"]]) { say(@"FAIL the plain terminal's menu"); exit(1); }
+    for (NSArray *agent in names) {
         NSMenuItem *entry = nil;
         for (int i = 0; i < 100 && !entry.enabled; i++) {
-            NSMenu *menu = nil;
-            for (NSView *v = [window.contentView.superview hitTest:point]; v && !menu; v = v.superview) menu = [v menuForEvent:click];
-            if ([menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
-            entry = [menu itemWithTitle:@"Hand off to…"];
+            entry = [tabMenu(window, @"Claude · ") itemWithTitle:@"Hand off to…"];
             pump(0.2);
         }
         NSMenu *submenu = entry.submenu;
         if ([submenu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [submenu.delegate menuNeedsUpdate:submenu];
-        NSInteger index = [submenu indexOfItemWithTitle:agent[0]];
-        if (index < 0) { say([@"FAIL no menu item " stringByAppendingString:agent[0]]); exit(1); }
-        NSString *before = selected(stream);
-        NSView *old = terminals(window).firstObject;
         say([NSString stringWithFormat:@"menu %@ → %@ of [%@]", entry.title, agent[0], [[submenu.itemArray valueForKey:@"title"] componentsJoinedByString:@", "]]);
-        [submenu performActionForItemAtIndex:index];
-        for (int i = 0; i < 900 && [selected(stream) isEqual:before]; i++) pump(0.2);
-        NSString *now = selected(stream);
-        // The new terminal appears, may be replaced once as the app connects to its live session, and takes focus. A busy
-        // Mac delays each step, so print the changes until it has kept focus for five seconds.
-        BOOL changed = now.length && ![now isEqual:before], focused = NO;
-        NSDate *start = NSDate.date, *since = nil;
-        NSString *shown = nil;
-        while (-start.timeIntervalSinceNow < 120 && !(since && -since.timeIntervalSinceNow > 5)) {
-            NSArray *visible = terminals(window);
-            BOOL isNew = visible.count == 1 && visible[0] != old;
-            focused = isNew && window.firstResponder == visible[0];
-            if (!focused) since = nil; else if (!since) since = NSDate.date;
-            NSString *state = [NSString stringWithFormat:@"visible terminals %lu%@, focus on %@", visible.count,
-                visible.count != 1 ? @"" : isNew ? @" (new)" : @" (earlier)",
-                focused ? @"the new terminal" : [window.firstResponder className]];
-            if (![state isEqual:shown]) say([NSString stringWithFormat:@"  %.1f s: %@", -start.timeIntervalSinceNow, state]);
-            shown = state;
-            pump(0.1);
-        }
-        say([NSString stringWithFormat:@"%@ selected %@, changed %d, new terminal visible with focus %d", agent[1], now, changed, focused]);
-        if (!changed || !focused) { say([@"FAIL selection or focus for " stringByAppendingString:agent[0]]); exit(1); }
+        choose(window, stream, submenu, agent[0], agent[1]);
         type(window, [NSString stringWithFormat:@"typed for %@\r", agent[1]]);
         pump(3);
     }
@@ -152,6 +188,12 @@ static void run(void) {
     NSBitmapImageRep *image = [content bitmapImageRepForCachingDisplayInRect:content.bounds];
     [content cacheDisplayInRect:content.bounds toBitmapImageRep:image];
     [[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:env[@"PROBE_IMAGE"] atomically:YES];
+    for (NSArray *agent in names) {
+        say([NSString stringWithFormat:@"menu + → %@", agent[0]]);
+        choose(window, stream, plusMenu(window), agent[0], agent[1]);
+        type(window, [NSString stringWithFormat:@"typed for %@\r", agent[1]]);
+        pump(3);
+    }
     say(@"done");
     exit(0);
 }
