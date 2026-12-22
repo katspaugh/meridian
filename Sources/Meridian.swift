@@ -695,7 +695,10 @@ struct MainWindowView: View {
                               select: { terminal in
             selectWorkstreamTerminal(terminal, in: stream)
         }, add: { provider in addTerminal(provider, to: stream) },
-                              close: { terminal in closeTerminal(terminal, in: stream) })
+                              close: { terminal in closeTerminal(terminal, in: stream) },
+                              handOff: { terminal, provider in
+            openTerminal(["terminal-handoff", terminal.id, provider], in: stream)
+        })
     }
 
     private func closeTerminal(_ terminal: WorkstreamTerminal, in stream: Stream) {
@@ -720,8 +723,12 @@ struct MainWindowView: View {
     }
 
     private func addTerminal(_ provider: String, to stream: Stream) {
+        openTerminal(["add-terminal", stream.id, provider], in: stream)
+    }
+
+    private func openTerminal(_ command: [String], in stream: Stream) {
         Task {
-            if let id = await store.perform(["add-terminal", stream.id, provider]), !id.isEmpty {
+            if let id = await store.perform(command), !id.isEmpty {
                 rememberTerminal(id, in: stream)
                 if selection == stream.id {
                     agentSelection = nil

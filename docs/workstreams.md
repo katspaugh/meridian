@@ -35,6 +35,22 @@ Click **Hide details** or press **⌥⌘I** to toggle the inspector. Its **Tasks
 | Press **Ctrl+D** to exit an agent | The tab returns to a shell in the same folder. **Ctrl+D** at an empty shell prompt closes that tab. |
 | Choose **Close Terminal** from a tab’s context menu or press **⌘W** | The selected terminal session ends. Closing the last tab leaves the stream and tasks available. Use **+** to add another terminal. |
 
+## Hand off to another agent
+
+To continue a conversation with a different agent, right-click its terminal tab and choose **Hand off to… → Claude**, **Codex**, **OpenCode**, or **Antigravity**. Meridian opens a new tab in the same workstream, switches to it, and starts the agent with a summary of the work:
+
+| The new agent receives | Details |
+| --- | --- |
+| The goal | Workstream title, reference, and primary Linear issue |
+| Tasks | The shared task list grouped by status, with the reason for each blocker |
+| Working tree | `git status --short`, and `git diff --stat` since the workstream started. Folders outside Git skip this. |
+| Latest review | Each reviewer's findings, if the workstream has been reviewed. While a new review is running, this includes the findings of the one before it. |
+| Recent conversation | The end of the original conversation. For OpenCode, or when the transcript can't be read, this is the last activity shown for the tab. |
+
+Each part is shortened to a fixed size, up to 25,000 characters in all, and the most recent messages are kept. The text goes to the provider of the agent you choose. The original tab stays open and keeps running. If its agent is still working, let it finish or stop it first, because both agents edit the same files.
+
+Plain terminals and questions have no handoff. The agent you choose must be installed. Review requests and their sub-workstreams run only on Claude and Codex, so choosing OpenCode or Antigravity there shows an error and opens no tab.
+
 ## Inspect delegated work
 
 Expand a workstream in the sidebar and select a subagent. For Codex this selects its owning terminal. For Claude Code, Meridian opens Claude’s agent view. Select the parent to return to the conversation.

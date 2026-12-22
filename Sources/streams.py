@@ -41,6 +41,7 @@ import workflow_data
 import worktree_setup
 import retro
 import substreams
+import handoff
 
 import meridian_paths
 
@@ -684,7 +685,7 @@ def researcher_settings(payload=None):
                     researcher_prompt=manager_store.setting(db, "researcher_prompt") or RESEARCHER_GUIDE)
 
 
-def add_terminal(parent, provider):
+def add_terminal(parent, provider, prompt=None):
     if provider not in PROVIDERS:
         raise ValueError("Choose a plain terminal, Claude, Codex, Antigravity, or OpenCode.")
     issue, _ = terminal_issue(parent, allow_closed=True)
@@ -701,6 +702,8 @@ def add_terminal(parent, provider):
         count = db.execute("SELECT count(*) FROM workstream_terminals WHERE stream=? AND provider=?", (parent, provider)).fetchone()[0]
         title = PROVIDERS[provider] + (f" {count + 1}" if count else "")
         db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,?)", (key, parent, provider, title))
+        if prompt:
+            handoff.save(db, key, prompt)
     try:
         launch(key)
     except Exception:
@@ -709,13 +712,16 @@ def add_terminal(parent, provider):
             with database() as db:
                 db.execute("DELETE FROM workstream_terminals WHERE id=?", (key,))
                 db.execute("DELETE FROM activity WHERE id=?", (key,))
+                handoff.forget(db, key)
         raise
     return key
 
 
-def mark_terminal_closed(key):
+def mark_terminal_closed(key, restarting=False):
     with database() as db:
-        db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,))
+        # A restart marks the terminal first, so its supervisor's own mark changes nothing and the prompt stays.
+        if db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,)).rowcount and not restarting:
+            handoff.closed(db, key)
 
 
 def use_shell(key):
@@ -1536,7 +1542,7 @@ def refresh_terminal(key):
             return False
         trace.record(f"restarting {key} to drop NO_COLOR")
         # Keeps the supervisor from turning the terminal into a shell while it stops.
-        mark_terminal_closed(key)
+        mark_terminal_closed(key, restarting=True)
         try:
             stop_session(processes)
         finally:
@@ -1790,9 +1796,10 @@ def launch(key, *, created=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / relative, target)
         args.extend(["--plugin-dir", str(plugin)])
-        if not resume and key == issue["id"]:
+        if not resume:
             with database() as db:
-                prompt = (linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
+                prompt = handoff.initial_prompt(db, key) if key != issue["id"] else (
+                          linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
                           or substreams.initial_prompt(db, key) or first_prompt(issue))
             if prompt:
                 args.append(prompt)
@@ -2119,7 +2126,7 @@ def main(action, *args):
         with database() as db:
             if provider != "opencode" or manager_store.is_question(db, issue["id"]) or review_chain(db, issue["id"]):
                 raise ValueError("OpenCode requires a build workstream.")
-            prompt = None
+            prompt = handoff.initial_prompt(db, key)
             if key == issue["id"]:
                 prompt = linear.initial_prompt(db, key) or substreams.initial_prompt(db, key) or first_prompt(issue)
         guide = agent_context(key, "SessionStart", metadata=issue["metadata"])
@@ -2131,8 +2138,8 @@ def main(action, *args):
     if action == "agy-run":
         key, = args
         issue, _ = terminal_issue(key)
-        prompt = None
         with database() as db:
+            prompt = handoff.initial_prompt(db, key)
             if key == issue["id"]:
                 prompt = linear.initial_prompt(db, key) or substreams.initial_prompt(db, key) or first_prompt(issue)
             sys.exit(agy_session.run(key, db, sys.executable, str(Path(__file__).resolve()), prompt,
@@ -2198,6 +2205,10 @@ def main(action, *args):
         return
     if action == "review-threads":
         print(json.dumps(links.review_threads(*args)))
+        return
+    if action == "terminal-handoff":
+        # Takes bridge.lock itself, only to add the tab: reading Git and transcripts may be slow.
+        print(handoff.start(sys.modules[__name__], *args))
         return
     if action == "github-handoff":
         stream, terminal, kind, pr, *details = args

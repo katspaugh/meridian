@@ -232,7 +232,7 @@ private final class RecordingResponderView: NSView {
 
     let root = WorkstreamTerminalBar(
         terminals: tabs, selectedID: selectedID, switching: false, canAdd: true,
-        select: { selectedID = $0.id }, add: { _ in }, close: { _ in }
+        select: { selectedID = $0.id }, add: { _ in }, close: { _ in }, handOff: { _, _ in }
     )
     .background(WorkstreamTabKeyMonitor { direction in
         guard let next = WorkstreamTerminalBar.adjacentTerminal(in: tabs, selectedID: selectedID, direction: direction) else {
@@ -265,4 +265,44 @@ private final class RecordingResponderView: NSView {
     window.contentView = nil
     app.sendEvent(nextEvent)
     #expect(selectedID == "c")
+}
+
+@Test @MainActor func handOffIsOfferedOnlyForAgentTabsInWritableWorkstreams() {
+    #expect(WorkstreamTerminalBar.agents.map(\.0) == ["claude", "codex", "opencode", "agy"])
+    for (provider, _) in WorkstreamTerminalBar.agents {
+        #expect(WorkstreamTerminalBar.canHandOff(terminal("term-1", provider: provider), allowsAdd: true))
+        #expect(!WorkstreamTerminalBar.canHandOff(terminal("term-1", provider: provider), allowsAdd: false))
+    }
+    #expect(!WorkstreamTerminalBar.canHandOff(terminal("term-1", provider: "shell"), allowsAdd: true))
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MERIDIAN_UI_TESTS"] == "1"))
+@MainActor func tabContextMenuHandsOffToTheChosenAgent() throws {
+    _ = NSApplication.shared
+    var chosen: [String] = []
+    let host = NSHostingView(rootView: WorkstreamTerminalBar(
+        terminals: [terminal("a")], selectedID: "a", switching: false, canAdd: true,
+        select: { _ in }, add: { _ in }, close: { _ in }, handOff: { chosen.append($0.id + " " + $1) }))
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 40), styleMask: [.borderless],
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    window.orderFrontRegardless()
+    defer { window.close() }
+    host.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    let click = try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 30, y: 20), modifierFlags: [],
+                                                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                eventNumber: 0, clickCount: 1, pressure: 1))
+    let target = try #require(host.hitTest(NSPoint(x: 30, y: 20)))
+    let menu = try #require(target.menu(for: click) ?? host.menu(for: click))
+    menu.delegate?.menuNeedsUpdate?(menu)
+    let item = try #require(menu.items.first { $0.title == "Hand off to…" })
+    let submenu = try #require(item.submenu)
+    submenu.delegate?.menuNeedsUpdate?(submenu)
+    #expect(submenu.items.map(\.title) == ["Claude", "Codex", "OpenCode", "Antigravity"])
+    #expect(submenu.items.allSatisfy { $0.image != nil })
+    submenu.performActionForItem(at: 1)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    #expect(chosen == ["a codex"])
 }
