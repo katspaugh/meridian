@@ -149,8 +149,9 @@ READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file e
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
 
 
-def workstream_folder(folder, start_commit=None):
-    """Allocate one checkout for the stream, independently of its agent provider."""
+def workstream_folder(folder, start_commit=None, made=None):
+    """Allocate one checkout for the stream, independently of its agent provider. `made` receives what a
+    failed creation has to undo."""
     metadata = {"folder": str(folder), "sourceFolder": str(folder)}
     probe = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"],
                            capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
@@ -188,8 +189,12 @@ def workstream_folder(folder, start_commit=None):
     run(["git", "-C", str(repository), "worktree", "add", "-b", branch, str(checkout), commit])
     metadata.update(folder=str(checkout / relative), worktreeRoot=str(checkout),
                     worktreeBranch=branch, worktreeBase=commit, repository=str(repository))
-    shared = worktree_setup.link_shared(repository, checkout)  # Never raises; returns only links Git ignores.
-    extra = dict(worktreeBaseRef=base_ref, worktreeSetupNote=note, sharedLinks=shared)
+    notes = [note] if note else []
+    made = made or worktree_setup.Made()
+    ready = worktree_setup.link_shared(repository, checkout, notes, made)  # Never raises; only paths Git ignores.
+    extra = dict(worktreeBaseRef=base_ref, worktreeSetupNote=" ".join(notes),
+                 sharedLinks=[name for name in ready if checkout / name not in made.clones],
+                 clonedDirectories=[name for name in ready if checkout / name in made.clones])
     metadata.update({name: value for name, value in extra.items() if value})
     return metadata
 
@@ -252,7 +257,8 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
     folder = Path(folder).expanduser().resolve()
     if not folder.is_dir():
         raise ValueError("Choose an existing folder.")
-    metadata = question_folder(folder) if kind == "question" else workstream_folder(folder, start_commit)
+    made = worktree_setup.Made()
+    metadata = question_folder(folder) if kind == "question" else workstream_folder(folder, start_commit, made)
     metadata["provider"] = provider
     metadata["origin"] = origin
     if linear_id:
@@ -268,14 +274,17 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
     except Exception as error:
         if metadata.get("worktreeRoot"):
             try:
+                # Git would delete a folder that took a clone's place.
+                worktree_setup.discard(metadata["worktreeRoot"], made.clones)
                 # Never force removal: preserve files if something changed during creation.
                 run(["git", "-C", str(folder), "worktree", "remove", metadata["worktreeRoot"]])
+                made.show()
                 if start_commit:
                     # A PR can be unmerged. Delete only the ref that still points to the commit we created it at.
                     run(["git", "-C", str(folder), "update-ref", "-d", "refs/heads/" + metadata["worktreeBranch"], start_commit])
                 else:
                     run(["git", "-C", str(folder), "branch", "-d", metadata["worktreeBranch"]])
-            except ValueError as cleanup:
+            except (OSError, ValueError) as cleanup:
                 raise ValueError(f"{error}\nWorktree cleanup needs attention: {metadata['worktreeRoot']}\n{cleanup}") from error
         raise
     # Once Beads has saved the issue, a reporting failure must never remove its checkout.
