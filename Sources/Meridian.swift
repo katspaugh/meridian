@@ -351,6 +351,12 @@ final class WorkstreamTerminalView: TerminalView {
                 registerForDraggedTypes(dropTypes)
             }
         } else {
+            if window?.firstResponder === self {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isHidden, self.window?.firstResponder === self else { return }
+                    self.window?.makeFirstResponder(nil)
+                }
+            }
             if !registeredDraggedTypes.isEmpty {
                 dropTypes = registeredDraggedTypes
             }
@@ -460,6 +466,9 @@ struct MainWindowView: View {
     @State private var archivedAgent: String?
     @State private var switching = false
     @State private var terminalFocus = UUID()
+    @State private var botFocus = UUID()
+    @State private var mountedTerminals = MountedTerminals()
+    @State private var mountedBots = MountedTerminals()
     @State private var expandedStreams: Set<String> = []
     @State private var blockerDestination: String?
     @State private var appearance: String?
@@ -472,6 +481,22 @@ struct MainWindowView: View {
 
     private var selected: Stream? { store.rows.first { $0.id == selection } }
     private var selectedTerminalID: String? { selected.flatMap(selectedTerminal)?.id }
+    private var liveWorkstreamTerminalIDs: Set<String> {
+        Set(store.rows.flatMap(\.terminals).filter(\.live).map(\.id))
+    }
+    private var activeWorkstreamTerminalID: String? {
+        guard pane == .workstream, let stream = selected, stream.state != "Done",
+              let terminal = selectedTerminal(stream), terminal.live else { return nil }
+        return terminal.id
+    }
+    private var liveBotIDs: Set<String> {
+        Set((manager.state?.bots ?? []).filter { $0.id != "reviewer" && ($0.hasWorker || $0.enabled) }.map(\.id))
+    }
+    private var activeBotID: String? {
+        guard pane == .meridian, let bot = selectedBot, bot.id != "reviewer",
+              bot.hasWorker || bot.enabled else { return nil }
+        return bot.id
+    }
     private func selectedTerminal(_ stream: Stream) -> WorkstreamTerminal? {
         let choices = (try? JSONDecoder().decode([String: String].self, from: Data(terminalSelections.utf8))) ?? [:]
         return stream.terminals.first { $0.id == choices[stream.id] } ?? stream.terminals.first
@@ -702,6 +727,7 @@ struct MainWindowView: View {
         guard !store.busy, !switching else { return }
         Task {
             if await store.perform(["close-terminal", terminal.id]) != nil {
+                mountedTerminals.evict(terminal.id)
                 agentSelection = nil
                 archivedAgent = nil
                 terminalFocus = UUID()
@@ -710,6 +736,9 @@ struct MainWindowView: View {
     }
 
     private func terminalDisconnected(_ terminal: WorkstreamTerminal) {
+        if terminal.id != activeWorkstreamTerminalID {
+            mountedTerminals.evict(terminal.id)
+        }
         Task {
             // Unlike user commands, transport cleanup must not be dropped while another action is busy.
             do {
@@ -933,99 +962,153 @@ struct MainWindowView: View {
             } detail: {
                 VStack(spacing: 0) {
                     if !store.loadError.isEmpty { Text(store.loadError).foregroundStyle(.red).padding(8) }
-                    if pane == .workflow {
-                        WorkflowView(store: workflow, manager: manager, selected: workflowSelection,
-                                     panelVisible: workflowPanelVisible, streams: store.rows,
-                                     actions: WorkflowActions(openStream: openFromOverview, openBot: openBot,
-                                                              newWorkstream: { newWorkstream() },
-                                                              newQuestion: { newWorkstream(question: true) }))
-                    } else if pane == .meridian {
-                        if selectedBot?.id == "reviewer" {
-                            ReviewerOverview(streams: store.rows) { stream in
-                                inspectorVisible = true
-                                openFromOverview(stream)
-                            }
-                        } else if let selectedBot {
-                            ManagerView(store: manager, bot: selectedBot, streams: store.rows, openStream: openFromOverview,
-                                        openBlocker: openBlocker, appearance: appearance)
-                                .id(selectedBot.id)
-                        } else if let error = manager.loadError {
-                            ContentUnavailableView("Couldn’t load bots", systemImage: "exclamationmark.circle",
-                                                   description: Text(error))
-                        } else if manager.state?.bots.isEmpty == true {
-                            ContentUnavailableView {
-                                Label("No bots", systemImage: "bubble.left")
-                            } actions: {
-                                Button("Add bot") { addingBot = true }
-                            }
-                        } else {
-                            ProgressView("Loading bots…").frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                    } else if let stream = selected {
-                        let terminal = selectedTerminal(stream)
-                        SidePanelSplit(widthKey: "inspectorWidth", defaultWidth: 285, showsPanel: inspectorVisible,
-                                       range: 218...410, mainMinWidth: 260) {
-                            VStack(spacing: 0) {
-                                terminalBar(stream)
-                                Divider()
-                                ZStack {
-                                if let appearance, stream.state != "Done" {
-                                    ForEach(stream.terminals.filter(\.live)) { entry in
-                                        let visible = entry.id == terminal?.id && archivedAgent == nil
-                                        StreamTerminal(streamID: entry.id, appearance: appearance,
-                                                       focusRequest: terminalFocus, socket: entry.terminalSocket,
-                                                       isCodex: entry.provider == "codex", visible: visible,
-                                                       onDisconnect: { terminalDisconnected(entry) },
-                                                       onRequestClose: { closeTerminal(entry, in: stream) },
-                                                       sessionIdentity: entry.session ?? entry.provider,
-                                                       refreshBeforeConnect: true)
-                                            .id(entry.id)
-                                            .opacity(visible ? 1 : 0)
-                                            .allowsHitTesting(visible)
-                                            .accessibilityHidden(!visible)
-                                            .zIndex(visible ? 1 : 0)
+                    let showingWorkstream = pane == .workstream && selected != nil
+                    let currentTerminal = selected.flatMap(selectedTerminal)
+                    let workstreamEntries = mountedTerminals.workstreamTerminals(
+                        from: store.rows, activeID: activeWorkstreamTerminalID
+                    )
+                    let botEntries = mountedBots.bots(
+                        from: manager.state?.bots ?? [], activeID: activeBotID
+                    )
+                    ZStack {
+                        VStack(spacing: 0) {
+                            SidePanelSplit(widthKey: "inspectorWidth", defaultWidth: 285, showsPanel: inspectorVisible,
+                                           range: 218...410, mainMinWidth: 260) {
+                                VStack(spacing: 0) {
+                                    if let stream = selected {
+                                        terminalBar(stream)
+                                        Divider()
                                     }
-                                }
-                                if let terminal {
-                                if terminal.provider == "codex", agentSelection != nil, !terminal.live {
-                                    Text("Start the workstream terminal to open this subagent.")
-                                } else if let archivedAgent, archivedAgent == agentSelection, let appearance {
-                                    StreamTerminal(streamID: terminal.id, appearance: appearance, archive: archivedAgent, codexChild: terminal.provider == "codex").id(archivedAgent)
-                                } else if terminal.live && stream.state != "Done" {
-                                    if appearance == nil { ProgressView() }
-                                } else if stream.state == "Done" {
-                                    Label("Completed", systemImage: "checkmark.circle")
-                                } else {
-                                    Button("Start terminal") { Task { _ = await store.perform(["open", terminal.id]) } }
-                                        .buttonStyle(.borderedProminent).disabled(store.busy)
-                                }
-                                } else {
-                                    Text("No terminals open. Use + to add one.").foregroundStyle(.secondary)
-                                }
-                                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                            }
-                        } panel: {
-                            inspector(stream).id(stream.id)
-                        }
-                        // Pull requests are listed under Pull request in the inspector.
-                        let issues = stream.links.filter { $0.kind == "github-issue" }
-                        if !issues.isEmpty {
-                            Divider()
-                            ScrollView(.horizontal) {
-                                HStack(spacing: 14) {
-                                    ForEach(issues) { item in
-                                        Link(destination: item.url) {
-                                            Label(item.label, systemImage: "circle.hexagongrid")
+                                    ZStack {
+                                        if let appearance {
+                                            WorkstreamTerminalDeck(
+                                                entries: workstreamEntries,
+                                                appearance: appearance,
+                                                activeStreamID: selected?.state != "Done" ? selected?.id : nil,
+                                                activeTerminalID: archivedAgent == nil ? currentTerminal?.id : nil,
+                                                showingWorkstream: showingWorkstream,
+                                                focusRequest: terminalFocus,
+                                                onDisconnect: { terminalDisconnected($0) },
+                                                onRequestClose: { entry in
+                                                    if let owner = store.rows.first(where: { $0.id == entry.streamID }) {
+                                                        closeTerminal(entry.terminal, in: owner)
+                                                    }
+                                                }
+                                            )
                                         }
-                                        .accessibilityLabel("GitHub issue " + item.label)
-                                        .help(item.url.absoluteString)
+                                        if showingWorkstream, let stream = selected {
+                                            Group {
+                                                if let terminal = currentTerminal {
+                                                    if terminal.provider == "codex", agentSelection != nil, !terminal.live {
+                                                        Text("Start the workstream terminal to open this subagent.")
+                                                    } else if let archivedAgent, archivedAgent == agentSelection, let appearance {
+                                                        StreamTerminal(streamID: terminal.id, appearance: appearance,
+                                                                       archive: archivedAgent,
+                                                                       codexChild: terminal.provider == "codex")
+                                                            .id(archivedAgent)
+                                                    } else if terminal.live && stream.state != "Done" {
+                                                        if appearance == nil { ProgressView() }
+                                                    } else if stream.state == "Done" {
+                                                        Label("Completed", systemImage: "checkmark.circle")
+                                                    } else {
+                                                        Button("Start terminal") { Task { _ = await store.perform(["open", terminal.id]) } }
+                                                            .buttonStyle(.borderedProminent).disabled(store.busy)
+                                                    }
+                                                } else {
+                                                    Text("No terminals open. Use + to add one.").foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .zIndex(2)
+                                        }
                                     }
-                                }.font(.callout).padding(.horizontal, 12).padding(.vertical, 7)
-                            }.frame(maxWidth: .infinity, alignment: .leading).background(.bar)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                            } panel: {
+                                if showingWorkstream, let stream = selected {
+                                    inspector(stream).id(stream.id)
+                                } else {
+                                    Color.clear
+                                }
+                            }
+                            // Pull requests are listed under Pull request in the inspector.
+                            // Keep the issue bar's height while hidden so switching panes never resizes mounted terminals.
+                            if let stream = selected {
+                                let issues = stream.links.filter { $0.kind == "github-issue" }
+                                if !issues.isEmpty {
+                                    Divider()
+                                    ScrollView(.horizontal) {
+                                        HStack(spacing: 14) {
+                                            ForEach(issues) { item in
+                                                Link(destination: item.url) {
+                                                    Label(item.label, systemImage: "circle.hexagongrid")
+                                                }
+                                                .accessibilityLabel("GitHub issue " + item.label)
+                                                .help(item.url.absoluteString)
+                                            }
+                                        }.font(.callout).padding(.horizontal, 12).padding(.vertical, 7)
+                                    }.frame(maxWidth: .infinity, alignment: .leading).background(.bar)
+                                }
+                            }
                         }
-                    } else {
-                        Button("New workstream…") { newWorkstream() }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(showingWorkstream ? 1 : 0)
+                        .allowsHitTesting(showingWorkstream)
+                        .accessibilityHidden(!showingWorkstream)
+                        .zIndex(showingWorkstream ? 1 : 0)
+
+                        ForEach(botEntries) { bot in
+                            let visible = pane == .meridian && selectedBot?.id == bot.id
+                            ManagerView(store: manager, bot: bot, streams: store.rows, openStream: openFromOverview,
+                                        openBlocker: openBlocker, appearance: appearance, visible: visible,
+                                        focusRequest: botFocus)
+                                .id(bot.id)
+                                .opacity(visible ? 1 : 0)
+                                .allowsHitTesting(visible)
+                                .accessibilityHidden(!visible)
+                                .zIndex(visible ? 2 : 0)
+                        }
+
+                        if pane == .workflow {
+                            WorkflowView(store: workflow, manager: manager, selected: workflowSelection,
+                                         panelVisible: workflowPanelVisible, streams: store.rows,
+                                         actions: WorkflowActions(openStream: openFromOverview, openBot: openBot,
+                                                                  newWorkstream: { newWorkstream() },
+                                                                  newQuestion: { newWorkstream(question: true) }))
+                                .zIndex(3)
+                        } else if pane == .meridian {
+                            if selectedBot?.id == "reviewer" {
+                                ReviewerOverview(streams: store.rows) { stream in
+                                    inspectorVisible = true
+                                    openFromOverview(stream)
+                                }
+                                .zIndex(3)
+                            } else if let selectedBot, !liveBotIDs.contains(selectedBot.id) {
+                                ManagerView(store: manager, bot: selectedBot, streams: store.rows,
+                                            openStream: openFromOverview, openBlocker: openBlocker,
+                                            appearance: appearance, visible: true, focusRequest: botFocus)
+                                    .id(selectedBot.id)
+                                    .zIndex(3)
+                            } else if selectedBot == nil {
+                                Group {
+                                    if let error = manager.loadError {
+                                        ContentUnavailableView("Couldn’t load bots", systemImage: "exclamationmark.circle",
+                                                               description: Text(error))
+                                    } else if manager.state?.bots.isEmpty == true {
+                                        ContentUnavailableView {
+                                            Label("No bots", systemImage: "bubble.left")
+                                        } actions: {
+                                            Button("Add bot") { addingBot = true }
+                                        }
+                                    } else {
+                                        ProgressView("Loading bots…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    }
+                                }
+                                .zIndex(3)
+                            }
+                        } else if selected == nil {
+                            Button("New workstream…") { newWorkstream() }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .zIndex(3)
+                        }
                     }
                 }
                 .navigationTitle(paneTitle)
@@ -1087,6 +1170,18 @@ struct MainWindowView: View {
         #endif
         .onChange(of: pane == .workstream ? selectedTerminalID : nil, initial: true) { _, id in
             notifications.focusedTerminal = id
+        }
+        .onChange(of: activeWorkstreamTerminalID, initial: true) { _, _ in
+            reconcileMountedWorkstreams()
+        }
+        .onChange(of: liveWorkstreamTerminalIDs) { _, _ in
+            reconcileMountedWorkstreams()
+        }
+        .onChange(of: activeBotID, initial: true) { _, _ in
+            reconcileMountedBots()
+        }
+        .onChange(of: liveBotIDs) { _, _ in
+            reconcileMountedBots()
         }
         .onChange(of: store.rows.map(\.id)) { _, ids in
             selectNotification()
@@ -1162,7 +1257,16 @@ struct MainWindowView: View {
         guard !switching else { return }
         workstreamQuery = ""
         botID = id
+        botFocus = UUID()
         pane = .meridian
+    }
+
+    private func reconcileMountedWorkstreams() {
+        mountedTerminals.reconcile(liveIDs: liveWorkstreamTerminalIDs, activeID: activeWorkstreamTerminalID)
+    }
+
+    private func reconcileMountedBots() {
+        mountedBots.reconcile(liveIDs: liveBotIDs, activeID: activeBotID)
     }
 
     /// Shows the Workflow pane, with a node's panel open when one is given.

@@ -18,6 +18,8 @@ struct ManagerView: View {
     let openStream: (Stream) -> Void
     let openBlocker: (Stream, BeadsTask) -> Void
     let appearance: String?
+    var visible = true
+    var focusRequest: UUID? = nil
     @State private var socket: String?
     @State private var terminalError: String?
     @State private var launchID = UUID()
@@ -51,11 +53,16 @@ struct ManagerView: View {
                                            description: Text("Resume this bot to open Home Chat."))
                 }
             } panel: {
-                panel
+                if visible {
+                    panel
+                } else {
+                    Color.clear
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task {
+        .task(id: visible) {
+            guard visible else { return }
             if state == nil { await store.refresh() }
             // Opening the view is not a request for a consult; an out-of-date briefing waits ten minutes.
             guard bot.id == "manager", let state, !state.paused, state.briefing.isEmpty
@@ -282,7 +289,9 @@ struct ManagerView: View {
     private var terminal: some View {
         Group {
             if let socket, let appearance {
-                StreamTerminal(streamID: "meridian-bot-\(bot.id)", appearance: appearance, socket: socket, onDisconnect: {
+                StreamTerminal(streamID: "meridian-bot-\(bot.id)", appearance: appearance,
+                               focusRequest: visible ? focusRequest : nil, socket: socket, visible: visible,
+                               onDisconnect: {
                     self.socket = nil
                     terminalError = "\(bot.name) disconnected."
                 })
