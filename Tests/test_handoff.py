@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -557,6 +558,8 @@ class HandoffTests(unittest.TestCase):
         for case, setup in (("sub-workstream", "INSERT INTO substream_links VALUES ('mx-example','mx-review','main','mx-review','Sub')"),
                             ("review request", "INSERT INTO review_streams VALUES ('mx-example')")):
             with streams.database() as db:
+                # Each case must be refused for its own reason.
+                db.execute("DELETE FROM substream_links")
                 db.execute(setup)
             for provider in ("opencode", "agy"):
                 with self.subTest(case=case, provider=provider), patch.object(streams, "launch") as launch:
@@ -625,6 +628,9 @@ else:
     with open(path + ".part", "w") as file:
         json.dump(sys.argv, file)
     os.rename(path + ".part", path + ".json")
+    if os.isatty(0):
+        sys.stdin.read()  # Exits on Ctrl+D, as the agents do.
+        sys.exit()
 time.sleep(120)
 """
 
@@ -757,6 +763,54 @@ class BridgeProcessTests(unittest.TestCase):
                 self.assertIn("Recover uploads (" + self.stream + ")", prompt)
                 self.assertIn(" M note.txt", prompt)
                 self.assertIn("1 file changed", prompt)
+
+    def control_d(self, key):
+        """Press Ctrl+D in the terminal, through its dtach socket as the app does."""
+        path, = [t["terminalSocket"] for t in self.row()["terminals"] if t["id"] == key]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.connect(path)
+            connection.sendall(bytes([1]) + bytes(9))  # Attach
+            connection.sendall(bytes([0, 1, 4]) + bytes(7))  # One typed byte, 4
+
+    def test_leaving_the_agent_and_then_its_shell_deletes_the_prompt(self):
+        """Nothing is stubbed on this path: the agent's process ends, its terminal becomes a shell, and the shell ends."""
+        db = self.database()
+        saved = lambda key: db.execute("SELECT count(*) FROM substream_briefs WHERE stream=?", (key,)).fetchone()[0]
+        for provider in ("claude", "codex", "agy"):
+            with self.subTest(provider=provider):
+                key = self.bridge("terminal-handoff", self.stream, provider)
+                self.received(key)
+                self.assertEqual(saved(key), 1)
+                self.control_d(key)
+                self.until(lambda: [t["provider"] for t in self.row()["terminals"] if t["id"] == key] == ["shell"])
+                self.control_d(key)
+                self.until(lambda: key not in [t["id"] for t in self.row()["terminals"]])
+                self.assertEqual(saved(key), 0)
+
+    def test_a_real_colour_restart_keeps_the_prompt(self):
+        """The app's refresh-terminal stops the real session, whose supervisor marks its own end, and starts it again."""
+        flag, wrapper = self.root / "no-color", self.root / "bin" / "dtach"
+        # Starts one session with NO_COLOR, as earlier versions of the app did.
+        wrapper.write_text(f"#!/bin/sh\n[ -e '{flag}' ] && rm '{flag}' && export NO_COLOR=1\n"
+                           f"exec '{shutil.which('dtach', path=HELPERS)}' \"$@\"\n")
+        wrapper.chmod(0o755)
+        flag.touch()
+        key = self.bridge("terminal-handoff", self.stream, "claude")
+        self.received(key)
+        self.assertFalse(flag.exists())
+        transcript = self.root / "idle.jsonl"
+        transcript.write_text(json.dumps(dict(type="assistant", message=dict(
+            role="assistant", stop_reason="end_turn", content=[dict(type="text", text="Done.")]))) + "\n")
+        os.utime(transcript, (time.time() - 3600,) * 2)
+        db = self.database()
+        db.execute("UPDATE activity SET state='Ready',transcript=? WHERE id=?", (str(transcript), key))
+        db.commit()
+        seen = self.root / "seen" / (key + ".json")
+        seen.unlink()
+        self.bridge("refresh-terminal", key)
+        self.until(seen.exists)  # It started a second time.
+        self.assertEqual([t["live"] for t in self.row()["terminals"] if t["id"] == key], [True])
+        self.assertEqual(db.execute("SELECT count(*) FROM substream_briefs WHERE stream=?", (key,)).fetchone(), (1,))
 
     def test_the_real_bridge_refuses_a_shell_and_adds_no_tab(self):
         shell = self.bridge("add-terminal", self.stream, "shell")
