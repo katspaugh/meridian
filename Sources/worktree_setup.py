@@ -1,14 +1,23 @@
-"""Prepare a new workstream worktree: start from the fetched default branch and link the chosen checkout's
-ignored dependencies and env files, so the agent can work without installing or copying secrets."""
+"""Prepare a new workstream worktree: start from the fetched default branch, clone the chosen checkout's
+ignored dependency and build folders copy-on-write, and link its env files, so the agent can work without installing
+or copying secrets."""
+import ctypes
+import errno
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import shutil
+import stat
 import subprocess
+import tempfile
 import time
 
 NETWORK_BUDGET = 30  # Seconds for asking origin its default branch and fetching it, together.
 REFRESH_TTL = 120  # A long-lived bridge process must not reuse an old fetch.
-SHARED_DIRECTORIES = {"node_modules"}
+CLONED_DIRECTORIES = {"node_modules", ".venv", ".build", "target", "Pods"}
+# Linked when they cannot be cloned. The others are left out then: a build or install through a link would write into
+# the original checkout, and the agent can create its own.
+LINKED_DIRECTORIES = {"node_modules"}
 SHARED_FILE = re.compile(r"\.env(\..+)?")
 GIT_ENV = dict(os.environ, LC_ALL="C", GIT_TERMINAL_PROMPT="0")
 
@@ -97,70 +106,395 @@ def base(repository):
 
 
 def shared(donor, name):
-    """Whether this donor path is one to link: a node_modules folder or a .env file, under a name an
+    """Whether this donor path is one to prepare: a dependency or build folder or a .env file, under a name an
     info/exclude line can hold."""
     if "\n" in name or "\r" in name:
         return False
     leaf = name.rsplit("/", 1)[-1]
     path = Path(donor) / name
-    if leaf in SHARED_DIRECTORIES:
+    if leaf in CLONED_DIRECTORIES:
         return path.is_dir()
     return bool(SHARED_FILE.fullmatch(leaf)) and path.is_file()
 
 
 def shared_paths(donor, checkout=None):
-    """Ignored node_modules folders and .env files anywhere in the donor checkout, repository-relative.
-    Git lists a wholly ignored folder as one entry; when the new worktree has that folder, look inside it."""
+    """Ignored dependency and build folders and .env files anywhere in the donor checkout, repository-relative.
+    Git lists a wholly ignored folder as one entry; when the new worktree has that folder, whatever its name, it is
+    kept and only looked into.
+    Nothing inside a listed folder is listed itself, as it comes with that folder."""
     listing = output(donor, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z") or ""
     paths = set()
+
+    def there(name):
+        return bool(checkout) and (Path(checkout) / name).is_dir()
     for entry in filter(None, listing.split("\0")):
         name = entry.rstrip("/")
-        if shared(donor, name):
+        if shared(donor, name) and not there(name):
             paths.add(name)
-        elif entry.endswith("/") and checkout and (Path(checkout) / name).is_dir():
+        elif entry.endswith("/") and there(name):
             for folder, directories, files in os.walk(Path(donor) / name):
                 relative = Path(folder).relative_to(donor).as_posix()
-                for child in list(directories):
-                    if child in SHARED_DIRECTORIES or child == ".git":
-                        directories.remove(child)
                 candidates = [f"{relative}/{child}" for child in directories + files]
-                candidates += [f"{relative}/{child}" for child in SHARED_DIRECTORIES]
-                paths.update(name for name in candidates if shared(donor, name))
-    return sorted(paths)
+                paths.update(name for name in candidates if shared(donor, name) and not there(name))
+                directories[:] = [child for child in directories if child != ".git" and (
+                    child not in CLONED_DIRECTORIES or there(f"{relative}/{child}"))]
+    return sorted(name for name in paths if not any(str(parent) in paths for parent in PurePosixPath(name).parents))
 
 
-def link_shared(donor, checkout):
-    """Symlink each shared path into the new worktree, where its folder exists and nothing is there yet.
-    Returns the paths it linked and left hidden from Git. It never raises: a path it cannot link, or cannot
-    hide from Git, is left out, and its link is removed."""
-    donor, checkout = Path(donor), Path(checkout)
-    linked = []
+def clone(source, destination):
+    """Clone a folder copy-on-write with clonefile(2), or raise OSError. `cp -c` instead copies every byte where the
+    volume cannot clone."""
     try:
-        inside = checkout.resolve()
-        for name in shared_paths(donor, checkout):
-            target, link = donor / name, checkout / name
-            try:
-                if not link.parent.is_dir() or os.path.lexists(link):
-                    continue
-                # A tracked symlinked folder could lead outside the worktree; never write there.
-                if not link.parent.resolve().is_relative_to(inside):
-                    continue
-                link.symlink_to(target, target_is_directory=target.is_dir())
-            except OSError:
-                continue
-            linked.append(name)
-    except Exception:
-        pass  # Keep whatever was linked before discovery failed; it is checked below like the rest.
-    shown = visible(checkout, linked)
-    if shown:
+        clonefile = ctypes.CDLL(None, use_errno=True).clonefile
+    except AttributeError as error:
+        raise OSError(errno.ENOTSUP, "This system has no clonefile") from error
+    clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+    if clonefile(os.fsencode(source), os.fsencode(destination), 0):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(destination))
+
+
+def move(source, destination):
+    """Rename a folder, never onto anything that is already there."""
+    if ctypes.CDLL(None, use_errno=True).renamex_np(os.fsencode(source), os.fsencode(destination), 4):  # RENAME_EXCL
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(destination))
+
+
+def relink(path, target):
+    os.unlink(path)
+    os.symlink(target, path)
+
+
+def within(path, folder):
+    """`path` relative to `folder`, or None outside it, however the volume lets either be spelled, as in other case."""
+    if path.is_relative_to(folder):
+        return path.relative_to(folder)
+    for parent in (path, *path.parents):
         try:
-            exclude(checkout, shown)
+            if os.path.samefile(parent, folder):
+                return path.relative_to(parent)
+        except OSError:
+            continue
+    return None
+
+
+class Plan(dict):
+    """The final path of each clone in the worktree -> its copy, and of each folder that will be linked -> a symlink
+    like it. Letter case counts only where it does on the worktree's volume."""
+    def __init__(self, checkout):
+        super().__init__()
+        try:
+            self.sensitive = os.pathconf(checkout, 11) != 0  # _PC_CASE_SENSITIVE, which Python does not name.
+        except OSError:
+            self.sensitive = True
+
+    def key(self, path):
+        return str(path) if self.sensitive else str(path).casefold()
+
+
+def staged(path, planned):
+    """Where `path` of the finished worktree is now."""
+    head = path
+    while head != "/":
+        if planned.key(head) in planned:
+            return planned[planned.key(head)] + path[len(head):]
+        head = os.path.dirname(head)
+    return path
+
+
+def follow(folder, target, planned):
+    """Where the link text `target` in `folder` leads once everything planned is in place, or None if it loops. Unlike
+    realpath, this reads links below planned paths, where nothing is yet, from their copies."""
+    current, parts, links = str(folder), target.split("/")[::-1], 0
+    if target.startswith("/"):
+        current = "/"
+    while parts:
+        part = parts.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = os.path.dirname(current)
+            continue
+        step = os.path.join(current, part)
+        try:
+            link = os.readlink(staged(step, planned))
+        except OSError:  # Not a link, or nothing there.
+            current = step
+            continue
+        links += 1
+        if links > 40:  # More than macOS itself follows.
+            return None
+        parts += link.split("/")[::-1]
+        if link.startswith("/"):
+            current = "/"
+    return Path(current)
+
+
+def into_donor(donor, checkout, name, copy, inner, planned):
+    """(path, within): where the link `inner` of a clone leads, and that path relative to the donor, or None when it
+    leads elsewhere."""
+    actual = follow((checkout / name / inner).parent, os.readlink(copy / inner), planned)
+    return actual, within(actual, donor) if actual and not actual.is_relative_to(checkout) else None
+
+
+def env_file(path):
+    return bool(SHARED_FILE.fullmatch(path.name)) and path.is_file()
+
+
+def detach(donor, checkout, name, copy, planned):
+    """Cut the ways back into the donor out of `copy`, a clone that will become `name` in the worktree: a link that
+    leads into the donor, however it is spelled, moves to the same path in the worktree; .env files become links, as
+    everywhere else, instead of further copies of the secrets; and virtualenvs run from the worktree. Folders become
+    writable for their owner, as `git worktree remove` stops at others. Returns the links that are not env files."""
+    folders, links = [str(copy)], []
+    venvs = {copy} if PurePosixPath(name).name == ".venv" else set()
+    while folders:
+        folder = folders.pop()
+        mode = stat.S_IMODE(os.lstat(folder).st_mode)
+        if mode & stat.S_IRWXU != stat.S_IRWXU:
+            os.chmod(folder, mode | stat.S_IRWXU)
+        with os.scandir(folder) as listing:
+            entries = list(listing)
+        for entry in entries:
+            link = entry.is_symlink()
+            if not link and entry.is_dir():
+                folders.append(entry.path)
+                continue
+            if entry.name == "pyvenv.cfg":
+                venvs.add(Path(entry.path).parent)
+            secret = SHARED_FILE.fullmatch(entry.name)
+            if not link and not secret:
+                continue
+            inner = Path(entry.path).relative_to(copy)
+            if secret and not (donor / name / inner).is_dir():
+                relink(entry.path, donor / name / inner)
+                continue
+            links.append(inner)
+            actual, inside = into_donor(donor, checkout, name, copy, inner, planned)
+            if inside is not None:
+                relink(entry.path, actual if env_file(actual) else checkout / inside)
+    for venv in sorted(venvs):
+        relocate(donor, checkout, name, copy, venv.relative_to(copy), planned)
+    return links
+
+
+def relocate(donor, checkout, name, copy, inner, planned):
+    """Point the virtualenv at `inner` in a clone at the worktree: its activate scripts, commands and editable installs
+    name the donor by absolute path, so running them would change the donor's virtualenv or import its source. Raises
+    when one of them is a link out of the clone to such a file, which is not Meridian's to change."""
+    new, final = os.fsencode(checkout), checkout / name
+    if re.search(rb"[\"'$`\\\n]", new):
+        raise OSError(errno.EINVAL, "Cannot quote this path in a script", str(checkout))
+
+    def located(path):
+        """Where a path of the finished clone is now, through any links."""
+        actual = follow("/", str(path), planned)
+        return Path(staged(str(actual), planned)) if actual else None
+
+    def children(folder):
+        here = located(folder)
+        return [folder / child for child in sorted(os.listdir(here))] if here and here.is_dir() else []
+    venv = final / inner
+    paths = children(venv / "bin")
+    for python in children(venv / "lib"):
+        if python.name.startswith("python"):
+            paths += [path for path in children(python / "site-packages") if path.suffix in (".pth", ".egg-link")
+                      or path.name.startswith("__editable__") and path.suffix == ".py"]
+    texts = {}
+    for path in {located(path) for path in paths} - {None}:  # A command can be a link to its script.
+        data = path.read_bytes() if path.is_file() else b"\0"
+        if b"\0" not in data[:4096]:
+            texts[path] = data
+    # A file may name the donor through any link to it or into it, such as /tmp for /private/tmp.
+    roots, known = {os.fsencode(donor): new}, {}
+    for data in texts.values():
+        for found in re.findall(rb"""(?<=["'])/[^"'\n\0]+|^/[^\n\0]+|/[^\s"':;,)\0]+""", data, re.M):
+            spelled = Path(os.fsdecode(found))
+            for folder in (*reversed(spelled.parents), spelled):
+                if folder not in known:
+                    actual = os.path.realpath(folder)
+                    known[folder] = within(Path(actual), donor) if os.path.isdir(actual) else None
+                if known[folder] is not None:
+                    roots.setdefault(os.fsencode(folder), os.fsencode(checkout / known[folder]))
+                    break
+    old = b"(?:" + b"|".join(map(re.escape, sorted(roots, key=len, reverse=True))) + rb")(?=[/\"'\s:;,)]|$)"
+    for path, data in sorted(texts.items()):
+        if not re.search(old, data):
+            continue
+        if not path.is_relative_to(copy):
+            raise OSError(errno.EPERM, "The virtualenv runs a file outside it that uses the original", str(path))
+        if path.name.startswith("activate"):  # Newer Pythons quote the path only when it needs it.
+            data = re.sub(rb"(?<=[= ])" + old + rb"[^\s\"')]*", rb'"\g<0>"', data)
+        # A shebang cannot hold the space in Meridian's data folder, so let sh start Python, as pip itself does.
+        data = re.sub(rb"\A#!(" + old + rb"\S*)([^\n]*)\n", rb"""#!/bin/sh\n'''exec' "\1"\2 "$0" "$@"\n' '''\n""", data)
+        path.write_bytes(re.sub(old, lambda match: roots[match[0]], data))
+
+
+def remove(path):
+    """Delete a folder with everything in it, even where folders inside are read-only or files are locked."""
+    os.chmod(path, 0o700)
+    for folder, directories, files in os.walk(path):
+        for child in directories + files:
+            child = os.path.join(folder, child)
+            if getattr(os.lstat(child), "st_flags", 0) & stat.UF_IMMUTABLE:  # Only BSD systems have flags.
+                os.chflags(child, 0, follow_symlinks=False)
+            if not os.path.islink(child) and os.path.isdir(child):
+                os.chmod(child, 0o700)
+    shutil.rmtree(path)  # Never follows links.
+
+
+def identity(folder):
+    """What identifies a folder on disk, also after a rename."""
+    status = os.lstat(folder)
+    return status.st_dev, status.st_ino
+
+
+def discard(checkout, clones):
+    """Delete the clones that `link_shared` recorded. Raises before deleting any if something else took one's place,
+    so that the caller leaves the worktree alone. Each is first moved out of the worktree, through folders held open
+    without following links, so that replacing a folder meanwhile cannot lead the deletion elsewhere."""
+    checkout = Path(checkout)
+    present = [folder for folder in clones if os.path.lexists(folder)]
+    for folder in present:
+        if identity(folder) != clones[folder]:
+            raise ValueError(f"{folder} was replaced during creation.")
+    if not present:
+        return
+    trash = Path(tempfile.mkdtemp(prefix=f".{checkout.name}-", dir=checkout.parent))
+    for number, folder in enumerate(present):
+        moved = trash / str(number)
+        try:
+            take(checkout, folder, moved)
         except Exception:
-            pass
-        shown = visible(checkout, shown)
-    for name in shown:
-        unlink(donor, checkout, name)
-    return [name for name in linked if name not in shown]
+            remove(trash)  # Holds only clones.
+            raise
+        if identity(moved) != clones[folder]:
+            raise ValueError(f"{folder} was replaced during creation. Its replacement is now {moved}.")
+    remove(trash)
+
+
+def take(checkout, folder, destination):
+    """Rename a folder of the worktree, raising OSError if a link now leads to it."""
+    held = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in folder.relative_to(checkout).parts[:-1]:
+            inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=held)
+            os.close(held)
+            held = inner
+        os.rename(folder.name, destination, src_dir_fd=held)
+    finally:
+        os.close(held)
+
+
+def stage(donor, checkout, names, staging):
+    """Clone the folders among `names` into `staging` and cut their ways back into the donor: {name: copy}. All are
+    cloned first, as a link in one can lead through another. A folder is not in the result when it cannot be cloned, or
+    when it still leads into the donor, through a folder that will be linked."""
+    copies, planned, links = {}, Plan(checkout), {}
+
+    def fall_back(name):
+        copies.pop(name, None)
+        planned.pop(planned.key(checkout / name), None)
+        if PurePosixPath(name).name in LINKED_DIRECTORIES:
+            link = os.path.join(tempfile.mkdtemp(dir=staging), "link")
+            os.symlink(donor / name, link)
+            planned[planned.key(checkout / name)] = link
+    for name in names:
+        try:
+            if not (donor / name).is_dir() or (donor / name).is_symlink():
+                raise OSError(errno.ENOTDIR, "Not a folder to clone", name)
+            copy = Path(tempfile.mkdtemp(dir=staging)) / PurePosixPath(name).name
+            clone(donor / name, copy)
+            copies[name] = copy
+            planned[planned.key(checkout / name)] = str(copy)
+        except Exception:
+            fall_back(name)
+    for name, copy in list(copies.items()):
+        try:
+            links[name] = detach(donor, checkout, name, copy, planned)
+        except Exception:
+            fall_back(name)
+
+    def leads_back(name):
+        for inner in links[name]:
+            actual, inside = into_donor(donor, checkout, name, copies[name], inner, planned)
+            if inside is not None and not env_file(actual):
+                return True
+        return False
+    while True:  # Each folder that falls back can open a way into the donor for the others.
+        unsafe = next((name for name in copies if leads_back(name)), None)
+        if unsafe is None:
+            return copies
+        fall_back(unsafe)
+
+
+def place(donor, checkout, name, copy):
+    """Put one donor path into the worktree: `copy`, its finished clone, or without one a symlink. A folder without a
+    clone is linked or left out, by LINKED_DIRECTORIES. Nothing enters the worktree before Git ignores it. Raises when
+    the path cannot be placed, leaving the worktree and info/exclude as they were."""
+    target, final, undo = donor / name, checkout / name, None
+    if not copy and target.is_dir() and target.name not in LINKED_DIRECTORIES:
+        raise OSError(errno.ENOTSUP, "Cannot clone this folder", str(target))
+    shown = name + "/" if copy else name  # A pattern such as `node_modules/` does not match a link.
+    try:
+        if visible(checkout, [shown]):
+            undo = exclude(checkout, [name])
+            if visible(checkout, [shown]):
+                raise OSError(errno.EPERM, "Cannot hide this path from Git", name)
+        if copy:
+            move(copy, final)
+        else:
+            final.symlink_to(target, target_is_directory=target.is_dir())
+    except Exception:
+        if undo:
+            undo()
+        raise
+
+
+def link_shared(donor, checkout, notes=None, clones=None):
+    """Clone or symlink each shared path into the new worktree, where its folder exists and nothing is there yet.
+    Returns the paths it placed, all hidden from Git; those that are symlinks are shared with the donor. It never
+    raises: a path it cannot place, or cannot hide from Git, is left out. Clones are prepared in a folder beside the
+    worktree, so an unfinished one never appears in it; `notes` says when that folder could not be deleted. `clones`
+    receives each clone's path and identity, for `discard`."""
+    checkout = Path(checkout)
+    placed, staging = [], None
+    try:
+        donor, inside = Path(donor).resolve(), checkout.resolve()
+
+        def free(name):
+            """Whether the path can be filled. A tracked symlinked folder could lead outside the worktree; never write
+            there."""
+            final = inside / name
+            return (final.parent.is_dir() and not os.path.lexists(final)
+                    and final.parent.resolve().is_relative_to(inside))
+        names, copies = [name for name in shared_paths(donor, checkout) if free(name)], {}
+        try:
+            staging = Path(tempfile.mkdtemp(prefix=f".{checkout.name}-", dir=inside.parent))
+            copies = stage(donor, inside, names, staging)
+        except Exception:
+            pass  # Nothing can be cloned then, but the rest can still be linked.
+        for name in names:
+            try:
+                copy = copies.get(name)
+                original = identity(copy) if copy else None
+                if free(name):
+                    place(donor, inside, name, copy)
+                    placed.append(name)
+                    if copy and clones is not None:
+                        clones[checkout / name] = original
+            except Exception:
+                continue
+    except Exception:
+        pass  # Keep whatever was placed before discovery failed.
+    if staging:
+        try:
+            remove(staging)
+        except Exception:
+            if notes is not None:
+                notes.append(f"Could not delete Meridian's temporary folder {staging}. It is safe to delete.")
+    return placed
 
 
 def visible(checkout, names):
@@ -169,15 +503,6 @@ def visible(checkout, names):
         return [name for name in names if git(checkout, "check-ignore", "-q", "--", name).returncode != 0]
     except Exception:
         return list(names)
-
-
-def unlink(donor, checkout, name):
-    link = Path(checkout) / name
-    try:
-        if link.is_symlink() and os.readlink(link) == str(Path(donor) / name):
-            link.unlink()
-    except OSError:
-        pass
 
 
 def literal(name):
@@ -189,7 +514,8 @@ def literal(name):
 
 def exclude(checkout, names):
     """A pattern such as `node_modules/` matches directories only, not a symlink. Append exact paths to
-    info/exclude, which lives in the shared Git directory and so applies to every checkout of the repository."""
+    info/exclude, which lives in the shared Git directory and so applies to every checkout of the repository. Returns a
+    function that takes the lines out again, unless the file has changed since."""
     path = output(checkout, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
     if not path:
         raise ValueError("Git did not report its info/exclude path.")
@@ -197,11 +523,18 @@ def exclude(checkout, names):
     data = file.read_bytes() if file.exists() else b""
     present = set(data.decode("utf-8", "surrogateescape").splitlines())
     lines = [literal(name) for name in names if literal(name) not in present]
+    added = b""
     if lines:
+        added = (b"\n" if data and not data.endswith(b"\n") else b"") + "\n".join(lines).encode(
+            "utf-8", "surrogateescape") + b"\n"
         file.parent.mkdir(parents=True, exist_ok=True)
         with file.open("ab") as handle:
-            handle.write((b"\n" if data and not data.endswith(b"\n") else b"")
-                         + "\n".join(lines).encode("utf-8", "surrogateescape") + b"\n")
+            handle.write(added)
+
+    def undo():
+        if added and file.read_bytes() == data + added:
+            os.truncate(file, len(data))
+    return undo
 
 
 def guide(metadata):
@@ -211,9 +544,25 @@ def guide(metadata):
     if links:
         text += (f"\nMeridian linked these ignored paths in this worktree to the original checkout at "
                  f"{metadata.get('repository')}: {', '.join(links)}. They are shared with that checkout and other "
-                 "workstreams, so changes there affect all of them. Before any install or clean install (such as "
-                 "npm ci) in a folder with a linked node_modules, remove only the link with `rm node_modules`: no "
-                 "trailing slash and no -r, which would empty the original checkout's folder through the link.")
+                 "workstreams, so changes there affect all of them.")
+        if any(PurePosixPath(name).name in LINKED_DIRECTORIES for name in links):
+            text += (" Before any install or clean install (such as npm ci) in a folder with a linked node_modules, "
+                     "remove only the link with `rm node_modules`: no trailing slash and no -r, which would empty the "
+                     "original checkout's folder through the link.")
+    clones = metadata.get("clonedDirectories") or []
+    if clones:
+        text += (f"\nMeridian cloned these ignored folders into this worktree from the original checkout at "
+                 f"{metadata.get('repository')}: {', '.join(clones)}. They are separate copies, so installing, "
+                 "rebuilding or deleting there leaves that checkout and other workstreams alone, with two limits. Any "
+                 ".env file inside is still a link to the original. And a build cache or script can record absolute "
+                 "paths into the original checkout, as CMakeCache.txt does, which a tool may then read or write: if a "
+                 "build mentions that checkout, delete the clone and rebuild. Links into the original now lead to the "
+                 "same path in this worktree, and are broken if nothing is there; links to anywhere outside it are "
+                 "unchanged. The copies match the original checkout, not necessarily this branch, so install or "
+                 "rebuild when the lockfile differs.")
+        if any(PurePosixPath(name).name == ".venv" for name in clones):
+            text += (" In a cloned .venv, activate, the commands in bin and editable installs were changed to use this "
+                     "worktree; scripts elsewhere in it were not.")
     if metadata.get("worktreeSetupNote"):
         text += "\n" + metadata["worktreeSetupNote"] + " Tell the owner in your first reply."
     return text

@@ -5,11 +5,13 @@ All state lives in the Meridian data directory. Nothing here writes into a repos
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import time
 
 import bot_profiles
 import manager_brain
 import manager_store as store
+import scoped_rules
 
 ACTIONS = ("rules-list", "rules-save", "retro-state", "retro-settings", "retro-decide")
 # Only an owner click in the app may change rules, Reviewer instructions or Retro's schedule.
@@ -42,7 +44,13 @@ ROLE = ("You are Retro, Meridian's retrospective bot. Read the review findings, 
         "evidence is weak or the issue appears in only one workstream. Never repeat a current rule, a pending "
         "proposal, or a rule or Reviewer edit the owner rejected. Cite each workstream and review id you rely on "
         "as evidence; use review 0 for a blocker. Omit the fields that do not apply to a proposal's kind; never "
-        "send null. Your proposals are suggestions: the owner applies or rejects "
+        "send null. When a recurring finding only concerns certain files, commands or the final handoff, scope the "
+        "project rule so agents read it only then: paths lists globs relative to the repository root, such as "
+        "Sources/*.swift, where ** crosses folders; commands lists Python regular expressions searched in shell "
+        "command lines, such as git push; the rule applies when any of them matches. For a rule about the final "
+        "handoff, set phase to handoff and omit paths and commands. Omit all three for a rule that always applies, "
+        "and whenever the evidence does not clearly limit the finding. "
+        "Your proposals are suggestions: the owner applies or rejects "
         "each one. You may also propose a positive project rule from a practice that successful workstreams "
         "(review passed by the second round, then merged) followed. Base it on at least two separate workstreams, "
         "at least one of them successful; the others may be review findings that show the practice was missing. "
@@ -55,6 +63,12 @@ def initialize(db):
         first_seen REAL, last_seen REAL, PRIMARY KEY(stream,task,reason))""")
     db.execute("""CREATE TABLE IF NOT EXISTS retro_proposals (id INTEGER PRIMARY KEY, kind TEXT, project TEXT,
         text TEXT, rationale TEXT, evidence TEXT, base TEXT, status TEXT DEFAULT 'pending', created REAL)""")
+    # A scoped rule's paths, commands and phase as JSON; NULL when it always applies, as in every older proposal.
+    if "triggers" not in {row[1] for row in db.execute("PRAGMA table_info(retro_proposals)")}:
+        try:
+            db.execute("ALTER TABLE retro_proposals ADD COLUMN triggers TEXT")
+        except sqlite3.OperationalError:
+            pass  # Another bridge added it first.
     db.execute("CREATE TABLE IF NOT EXISTS retro_assessed (review INTEGER PRIMARY KEY, time REAL)")
 
 
@@ -256,6 +270,17 @@ def build_input(bridge, since, now=None):
         _new_successes=sum(s["review"] not in read for s in passed))
 
 
+def with_triggers(text, triggers):
+    """A proposal's rule in its stored form. Raises ValueError for a scope that cannot be used."""
+    if triggers is not None and not isinstance(triggers, dict):
+        raise ValueError("Expected a rule scope.")
+    return scoped_rules.normalize(dict(triggers or {}, text=text))
+
+
+def scope_of(rule):
+    return None if isinstance(rule, str) else {key: rule[key] for key in ("paths", "commands", "phase")}
+
+
 def accept(data, proposal):
     """A validated proposal row, or None. Evidence must name reviews and streams Retro was shown.
 
@@ -271,14 +296,20 @@ def accept(data, proposal):
             evidence.append(key)
     if len({stream for stream, _ in evidence}) < 2:
         return None
-    rationale = proposal.get("rationale", "").strip()
+    rationale, triggers = proposal.get("rationale", "").strip(), None
     if proposal.get("kind") == "project_rule":
         project, text = proposal.get("project", ""), (proposal.get("rule") or "").strip()
         if project not in data["_bases"]["rules"] or not text or len(text) > MAX_RULE or "\0" in text:
             return None
         if store.parse_rules(store.RULE_HEADING + text + "\n")[1] != [text]:
             return None  # A heading inside the rule would split it into several rules.
-        current = {normal(r) for r in store.parse_rules(data["_bases"]["rules"][project])[1]}
+        if not isinstance(scoped_rules.split(text), str):
+            return None  # A scope hidden in the text would not show on the card.
+        try:
+            triggers = scope_of(with_triggers(text, {k: proposal.get(k) for k in ("paths", "commands", "phase")}))
+        except ValueError:
+            return None
+        current = {normal(scoped_rules.text_of(r)) for r in scoped_rules.parse(data["_bases"]["rules"][project])}
         if normal(text) in data["_rejected"]["rules"].get(project, set()) | current:
             return None
         base = data["_bases"]["rules"][project]
@@ -292,7 +323,7 @@ def accept(data, proposal):
         return None
     if (proposal["kind"], project, normal(text)) in data["_pending"]:
         return None
-    return dict(kind=proposal["kind"], project=project, text=text, rationale=rationale, base=base,
+    return dict(kind=proposal["kind"], project=project, text=text, rationale=rationale, base=base, triggers=triggers,
                 evidence=[dict(stream=s, review=r, kind="success") if (s, r) in passed else dict(stream=s, review=r)
                           for s, r in evidence])
 
@@ -314,7 +345,7 @@ def refresh_pending(bridge):
             current = store.rules_text(bridge.ROOT, project)
             if current == base:
                 continue
-            known = {normal(r) for r in store.parse_rules(current)[1]} | rejected["rejected_rules:" + project]
+            known = {normal(scoped_rules.text_of(r)) for r in scoped_rules.parse(current)} | rejected["rejected_rules:" + project]
             changes.append(("stale", base, proposal) if normal(text) in known else ("pending", current, proposal))
         elif base != instructions:
             changes.append(("stale", base, proposal))
@@ -360,9 +391,10 @@ def run(bridge, manual=False):
             db.executemany("INSERT OR IGNORE INTO retro_assessed VALUES (?,?)", [(r, now) for r in data["_assessed"]])
             db.executemany("INSERT OR REPLACE INTO retro_assessed VALUES (?,?)", [(r, RETIRED) for r in data["_retired"]])
         for row in accepted:
-            db.execute("""INSERT INTO retro_proposals (kind,project,text,rationale,evidence,base,created)
-                          VALUES (?,?,?,?,?,?,?)""", (row["kind"], row["project"], row["text"], row["rationale"],
-                                                       json.dumps(row["evidence"]), row["base"], now))
+            db.execute("""INSERT INTO retro_proposals (kind,project,text,rationale,evidence,base,created,triggers)
+                          VALUES (?,?,?,?,?,?,?,?)""", (row["kind"], row["project"], row["text"], row["rationale"],
+                                                         json.dumps(row["evidence"]), row["base"], now,
+                                                         json.dumps(row["triggers"]) if row["triggers"] else None))
         store.set_setting(db, "retro_error", error)
         if not error:
             store.set_setting(db, "retro_last_run", str(now))
@@ -385,9 +417,9 @@ def run(bridge, manual=False):
 
 def proposal_rows(db, status="pending"):
     return [dict(id=i, kind=k, project=p or "", label=Path(p).name if p else "", text=t, rationale=r or "",
-                 evidence=store.loads(e, []), base=b or "", status=s, created=c)
-            for i, k, p, t, r, e, b, s, c in db.execute(
-                """SELECT id,kind,project,text,rationale,evidence,base,status,created FROM retro_proposals
+                 evidence=store.loads(e, []), base=b or "", status=s, created=c, triggers=store.loads(g, {}) or None)
+            for i, k, p, t, r, e, b, s, c, g in db.execute(
+                """SELECT id,kind,project,text,rationale,evidence,base,status,created,triggers FROM retro_proposals
                    WHERE status=? ORDER BY id""", (status,))]
 
 
@@ -423,8 +455,10 @@ def save_settings(bridge, payload):
             store.set_setting(db, "retro_threshold", str(count))
 
 
-def decide(bridge, proposal_id, action):
-    """The owner's Apply or No. It never depends on Manager, which may be paused or deleted."""
+def decide(bridge, proposal_id, action, edits=None):
+    """The owner's Apply or No. It never depends on Manager, which may be paused or deleted.
+
+    `edits` may carry the rule's `triggers` as the owner changed them on the card; null makes it always apply."""
     import manager
     if action not in ("apply", "no"):
         raise ValueError("Use apply or no.")
@@ -432,18 +466,19 @@ def decide(bridge, proposal_id, action):
         if not acquired:
             raise ValueError("Another Retro decision is in progress. Try again.")
         with manager.transaction(bridge) as db:
-            row = db.execute("SELECT kind,project,text,base,status FROM retro_proposals WHERE id=?",
+            row = db.execute("SELECT kind,project,text,base,status,triggers FROM retro_proposals WHERE id=?",
                              (int(proposal_id),)).fetchone()
         if not row:
             raise ValueError("Unknown Retro proposal.")
-        kind, project, text, base, status = row
+        kind, project, text, base, status, triggers = row
         if status != "pending":
             raise ValueError("This Retro proposal was already decided.")
         updated = None
         if action == "apply" and kind == "project_rule":
             if store.rules_text(bridge.ROOT, project) != base:
                 raise ValueError("This project's standing rules changed since Retro proposed this. Run Retro again.")
-            store.save_rule(bridge.ROOT, project, text)
+            triggers = edits["triggers"] if edits and "triggers" in edits else store.loads(triggers, {}) or None
+            store.save_rule(bridge.ROOT, project, scoped_rules.join(with_triggers(text, triggers)))
             updated = store.rules_text(bridge.ROOT, project)
         elif action == "apply":
             if bot_profiles.get(bridge.ROOT, "reviewer")["prompt"] != base:
@@ -494,7 +529,11 @@ def command(bridge, action, args, stdin):
         return state(bridge)
     if action == "retro-decide":
         proposal, verb = args
-        decide(bridge, int(proposal), verb)
+        text = stdin.read(65536) if not stdin.isatty() else ""
+        edits = json.loads(text) if text.strip() else None
+        if edits is not None and not isinstance(edits, dict):
+            raise ValueError("Expected a decision object.")
+        decide(bridge, int(proposal), verb, edits)
         return state(bridge)
     if action == "retro-settings":
         save_settings(bridge, json.loads(stdin.read(4096) or "{}"))

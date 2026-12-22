@@ -765,7 +765,10 @@ struct MainWindowView: View {
                               select: { terminal in
             selectWorkstreamTerminal(terminal, in: stream)
         }, add: { provider in addTerminal(provider, to: stream) },
-                              close: { terminal in closeTerminal(terminal, in: stream) })
+                              close: { terminal in closeTerminal(terminal, in: stream) },
+                              handOff: { terminal, provider in
+            openTerminal(["terminal-handoff", terminal.id, provider], in: stream)
+        })
     }
 
     private func closeTerminal(_ terminal: WorkstreamTerminal, in stream: Stream) {
@@ -794,8 +797,12 @@ struct MainWindowView: View {
     }
 
     private func addTerminal(_ provider: String, to stream: Stream) {
+        openTerminal(["add-terminal", stream.id, provider], in: stream)
+    }
+
+    private func openTerminal(_ command: [String], in stream: Stream) {
         Task {
-            if let id = await store.perform(["add-terminal", stream.id, provider]), !id.isEmpty {
+            if let id = await store.perform(command), !id.isEmpty {
                 rememberTerminal(id, in: stream)
                 if selection == stream.id {
                     agentSelection = nil
@@ -1360,6 +1367,12 @@ struct MainWindowView: View {
         notifications.terminalDestination = nil
     }
 
+    private func fork(_ stream: Stream, from checkpoint: Checkpoint, provider: String) async {
+        guard let (id, _) = await store.start(["checkpoint-fork", stream.id, String(checkpoint.seq), provider]),
+              let created = store.rows.first(where: { $0.id == id }) else { return }
+        openFromOverview(created)
+    }
+
     private func inspector(_ stream: Stream) -> some View {
         WorkstreamInspector(stream: stream,
                             terminal: selectedTerminal(stream), busy: store.busy, blockerDestination: $blockerDestination,
@@ -1373,7 +1386,9 @@ struct MainWindowView: View {
                             openStream: { id in
                                 if let target = store.rows.first(where: { $0.id == id }) { selectTerminal(target, agent: nil) }
                             },
-                            deliverUpdates: { Task { _ = await store.perform(["substream-deliver", stream.id]) } }) { keepTasksOpen in
+                            deliverUpdates: { Task { _ = await store.perform(["substream-deliver", stream.id]) } },
+                            rewind: { _ = await store.perform(["checkpoint-rewind", stream.id, String($0.seq)]) },
+                            fork: { await fork(stream, from: $0, provider: $1) }) { keepTasksOpen in
             let reopening = stream.state == "Done"
             let args = [reopening ? "reopen" : "close", stream.id] + (keepTasksOpen && !reopening ? ["--force"] : [])
             Task {

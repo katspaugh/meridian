@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid
 
+import scoped_rules
 import workstream_log as trace
 
 HOOK_NAME = "meridian"
@@ -300,6 +301,21 @@ def tool_phrase(event):
     phrase = str(args.get("toolSummary") or "") or {"run_command": "Running a command", "view_file": "Reading files",
                                                      "grep_search": "Searching code"}.get(name, "Using " + name)
     return " ".join(phrase.split())[:100]
+
+
+def inject(text):
+    """The PreInvocation result that adds a system message before the next model call."""
+    return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+
+
+def queue_rules(root, db, key, event):
+    """Remember the scoped rules a tool call triggers. agy's tool hooks cannot add context, and refuse unknown
+    fields, so PreInvocation adds them before the next model call."""
+    try:
+        scoped_rules.tool_rules(root, db, key, event["conversationId"], (event.get("toolCall") or {}).get("args"),
+                                [event.get("cwd"), *(event.get("workspacePaths") or [])], queue=True)
+    except Exception as error:
+        trace.record(f"scoped rules failed type={type(error).__name__}")
 
 
 def outcome(event, reply):

@@ -17,6 +17,8 @@ struct WorkstreamInspector: View {
     let children: [Stream]
     let openStream: (String) -> Void
     let deliverUpdates: () -> Void
+    let rewind: (Checkpoint) async -> Void
+    let fork: (Checkpoint, _ provider: String) async -> Void
     let toggleCompletion: (_ keepTasksOpen: Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -77,6 +79,7 @@ struct WorkstreamInspector: View {
                             tasksHeader
                             taskList
                         }
+                        checkpoints
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
@@ -87,6 +90,7 @@ struct WorkstreamInspector: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
                         taskList
+                        checkpoints
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16).padding(.bottom, 16)
@@ -196,6 +200,12 @@ struct WorkstreamInspector: View {
             if !stream.reference.isEmpty && (stream.primary != nil || stream.links.contains { $0.kind == "linear" }) {
                 await refreshIssue()
             }
+        }
+    }
+
+    @ViewBuilder private var checkpoints: some View {
+        if stream.worktreeBranch != nil {
+            CheckpointSection(stream: stream, busy: busy, rewind: rewind, fork: fork).id(stream.id)
         }
     }
 
@@ -466,6 +476,110 @@ enum CurrentDiff {
             return open(URL(fileURLWithPath: path)) ? nil : "No app is set to open .diff files. The diff is at " + path
         } catch {
             return error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+}
+
+/// The files of a Git workstream at the start or end of an agent's turn.
+struct Checkpoint: Decodable, Identifiable {
+    let seq: Int
+    let time: Double
+    let summary: String
+    var id: Int { seq }
+    var date: Date { Date(timeIntervalSince1970: time) }
+
+    static let agents = [(provider: "claude", name: "Claude"), (provider: "codex", name: "Codex"),
+                         (provider: "opencode", name: "OpenCode"), (provider: "agy", name: "Antigravity")]
+
+    static func load(_ streamID: String,
+                     run: ([String]) async throws -> Data = { try await Bridge.run($0) }) async throws -> [Checkpoint] {
+        try JSONDecoder().decode([Checkpoint].self, from: try await run(["checkpoint-list", streamID]))
+    }
+
+    /// Changes when a turn starts or ends. A working agent's detail changes with every tool call.
+    static func reloadKey(_ stream: Stream) -> String {
+        stream.terminals.map { $0.id + $0.state + ($0.state == "Working" ? "" : $0.detail) }.joined(separator: "\n")
+    }
+}
+
+private struct CheckpointSection: View {
+    let stream: Stream
+    let busy: Bool
+    let rewind: (Checkpoint) async -> Void
+    let fork: (Checkpoint, _ provider: String) async -> Void
+
+    @State private var checkpoints: [Checkpoint] = []
+    @State private var error = ""
+    @State private var showingAll = false
+    @State private var rewinding: Checkpoint?
+    private let shown = 3
+
+    var body: some View {
+        // The container stays when there is nothing to show, so its task keeps loading.
+        VStack(alignment: .leading, spacing: 10) {
+            if !checkpoints.isEmpty || !error.isEmpty {
+                Divider()
+                SectionLabel("Checkpoints")
+                if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.secondary) }
+                ForEach(showingAll ? checkpoints : Array(checkpoints.prefix(shown))) { row($0) }
+                if checkpoints.count > shown {
+                    Button(showingAll ? "Show fewer" : "Show \(checkpoints.count - shown) more") { showingAll.toggle() }
+                        .buttonStyle(.link).font(.caption)
+                }
+            }
+        }
+        .task(id: Checkpoint.reloadKey(stream)) { await load() }
+        .alert("Rewind to this checkpoint?", isPresented: Binding(get: { rewinding != nil }, set: { if !$0 { rewinding = nil } }),
+               presenting: rewinding) { checkpoint in
+            Button("Cancel", role: .cancel) { }
+            Button("Rewind", role: .destructive) {
+                Task {
+                    await rewind(checkpoint)
+                    await load()
+                }
+            }
+        } message: { checkpoint in
+            Text("The files in this workstream go back to “\(checkpoint.summary)” (\(checkpoint.date.formatted(date: .abbreviated, time: .shortened))).\n\nThe current files are saved as a checkpoint first, so you can undo this. Commits and staged changes stay as they are, and the agent keeps its conversation.")
+        }
+    }
+
+    private func row(_ checkpoint: Checkpoint) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(checkpoint.summary).font(.callout).lineLimit(1).help(checkpoint.summary)
+            HStack(spacing: 10) {
+                Text(checkpoint.date, format: .relative(presentation: .numeric, unitsStyle: .narrow))
+                    .foregroundStyle(.secondary)
+                    .help(checkpoint.date.formatted(date: .abbreviated, time: .standard))
+                Spacer(minLength: 4)
+                Button("Rewind…") { rewinding = checkpoint }
+                    .buttonStyle(.borderless)
+                    .disabled(busy || stream.state == "Done")
+                    .help("Put this workstream's files back to this checkpoint")
+                    .accessibilityLabel("Rewind to " + checkpoint.summary)
+                Menu("Fork…") {
+                    ForEach(Checkpoint.agents, id: \.provider) { agent in
+                        Button { Task { await fork(checkpoint, agent.provider) } } label: {
+                            Label { Text(agent.name) } icon: { AgentIcon(provider: agent.provider) }
+                        }
+                    }
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .disabled(busy)
+                .help("Start a new workstream from these files with the agent you pick")
+                .accessibilityLabel("Fork from " + checkpoint.summary)
+            }
+            .font(.caption)
+        }
+    }
+
+    private func load() async {
+        do {
+            let loaded = try await Checkpoint.load(stream.id)
+            guard !Task.isCancelled else { return }
+            checkpoints = loaded
+            error = ""
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines) }
         }
     }
 }

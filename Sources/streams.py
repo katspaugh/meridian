@@ -40,7 +40,10 @@ import workstream_review
 import workflow_data
 import worktree_setup
 import retro
+import scoped_rules
 import substreams
+import handoff
+import checkpoints
 
 import meridian_paths
 
@@ -96,6 +99,8 @@ def database():
     workflow_data.initialize(db)
     substreams.initialize(db)
     agy_session.initialize(db)
+    scoped_rules.initialize(db)
+    checkpoints.initialize(db)
     trace.record("activity database ready")
     return db
 
@@ -149,8 +154,9 @@ READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file e
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
 
 
-def workstream_folder(folder, start_commit=None):
-    """Allocate one checkout for the stream, independently of its agent provider."""
+def workstream_folder(folder, start_commit=None, clones=None):
+    """Allocate one checkout for the stream, independently of its agent provider. `clones` receives what
+    worktree_setup.discard needs to delete the folders cloned into it."""
     metadata = {"folder": str(folder), "sourceFolder": str(folder)}
     probe = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"],
                            capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
@@ -188,8 +194,12 @@ def workstream_folder(folder, start_commit=None):
     run(["git", "-C", str(repository), "worktree", "add", "-b", branch, str(checkout), commit])
     metadata.update(folder=str(checkout / relative), worktreeRoot=str(checkout),
                     worktreeBranch=branch, worktreeBase=commit, repository=str(repository))
-    shared = worktree_setup.link_shared(repository, checkout)  # Never raises; returns only links Git ignores.
-    extra = dict(worktreeBaseRef=base_ref, worktreeSetupNote=note, sharedLinks=shared)
+    notes = [note] if note else []
+    clones = {} if clones is None else clones
+    ready = worktree_setup.link_shared(repository, checkout, notes, clones)  # Never raises; only paths Git ignores.
+    extra = dict(worktreeBaseRef=base_ref, worktreeSetupNote=" ".join(notes),
+                 sharedLinks=[name for name in ready if checkout / name not in clones],
+                 clonedDirectories=[name for name in ready if checkout / name in clones])
     metadata.update({name: value for name, value in extra.items() if value})
     return metadata
 
@@ -238,7 +248,9 @@ def review_chain(db, stream):
 
 
 def create_stream(title, folder, reference, provider="claude", linear_id=None, *, start_commit=None, brief=None,
-                  kind="build", from_question=None, origin="manual", extra_metadata=None, return_issue=False):
+                  kind="build", from_question=None, origin="manual", extra_metadata=None, return_issue=False,
+                  prepare=None):
+    """`prepare(metadata)`, when given, fills the new checkout before the workstream exists."""
     if provider not in AGENTS:
         raise ValueError("Unknown agent.")
     if kind not in KINDS:
@@ -252,7 +264,8 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
     folder = Path(folder).expanduser().resolve()
     if not folder.is_dir():
         raise ValueError("Choose an existing folder.")
-    metadata = question_folder(folder) if kind == "question" else workstream_folder(folder, start_commit)
+    clones = {}
+    metadata = question_folder(folder) if kind == "question" else workstream_folder(folder, start_commit, clones)
     metadata["provider"] = provider
     metadata["origin"] = origin
     if linear_id:
@@ -261,6 +274,8 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
         metadata["fromQuestion"] = from_question
     metadata.update(extra_metadata or {})
     try:
+        if prepare:
+            prepare(metadata)
         result = bd("create", "--title", title.strip() or initial_stream_title(folder, reference), "-t", "task",
                     "--metadata", json.dumps(metadata), "--json" if return_issue else "--silent",
                     *(["--description", brief] if brief else []),
@@ -268,6 +283,7 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
     except Exception as error:
         if metadata.get("worktreeRoot"):
             try:
+                worktree_setup.discard(metadata["worktreeRoot"], clones)  # Git would delete a folder that replaced one.
                 # Never force removal: preserve files if something changed during creation.
                 run(["git", "-C", str(folder), "worktree", "remove", metadata["worktreeRoot"]])
                 if start_commit:
@@ -275,7 +291,7 @@ def create_stream(title, folder, reference, provider="claude", linear_id=None, *
                     run(["git", "-C", str(folder), "update-ref", "-d", "refs/heads/" + metadata["worktreeBranch"], start_commit])
                 else:
                     run(["git", "-C", str(folder), "branch", "-d", metadata["worktreeBranch"]])
-            except ValueError as cleanup:
+            except (OSError, ValueError) as cleanup:
                 raise ValueError(f"{error}\nWorktree cleanup needs attention: {metadata['worktreeRoot']}\n{cleanup}") from error
         raise
     # Once Beads has saved the issue, a reporting failure must never remove its checkout.
@@ -684,7 +700,7 @@ def researcher_settings(payload=None):
                     researcher_prompt=manager_store.setting(db, "researcher_prompt") or RESEARCHER_GUIDE)
 
 
-def add_terminal(parent, provider):
+def add_terminal(parent, provider, prompt=None):
     if provider not in PROVIDERS:
         raise ValueError("Choose a plain terminal, Claude, Codex, Antigravity, or OpenCode.")
     issue, _ = terminal_issue(parent, allow_closed=True)
@@ -701,6 +717,8 @@ def add_terminal(parent, provider):
         count = db.execute("SELECT count(*) FROM workstream_terminals WHERE stream=? AND provider=?", (parent, provider)).fetchone()[0]
         title = PROVIDERS[provider] + (f" {count + 1}" if count else "")
         db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,?)", (key, parent, provider, title))
+        if prompt:
+            handoff.save(db, key, prompt)
     try:
         launch(key)
     except Exception:
@@ -709,13 +727,16 @@ def add_terminal(parent, provider):
             with database() as db:
                 db.execute("DELETE FROM workstream_terminals WHERE id=?", (key,))
                 db.execute("DELETE FROM activity WHERE id=?", (key,))
+                handoff.forget(db, key)
         raise
     return key
 
 
-def mark_terminal_closed(key):
+def mark_terminal_closed(key, restarting=False):
     with database() as db:
-        db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,))
+        # A restart marks the terminal first, so its supervisor's own mark changes nothing and the prompt stays.
+        if db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,)).rowcount and not restarting:
+            handoff.closed(db, key)
 
 
 def use_shell(key):
@@ -811,10 +832,10 @@ def terminal_exited(key):
         launch(key)
 
 
-def researcher_context(db, key):
+def researcher_context(db, key, provider=None):
     """A question session gets the Researcher instructions and the project rules, never handoff or Beads guidance."""
     guide = researcher_settings()["researcher_prompt"] + "\n" + READ_ONLY_NOTE
-    rules = manager_store.project_rules(ROOT, manager_store.setting(db, 'project:' + key, ''))
+    rules = scoped_rules.session_rules(ROOT, manager_store.setting(db, 'project:' + key, ''), provider)
     if rules:
         guide += '\nProject standing rules saved by the owner:\n' + rules
     return guide
@@ -826,10 +847,11 @@ def beads_prefix():
 
 
 def agent_context(key, event, *, metadata=None, new_stream=False):
-    key = terminal_owner(key)
+    terminal, key = key, terminal_owner(key)
     with database() as db:
+        provider = next(iter(db.execute("SELECT provider FROM workstream_terminals WHERE id=?", (terminal,)).fetchone() or ()), None)
         if manager_store.is_question(db, key):
-            return researcher_context(db, key)
+            return researcher_context(db, key, provider)
     # Always provide an explicit tracker path. Already-running sessions predate the
     # workstream environment below, and a working directory can have its own database.
     cli = beads_prefix()
@@ -881,7 +903,7 @@ In these examples, replace bd with the command prefix above."""
                 (key, time.time() - BLOCKERS_FRESH_SECONDS))]
     if blockers:
         guide += blocked_reminder(blockers)
-    rules = manager_store.project_rules(ROOT, project)
+    rules = scoped_rules.session_rules(ROOT, project, provider)
     if rules:
         guide += '\nProject standing rules saved by the owner:\n' + rules
     return guide
@@ -933,6 +955,7 @@ def capture_handoff(key, session, detail, current=None):
         # Questions are never reviewed, even when the agent adds a review comment: it is only stripped.
         found = workstream_review.split_handoff(str(detail))
         return "Review", (found[0].strip() or "Answer ready.") if found else detail
+    checkpoints.boundary(sys.modules[__name__], key, detail)
     result = workstream_review.capture(sys.modules[__name__], key, session, detail, current)
     try:
         substreams.turn_ended(sys.modules[__name__], key, str(detail), current)
@@ -978,7 +1001,9 @@ def hook(key, sid, mode=""):
                 db.execute('DELETE FROM manager_tools WHERE terminal=?', (key,))
     # First, with no connection open here: a review may consult the manager for minutes.
     try:
-        outcome = held if held is not None else substreams.hook_outcome(sys.modules[__name__], key, sid, event)
+        outcome = held if held is not None else valid and scoped_rules.claude_stop(sys.modules[__name__], key, sid, event) or None
+        if outcome is None:
+            outcome = substreams.hook_outcome(sys.modules[__name__], key, sid, event)
         if outcome is None:
             outcome = manager.review(sys.modules[__name__], key, sid, event)
     except Exception as error:
@@ -1011,6 +1036,8 @@ def hook(key, sid, mode=""):
         }[name]
         if name == "Stop" and valid and state == "Review":
             state, detail = capture_handoff(key, sid, str(detail))
+        elif valid and name in ("UserPromptSubmit", "Stop", "StopFailure"):
+            checkpoints.boundary(sys.modules[__name__], key, *([] if name == "UserPromptSubmit" else [str(detail)]))
         with database() as db:
             # A permission prompt's notification follows it within seconds, while the manager may still settle it.
             reviewing = name == "Notification" and str((db.execute(
@@ -1026,8 +1053,9 @@ def hook(key, sid, mode=""):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": name, "additionalContext": agent_context(key, name)
             }}))
-    if outcome.output is not None:
-        print(json.dumps(outcome.output))
+    output = scoped_rules.claude_output(sys.modules[__name__], key, sid, event, outcome.output) if valid else outcome.output
+    if output is not None:
+        print(json.dumps(output))
     if name == "PostToolUse" and not event.get("agent_id"):
         # Its own connection, after the state update, so a wait on the run's
         # write lock never delays the state.
@@ -1095,9 +1123,11 @@ def agy_event(event, result=...):
                      "Approve or reject the agent's command; Meridian could not check it.")
                 return result
             show("Working", "Antigravity: " + agy_session.tool_phrase(event))
+            agy_session.queue_rules(ROOT, db, key, event)
             return {}
         if name == "PostToolUse":
             show("Working", "Antigravity is continuing.")
+            agy_session.queue_rules(ROOT, db, key, event)
             return {}
         if name == "PreInvocation":
             if event.get("invocationNum") != 0:
@@ -1105,7 +1135,8 @@ def agy_event(event, result=...):
                 if db.execute("SELECT 1 FROM activity WHERE id=? AND state='Needs you' AND detail<>?",
                               (key, agy_session.TRUST)).fetchone():
                     show("Working", "Antigravity is continuing.")
-                return {}
+                rules = scoped_rules.queued_rules(db, key, conversation)
+                return agy_session.inject(rules) if rules else {}
             # The start of a turn: the owner's prompt, or a message Meridian typed for them.
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
             show("Working", "Antigravity is working on your request.")
@@ -1113,20 +1144,30 @@ def agy_event(event, result=...):
             db.execute("UPDATE agy_terminals SET turns=turns+1,started=? WHERE id=?", (time.time(), key))
             first = turns == 0
             marker = agy_session.turn_marker(launch, turns + 1)
+            rules = scoped_rules.queued_rules(db, key, conversation)  # Matched just before a canceled turn ended.
         elif name != "Stop":
             return {}
     if name == "PreInvocation":
+        checkpoints.boundary(sys.modules[__name__], key)
         # agy keeps injected system messages in the conversation, as Claude keeps added context.
         guide = agent_context(key, "SessionStart" if first else "UserPromptSubmit")
         # Names the turn in the transcript, so the supervisor can tell this turn's canceled step from an earlier one's.
-        guide += "\n\n" + marker
-        return {"injectSteps": [{"systemMessage": {"systemMessage": guide}}]}
+        guide += ("\n" + rules if rules else "") + "\n\n" + marker
+        return agy_session.inject(guide)
     def current(db):
         # The process and turn this Stop belongs to are still the terminal's.
         return db.execute("SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?",
                           (key, launch, turns)).fetchone() is not None
     state, detail = agy_session.outcome(event, agy_session.last_reply(event.get("transcriptPath")))
     if state == "Review":
+        try:
+            with database() as db:
+                rules = scoped_rules.handoff_rules(ROOT, db, key, conversation, detail) if current(db) else ""
+                if rules:
+                    agy_session.show(db, key, "Working", "Checking the project's handoff rules.")
+                    return {"decision": "continue", "reason": rules}
+        except Exception as error:
+            trace.record(f"handoff rules failed type={type(error).__name__}")  # The handoff itself still counts.
         # No connection is open here: capturing a handoff snapshots the change with git. The review is queued
         # only if this turn is still the terminal's when it is written.
         state, detail = capture_handoff(key, conversation, detail, current)
@@ -1536,7 +1577,7 @@ def refresh_terminal(key):
             return False
         trace.record(f"restarting {key} to drop NO_COLOR")
         # Keeps the supervisor from turning the terminal into a shell while it stops.
-        mark_terminal_closed(key)
+        mark_terminal_closed(key, restarting=True)
         try:
             stop_session(processes)
         finally:
@@ -1703,6 +1744,7 @@ def launch(key, *, created=None):
             raise ValueError("Check the workstream folder.")
         if not shutil.which("dtach"):
             raise ValueError("Meridian's bundled tools are missing. Reinstall Meridian.")
+        checkpoints.baseline(sys.modules[__name__], issue)
         env = terminal_environment(MERIDIAN_ISSUE=issue['id'], MERIDIAN_TERMINAL=key)
         question = issue["metadata"].get("kind") == "question"
         if question:
@@ -1790,9 +1832,10 @@ def launch(key, *, created=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / relative, target)
         args.extend(["--plugin-dir", str(plugin)])
-        if not resume and key == issue["id"]:
+        if not resume:
             with database() as db:
-                prompt = (linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
+                prompt = handoff.initial_prompt(db, key) if key != issue["id"] else (
+                          linear.initial_prompt(db, key) or manager_reviews.initial_prompt(db, key)
                           or substreams.initial_prompt(db, key) or first_prompt(issue))
             if prompt:
                 args.append(prompt)
@@ -1853,7 +1896,7 @@ def main(action, *args):
     start = action == "start"
     if start:
         action, *args = args
-        if action not in ("create", "github-open", "linear-start"):
+        if action not in ("create", "github-open", "linear-start", "checkpoint-fork"):
             raise ValueError("Unknown workstream source.")
     if action == "settings":
         import app_settings
@@ -1887,6 +1930,9 @@ def main(action, *args):
         return
     if action == "workstream-diff":
         print(json.dumps(workstream_review.current_changes(sys.modules[__name__], *args)))
+        return
+    if action in checkpoints.ACTIONS:
+        print(json.dumps(checkpoints.command(sys.modules[__name__], action, args)))
         return
     if action == "review-worker":
         return workstream_review.worker(sys.modules[__name__], *args)
@@ -2111,7 +2157,8 @@ def main(action, *args):
             prompt = first_prompt(issue) if key == issue["id"] else None
         with database() as db:
             codex_session.run(key, db, terminal_directory(), ROOT/".beads", guide, capture_handoff,
-                              read_only=read_only, prompt=prompt)
+                              read_only=read_only, prompt=prompt,
+                              turn_started=lambda key: checkpoints.boundary(sys.modules[__name__], key))
         return
     if action == "opencode-run":
         key, = args
@@ -2119,7 +2166,7 @@ def main(action, *args):
         with database() as db:
             if provider != "opencode" or manager_store.is_question(db, issue["id"]) or review_chain(db, issue["id"]):
                 raise ValueError("OpenCode requires a build workstream.")
-            prompt = None
+            prompt = handoff.initial_prompt(db, key)
             if key == issue["id"]:
                 prompt = linear.initial_prompt(db, key) or substreams.initial_prompt(db, key) or first_prompt(issue)
         guide = agent_context(key, "SessionStart", metadata=issue["metadata"])
@@ -2128,11 +2175,14 @@ def main(action, *args):
     if action == "opencode-event":
         opencode_session.event(sys.modules[__name__], *args, json.load(sys.stdin))
         return
+    if action == "opencode-rules":
+        print(json.dumps(dict(text=opencode_session.rules(sys.modules[__name__], *args, json.load(sys.stdin)))))
+        return
     if action == "agy-run":
         key, = args
         issue, _ = terminal_issue(key)
-        prompt = None
         with database() as db:
+            prompt = handoff.initial_prompt(db, key)
             if key == issue["id"]:
                 prompt = linear.initial_prompt(db, key) or substreams.initial_prompt(db, key) or first_prompt(issue)
             sys.exit(agy_session.run(key, db, sys.executable, str(Path(__file__).resolve()), prompt,
@@ -2198,6 +2248,10 @@ def main(action, *args):
         return
     if action == "review-threads":
         print(json.dumps(links.review_threads(*args)))
+        return
+    if action == "terminal-handoff":
+        # Takes bridge.lock itself, only to add the tab: reading Git and transcripts may be slow.
+        print(handoff.start(sys.modules[__name__], *args))
         return
     if action == "github-handoff":
         stream, terminal, kind, pr, *details = args

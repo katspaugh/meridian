@@ -6,7 +6,7 @@
 
 | What you want to do | Where to start | What the agent sees |
 | --- | --- | --- |
-| Work on an independent change in a Git repository | **⌘N → Choose…**, select your checkout or a subfolder, then **Create** | A fresh `meridian/<id>` branch at the latest default branch from origin, fetched when you click **Create**. Without an `origin` remote, it starts at the checkout’s current commit. A selected subfolder is preserved. Uncommitted edits stay in the original checkout. Ignored `node_modules` folders and `.env` files from the checkout are linked into the new worktree, so the agent can start without installing dependencies. |
+| Work on an independent change in a Git repository | **⌘N → Choose…**, select your checkout or a subfolder, then **Create** | A fresh `meridian/<id>` branch at the latest default branch from origin, fetched when you click **Create**. Without an `origin` remote, it starts at the checkout’s current commit. A selected subfolder is preserved. Uncommitted edits stay in the original checkout. Ignored dependency and build folders from the checkout, such as `node_modules`, are cloned into the new worktree and `.env` files are linked, so the agent can start without installing dependencies. |
 | Run a test or ask a second agent to review an edit in progress | **+** beside the terminal tabs → **Plain terminal**, **Claude**, **Codex**, **OpenCode**, or **Antigravity** | The same working files, Beads tasks, and links as the first tab. Each agent has its own conversation. |
 | Work in a folder outside Git | **⌘N → Choose…**, select the folder, then **Create** | The folder you picked. Edits take effect there directly. |
 
@@ -35,11 +35,38 @@ Click **Hide details** or press **⌥⌘I** to toggle the inspector. Its **Tasks
 | Press **Ctrl+D** to exit an agent | The tab returns to a shell in the same folder. **Ctrl+D** at an empty shell prompt closes that tab. |
 | Choose **Close Terminal** from a tab’s context menu or press **⌘W** | The selected terminal session ends. Closing the last tab leaves the stream and tasks available. Use **+** to add another terminal. |
 
+## Hand off to another agent
+
+To continue a conversation with a different agent, right-click its terminal tab and choose **Hand off to… → Claude**, **Codex**, **OpenCode**, or **Antigravity**. Meridian opens a new tab in the same workstream, switches to it, and starts the agent with a summary of the work:
+
+| The new agent receives | Details |
+| --- | --- |
+| The goal | Workstream title, reference, and primary Linear issue |
+| Tasks | The shared task list grouped by status, with the reason for each blocker |
+| Working tree | `git status --short`, and `git diff --stat` since the workstream started. Folders outside Git skip this. |
+| Latest review | Each reviewer's findings, if the workstream has been reviewed. While a new review is running, this includes the findings of the one before it. |
+| Recent conversation | The end of the original conversation. For OpenCode, or when the transcript can't be read, this is the last activity shown for the tab. |
+
+Each part is shortened to a fixed size, up to 25,000 characters in all, and the most recent messages are kept. The text goes to the provider of the agent you choose. The original tab stays open and keeps running. If its agent is still working, let it finish or stop it first, because both agents edit the same files.
+
+Plain terminals and questions have no handoff. The agent you choose must be installed. Review requests and their sub-workstreams run only on Claude and Codex, so choosing OpenCode or Antigravity there shows an error and opens no tab.
+
 ## Inspect delegated work
 
 Expand a workstream in the sidebar and select a subagent. For Codex this selects its owning terminal. For Claude Code, Meridian opens Claude’s agent view. Select the parent to return to the conversation.
 
 The live Claude view requires Claude Code 2.1.300 or later and a terminal launched with Meridian’s agent-view plugin. Older sessions and unloaded agents open as transcript snapshots. If you already have a Claude keybindings file, add the Chat binding `ctrl+x ctrl+y` → `command:meridian-view`, or run `/meridian-view` after selecting the agent. Meridian creates the shortcut when there is no keybindings file.
+
+## Undo a turn or try another agent
+
+For a workstream with its own Git worktree, Meridian saves a checkpoint of the files when the stream first starts, when an agent finishes a turn, and when you send a prompt after changing files yourself. A turn that changed no files adds none. The inspector lists the latest ones under **Checkpoints**.
+
+| Action | What happens |
+| --- | --- |
+| **Rewind…** | After you confirm, the worktree's files go back to that checkpoint. Meridian first saves the current files as **Before rewinding to checkpoint N**, so you can rewind to that one to undo it. Commits, the branch and staged changes stay as they are, and the agent keeps its conversation, so tell it what you undid. Wait for a working agent or interrupt it first. |
+| **Fork…** | Pick Claude, Codex, OpenCode or Antigravity. Meridian creates a separate workstream on a new branch at the commit the checkpoint was taken on, puts the checkpoint's files in its worktree, and starts the agent. Your request and the fork's origin are in the new stream's description. The original stream is not touched. A pull request opened for you to review cannot be forked. |
+
+Checkpoints include uncommitted and new files, but not files that Git ignores, such as `node_modules` and `.env`; a rewind leaves those in place. The contents of another Git repository inside the worktree are not saved either. Checkpoints are Git trees under `refs/meridian/checkpoints/` in your repository. They add no commits or branches, and an ordinary `git push` does not send them.
 
 ## Split work into sub-workstreams
 
@@ -77,5 +104,10 @@ Right-click **Pipeline → Clear Pipeline** to forget a run. Completing the work
 - **Adjust terminal appearance.** Meridian embeds Ghostty and reads your Ghostty font and color settings if installed. Custom shaders are unsupported in the embedded terminal.
 - **Run OpenCode in a workstream.** Install OpenCode 2 and choose **OpenCode** in **⌘N** or the terminal **+** menu. Each tab starts a private OpenCode server in the workstream folder and resumes its own session. Meridian supplies the workstream instructions and shows turn progress, permission requests, questions, and finished replies. Configure your model in OpenCode. Read-only questions, review requests, and bots require Claude Code or Codex.
 - **Run Antigravity in a workstream.** Install the Antigravity CLI and sign in with `agy login`. Then choose **Antigravity** in **⌘N** or under **+** beside the terminal tabs. Meridian starts `agy` in the stream's folder, gives it the same Beads and review instructions as the other agents, and resumes its conversation when you reopen the terminal. To follow its progress, Meridian adds a `meridian` entry to `~/.gemini/config/hooks.json`; the entry does nothing in `agy` sessions that Meridian did not start. The first time `agy` opens a folder it asks whether to trust it, and it starts a first prompt behind that question. Until you answer in the terminal, the tab shows **Needs you** and Meridian types nothing into it; then the tab shows what that first prompt is doing or did. Antigravity has no hook for permission prompts, so a terminal waiting for your approval shows **Working**. As in Codex, the agent shows each Linear write as a draft for your approval, and Meridian holds any command that uses its own Linear key. When `agy` is installed, the footer also shows its quota, as `agy usage` reports it. A refresh waits at most four seconds for it; a slower answer appears at the next refresh, with the last reading shown meanwhile. Questions, review requests and bots run only on Claude Code or Codex.
-- **Shared dependencies and env files.** When Meridian creates a worktree, every `node_modules` folder and `.env` or `.env.*` file that Git ignores in the checkout you chose, at any depth, becomes a symlink in the new worktree, as long as its folder exists there. The links point at the original checkout, so all workstreams from it share them. To give one workstream its own dependencies, delete its `node_modules` link and install. A link Git would show as a new file is removed instead. If origin can’t be reached, the worktree starts from the last fetched default branch and the agent tells you.
+- **Dependencies, build folders and env files.** When Meridian creates a worktree, it brings along what Git ignores in the checkout you chose, at any depth, as long as the containing folder exists in the new worktree and nothing is there yet. If the branch already has files in such a folder, Meridian keeps it as it is and brings along only what belongs inside, such as its own `node_modules`. Folders outside Git are never cloned: the agent edits them in place. If origin can’t be reached, the worktree starts from the last fetched default branch and the agent tells you.
+  - **Folders are cloned.** Every `node_modules`, `.venv`, `.build`, `target` and `Pods` folder becomes an APFS copy-on-write clone, which takes little extra disk space until files change. Installing, rebuilding or deleting there leaves the original checkout alone. Links that lead into the checkout, and the `activate` scripts, commands and editable installs of any virtualenv in these folders, are changed to point at the same path in the worktree. If nothing is there, such as for an ignored folder Meridian does not bring along, the link is broken. Links to anywhere outside the checkout are unchanged.
+  - **Build caches can remember the original.** Some tools and scripts record absolute paths, as `CMakeCache.txt` does, and may then read or write there. If a build mentions the original checkout, delete the cloned folder and rebuild.
+  - **Env files are linked.** Every `.env` and `.env.*` file, also inside a cloned folder, is a symlink to the original checkout, so all workstreams from it share one copy of the secrets.
+  - **Without cloning, `node_modules` is linked.** This happens when the checkout is on another volume or not on APFS, when its `node_modules` is itself a symlink, or when a clone would still lead into the checkout, such as through another linked folder or a virtualenv command kept outside it. All workstreams share a linked folder; to give one its own, delete the link with `rm node_modules` and install. The other folders are left out then, so that a build in one workstream cannot write into the checkout.
+  - **Git never shows them.** Meridian leaves out anything it cannot hide from Git. It finishes each clone in a temporary folder beside the worktree, so an incomplete one never appears in it.
 - **Use task data in a shell.** Plain terminals receive `BEADS_DIR` and `MERIDIAN_ISSUE`. Run `bd children "$MERIDIAN_ISSUE"` in the stream’s shell to list the same subtasks. Claude reports activity through hooks. Each Codex tab uses a private local app-server socket so the app and terminal follow the same thread.

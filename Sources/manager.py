@@ -722,18 +722,19 @@ def chat(bridge, text):
     remember(bridge, reply)
 
 
-def conversation_tail(path, limit=12000):
+def conversation_entries(path, tail_bytes=TAIL_BYTES):
+    """The messages at the end of a Claude transcript, oldest first, each labelled with its speaker."""
     if not path:
-        return ""
+        return []
     try:
         with open(path, "rb") as f:
             size = f.seek(0, 2)
-            f.seek(max(0, size - TAIL_BYTES))
+            f.seek(max(0, size - tail_bytes))
             # Split on newlines only: transcripts can hold U+2028 and other characters splitlines() breaks on.
             lines = f.read().decode("utf-8", errors="replace").split("\n")
     except OSError:
-        return ""
-    if size > TAIL_BYTES:
+        return []
+    if size > tail_bytes:
         lines = lines[1:]  # The first line was cut by the seek.
     entries = []
     for line in lines:
@@ -766,7 +767,11 @@ def conversation_tail(path, limit=12000):
                 entries.append(f"{speaker}: {block['text']}")
             elif block.get("type") == "tool_use":
                 entries.append(f"Tool: {block.get('name', '')} {json.dumps(block.get('input'))[:300]}")
-    return "\n".join(entries)[-limit:]
+    return entries
+
+
+def conversation_tail(path, limit=12000):
+    return "\n".join(conversation_entries(path))[-limit:]
 
 
 MESSAGE_GUIDE = '''\nReturn messages for the boss: stream, terminal (or empty), kind, text (one sentence,

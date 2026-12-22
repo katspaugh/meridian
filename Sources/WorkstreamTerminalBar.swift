@@ -96,6 +96,14 @@ struct WorkstreamTerminalBar: View {
     let select: (WorkstreamTerminal) -> Void
     let add: (String) -> Void
     let close: (WorkstreamTerminal) -> Void
+    let handOff: (WorkstreamTerminal, String) -> Void
+
+    static let agents = [("claude", "Claude"), ("codex", "Codex"), ("opencode", "OpenCode"), ("agy", "Antigravity")]
+
+    /// A plain shell has no conversation to hand off.
+    static func canHandOff(_ terminal: WorkstreamTerminal, allowsAdd: Bool) -> Bool {
+        allowsAdd && terminal.provider != "shell"
+    }
 
     /// The adjacent terminal tab to switch to, wrapping around at either end.
     static func adjacentTerminal(in terminals: [WorkstreamTerminal], selectedID: String?,
@@ -118,24 +126,21 @@ struct WorkstreamTerminalBar: View {
             if allowsAdd {
             Menu {
                 Button("Plain terminal", systemImage: "terminal") { add("shell") }
-                Button { add("claude") } label: {
-                    Label { Text("Claude") } icon: { AgentIcon(provider: "claude") }
-                }
-                Button { add("codex") } label: {
-                    Label { Text("Codex") } icon: { AgentIcon(provider: "codex") }
-                }
-                Button { add("opencode") } label: {
-                    Label { Text("OpenCode") } icon: { AgentIcon(provider: "opencode") }
-                }
-                Button { add("agy") } label: {
-                    Label { Text("Antigravity") } icon: { AgentIcon(provider: "agy") }
-                }
+                agentButtons(add)
             } label: { Image(systemName: "plus") }
                 .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 8)
                 .help("Add terminal in this workstream").accessibilityLabel("Add terminal")
                 .disabled(!canAdd)
             }
         }.padding(5).background(.bar)
+    }
+
+    private func agentButtons(_ action: @escaping (String) -> Void) -> some View {
+        ForEach(Self.agents, id: \.0) { provider, name in
+            Button { action(provider) } label: {
+                Label { Text(name) } icon: { AgentIcon(provider: provider) }
+            }
+        }
     }
 
     private func tab(_ terminal: WorkstreamTerminal) -> some View {
@@ -159,6 +164,11 @@ struct WorkstreamTerminalBar: View {
         .accessibilityAddTraits(selectedID == terminal.id ? .isSelected : [])
         .help(terminal.title + " · " + terminal.state)
         .contextMenu {
+            if Self.canHandOff(terminal, allowsAdd: allowsAdd) {
+                Menu("Hand off to…") {
+                    agentButtons { handOff(terminal, $0) }
+                }.disabled(!canAdd)
+            }
             Button("Close Terminal") { close(terminal) }
         }
     }

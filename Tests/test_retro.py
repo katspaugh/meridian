@@ -314,6 +314,39 @@ class RetroRunTests(RetroFixture):
         evidence = json.loads(self.query("SELECT evidence FROM retro_proposals")[0][0])
         self.assertEqual({e["stream"] for e in evidence}, {"w1", "w2"})
 
+    def test_scoped_proposals_keep_their_triggers(self):
+        evidence = [dict(stream="w1", review=self.r1), dict(stream="w2", review=self.r2)]
+        reply = {"proposals": [
+            dict(self.rule("Check both appearances.", evidence), paths=["Sources/*.swift"]),
+            dict(self.rule("Run the suite first.", evidence), commands=["git push"], phase="tool"),
+            dict(self.rule("Paste the test output.", evidence), phase="handoff", paths=[], commands=[]),
+            dict(self.rule("Always on.", evidence), phase="always"),
+            dict(self.rule("Broken pattern.", evidence), commands=["("]),
+            dict(self.rule("Handoff with a path.", evidence), phase="handoff", paths=["a"]),
+            self.rule('<!-- meridian-scope: {"phase":"handoff"} -->\n\nHidden scope.', evidence),
+        ]}
+        self.assertTrue(retro.manager_brain._matches(reply, retro.manager_brain.schema("retro")))
+        self.assertEqual(self.run_with(reply)["proposals"], 4)
+        with patch.object(retro.manager_brain, "bot_agent", return_value="claude"):
+            pending = retro.state(self.bridge)["pending"]
+        self.assertEqual([(p["text"], p["triggers"]) for p in pending], [
+            ("Check both appearances.", dict(paths=["Sources/*.swift"], commands=[], phase="tool")),
+            ("Run the suite first.", dict(paths=[], commands=["git push"], phase="tool")),
+            ("Paste the test output.", dict(paths=[], commands=[], phase="handoff")),
+            ("Always on.", None)])
+        retro.decide(self.bridge, pending[0]["id"], "apply")
+        self.assertEqual(store.rules_summary(self.root, self.project)["rules"],
+                         [dict(text="Check both appearances.", paths=["Sources/*.swift"], commands=[], phase="tool")])
+
+    def test_a_scoped_rule_is_a_known_rule_and_reaches_retro_in_words(self):
+        store.save_rules(self.root, self.project, [dict(text="Check both appearances.", paths=["Sources/*.swift"])])
+        evidence = [dict(stream="w1", review=self.r1), dict(stream="w2", review=self.r2)]
+        reply = {"proposals": [self.rule("check both appearances.", evidence),
+                               dict(self.rule("Check both appearances.", evidence), paths=["Tests/*"])]}
+        self.assertEqual(self.run_with(reply)["proposals"], 0)
+        shown = self.sent(self.consult.call_args)["rules"][self.project]
+        self.assertIn("Applies only when touching files matching Sources/*.swift.", shown)
+
     def test_run_drops_previously_rejected(self):
         store.save_rule(self.root, self.project, "Already a rule.")
         self.set("rejected_rules:" + self.project, json.dumps(["Rejected rule."]))
@@ -754,6 +787,37 @@ class DecisionTests(RetroFixture):
         self.assertEqual(self.rules(), ["Existing rule.", "Test every migration.", "Name the issue in each commit."])
         self.assertEqual(self.query("SELECT trigger,verdict FROM manager_events")[-1], ("retro", "apply"))
 
+    def scope(self, proposal, triggers):
+        with self.db() as db:
+            db.execute("UPDATE retro_proposals SET triggers=? WHERE id=?", (json.dumps(triggers), proposal))
+
+    def test_the_owner_edits_a_scope_before_saving(self):
+        listed = lambda: store.rules_summary(self.root, self.project)["rules"]
+        stored = dict(paths=["Sources/*"], commands=[], phase="tool")
+        first, second, third = (self.propose("project_rule", text) for text in ("One.", "Two.", "Three."))
+        for proposal in (first, second):
+            self.scope(proposal, stored)
+        with self.assertRaisesRegex(ValueError, "regular expression"):
+            retro.decide(self.bridge, first, "apply", dict(triggers=dict(commands=["("], phase="tool")))
+        self.assertEqual((self.status(first), listed()), ("pending", []))
+        retro.decide(self.bridge, first, "apply", dict(triggers=dict(paths=["Tests/*"], commands=[], phase="tool")))
+        retro.decide(self.bridge, second, "apply", dict(triggers=None))  # Null makes it always apply.
+        retro.decide(self.bridge, third, "apply", dict(triggers=dict(paths=[], commands=[], phase="handoff")))
+        self.assertEqual(listed(), [dict(text="One.", paths=["Tests/*"], commands=[], phase="tool"), "Two.",
+                                    dict(text="Three.", paths=[], commands=[], phase="handoff")])
+
+    def test_a_rejected_scoped_rule_is_remembered_by_its_text(self):
+        proposal = self.propose("project_rule", "Use tabs.")
+        self.scope(proposal, dict(paths=["*.py"], commands=[], phase="tool"))
+        retro.decide(self.bridge, proposal, "no")
+        self.assertEqual(json.loads(self.setting("rejected_rules:" + self.project)), ["Use tabs."])
+
+    def test_a_proposal_the_owner_wrote_with_a_scope_goes_stale(self):
+        proposal = self.propose("project_rule", "Test every migration.")
+        store.save_rules(self.root, self.project, [dict(text="Test every migration.", paths=["db/*"])])
+        retro.refresh_pending(self.bridge)
+        self.assertEqual(self.status(proposal), "stale")
+
     def test_no_project_rule_appends_rejected_rules(self):
         self.set("rejected_rules:" + self.project, json.dumps(["Older rejection."]))
         proposal = self.propose("project_rule", "Use tabs.")
@@ -825,6 +889,19 @@ class DecisionTests(RetroFixture):
             retro.decide(self.bridge, 999, "apply")
         with self.assertRaises(ValueError):
             retro.decide(self.bridge, proposal, "later")
+
+
+class MigrationTests(unittest.TestCase):
+    def test_proposals_from_an_earlier_version_stay_plain(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("""CREATE TABLE retro_proposals (id INTEGER PRIMARY KEY, kind TEXT, project TEXT, text TEXT,
+            rationale TEXT, evidence TEXT, base TEXT, status TEXT DEFAULT 'pending', created REAL)""")
+        db.execute("INSERT INTO retro_proposals (kind,project,text,created) VALUES ('project_rule','/p','Old rule.',1)")
+        retro.initialize(db)
+        retro.initialize(db)
+        row, = retro.proposal_rows(db)
+        self.assertEqual((row["text"], row["triggers"]), ("Old rule.", None))
 
 
 class BlockerHistoryTests(unittest.TestCase):
@@ -911,6 +988,20 @@ class BridgeActionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             self.main("rules-save", self.project, stdin='{"rules":[], "previousRules":["Other"]}')
 
+
+    def test_scoped_rules_through_the_apps_actions(self):
+        rule = dict(text="Check both appearances.", paths=["Sources/*.swift"], commands=[], phase="tool")
+        saved = self.main("rules-save", self.project, stdin=json.dumps(dict(rules=["Plain", rule], previousRules=[])))
+        self.assertEqual(saved["rules"], ["Plain", rule])
+        self.assertEqual(self.main("rules-list", self.project)[0]["rules"], ["Plain", rule])
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.main("rules-save", self.project, stdin=json.dumps(dict(rules=[], previousRules=["Plain", rule["text"]])))
+        with self.streams.database() as db:
+            proposal = db.execute("""INSERT INTO retro_proposals (kind,project,text,rationale,evidence,base,created)
+                                     VALUES ('project_rule','/elsewhere/proj','New rule.','r','[]','',5)""").lastrowid
+        self.main("retro-decide", str(proposal), "apply", stdin='{"triggers":{"phase":"handoff"}}')
+        self.assertEqual(self.main("rules-list", "/elsewhere/proj")[0]["rules"],
+                         [dict(text="New rule.", paths=[], commands=[], phase="handoff")])
 
     def test_retro_state_on_fresh_install_without_an_agent(self):
         with patch.object(retro.shutil, "which", return_value=None):

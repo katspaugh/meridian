@@ -147,7 +147,7 @@ def observe_prompts(db, key, path, cache):
         return
 
 
-def observe(client, db, key, previous, cache, capture_handoff=None):
+def observe(client, db, key, previous, cache, capture_handoff=None, turn_started=None):
     ids = []
     cursor = None
     while True:
@@ -168,8 +168,11 @@ def observe(client, db, key, previous, cache, capture_handoff=None):
         if not parent:
             observe_prompts(db, key, thread.get("path"), cache)
         if thread["status"]["type"] == "active":
-            cache.pop(identity, None)
+            idle = cache.pop(identity, None)
             cache.pop(("handoff", identity), None)
+            if idle and not parent and turn_started:
+                db.commit()  # It writes through its own connection.
+                turn_started(key)
         else:
             params = {"threadId": identity, "limit": 1}
             try:
@@ -249,7 +252,8 @@ def tui_command(path, previous, prompt, read_only=False):
     return args
 
 
-def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=False, prompt=None):
+def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=False, prompt=None,
+        turn_started=None):
     path = endpoint(directory,key)
     started = time.time()
     path.unlink(missing_ok=True)
@@ -286,7 +290,7 @@ def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=Fal
                 try:
                     with contextlib.closing(Client(path)) as client:
                         while tui.poll() is None:
-                            previous = observe(client,db,key,previous,cache,capture_handoff)
+                            previous = observe(client,db,key,previous,cache,capture_handoff,turn_started)
                             time.sleep(1)
                 except (OSError, ValueError, EOFError, struct.error) as error:
                     db.execute("UPDATE activity SET detail=? WHERE id=? AND state='Ready'",

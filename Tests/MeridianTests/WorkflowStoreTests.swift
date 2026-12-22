@@ -135,6 +135,34 @@ private actor FakeBridge {
     #expect(edit.idle)
 }
 
+@Test func ruleEditSavesItsScope() {
+    let scope = RuleScope(paths: ["*.py"], phase: .tool)
+    var edit = RulesEdit()
+    edit.beginEdit(0, rules: [StandingRule(text: "A", scope: scope), "B"])
+    let widened = edit.edited("A")
+    #expect(widened?.rules == ["A", "B"])
+    #expect(widened?.previous == [StandingRule(text: "A", scope: scope), "B"])
+    #expect(edit.edited("A", scope: scope)?.rules == edit.edited("A")?.previous)
+}
+
+@MainActor @Test func decisionsSendAScopeOnlyForAnAppliedRule() async throws {
+    let json = #"""
+    [{"id": 1, "kind": "project_rule", "project": "/a", "label": "a", "text": "t", "rationale": "", "evidence": [], "base": "", "status": "pending", "created": 0},
+     {"id": 2, "kind": "reviewer_instructions", "project": "", "label": "", "text": "t", "rationale": "", "evidence": [], "base": "", "status": "pending", "created": 0}]
+    """#
+    let proposals = try WorkflowStore.decode([RetroProposal].self, Data(json.utf8))
+    var inputs: [String: String] = [:]
+    let store = WorkflowStore(bridge: { args, input in
+        if args[0] == "retro-decide" { inputs[args[1...].joined(separator: " ")] = String(decoding: input, as: UTF8.self) }
+        throw CancellationError()
+    })
+    try? await store.decide(proposals[0], apply: true, scope: RuleScope(phase: .handoff))
+    try? await store.decide(proposals[0], apply: false, scope: RuleScope(phase: .handoff))
+    try? await store.decide(proposals[1], apply: true, scope: nil)
+    #expect(inputs["1 apply"]?.contains(#""phase":"handoff""#) == true)
+    #expect(inputs["1 no"] == "" && inputs["2 apply"] == "")
+}
+
 @Test func ruleDeleteKeepsTheRulesItBeganFrom() {
     var edit = RulesEdit()
     edit.beginDelete(1, rules: ["A", "B", "C"])

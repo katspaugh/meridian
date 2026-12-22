@@ -90,7 +90,8 @@ private let uiTests = ProcessInfo.processInfo.environment["MERIDIAN_UI_TESTS"] =
 @MainActor @Test(.enabled(if: uiTests))
 func plusMenuShowsAntigravitysLogo() throws {
     let items = try openMenuItems(WorkstreamTerminalBar(terminals: [], selectedID: "", switching: false, canAdd: true,
-                                                        select: { _ in }, add: { _ in }, close: { _ in }))
+                                                        select: { _ in }, add: { _ in }, close: { _ in },
+                                                        handOff: { _, _ in }))
     #expect(items.map(\.title).contains("Claude"))
     #expect(items.first { $0.title == "OpenCode" }?.image != nil)
     let image = try #require(items.first { $0.title == "Antigravity" }?.image)
