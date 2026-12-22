@@ -1,6 +1,7 @@
 """Prepare a new workstream worktree: start from the fetched default branch, clone the chosen checkout's
 ignored dependency and build folders copy-on-write, and link its env files, so the agent can work without installing
 or copying secrets."""
+from contextlib import contextmanager
 import ctypes
 import errno
 import os
@@ -14,6 +15,7 @@ import time
 
 NETWORK_BUDGET = 30  # Seconds for asking origin its default branch and fetching it, together.
 REFRESH_TTL = 120  # A long-lived bridge process must not reuse an old fetch.
+LOCKED = stat.UF_IMMUTABLE | stat.UF_APPEND  # Flags that keep even the owner from deleting a file.
 CLONED_DIRECTORIES = {"node_modules", ".venv", ".build", "target", "Pods"}
 # Linked when they cannot be cloned. The others are left out then: a build or install through a link would write into
 # the original checkout, and the agent can create its own.
@@ -142,23 +144,68 @@ def shared_paths(donor, checkout=None):
 
 
 def clone(source, destination):
-    """Clone a folder copy-on-write with clonefile(2), or raise OSError. `cp -c` instead copies every byte where the
-    volume cannot clone."""
+    """Clone a folder copy-on-write, or raise OSError. Its .env files are found first and become links instead of
+    copies. One that appears after that is copied, for `detach` to replace. Cloning file by file would avoid that copy,
+    but takes many times as long for a large node_modules, while every other bridge call waits."""
+    split, folders = set(), [source]  # The folders above a .env file, which are created rather than cloned.
+    while folders:
+        folder = folders.pop()
+        with os.scandir(folder) as listing:
+            for entry in listing:
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(Path(entry.path))
+                elif SHARED_FILE.fullmatch(entry.name) and not entry.is_dir():
+                    split.update(parent for parent in Path(entry.path).parents if parent.is_relative_to(source))
+
+    def copy(folder, new):
+        os.mkdir(new)
+        for child in sorted(folder.iterdir()):
+            if child in split:
+                copy(child, new / child.name)
+            elif SHARED_FILE.fullmatch(child.name) and not child.is_dir():
+                os.symlink(child, new / child.name)
+            else:
+                clone_whole(child, new / child.name)
+        os.chmod(new, stat.S_IMODE(folder.stat().st_mode))
+    if split:
+        copy(Path(source), Path(destination))
+    else:
+        clone_whole(source, destination)
+
+
+def clone_whole(source, destination):
+    """Clone a file, link or folder with clonefile(2). `cp -c` instead copies every byte where the volume cannot
+    clone."""
     try:
         clonefile = ctypes.CDLL(None, use_errno=True).clonefile
     except AttributeError as error:
         raise OSError(errno.ENOTSUP, "This system has no clonefile") from error
     clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
-    if clonefile(os.fsencode(source), os.fsencode(destination), 0):
+    if clonefile(os.fsencode(source), os.fsencode(destination), 1):  # CLONE_NOFOLLOW
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(destination))
 
 
-def move(source, destination):
-    """Rename a folder, never onto anything that is already there."""
-    if ctypes.CDLL(None, use_errno=True).renamex_np(os.fsencode(source), os.fsencode(destination), 4):  # RENAME_EXCL
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), str(destination))
+@contextmanager
+def parent(checkout, path):
+    """The folder that holds `path` in the worktree, opened without following links, so that replacing a folder
+    meanwhile cannot lead anywhere else. Raises OSError if a link leads there."""
+    held = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in path.relative_to(checkout).parts[:-1]:
+            inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=held)
+            os.close(held)
+            held = inner
+        yield held
+    finally:
+        os.close(held)
+
+
+def move(source, name, held):
+    """Rename a folder to `name` in the open folder `held`, never onto anything that is already there."""
+    if ctypes.CDLL(None, use_errno=True).renameatx_np(-2, os.fsencode(source), held, os.fsencode(name), 4):
+        code = ctypes.get_errno()  # -2 is AT_FDCWD and 4 is RENAME_EXCL.
+        raise OSError(code, os.strerror(code), name)
 
 
 def relink(path, target):
@@ -246,12 +293,15 @@ def detach(donor, checkout, name, copy, planned):
     """Cut the ways back into the donor out of `copy`, a clone that will become `name` in the worktree: a link that
     leads into the donor, however it is spelled, moves to the same path in the worktree; .env files become links, as
     everywhere else, instead of further copies of the secrets; and virtualenvs run from the worktree. Folders become
-    writable for their owner, as `git worktree remove` stops at others. Returns the links that are not env files."""
+    writable for their owner and locked files are unlocked, as `git worktree remove` stops at others. Returns the links
+    that are not env files."""
     folders, links = [str(copy)], []
     venvs = {copy} if PurePosixPath(name).name == ".venv" else set()
     while folders:
         folder = folders.pop()
-        mode = stat.S_IMODE(os.lstat(folder).st_mode)
+        status = os.lstat(folder)
+        unlock(folder, status)
+        mode = stat.S_IMODE(status.st_mode)
         if mode & stat.S_IRWXU != stat.S_IRWXU:
             os.chmod(folder, mode | stat.S_IRWXU)
         with os.scandir(folder) as listing:
@@ -261,6 +311,7 @@ def detach(donor, checkout, name, copy, planned):
             if not link and entry.is_dir():
                 folders.append(entry.path)
                 continue
+            unlock(entry.path, entry.stat(follow_symlinks=False))
             if entry.name == "pyvenv.cfg":
                 venvs.add(Path(entry.path).parent)
             secret = SHARED_FILE.fullmatch(entry.name)
@@ -277,6 +328,20 @@ def detach(donor, checkout, name, copy, planned):
     for venv in sorted(venvs):
         relocate(donor, checkout, name, copy, venv.relative_to(copy), planned)
     return links
+
+
+def leads_into(path, folder):
+    """Where in `folder` opening `path` leads on its way, relative to it, or None. Unlike realpath, this also sees a
+    link to a link that leads out again, as a virtualenv's python does."""
+    for _ in range(40):
+        path = Path(os.path.realpath(path.parent), path.name)
+        if not os.path.lexists(path):
+            return None
+        inside = within(path, folder)
+        if inside is not None or not path.is_symlink():
+            return inside
+        path = path.parent / os.readlink(path)
+    return None
 
 
 def relocate(donor, checkout, name, copy, inner, planned):
@@ -309,26 +374,38 @@ def relocate(donor, checkout, name, copy, inner, planned):
     # A file may name the donor through any link to it or into it, such as /tmp for /private/tmp.
     roots, known = {os.fsencode(donor): new}, {}
     for data in texts.values():
-        for found in re.findall(rb"""(?<=["'])/[^"'\n\0]+|^/[^\n\0]+|/[^\s"':;,)\0]+""", data, re.M):
+        # Each way to delimit a path is tried by itself, as one can hide another: a line can be a path with spaces, or a
+        # command with a path in its arguments.
+        for found in (found for form in (rb"""(?<=["'])/[^"'\n\0]+""", rb"^/[^\n\0]+", rb"""/[^\s"':;,)\0]+""",
+                                         rb"""/[^\s"':;,()&|<>`\0]+""") for found in re.findall(form, data, re.M)):
             spelled = Path(os.fsdecode(found))
             for folder in (*reversed(spelled.parents), spelled):
                 if folder not in known:
-                    actual = os.path.realpath(folder)
-                    known[folder] = within(Path(actual), donor) if os.path.isdir(actual) else None
+                    known[folder] = leads_into(folder, donor)
                 if known[folder] is not None:
                     roots.setdefault(os.fsencode(folder), os.fsencode(checkout / known[folder]))
                     break
-    old = b"(?:" + b"|".join(map(re.escape, sorted(roots, key=len, reverse=True))) + rb")(?=[/\"'\s:;,)]|$)"
+        for found in re.findall(rb"""/(?:\\.|[^\s"':;,()&|<>`\0\\])+""", data):
+            spelled = Path(os.fsdecode(re.sub(rb"\\(.)", rb"\1", found)))
+            if b"\\" in found and any(leads_into(path, donor) is not None for path in (spelled, *spelled.parents)):
+                raise OSError(errno.EINVAL, "Cannot change an escaped path to the original", str(spelled))
+    old = b"(?:" + b"|".join(map(re.escape, sorted(roots, key=len, reverse=True))) + rb")(?=[/\"'\s:;,()&|<>`]|$)"
     for path, data in sorted(texts.items()):
         if not re.search(old, data):
             continue
         if not path.is_relative_to(copy):
             raise OSError(errno.EPERM, "The virtualenv runs a file outside it that uses the original", str(path))
-        if path.name.startswith("activate"):  # Newer Pythons quote the path only when it needs it.
-            data = re.sub(rb"(?<=[= ])" + old + rb"[^\s\"')]*", rb'"\g<0>"', data)
+        if path.name.startswith("activate") or re.match(rb"#!.*sh\b", data):  # The new path may need quotes.
+            data = re.sub(rb"(?<=[=\s;&|(<>`])" + old + rb"[^\s\"';()&|<>`]*", rb'"\g<0>"', data)
         # A shebang cannot hold the space in Meridian's data folder, so let sh start Python, as pip itself does.
         data = re.sub(rb"\A#!(" + old + rb"\S*)([^\n]*)\n", rb"""#!/bin/sh\n'''exec' "\1"\2 "$0" "$@"\n' '''\n""", data)
         path.write_bytes(re.sub(old, lambda match: roots[match[0]], data))
+
+
+def unlock(path, status):
+    flags = getattr(status, "st_flags", 0)  # Only BSD systems have flags.
+    if flags & LOCKED:
+        os.chflags(path, flags & ~LOCKED, follow_symlinks=False)
 
 
 def remove(path):
@@ -337,8 +414,7 @@ def remove(path):
     for folder, directories, files in os.walk(path):
         for child in directories + files:
             child = os.path.join(folder, child)
-            if getattr(os.lstat(child), "st_flags", 0) & stat.UF_IMMUTABLE:  # Only BSD systems have flags.
-                os.chflags(child, 0, follow_symlinks=False)
+            unlock(child, os.lstat(child))
             if not os.path.islink(child) and os.path.isdir(child):
                 os.chmod(child, 0o700)
     shutil.rmtree(path)  # Never follows links.
@@ -365,26 +441,14 @@ def discard(checkout, clones):
     for number, folder in enumerate(present):
         moved = trash / str(number)
         try:
-            take(checkout, folder, moved)
+            with parent(checkout, folder) as held:
+                os.rename(folder.name, moved, src_dir_fd=held)
         except Exception:
             remove(trash)  # Holds only clones.
             raise
         if identity(moved) != clones[folder]:
             raise ValueError(f"{folder} was replaced during creation. Its replacement is now {moved}.")
     remove(trash)
-
-
-def take(checkout, folder, destination):
-    """Rename a folder of the worktree, raising OSError if a link now leads to it."""
-    held = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        for part in folder.relative_to(checkout).parts[:-1]:
-            inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=held)
-            os.close(held)
-            held = inner
-        os.rename(folder.name, destination, src_dir_fd=held)
-    finally:
-        os.close(held)
 
 
 def stage(donor, checkout, names, staging):
@@ -431,34 +495,54 @@ def stage(donor, checkout, names, staging):
 
 def place(donor, checkout, name, copy):
     """Put one donor path into the worktree: `copy`, its finished clone, or without one a symlink. A folder without a
-    clone is linked or left out, by LINKED_DIRECTORIES. Nothing enters the worktree before Git ignores it. Raises when
-    the path cannot be placed, leaving the worktree and info/exclude as they were."""
+    clone is linked or left out, by LINKED_DIRECTORIES. Nothing enters the worktree before Git ignores it: where the
+    branch does not, a clone ignores itself, but a link needs a line in info/exclude. Raises when the path cannot be
+    placed, leaving the worktree and info/exclude as they were. Returns what `exclude` did, if it was needed."""
     target, final, undo = donor / name, checkout / name, None
-    if not copy and target.is_dir() and target.name not in LINKED_DIRECTORIES:
+    if not copy and target.name in CLONED_DIRECTORIES - LINKED_DIRECTORIES:  # Also when it is gone by now.
         raise OSError(errno.ENOTSUP, "Cannot clone this folder", str(target))
+    if not copy and not target.exists():
+        raise FileNotFoundError(errno.ENOENT, "Gone from the original checkout", str(target))
     shown = name + "/" if copy else name  # A pattern such as `node_modules/` does not match a link.
     try:
-        if visible(checkout, [shown]):
+        hidden = not visible(checkout, [shown])
+        if copy and not hidden:
+            ignore_itself(copy)
+        elif not hidden:
             undo = exclude(checkout, [name])
             if visible(checkout, [shown]):
                 raise OSError(errno.EPERM, "Cannot hide this path from Git", name)
-        if copy:
-            move(copy, final)
-        else:
-            final.symlink_to(target, target_is_directory=target.is_dir())
+        with parent(checkout, final) as held:
+            if copy:
+                move(copy, final.name, held)
+            else:
+                os.symlink(target, final.name, dir_fd=held)
     except Exception:
         if undo:
             undo()
         raise
+    return undo
 
 
-def link_shared(donor, checkout, notes=None, clones=None):
+class Made:
+    """What `link_shared` did, for undoing it after a failed creation."""
+    def __init__(self):
+        self.clones = {}  # Path -> identity, for `discard`.
+        self.excluded = []  # Functions that take a line out of info/exclude again.
+
+    def show(self):
+        """Take the lines out of info/exclude, once the worktree is gone."""
+        while self.excluded:
+            self.excluded.pop()()
+
+
+def link_shared(donor, checkout, notes=None, made=None):
     """Clone or symlink each shared path into the new worktree, where its folder exists and nothing is there yet.
     Returns the paths it placed, all hidden from Git; those that are symlinks are shared with the donor. It never
     raises: a path it cannot place, or cannot hide from Git, is left out. Clones are prepared in a folder beside the
-    worktree, so an unfinished one never appears in it; `notes` says when that folder could not be deleted. `clones`
-    receives each clone's path and identity, for `discard`."""
-    checkout = Path(checkout)
+    worktree, so an unfinished one never appears in it; `notes` says when that folder could not be deleted. `made`
+    receives what a failed creation has to undo."""
+    checkout, made = Path(checkout), made or Made()
     placed, staging = [], None
     try:
         donor, inside = Path(donor).resolve(), checkout.resolve()
@@ -480,20 +564,23 @@ def link_shared(donor, checkout, notes=None, clones=None):
                 copy = copies.get(name)
                 original = identity(copy) if copy else None
                 if free(name):
-                    place(donor, inside, name, copy)
+                    undo = place(donor, inside, name, copy)
                     placed.append(name)
-                    if copy and clones is not None:
-                        clones[checkout / name] = original
+                    if undo:
+                        made.excluded.append(undo)
+                    if copy:
+                        made.clones[checkout / name] = original
             except Exception:
                 continue
     except Exception:
         pass  # Keep whatever was placed before discovery failed.
-    if staging:
-        try:
-            remove(staging)
-        except Exception:
-            if notes is not None:
-                notes.append(f"Could not delete Meridian's temporary folder {staging}. It is safe to delete.")
+    finally:  # Also when interrupted.
+        if staging:
+            try:
+                remove(staging)
+            except Exception:
+                if notes is not None:
+                    notes.append(f"Could not delete Meridian's temporary folder {staging}. It is safe to delete.")
     return placed
 
 
@@ -503,6 +590,17 @@ def visible(checkout, names):
         return [name for name in names if git(checkout, "check-ignore", "-q", "--", name).returncode != 0]
     except Exception:
         return list(names)
+
+
+def ignore_itself(folder):
+    """Hide a clone from Git with a .gitignore of its own, as virtualenvs do. A line in info/exclude would hide the same
+    path in every other checkout of the repository, and stay when this worktree is gone."""
+    file = folder / ".gitignore"
+    data = b""
+    if os.path.lexists(file):
+        data = file.read_bytes() if file.is_file() else b""
+        os.unlink(file)  # It can be a link.
+    file.write_bytes(data + b"\n*\n")  # The last match wins.
 
 
 def literal(name):
@@ -554,9 +652,10 @@ def guide(metadata):
         text += (f"\nMeridian cloned these ignored folders into this worktree from the original checkout at "
                  f"{metadata.get('repository')}: {', '.join(clones)}. They are separate copies, so installing, "
                  "rebuilding or deleting there leaves that checkout and other workstreams alone, with two limits. Any "
-                 ".env file inside is still a link to the original. And a build cache or script can record absolute "
-                 "paths into the original checkout, as CMakeCache.txt does, which a tool may then read or write: if a "
-                 "build mentions that checkout, delete the clone and rebuild. Links into the original now lead to the "
+                 ".env file inside, or link to one, still leads to the original. And a build cache or script can "
+                 "record absolute paths into the original checkout, as CMakeCache.txt does, which a tool may then read "
+                 "or write: if a build mentions that checkout, delete the clone and rebuild. "
+                 "Links into the original now lead to the "
                  "same path in this worktree, and are broken if nothing is there; links to anywhere outside it are "
                  "unchanged. The copies match the original checkout, not necessarily this branch, so install or "
                  "rebuild when the lockfile differs.")

@@ -1,5 +1,6 @@
 """New worktrees start from the fetched default branch, clone the checkout's ignored dependency and build folders, and
 link its env files."""
+from contextlib import nullcontext
 import errno
 import json
 import os
@@ -56,6 +57,10 @@ class Repos(unittest.TestCase):
         subprocess.run(["git", "clone", "-q", str(self.origin), str(self.other)], check=True, capture_output=True)
         worktree_setup._refreshed.clear()  # Other suites may leave a fetch that no base consumed.
         self.addCleanup(worktree_setup._refreshed.clear)
+
+    def lock(self, path):
+        os.chflags(path, stat.UF_IMMUTABLE)
+        self.addCleanup(os.chflags, path, 0)
 
     def advance_origin(self):
         tip = commit(self.other, "new.txt")
@@ -328,14 +333,15 @@ class LinkTests(Repos):
         (self.checkout / "apps/web/node_modules").mkdir(parents=True)
         (self.checkout / "node_modules").mkdir()
         path = self.worktree(linked_base)
-        real, created = Path.symlink_to, []
+        real, created = os.symlink, []
 
-        def record(link, target, target_is_directory=False):
-            created.append(link)
-            return real(link, target, target_is_directory)
-        with patch.object(Path, "symlink_to", record):
+        def record(target, link, dir_fd=None):
+            if dir_fd is not None:
+                created.append(Path(target))
+            return real(target, link, dir_fd=dir_fd)
+        with patch.object(worktree_setup.os, "symlink", record):
             self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules"])
-        self.assertEqual(created, [path / "node_modules"])  # Not even for a moment through apps/web.
+        self.assertEqual(created, [self.checkout / "node_modules"])  # Not even for a moment through apps/web.
         self.assertFalse(os.path.lexists(outside / "node_modules"))
 
     def test_partial_failure_keeps_and_hides_what_was_linked(self):
@@ -343,14 +349,15 @@ class LinkTests(Repos):
         (self.checkout / "apps/web/node_modules").mkdir(parents=True)
         (self.checkout / "node_modules").mkdir()
         path = self.worktree("HEAD")
-        real, calls = Path.symlink_to, []
+        real, calls = os.symlink, []
 
-        def flaky(link, target, target_is_directory=False):
-            calls.append(link)
-            if len(calls) == 1:
-                raise PermissionError("denied")
-            return real(link, target, target_is_directory)
-        with patch.object(Path, "symlink_to", flaky):
+        def flaky(target, link, dir_fd=None):
+            if dir_fd is not None:
+                calls.append(target)
+                if len(calls) == 1:
+                    raise PermissionError("denied")
+            return real(target, link, dir_fd=dir_fd)
+        with patch.object(worktree_setup.os, "symlink", flaky):
             self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules"])
         self.assertEqual(git(path, "status", "--porcelain"), "")
 
@@ -566,18 +573,35 @@ class CloneTests(Repos):
         git(self.checkout, "checkout", "-qb", "older", "HEAD~2")  # Its .gitignore has no line for target.
         older = git(self.checkout, "rev-parse", "HEAD")
         git(self.checkout, "checkout", "-q", base)
-        self.populate(["target"])
+        self.populate(["target", "node_modules"])
+        (self.checkout / "target/.gitignore").write_text("!*")
+        (self.root / "ignore").write_text("mine\n")
+        (self.checkout / "node_modules/.gitignore").symlink_to(self.root / "ignore")
+        info = self.checkout / ".git/info/exclude"
+        before = info.read_bytes() if info.exists() else None
         path = self.worktree(older)
-        self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["target"])
-        self.assertEqual(git(path, "status", "--porcelain"), "")
+        self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules", "target"])
+        self.assertEqual(git(path, "status", "--porcelain", "--untracked-files=all"), "")
+        self.assertEqual((self.checkout / "target/.gitignore").read_text(), "!*")
+        self.assertEqual((self.root / "ignore").read_text(), "mine\n")
+        # Other checkouts of that branch still show their own folder, before and after this one is removed.
+        other = self.root / "other-worktree"
+        git(self.checkout, "worktree", "add", "-q", "--detach", str(other), older)
+        (other / "target").mkdir()
+        (other / "target/own.txt").write_text("mine\n")
+        self.assertEqual(git(other, "status", "--porcelain"), "?? target/")
+        git(self.checkout, "worktree", "remove", str(path))
+        self.assertFalse(path.exists())
+        self.assertEqual(git(other, "status", "--porcelain"), "?? target/")
+        self.assertEqual(info.read_bytes() if info.exists() else None, before)
 
     def test_clone_that_cannot_be_hidden_never_enters_the_worktree(self):
         older = git(self.checkout, "rev-parse", "HEAD~2")
         self.populate(["target"])
+        (self.checkout / "target/.gitignore").mkdir()  # So the clone cannot get a file of that name.
         before = self.donor()
         path = self.worktree(older)
-        with patch.object(worktree_setup, "exclude", side_effect=PermissionError("denied")):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
+        self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
         self.assertFalse(os.path.lexists(path / "target"))
         self.assertEqual(self.donor(), before)
         self.assertEqual(git(path, "status", "--porcelain"), "")
@@ -722,28 +746,6 @@ class CloneTests(Repos):
         (path / "node_modules/pkg/.env.example").write_text("KEY=1\n")
         self.assertEqual((self.checkout / "node_modules/pkg/.env.example").read_text(), "KEY=1\n")
 
-    def test_failed_placement_takes_its_exclude_line_back(self):
-        older = git(self.checkout, "rev-parse", "HEAD~2")  # Its .gitignore has no line for target.
-        self.populate(["target"])
-        path = self.worktree(older)
-        info = self.checkout / ".git/info/exclude"
-        info.write_text("/mine")  # Without a newline at the end.
-        with patch.object(worktree_setup, "move", side_effect=FileExistsError("target")):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
-        self.assertEqual(info.read_text(), "/mine")
-        commit(path, "target/own.txt")  # Git would refuse to add an ignored path.
-        (path / "target/new.txt").write_text("mine\n")
-        self.assertEqual(git(path, "status", "--porcelain"), "?? target/new.txt")
-
-    def test_exclude_line_that_was_there_before_survives_a_failed_placement(self):
-        self.populate(["target"])
-        path = self.worktree(git(self.checkout, "rev-parse", "HEAD~2"))
-        info = self.checkout / ".git/info/exclude"
-        info.write_text("/target\n")
-        with patch.object(worktree_setup, "move", side_effect=FileExistsError("target")):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
-        self.assertEqual(info.read_text(), "/target\n")
-
     def without(self, *names):
         """Cloning that works except for these folders of the checkout."""
         real = worktree_setup.clone
@@ -753,6 +755,51 @@ class CloneTests(Repos):
                 no_clone(source, destination)
             real(source, destination)
         return patch.object(worktree_setup, "clone", clone)
+
+    def fail_to_link(self, path):
+        real = os.symlink
+
+        def symlink(target, link, dir_fd=None):
+            if dir_fd is not None:
+                raise FileExistsError(link)
+            real(target, link)
+        with patch.object(worktree_setup.os, "symlink", symlink):
+            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
+
+    def test_failed_placement_takes_its_exclude_line_back(self):
+        commit(self.checkout, ".gitignore", ".env.local\n")
+        (self.checkout / ".env.local").write_text("SECRET=1\n")
+        path = self.worktree("HEAD~1")  # Its .gitignore has no line for .env.local.
+        info = self.checkout / ".git/info/exclude"
+        info.write_text("/mine")  # Without a newline at the end.
+        self.fail_to_link(path)
+        self.assertEqual(info.read_text(), "/mine")
+        (path / ".env.local").write_text("OWN=1\n")
+        self.assertEqual(git(path, "status", "--porcelain"), "?? .env.local")
+
+    def test_exclude_line_that_was_there_before_survives_a_failed_placement(self):
+        commit(self.checkout, ".gitignore", ".env.local\n")
+        (self.checkout / ".env.local").write_text("SECRET=1\n")
+        path = self.worktree("HEAD~1")
+        info = self.checkout / ".git/info/exclude"
+        info.write_text("/.env.local\n")
+        self.fail_to_link(path)
+        self.assertEqual(info.read_text(), "/.env.local\n")
+
+    def test_folder_deleted_while_it_is_cloned_is_never_linked(self):
+        for name in ("target", "node_modules"):
+            self.populate([name])
+            path = self.worktree("HEAD")
+            real = worktree_setup.clone
+
+            def vanish(source, destination):
+                source.rename(self.root / ("gone-" + name))
+                real(source, destination)
+            with patch.object(worktree_setup, "clone", vanish):
+                self.assertEqual(worktree_setup.link_shared(self.checkout, path), [], name)
+            self.assertFalse(os.path.lexists(path / name))
+            git(self.checkout, "worktree", "remove", str(path))
+            git(self.checkout, "branch", "-D", "meridian/t")
 
     def test_links_through_a_linked_folder_never_reach_the_checkout(self):
         self.populate(["node_modules", "target", ".build"])
@@ -780,6 +827,77 @@ class CloneTests(Repos):
         with self.without("apps/web/node_modules"):
             self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["apps/web/node_modules", "node_modules"])
         self.assertTrue((path / "node_modules").is_symlink())
+
+    def test_worktree_remove_deletes_clones_of_locked_files(self):
+        self.populate(["target"])
+        for name in ("target/pkg/a.txt", "target/pkg"):
+            self.lock(self.checkout / name)
+        path = self.worktree("HEAD")
+        self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["target"])
+        (path / "target/pkg/a.txt").write_text("worktree\n")
+        git(self.checkout, "worktree", "remove", str(path))
+        self.assertFalse(path.exists())
+        self.assertEqual((self.checkout / "target/pkg/a.txt").read_text(), "donor\n")
+        self.assertTrue((self.checkout / "target/pkg/a.txt").stat().st_flags & stat.UF_IMMUTABLE)
+
+    def test_interrupted_setup_leaves_no_copy_of_secrets(self):
+        self.populate(["node_modules"])
+        (self.checkout / "node_modules/pkg/.env").write_text("SECRET=1\n")
+        (self.checkout / "node_modules/pkg").chmod(0o750)
+        path = self.worktree("HEAD")
+        with patch.object(worktree_setup, "detach", side_effect=KeyboardInterrupt), \
+                patch.object(worktree_setup, "remove", side_effect=PermissionError("denied")), \
+                self.assertRaises(KeyboardInterrupt):
+            worktree_setup.link_shared(self.checkout, path)
+        left = [p for beside in self.beside(path) for p in (self.root / beside).rglob("*")]
+        self.assertEqual([p.name for p in left if p.name == "a.txt"], ["a.txt"])
+        self.assertEqual([p for p in left if p.name == ".env" and not p.is_symlink()], [])
+        self.assertEqual(next(p for p in left if p.name == "pkg").stat().st_mode & 0o777, 0o750)
+
+    def test_env_file_that_appears_while_cloning_does_not_outlive_an_interrupted_setup(self):
+        self.populate(["node_modules"])
+        path = self.worktree("HEAD")
+        real, late = os.scandir, []
+
+        def scandir(folder="."):
+            if not str(folder).startswith(str(self.checkout / "node_modules")):
+                return real(folder)
+            with real(folder) as listing:
+                entries = list(listing)
+            late.append(Path(folder) / ".env")
+            late[-1].write_text("SECRET=1\n")
+            return nullcontext(iter(entries))
+        with patch.object(worktree_setup.os, "scandir", scandir), \
+                patch.object(worktree_setup, "detach", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            worktree_setup.link_shared(self.checkout, path)
+        self.assertEqual(len(late), 2)
+        self.assertEqual(self.beside(path), [])
+        self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules"])
+        for file in late:
+            self.assertEqual(os.readlink(path / file.relative_to(self.checkout)), str(file))
+
+    def test_parent_replaced_after_the_check_never_leads_placement_outside(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.populate(["apps/web/node_modules"])
+        (self.checkout / "apps/web/.env").write_text("SECRET=1\n")
+        real = worktree_setup.visible
+        for name in ("apps/web/node_modules", "apps/web/.env"):
+            path = self.worktree("HEAD")
+
+            def swap(checkout, names):
+                shown = real(checkout, names)
+                if names[0].rstrip("/") == name and not shown:
+                    (path / "apps/web").rename(path / "apps/moved")
+                    (path / "apps/web").symlink_to(outside)
+                return shown
+            with patch.object(worktree_setup, "visible", swap):
+                self.assertNotIn(name, worktree_setup.link_shared(self.checkout, path))
+            self.assertTrue((path / "apps/web").is_symlink())
+            self.assertEqual(list(outside.iterdir()), [], name)
+            git(self.checkout, "worktree", "remove", "--force", str(path))
+            git(self.checkout, "branch", "-D", "meridian/t")
 
     def test_paths_that_differ_only_in_case_are_kept_apart(self):
         volume = attach(self, "Case-sensitive APFS")
@@ -943,12 +1061,10 @@ class CloneTests(Repos):
             (self.checkout / name).chmod(0o555)
             self.addCleanup((self.checkout / name).chmod, 0o755)
         path = self.worktree(older)  # Its .gitignore has no line for target.
-        info = Path(git(self.checkout, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
-        info.chmod(0o444)
-        self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
+        with patch.object(worktree_setup, "ignore_itself", side_effect=PermissionError("denied")):
+            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
         self.assertFalse(os.path.lexists(path / "target"))
         self.assertEqual(git(path, "status", "--porcelain"), "")
-        info.chmod(0o644)
         self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["target"])
         self.assertEqual((path / "target").stat().st_mode & 0o777, 0o755)
         self.assertEqual(git(path, "status", "--porcelain"), "")
@@ -1021,6 +1137,34 @@ class CloneTests(Repos):
             self.assertEqual(ran.stdout.strip(), str(path / ".venv"), name)
         shutil.rmtree(path / ".venv")
         (venv / "bin/outside").symlink_to(outside)
+        self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
+
+    def test_virtualenv_command_that_runs_the_original_through_a_link_to_a_file(self):
+        venv = self.checkout / ".venv"
+        subprocess.run(["/usr/bin/python3", "-m", "venv", "--without-pip", str(venv)], check=True)
+        (venv / "bin/mark").write_text(f"#!{venv}/bin/python\nimport sys; open(sys.prefix + '/mark', 'w').close()\n")
+        for alias in ("mark", "mark3", "mark4"):  # One each, as an alias found in one command is changed in all.
+            (self.root / alias).symlink_to(venv / "bin/mark")
+        (self.root / "python").symlink_to(venv / "bin/python")  # Leads on, out of the checkout.
+        (venv / "bin/first").write_text(f"#!/bin/sh\nexec {self.root}/mark\n")
+        (venv / "bin/second").write_text(f"#!/bin/sh\nexec {self.root}/python '{venv}/bin/mark'\n")
+        (venv / "bin/third").write_text(f"#!/bin/sh\n/usr/bin/env {self.root}/mark3\n")
+        (venv / "bin/fourth").write_text(f"#!/bin/sh\n{self.root}/mark4&&true\n")
+        for name in ("mark", "first", "second", "third", "fourth"):
+            (venv / "bin" / name).chmod(0o755)
+        path = self.root / "work tree"
+        git(self.checkout, "worktree", "add", "-q", "-b", "meridian/t", str(path), "HEAD")
+        self.assertEqual(worktree_setup.link_shared(self.checkout, path), [".venv"])
+        for name in ("first", "second", "third", "fourth"):
+            subprocess.run([str(path / ".venv/bin" / name)], check=True)
+            self.assertFalse((venv / "mark").exists(), name)
+            (path / ".venv/mark").unlink()
+
+    def test_virtualenv_with_an_escaped_path_to_the_original_is_left_out(self):
+        (self.checkout / ".venv/bin").mkdir(parents=True)
+        (self.root / "an alias").symlink_to(self.checkout)
+        (self.checkout / ".venv/bin/tool").write_text(f"#!/bin/sh\nexec {self.root}/an\\ alias/.venv/bin/python\n")
+        path = self.worktree("HEAD")
         self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
 
     def test_nested_virtualenvs_and_linked_commands_run_the_worktrees_python(self):
@@ -1168,7 +1312,7 @@ class StreamTests(Repos):
         self.assertEqual((target / "a.txt").read_text(), "donor\n")
 
     def test_leftover_copy_is_noted_for_the_owner(self):
-        def leave(donor, checkout, notes, clones):
+        def leave(donor, checkout, notes, made):
             notes.append("Could not delete Meridian's temporary folder.")
             return []
         git(self.checkout, "remote", "set-url", "origin", str(self.root / "missing.git"))
@@ -1312,6 +1456,42 @@ class BridgeTests(Repos):
         git(self.checkout, "worktree", "remove", str(root))
         self.assertEqual(donor(), before)
 
+    def test_env_files_and_virtualenv_aliases_inside_clones_keep_the_original_intact(self):
+        self.folders(self.checkout)
+        git(self.checkout, "push", "-q", "origin", "main")
+        secret = self.checkout / "node_modules/pkg/.env"
+        secret.parent.mkdir()
+        secret.write_text("SECRET=1\n")
+        venv = self.checkout / ".venv"
+        subprocess.run(["/usr/bin/python3", "-m", "venv", "--without-pip", str(venv)], check=True)
+        (venv / "bin/mark").write_text(f"#!{venv}/bin/python\nimport sys; open(sys.prefix + '/mark', 'w').close()\n")
+        (self.root / "mark").symlink_to(venv / "bin/mark")
+        (self.root / "alias").symlink_to(venv / "bin/mark")
+        (venv / "bin/direct").write_text(f"#!/bin/sh\nexec {self.root}/mark\n")
+        (venv / "bin/argument").write_text(f"#!/bin/sh\n/usr/bin/env {self.root}/alias\n")
+        for name in ("mark", "direct", "argument"):
+            (venv / "bin" / name).chmod(0o755)
+
+        def donor():
+            return {p: p.read_bytes() for folder in ("node_modules", ".venv")
+                    for p in (self.checkout / folder).rglob("*") if p.is_file()}
+        before = donor()
+        key, meta = self.create(self.checkout)
+        root = Path(meta["worktreeRoot"])
+        self.assertLessEqual({".venv", "node_modules"}, set(meta["clonedDirectories"]))
+        for name in ("direct", "argument"):
+            subprocess.run([str(root / ".venv/bin" / name)], check=True)
+            (root / ".venv/mark").unlink()  # It ran in the worktree.
+        link = root / "node_modules/pkg/.env"
+        self.assertEqual(os.readlink(link), str(secret))
+        self.assertEqual(link.read_text(), "SECRET=1\n")
+        link.unlink()
+        shutil.rmtree(root / "node_modules")
+        self.assertEqual(donor(), before)
+        self.assertEqual(git(root, "status", "--porcelain"), "")
+        git(self.checkout, "worktree", "remove", str(root))
+        self.assertEqual(donor(), before)
+
     def test_checkout_on_a_volume_that_cannot_clone(self):
         checkout = attach(self, "HFS+") / "checkout"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(checkout)], check=True)
@@ -1335,11 +1515,12 @@ class BridgeTests(Repos):
         self.assertNotIn("Meridian cloned", context)
 
     def test_what_cannot_be_isolated_or_hidden_is_left_out(self):
-        # The new branch starts at origin, whose .gitignore takes precedence over info/exclude and shows Pods.
-        commit(self.checkout, ".gitignore", "node_modules\n.build/\ntarget/\n.venv/\n!Pods/\n")
+        # The new branch starts at origin, whose .gitignore takes precedence over info/exclude and shows .env.
+        commit(self.checkout, ".gitignore", "node_modules\n.build/\ntarget/\n.venv/\n!.env\n")
         commit(self.checkout, "deps/pkg/index.js")
         git(self.checkout, "push", "-q", "origin", "main")
-        commit(self.checkout, ".gitignore", "node_modules\n.build/\ntarget/\n.venv/\nPods/\n")
+        commit(self.checkout, ".gitignore", "node_modules\n.build/\ntarget/\n.venv/\n.env\nPods/\n")
+        (self.checkout / ".env").write_text("SECRET=1\n")
         for name in (".build", "target/locked", ".venv/bin", "Pods"):
             (self.checkout / name).mkdir(parents=True)
             (self.checkout / name / "a.txt").write_text("donor\n")
@@ -1349,6 +1530,7 @@ class BridgeTests(Repos):
         (self.checkout / "target/web").symlink_to("../node_modules/web")
         (self.checkout / "target/locked").chmod(0o555)
         self.addCleanup((self.checkout / "target/locked").chmod, 0o755)
+        self.lock(self.checkout / "target/locked/a.txt")
         (self.root / "alias").symlink_to(self.checkout)
         (self.root / "tool").write_text(f"#!{self.root}/alias/.venv/bin/python\n")
         (self.checkout / ".venv/bin/tool").symlink_to(self.root / "tool")
@@ -1356,7 +1538,8 @@ class BridgeTests(Repos):
         before = info.read_bytes()
         key, meta = self.create(self.checkout)
         root = Path(meta["worktreeRoot"])
-        self.assertEqual((meta["sharedLinks"], meta["clonedDirectories"]), (["node_modules"], [".build", "target"]))
+        self.assertEqual(meta["sharedLinks"], ["node_modules"])
+        self.assertEqual(meta["clonedDirectories"], [".build", "Pods", "target"])
         self.assertEqual(info.read_bytes(), before)
         for link in (".build/deps", "target/web"):
             (root / link / "new.txt").write_text("worktree\n")
@@ -1370,12 +1553,14 @@ class BridgeTests(Repos):
         self.assertEqual((self.checkout / "target/locked/a.txt").read_text(), "donor\n")
 
     def test_creation_that_beads_refuses_leaves_nothing_behind(self):
-        self.folders(self.checkout)
-        git(self.checkout, "push", "-q", "origin", "main")
+        self.folders(self.checkout)  # Origin, where the branch starts, does not ignore target, .build or Pods yet.
+        info = self.checkout / ".git/info/exclude"
+        info.write_text("/mine\n")
         failed = self.bridge("create", "x" * 501, str(self.checkout), "", "claude", check=False)
         self.assertEqual(failed.returncode, 1)
         self.assertIn("title must be 500 characters or less", failed.stderr)
         self.assertNotIn("cleanup needs attention", failed.stderr)
+        self.assertEqual(info.read_text(), "/mine\n")
         self.assertEqual(list((self.home / "worktrees").iterdir()), [])
         self.assertEqual(git(self.checkout, "branch", "--list", "meridian/*"), "")
         self.assertEqual((self.checkout / "target/a.txt").read_text(), "donor\n")
@@ -1408,7 +1593,7 @@ class GuideTests(unittest.TestCase):
         self.assertNotIn("rm node_modules", links)
         self.assertIn("node_modules, target", clones)
         self.assertIn("separate copies", clones)
-        self.assertIn(".env file inside is still a link", clones)
+        self.assertIn(".env file inside, or link to one, still leads to the original", clones)
         self.assertIn("absolute paths into the original checkout", clones)
         self.assertNotIn(".venv,", clones)
 
