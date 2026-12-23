@@ -72,6 +72,9 @@ def initialize(db):
     db.execute("CREATE TABLE IF NOT EXISTS retro_assessed (review INTEGER PRIMARY KEY, time REAL)")
 
 
+LAST_SEEN_STEP = 600
+
+
 def observe_blockers(db, stream, children, now):
     """Beads forgets a blocker when the agent resumes, so keep every reason Meridian has seen."""
     for child in children:
@@ -81,9 +84,14 @@ def observe_blockers(db, stream, children, now):
             continue
         action = meta.get("unblock_action")
         action = action if isinstance(action, str) else ""
+        # A refresh that changes nothing must write nothing, so `watch` is not woken by its own refresh: last_seen
+        # moves only in steps, in either direction so a clock set back recovers. Retro looks back days, so ten minutes
+        # make no difference to it.
         db.execute("""INSERT INTO blocker_history VALUES (?,?,?,?,?,?)
-                      ON CONFLICT(stream,task,reason) DO UPDATE SET action=excluded.action, last_seen=excluded.last_seen""",
-                   (stream, str(child.get("id") or ""), reason.strip(), action.strip(), now, now))
+                      ON CONFLICT(stream,task,reason) DO UPDATE SET action=excluded.action, last_seen=excluded.last_seen
+                      WHERE blocker_history.action IS NOT excluded.action
+                         OR NOT excluded.last_seen - blocker_history.last_seen BETWEEN -? AND ?""",
+                   (stream, str(child.get("id") or ""), reason.strip(), action.strip(), now, now, LAST_SEEN_STEP, LAST_SEEN_STEP))
 
 
 def blockers_since(db, since):

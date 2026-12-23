@@ -1,0 +1,358 @@
+"""The `watch` action: snapshots pushed to the app, and a refresh that changes nothing writing nothing."""
+import io
+import json
+import os
+import queue
+import sqlite3
+import subprocess
+from pathlib import Path
+import signal
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+SOURCES = Path(__file__).resolve().parents[1] / "Sources"
+sys.path.insert(0, str(SOURCES))
+with tempfile.TemporaryDirectory() as home:
+    with patch.dict(os.environ, MERIDIAN_HOME=home):
+        import streams
+import watch
+
+
+def data_version(root):
+    """A connection that sees every write made elsewhere: PRAGMA data_version changes when another one commits."""
+    db = sqlite3.connect(root / "activity.sqlite")
+    return lambda: db.execute("PRAGMA data_version").fetchone()[0]
+
+
+class Clock:
+    """Fake time for a Watch: sleeping moves both clocks on, and the bridge's time.time() follows."""
+    def __init__(self):
+        self.now, self.mono = time.time(), 1000.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.mono += seconds
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.mono
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.sockets = self.root / "sockets"
+        self.sockets.mkdir(mode=0o700)
+        (self.root / "work").mkdir()
+        self.stream = dict(id="mx-1", title="Stream", status="open", external_ref="https://github.com/o/r/pull/7",
+                           created_at="2026-12-23T10:00:00Z",
+                           metadata=dict(folder=str(self.root / "work"), provider="claude"))
+        self.question = dict(id="mx-2", title="Why", status="open",
+                             metadata=dict(folder=str(self.root / "work"), provider="claude", kind="question"))
+        self.child = dict(id="mx-1.1", parent="mx-1", title="Step", status="blocked",
+                          metadata=dict(blocked_reason="The VPN is disconnected", unblock_action="Connect it"))
+        self.issues = [self.stream, self.question, self.child]
+        self.bd_calls = 0
+        for change in (patch.object(streams, "ROOT", self.root), patch.object(streams, "TERMINALS", self.sockets),
+                       patch.object(streams, "legacy_sessions", return_value=set()),
+                       patch.object(streams, "bd", side_effect=self.bd)):
+            change.start()
+            self.addCleanup(change.stop)
+        with streams.database() as db:
+            for key in ("mx-1", "mx-2"):
+                db.execute("INSERT INTO workstream_terminals VALUES (?,?,'claude','Claude')", (key, key))
+                db.execute("INSERT INTO activity VALUES (?,'s','Review','Finished',NULL)", (key,))
+
+    def bd(self, *args):
+        self.bd_calls += 1
+        return json.dumps(self.issues)
+
+    def watcher(self, clock=None):
+        out = io.StringIO()
+        clock = clock or Clock()
+        exits = []
+        result = watch.Watch(streams, out, clock=clock.time, monotonic=clock.monotonic, sleep=clock.sleep,
+                             exit=exits.append)
+        result.signal_db = streams.database()
+        self.addCleanup(result.signal_db.close)
+        result.exits = exits
+        return result, out
+
+    @staticmethod
+    def lines(out):
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def snapshots(self, out):
+        return [line for line in self.lines(out) if line["type"] == "snapshot"]
+
+
+class QuietRefreshTests(Fixture):
+    def test_second_refresh_writes_nothing(self):
+        version = data_version(self.root)
+        rows = streams.streams()
+        streams.manager.state(streams, rows)
+        before = version()
+        for _ in range(2):
+            streams.manager.state(streams, streams.streams())
+        self.assertEqual(version(), before)
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT task FROM current_blockers").fetchall(), [("mx-1.1",)])
+            self.assertEqual(streams.manager_store.setting(db, "project:mx-1"), str(self.root / "work"))
+            self.assertTrue(streams.manager_store.is_question(db, "mx-2"))
+        # A real change is still written.
+        self.child["metadata"]["blocked_reason"] = "The key expired"
+        streams.streams()
+        self.assertNotEqual(version(), before)
+
+    def test_blockers_stay_fresh_without_changes(self):
+        clock = Clock()
+        with patch.object(streams.time, "time", clock.time):
+            watcher, out = self.watcher(clock)
+            version = data_version(self.root)
+            watcher.loop(iterations=2)
+            before = version()
+            watcher.loop(iterations=int(3 * streams.BLOCKERS_FRESH_SECONDS / watch.POLL))
+            self.assertIn("The VPN is disconnected", streams.agent_context("mx-1", "UserPromptSubmit"))
+            # The renewals go through the watcher's own connection, so they never wake it.
+            self.assertEqual(len(self.snapshots(out)), 1)
+            self.assertNotEqual(version(), before)
+            # Once watch stops, the reminders go stale as they did when the app stopped refreshing.
+            clock.sleep(streams.BLOCKERS_FRESH_SECONDS + 1)
+            self.assertNotIn("The VPN is disconnected", streams.agent_context("mx-1", "UserPromptSubmit"))
+
+
+class WatchTests(Fixture):
+    def test_snapshot_only_when_changed(self):
+        watcher, out = self.watcher()
+        watcher.loop(iterations=int(3 * watch.REBUILD / watch.POLL))
+        first, = self.snapshots(out)
+        self.assertEqual(first["version"], watch.VERSION)
+        self.assertEqual([row["id"] for row in first["streams"]], ["mx-1", "mx-2"])
+        self.assertIn("bots", first["manager"])
+        self.assertGreaterEqual(self.bd_calls, 3, "the periodic rebuild still reads")
+        self.stream["title"] = "Renamed"
+        watcher.loop(iterations=int(watch.REBUILD / watch.POLL) + 1)
+        second = self.snapshots(out)[1]
+        self.assertEqual(second["streams"][0]["title"], "Renamed")
+        self.assertGreater(second["built"], first["built"])
+
+    def test_change_during_a_read_leads_to_one_more_read(self):
+        watcher, out = self.watcher()
+        watcher.loop(iterations=4)  # The first build writes what is new to activity.sqlite, the second nothing.
+        builds = []
+        real = streams.streams
+
+        def slow(**kwargs):
+            builds.append(len(builds))
+            if len(builds) == 1:
+                for n in range(5):  # Several hook writes while one read runs.
+                    with streams.database() as db:
+                        db.execute("UPDATE activity SET detail=? WHERE id='mx-1'", (f"Step {n}",))
+            return real(**kwargs)
+        with streams.database() as db:
+            db.execute("UPDATE activity SET detail='Started' WHERE id='mx-1'")
+        with patch.object(streams, "streams", slow):
+            watcher.loop(iterations=8)
+        self.assertEqual(len(builds), 2)
+        self.assertEqual(self.snapshots(out)[-1]["streams"][0]["detail"], "Step 4")
+
+    def test_alive_line_when_idle(self):
+        watcher, out = self.watcher()
+        watcher.loop(iterations=1)
+        watcher.beat()
+        self.assertEqual([line["type"] for line in self.lines(out)], ["snapshot"])
+        watcher.sleep(watch.ALIVE)
+        watcher.beat()
+        self.assertEqual([line["type"] for line in self.lines(out)], ["snapshot", "alive"])
+        # A build stuck for longer than STALLED goes quiet, so the app restarts the process.
+        watcher.sleep(watch.STALLED)
+        watcher.beat()
+        self.assertEqual(len(self.lines(out)), 2)
+
+    def test_error_line_then_recovery(self):
+        watcher, out = self.watcher()
+        watcher.loop(iterations=4)
+        with patch.object(streams, "bd", side_effect=ValueError("Dolt is busy")):
+            watcher.loop(iterations=int(watch.REBUILD / watch.POLL) + 1)
+        with patch.object(streams.manager, "state", side_effect=RuntimeError("bad bot")):
+            watcher.sleep(watch.REBUILD)
+            watcher.loop(iterations=1)
+        watcher.sleep(watch.REBUILD)
+        watcher.loop(iterations=1)
+        lines = self.lines(out)
+        self.assertEqual([(line["type"], line.get("source"), line.get("message")) for line in lines],
+                         [("snapshot", None, None), ("error", "streams", "Dolt is busy"),
+                          ("error", "manager", "bad bot"), ("snapshot", None, None), ("snapshot", None, None)])
+        self.assertIsNone(lines[3]["manager"])
+        # The rows did not change, and still arrive after the error, so the app can clear it.
+        self.assertEqual(lines[3]["streams"], lines[0]["streams"])
+        self.assertEqual(lines[4]["manager"]["bots"], lines[0]["manager"]["bots"])
+
+    def test_manager_state_uses_the_rows_and_still_confirms_a_sweep_under_the_lock(self):
+        rows = streams.streams()
+        rows[0]["state"], rows[0]["terminals"][0]["state"] = "Offline", "Offline"
+        rows[0]["tasks"] = [dict(id="mx-1.1", title="Step", status="open")]
+        with streams.database() as db:
+            streams.manager_store.set_setting(db, "paused", "0")
+            streams.manager_store.set_setting(db, "sweep_time", repr(time.time() - streams.manager.SWEEP_INTERVAL))
+        with patch.object(streams, "streams") as reread:
+            with (self.root / "bridge.lock").open("a") as lock:  # A launch holds it until its terminal listens.
+                streams.fcntl.flock(lock, streams.fcntl.LOCK_EX)
+                self.assertFalse(streams.manager.state(streams, rows)["sweepDue"])
+            self.assertTrue(streams.manager.state(streams, rows)["sweepDue"])
+        reread.assert_not_called()
+
+
+class WatchProcessTests(unittest.TestCase):
+    """`streams.py watch` as the app runs it, with a fake bd over a store laid out as Dolt's."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        (self.root / "work").mkdir()
+        noms = self.root / ".beads/embeddeddolt/mx/.dolt/noms"
+        noms.mkdir(parents=True)
+        (self.root / ".beads/metadata.json").write_text(json.dumps(dict(dolt_mode="embedded")))
+        self.manifest = noms / "manifest"
+        tools = self.root / "bin"
+        tools.mkdir()
+        (tools / "bd").write_text(f"#!/bin/sh\necho \"$*\" >> '{self.root}/bd.log'\ncat '{self.root}/issues.json'\n")
+        (tools / "bd").chmod(0o700)
+        self.stream = dict(id="mx-1", title="Stream", status="open",
+                           metadata=dict(folder=str(self.root / "work"), provider="claude"))
+        self.write_beads()
+        self.env = dict(os.environ, MERIDIAN_HOME=str(self.root), PATH=str(tools) + os.pathsep + os.environ["PATH"])
+        self.env.pop("BEADS_DIR", None)
+        self.sockets = streams.meridian_paths.terminal_paths(self.root, self.root)[1]
+        self.sockets.mkdir(mode=0o700)
+        self.addCleanup(self.sockets.rmdir)
+        # The terminal's daemon, so its row shows what the hook wrote instead of Offline.
+        daemon = streams.socket.socket(streams.socket.AF_UNIX)
+        daemon.bind(str(self.sockets / "mx-1"))
+        daemon.listen()
+        self.addCleanup(lambda: (self.sockets / "mx-1").unlink())
+        self.addCleanup(daemon.close)
+        with patch.object(streams, "ROOT", self.root):
+            with streams.database() as db:
+                db.execute("INSERT INTO workstream_terminals VALUES ('mx-1','mx-1','claude','Claude')")
+                db.execute("INSERT INTO activity VALUES ('mx-1','s','Review','Finished',NULL)")
+
+    def write_beads(self):
+        """What a bd write does: new issues, and a new root hash in the manifest."""
+        (self.root / "issues.json").write_text(json.dumps([self.stream]))
+        self.manifest.write_text(os.urandom(8).hex())
+
+    def start(self, *, parent=None):
+        self.lines = queue.Queue()
+        command = [sys.executable, str(SOURCES / "streams.py"), "watch"]
+        if parent:
+            # A parent that holds the pipe and then dies without closing anything, as a crashed app does.
+            command = [sys.executable, "-c", "import subprocess,sys,time; p=subprocess.Popen(sys.argv[1:], "
+                       "stdin=subprocess.PIPE); print(p.pid, flush=True); time.sleep(600)", *command]
+        process = subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.stdin.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(lambda: process.poll() is None and process.kill())  # Runs first.
+        if parent:
+            child = int(process.stdout.readline())
+            self.addCleanup(lambda: os.kill(child, signal.SIGKILL) if alive(child) else None)
+            return process, child
+
+        def read():
+            for line in process.stdout:
+                self.lines.put((time.monotonic(), line))
+        threading.Thread(target=read, daemon=True).start()
+        return process
+
+    def until(self, condition, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                arrived, line = self.lines.get(timeout=deadline - time.monotonic())
+            except queue.Empty:
+                break
+            message = json.loads(line)
+            if condition(message):
+                return arrived, message, line
+        self.fail("no matching line from watch")
+
+    def test_hook_write_appears_within_one_second(self):
+        self.start()
+        self.until(lambda m: m["type"] == "snapshot")
+        written = time.monotonic()
+        with patch.object(streams, "ROOT", self.root):
+            with streams.database() as db:  # What a hook does when the agent starts work.
+                db.execute("UPDATE activity SET state='Working',detail='Editing files' WHERE id='mx-1'")
+        arrived, snapshot, _ = self.until(lambda m: m["type"] == "snapshot"
+                                          and m["streams"][0]["terminals"][0]["detail"] == "Editing files")
+        read = time.time() - snapshot["built"] - (time.monotonic() - arrived)
+        self.assertLess(arrived - written, 1 + read, f"one read took {read:.2f} s")
+
+    def test_beads_write_appears(self):
+        self.start()
+        self.until(lambda m: m["type"] == "snapshot")
+        self.stream["title"] = "Renamed by an agent"
+        written = time.monotonic()
+        self.write_beads()
+        arrived, snapshot, _ = self.until(lambda m: m["type"] == "snapshot" and m["streams"][0]["title"] == self.stream["title"])
+        read = time.time() - snapshot["built"] - (time.monotonic() - arrived)
+        self.assertLess(arrived - written, 1 + read, f"one read took {read:.2f} s")
+        # Unchanged since, so the cached list serves every later build: no new bd read within MAX_AGE.
+        reads = (self.root / "bd.log").read_text().count("list")
+        time.sleep(2)
+        self.assertEqual((self.root / "bd.log").read_text().count("list"), reads)
+
+    def test_lines_are_whole_json(self):
+        self.stream["title"] = "Line one\nline two\u2028line three\u2029end \"quoted\""
+        self.write_beads()
+        self.start()
+        _, snapshot, line = self.until(lambda m: m["type"] == "snapshot")
+        self.assertEqual(snapshot["streams"][0]["title"], self.stream["title"])
+        self.assertEqual(line.count(b"\n"), 1)
+        self.assertTrue(line.endswith(b"\n"))
+        self.assertTrue(line.isascii())
+
+    def test_watch_exits_when_stdin_closes(self):
+        process = self.start()
+        self.until(lambda m: m["type"] == "snapshot")
+        closed = time.monotonic()
+        process.stdin.close()
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertLess(time.monotonic() - closed, 2)
+
+    def test_watch_exits_when_its_parent_is_killed(self):
+        parent, child = self.start(parent=True)
+        deadline = time.monotonic() + 30
+        while not (self.root / "activity.sqlite").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        parent.kill()
+        parent.wait()
+        killed = time.monotonic()
+        while alive(child) and time.monotonic() - killed < 10:
+            time.sleep(0.1)
+        self.assertFalse(alive(child))
+        self.assertLess(time.monotonic() - killed, 5)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A dead child stays a zombie until its parent, gone too, is replaced by launchd, which reaps it.
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+if __name__ == "__main__":
+    unittest.main()

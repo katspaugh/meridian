@@ -12,6 +12,8 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     let manager = ManagerStore()
     let workflow = WorkflowStore()
     let maintenance = BeadsMaintenance()
+    /// The `watch` process: it pushes the sidebar and the Manager state, so the loop below reads them.
+    lazy var feed = SnapshotFeed(store: store, manager: manager)
     /// No bridge call runs until setup passes for this launch.
     let setup = SetupModel()
     /// The workstream terminal on screen; sweeps never type into it while the app is active.
@@ -28,6 +30,11 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         center.delegate = self
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Closing its stdin ends watch; a crash closes it too.
+        feed.stop()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -87,6 +94,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     }
 
     private func startPolling() {
+        feed.start()
         Task {
             while !Task.isCancelled {
                 for stream in store.rows where stream.state != "Done" {
@@ -102,7 +110,8 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
         Task {
             while !Task.isCancelled {
                 maintenance.tick()
-                await store.refresh()
+                // While watch runs, the rows and the Manager state are its latest snapshot, and nothing starts here.
+                await feed.refreshStreams()
                 if store.loadError.isEmpty {
                     await update(store.rows)
                     pollPipelines()
@@ -111,11 +120,11 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                 // The Workflow numbers read all of Beads, so they refresh beside the loop on their own cadence.
                 Task { await workflow.tick() }
                 // A sweep can take minutes, so it runs beside the loop rather than inside it.
-                let refreshed = await manager.refresh()
+                let refreshed = await feed.refreshManager()
                 await notifyReady(manager.state?.messages ?? [], streams: store.rows)
                 if refreshed {
                     let exclude = NSApp.isActive ? focusedTerminal : nil
-                    for bot in manager.state?.bots ?? [] where bot.due && !manager.running.contains(bot.id) {
+                    for bot in manager.state?.bots ?? [] where manager.due(bot) {
                         Task { await manager.runBot(bot.id, excluding: exclude) }
                     }
                 }

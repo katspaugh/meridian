@@ -1,0 +1,153 @@
+"""The `watch` action: one long-lived child of the app that builds the sidebar and the Manager state once per change.
+
+Twice a second it looks at three cheap signals: the Beads signature, SQLite's `PRAGMA data_version` and the names in
+the terminal socket folder. When one changed, or REBUILD seconds passed, it builds the rows once and derives the
+Manager state from the same rows. It writes one JSON object per line to stdout:
+
+    {"type": "snapshot", "version": 1, "built": T, "streams": [...], "manager": {...}}   when the content changed
+    {"type": "alive"}                                                                    at least every ALIVE seconds
+    {"type": "error", "source": "streams" | "manager", "message": "..."}                 and it keeps going
+
+`built` is the time before the build read anything, so everything in the snapshot is at least that new.
+
+The signals are taken before each build. A change that lands during a build shows on the next look, so it leads to
+exactly one more build however many changes came meanwhile.
+
+It exits when stdin closes or its parent dies, so it never outlives the app. It owns no state and answers no gate:
+killing it at any moment loses nothing.
+"""
+import json
+import os
+import sys
+import threading
+import time
+
+import beads
+import workstream_log as trace
+
+VERSION = 1
+POLL = 0.5
+REBUILD = 10
+ALIVE = 10
+# A build that has run this long is stuck: alive lines stop, so the app restarts this process.
+STALLED = 60
+MAX_ERROR = 2000
+
+
+class Watch:
+    def __init__(self, bridge, out, *, clock=time.time, monotonic=time.monotonic, sleep=time.sleep, exit=os._exit):
+        self.bridge, self.out = bridge, out
+        self.clock, self.monotonic, self.sleep, self.exit = clock, monotonic, sleep, exit
+        self.write_lock = threading.Lock()
+        self.last_line = self.progress = monotonic()
+        self.sent = self.seen = self.rebuilt = None
+        self.signal_db = None
+        self.parent = os.getppid()
+
+    def emit(self, message):
+        # ensure_ascii escapes newlines, U+2028 and every other character a line reader could split on.
+        line = json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n"
+        with self.write_lock:
+            try:
+                self.out.write(line)
+                self.out.flush()
+            except (BrokenPipeError, ValueError):
+                self.exit(0)  # The app is gone.
+            self.last_line = self.monotonic()
+
+    def signals(self):
+        """What changes with every write that the rows may show. Never raises: an unreadable signal is None."""
+        try:
+            version = self.signal_db.execute("PRAGMA data_version").fetchone()[0]
+        except Exception as error:
+            trace.record(f"watch data_version failed type={type(error).__name__}")
+            version = None
+        try:
+            sockets = sorted(os.listdir(self.bridge.TERMINALS))
+        except OSError:
+            sockets = None
+        return beads.signature(self.bridge.ROOT / ".beads"), version, sockets
+
+    def build(self):
+        """Emit a snapshot if the rows or the Manager state changed since the last one."""
+        built = self.clock()
+        confirmed = []
+        try:
+            rows = self.bridge.streams(confirmed=confirmed.append)
+        except Exception as error:
+            return self.error("streams", error)
+        try:
+            manager = self.bridge.manager.state(self.bridge, rows)
+        except Exception as error:
+            self.error("manager", error)
+            manager = None
+        if confirmed:
+            self.renew(confirmed[0])
+        content = (rows, manager)
+        if content != self.sent:
+            self.sent = content
+            self.emit(dict(type="snapshot", version=VERSION, built=built, streams=rows, manager=manager))
+
+    def renew(self, started):
+        """Keep blocked-task reminders fresh while nothing changes. Written through the connection that reads
+        data_version, which does not count its own writes, so the renewal never wakes this loop."""
+        try:
+            self.bridge.renew_blockers(self.signal_db, started)
+            self.signal_db.commit()
+        except Exception as error:
+            self.signal_db.rollback()
+            trace.record(f"watch blocker renewal failed type={type(error).__name__}")
+
+    def error(self, source, error):
+        # The app shows the error until a snapshot comes, so the next good build sends one even if nothing changed.
+        self.sent = None
+        message = (str(error) or type(error).__name__)[:MAX_ERROR]
+        trace.record(f"watch {source} failed type={type(error).__name__}")
+        self.emit(dict(type="error", source=source, message=message))
+
+    def orphaned(self):
+        return self.parent != 1 and os.getppid() != self.parent
+
+    def heartbeat(self):
+        while True:
+            self.sleep(ALIVE / 4)
+            self.beat()
+
+    def beat(self):
+        """Runs beside the loop, so the app hears from a long build; a stuck one goes quiet and gets restarted."""
+        if self.orphaned():
+            self.exit(0)
+        now = self.monotonic()
+        if now - self.last_line >= ALIVE and now - self.progress < STALLED:
+            self.emit(dict(type="alive"))
+
+    def follow_stdin(self, stdin):
+        while stdin.read(4096):
+            pass
+        self.exit(0)
+
+    def loop(self, iterations=None):
+        while iterations is None or iterations > 0:
+            if iterations is not None:
+                iterations -= 1
+            if self.orphaned():
+                self.exit(0)
+                return
+            self.progress = self.monotonic()
+            current = self.signals()
+            if current != self.seen or self.rebuilt is None or self.monotonic() - self.rebuilt >= REBUILD:
+                # Taken before the build, so what changes during it is seen next time: one more build, not a queue.
+                self.seen, self.rebuilt = current, self.monotonic()
+                self.build()
+            self.sleep(POLL)
+
+    def run(self, stdin):
+        self.signal_db = self.bridge.database()
+        self.signal_db.commit()
+        for target, args in ((self.follow_stdin, (stdin,)), (self.heartbeat, ())):
+            threading.Thread(target=target, args=args, daemon=True).start()
+        self.loop()
+
+
+def run(bridge, stdin=None, out=None):
+    Watch(bridge, out or sys.stdout).run(stdin or sys.stdin.buffer)

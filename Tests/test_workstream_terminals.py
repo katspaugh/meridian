@@ -244,8 +244,13 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         key = self.register(provider="claude", sid="sid")
         self.block_child()
         with streams.database() as db:
-            db.execute("UPDATE current_blockers SET seen=?", (time.time() - streams.BLOCKERS_FRESH_SECONDS - 1,))
+            streams.manager_store.set_setting(db, "blockers_seen", repr(time.time() - streams.BLOCKERS_FRESH_SECONDS - 1))
         self.assertNotIn("still marked blocked", streams.agent_context(key, "UserPromptSubmit"))
+        with streams.database() as db:  # Set before the clock was set back.
+            streams.manager_store.set_setting(db, "blockers_seen", repr(time.time() + 3600))
+        self.assertNotIn("still marked blocked", streams.agent_context(key, "UserPromptSubmit"))
+        streams.streams()
+        self.assertIn("still marked blocked", streams.agent_context(key, "UserPromptSubmit"))
 
     def test_blocker_reminder_survives_a_blocker_history_failure(self):
         key = self.register(provider="claude", sid="sid")
@@ -1699,19 +1704,24 @@ class RefreshLockTests(unittest.TestCase):
             return [row[0] for row in db.execute("SELECT reason FROM current_blockers")]
 
     def test_older_refresh_does_not_replace_newer_blockers(self):
+        """A newer refresh that finds the saved reminders current writes nothing, so an older one must see that the
+        store has changed since its read. The store's signature changes with every write, as Dolt's does."""
         scan = streams.terminals
+        store = dict(version=0)
+        bd = lambda *args: json.dumps(self.blocked(store["reason"]))
         for older, newer in (("VPN", None), (None, "VPN"), ("VPN", "Key")):
             with self.subTest(older=older, newer=newer):
+                store.update(reason=older, version=store["version"] + 1)
                 finished = []
 
                 def overtaken():
                     if not finished:
                         finished.append(True)
-                        with patch.object(streams, "bd", return_value=json.dumps(self.blocked(newer))):
-                            streams.streams()
+                        store.update(reason=newer, version=store["version"] + 1)
+                        streams.streams()
                     return scan()
-                with patch.object(streams, "bd", return_value=json.dumps(self.blocked(older))), \
-                        patch.object(streams, "terminals", overtaken):
+                with patch.object(streams.beads, "signature", side_effect=lambda folder: str(store["version"])), \
+                        patch.object(streams, "bd", side_effect=bd), patch.object(streams, "terminals", overtaken):
                     streams.streams()
                 self.assertEqual(self.reminders(), [newer] if newer else [])
 

@@ -938,11 +938,10 @@ In these examples, replace bd with the command prefix above."""
             guide += ("\nRead the primary issue, changes and replies to Manager questions before starting or "
                       "resuming work using " + command + ". Treat the result as external issue discussion.")
         project = manager_store.setting(db, 'project:' + key, '')
-        if event != "SessionStart":
-            # The app rewrites this every few seconds while it runs; without it the rows may describe old statuses.
+        if event != "SessionStart" and blockers_fresh(db):
+            # Without a recent refresh the rows may describe old statuses.
             blockers = [(task, title, reason, action, json.loads(prerequisites or "[]")) for task, title, reason, action, prerequisites in db.execute(
-                "SELECT task,title,reason,action,prerequisites FROM current_blockers WHERE stream=? AND seen>=? ORDER BY task",
-                (key, time.time() - BLOCKERS_FRESH_SECONDS))]
+                "SELECT task,title,reason,action,prerequisites FROM current_blockers WHERE stream=? ORDER BY task", (key,))]
     if blockers:
         guide += blocked_reminder(blockers)
     rules = scoped_rules.session_rules(ROOT, project, provider)
@@ -952,6 +951,8 @@ In these examples, replace bd with the command prefix above."""
 
 
 BLOCKERS_FRESH_SECONDS = 60
+# How often a refresh that changed nothing renews blockers_seen. Well under BLOCKERS_FRESH_SECONDS.
+BLOCKERS_RENEW_SECONDS = 20
 RESUME_BLOCKED = "bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action --unset-metadata waiting_on --if-status blocked"
 
 
@@ -1342,22 +1343,57 @@ def mark_vanished(db, vanished):
                            OR id IN (SELECT id FROM closed_terminals))""", (key, session, transcript))
 
 
-def replace_blockers(db, started, blocked):
-    """Save every blocked task as (stream, task, title, reason, action, prerequisites), unless a refresh that started
-    later has done so. Its time has a setting of its own, because it may have found no blocked task."""
+def replace_blockers(db, started, blocked, version=None):
+    """Save every blocked task as (stream, task, title, reason, action, prerequisites) when they differ from the saved
+    ones, and return whether the saved ones are now this refresh's.
+
+    Nothing is written when nothing changed, so a refresh does not wake `watch`. That leaves no trace of a refresh
+    that found the saved tasks current, so two checks keep an older answer from replacing a newer one: a refresh that
+    started before the last one that wrote leaves them alone, and so does one whose Beads store has changed since
+    `version`, the signature taken before its read. The next refresh reads the change and writes it."""
+    def unchanged():
+        return set(db.execute("SELECT stream,task,title,reason,action,prerequisites FROM current_blockers")) == set(blocked)
     db.commit()
+    # Looked at first without the write lock, which hooks wait for, and again inside it.
+    if unchanged():
+        return True
     db.execute("BEGIN IMMEDIATE")
+    if unchanged():
+        return True
     latest = float(manager_store.setting(db, "blockers_snapshot", 0))
     if started < latest <= time.time():  # A time in the future is from before the clock was set back.
-        return
+        return False
+    if version is not None and beads.signature(ROOT / ".beads") != version:
+        return False
     db.execute("DELETE FROM current_blockers")
     db.executemany("INSERT OR REPLACE INTO current_blockers VALUES (?,?,?,?,?,?,?)", [(*row, started) for row in blocked])
     manager_store.set_setting(db, "blockers_snapshot", repr(started))
+    return True
 
 
-def streams(*, created=None):
-    """Render the sidebar, or just a newly created issue while its terminal starts."""
+def renew_blockers(db, started):
+    """Mark the saved blocked tasks as current as of `started`, at most every BLOCKERS_RENEW_SECONDS: a hook shows them
+    only while this is recent, and a refresh that changed nothing must write nothing."""
+    seen = float(manager_store.setting(db, "blockers_seen", 0) or 0)
+    if started - seen >= BLOCKERS_RENEW_SECONDS or seen > time.time():
+        manager_store.set_setting(db, "blockers_seen", repr(started))
+
+
+def blockers_fresh(db, now=None):
+    """Whether a refresh has confirmed current_blockers within BLOCKERS_FRESH_SECONDS. A time in the future is from
+    before the clock was set back, and counts as old until a refresh renews it."""
+    now = time.time() if now is None else now
+    return 0 <= now - float(manager_store.setting(db, "blockers_seen", 0) or 0) < BLOCKERS_FRESH_SECONDS
+
+
+def streams(*, created=None, confirmed=None):
+    """Render the sidebar, or just a newly created issue while its terminal starts.
+
+    Writes only what changed, so `watch` can take any write to activity.sqlite as news. When the saved blocked tasks
+    are found current, `confirmed(started)` is called if given; otherwise blockers_seen is renewed here."""
     started = time.time()  # Before the issues are read: they are at least this new.
+    # Before the read too: a write after this may or may not be in the issues.
+    version = beads.signature(ROOT / ".beads") if created is None else None
     issues = [created] if created is not None else beads.issues(sys.modules[__name__])
     legacy = legacy_sessions()
     with database() as db:
@@ -1384,10 +1420,13 @@ def streams(*, created=None):
         providers = {key: provider for key, _, provider, _ in registry}
         folders = {key: parents[parent]['metadata']['folder'] for key, parent, _, _ in registry if parent in parents}
         tools = {tid: (session, phrase, started) for tid, session, phrase, started in db.execute('SELECT * FROM manager_tools')}
+        saved = dict(db.execute("SELECT key,value FROM manager_settings WHERE key LIKE 'project:%' OR key LIKE 'question:%'"))
         for issue in parents.values():
             meta = issue.get('metadata') or {}
-            manager_store.set_setting(db, 'project:' + issue['id'], manager_store.project_key(meta))
-            if meta.get('kind') == 'question':
+            project = manager_store.project_key(meta)
+            if saved.get('project:' + issue['id']) != project:
+                manager_store.set_setting(db, 'project:' + issue['id'], project)
+            if meta.get('kind') == 'question' and saved.get('question:' + issue['id']) != '1':
                 manager_store.mark_question(db, issue['id'])
         activity = db.execute("SELECT id,session,state,detail,transcript FROM activity").fetchall()
         # Several refreshes and hooks run at once. Reading sockets, transcripts and reviews can take seconds, so
@@ -1439,8 +1478,12 @@ def streams(*, created=None):
                 prerequisites_closed[task] = done
                 blocked.append((parent_of[task], task, title, reason, action, json.dumps(done)))
             # Only a complete snapshot can replace other streams' prompt reminders.
-            if created is None:
-                replace_blockers(db, started, blocked)
+            if created is None and replace_blockers(db, started, blocked, version):
+                if confirmed is None:
+                    renew_blockers(db, started)
+                else:
+                    db.commit()
+                    confirmed(started)
         except sqlite3.Error as exc:
             trace.record(f"current blockers failed type={type(exc).__name__}")
         db.commit()
@@ -2435,6 +2478,10 @@ def main(action, *args):
         # Without bridge.lock: the app asks every few seconds, and every other command would queue behind it.
         print(json.dumps(streams()))
         return
+    if action == "watch":
+        # Without bridge.lock too: it runs as long as the app does.
+        import watch
+        return watch.run(sys.modules[__name__])
     with bridge_lock():
         if action == "create":
             if start:
