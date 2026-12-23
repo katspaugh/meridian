@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Upgrade copies of the real activity.sqlite to the numbered schema, and check that nothing is lost.
 
-Usage: scripts/probes/activity_schema_live.py SCRATCH [SOURCE]
+Usage: scripts/probes/activity_schema_live.py [SCRATCH [SOURCE]]
 SOURCE defaults to the live ~/Library/Application Support/Meridian/activity.sqlite. It is opened read-only twice: once
 for its journal mode and version, once to copy it with SQLite's backup API. Every experiment works on copies of that
-copy inside SCRATCH, which must be a new or empty folder outside the live data folder and not above it: the probe
-deletes inside it. Only table names, row counts and digests are printed, never row contents.
+copy inside SCRATCH, a path that does not exist yet, outside the live data folder: the probe makes it, or one with
+mkdtemp when none is given, and deletes only folders it made in this run. Only table names, row counts and digests
+are printed, never row contents.
 
 Sections: the upgrade of one copy, ten processes opening a version 0 copy at once (three of them the code of
 5da96ac), SIGKILL at every named step and at sampled statements and moments, the code of 5da96ac reading and writing
-the upgraded copy, and the cost of an open before and after.
+the upgraded copy, and the cost of an open before and after on the same rows, in alternating runs.
 """
 from contextlib import closing
 import hashlib
@@ -109,11 +110,15 @@ def checkout(commit, scratch):
     return folder / "Sources"
 
 
+MADE = set()  # The homes this run made, the only folders it deletes.
+
+
 def copy(source, home, read_only=False):
-    """A copy of source as home/activity.sqlite, made with the backup API."""
-    if home.exists():
+    """A copy of source as home/activity.sqlite, made with the backup API. home is replaced only if this run made it."""
+    if home in MADE:
         shutil.rmtree(home)
-    home.mkdir(mode=0o700)
+    home.mkdir(mode=0o700)  # Fails if something this run did not make is there.
+    MADE.add(home)
     target = home / "activity.sqlite"
     uri = source.absolute().as_uri() + ("?mode=ro" if read_only else "")
     with closing(sqlite3.connect(uri, uri=True, timeout=30)) as db, closing(sqlite3.connect(target)) as out:
@@ -125,7 +130,7 @@ def copy(source, home, read_only=False):
 
 def child(sources, home, mode="", ready=None, script=OPEN):
     args = [PYTHON, "-c", script, str(sources), mode] + ([str(ready)] if ready else [])
-    return subprocess.Popen(args, env=dict(os.environ, MERIDIAN_HOME=str(home)), stdout=subprocess.PIPE,
+    return subprocess.Popen(args, env=dict(os.environ, MERIDIAN_HOME=str(home), HOME=str(home)), stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
 
 
@@ -189,17 +194,15 @@ def check(home, expected, shape, label):
     return ok
 
 
-def timing(sources, path, other_open, runs=20):
-    holder = sqlite3.connect(path) if other_open else None
-    try:
-        if holder:
-            holder.execute("SELECT count(*) FROM activity").fetchone()
-        script = OPEN.replace("streams.database().close()",
-                              "db = streams.database(); db.execute('SELECT count(*) FROM activity').fetchone(); db.close()")
-        return [float(finish(child(sources, path.parent, script=script))[1].split()[0]) * 1000 for _ in range(runs)]
-    finally:
-        if holder:
-            holder.close()
+def fresh_open(sources, path):
+    """One open, as a hook does it: database(), one SELECT and close in a new process. Returns the ms it took."""
+    script = OPEN.replace("streams.database().close()",
+                          "db = streams.database(); db.execute('SELECT count(*) FROM activity').fetchone(); db.close()")
+    return float(finish(child(sources, path.parent, script=script))[1].split()[0]) * 1000
+
+
+def load():
+    return "load average " + " ".join(f"{x:.1f}" for x in os.getloadavg())
 
 
 # Runs in a child: 300 opens in one process, as above. Prints the median and 90th percentile in ms of the wall time
@@ -218,14 +221,24 @@ print(" ".join(f"{statistics.median(t):.3f} {sorted(t)[270]:.3f}" for t in (wall
 """
 
 
-def main(scratch, source=LIVE / "activity.sqlite"):
+def fresh(scratch):
+    """The probe's folder, made now: a path that exists is refused, so the probe deletes only what it made in this run.
+    Without a path it makes one with mkdtemp."""
+    if scratch is None:
+        return Path(tempfile.mkdtemp(prefix="activity-probe-"))
+    scratch, live = Path(scratch).absolute(), LIVE.resolve()
+    if live in scratch.resolve().parents:
+        sys.exit("SCRATCH must be outside the live data folder.")
+    try:
+        scratch.mkdir(mode=0o700)  # Its parent must exist; an existing path fails here.
+    except FileExistsError:
+        sys.exit("SCRATCH exists. Give a path that does not, and the probe makes it.")
+    return scratch.resolve()
+
+
+def main(scratch=None, source=LIVE / "activity.sqlite"):
     global NEW
-    scratch, source, live = Path(scratch).resolve(), Path(source), LIVE.resolve()
-    if scratch == live or live in scratch.parents or scratch in live.parents:
-        sys.exit("SCRATCH must be neither the live data folder, nor inside it, nor above it.")
-    if scratch.exists() and any(scratch.iterdir()):
-        sys.exit("SCRATCH must be a new or empty folder: the probe deletes inside it.")
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch, source = fresh(scratch), Path(source)
     NEW, before, old = REPOSITORY / "Sources", checkout(BEFORE, scratch), checkout(OLD, scratch)
     started = time.monotonic()
     head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPOSITORY, capture_output=True, text=True).stdout
@@ -328,18 +341,29 @@ def main(scratch, source=LIVE / "activity.sqlite"):
     code, _ = finish(child(NEW, home))
     print(f"  then: version={version} {mode} integrity={integrity}; new code opens it: exit={code}")
 
-    print("\n5. Cost of an open: database(), one SELECT and close, each in a fresh process (ms)")
+    print("\n5. Cost of an open on the same rows, before and after, as the median of runs that alternate (ms)")
     v0 = copy(master, scratch / "time-before")
     v1 = copy(master, scratch / "time-after")  # The same rows as before, upgraded by this change.
     finish(child(NEW, v1.parent))
-    for label, sources, path in ((f"before ({BEFORE}, version 0, rollback journal)", before, v0),
-                                 ("after (this change, version 1, WAL)", NEW, v1)):
-        for other_open in (False, True):
-            times = timing(sources, path, other_open)
+    print(f"  40 fresh processes each, alternating, database(), one SELECT and close in each; {load()}")
+    variants = ((f"before ({BEFORE}, version 0, rollback journal)", before, v0),
+                ("after (this change, version 1, WAL)", NEW, v1))
+    for other_open in (False, True):
+        times = {label: [] for label, _, _ in variants}
+        holders = [sqlite3.connect(path) for _, _, path in variants] if other_open else []
+        for holder in holders:
+            holder.execute("SELECT count(*) FROM activity").fetchone()
+        for _ in range(40):
+            for label, sources, path in variants:
+                times[label].append(fresh_open(sources, path))
+        for holder in holders:
+            holder.close()
+        for label, values in times.items():
             print(f"  {label:<46} {'another connection open' if other_open else 'alone':<24} "
-                  f"p50 {statistics.median(times):6.2f}  p90 {sorted(times)[int(len(times) * 0.9)]:6.2f}  "
-                  f"max {max(times):6.2f}")
-    print("  300 opens in one process, in five rounds that alternate before and after, as the Mac's load drifts (ms):")
+                  f"p50 {statistics.median(values):6.2f}  p90 {sorted(values)[int(len(values) * 0.9)]:6.2f}  "
+                  f"max {max(values):6.2f}")
+    print(f"  {load()}")
+    print(f"  300 opens in one process, in five rounds that alternate before and after, as the Mac's load drifts; {load()}")
     variants = ((f"before ({BEFORE}, version 0, rollback journal)", before, v0),
                 ("after (this change, version 1, WAL)", NEW, v1))
     for other_open in (False, True):
@@ -357,10 +381,11 @@ def main(scratch, source=LIVE / "activity.sqlite"):
             print(f"  {label:<46} {'another connection open' if other_open else 'alone':<24} "
                   f"wall p50 by round {' '.join(f'{r[0]:.2f}' for r in results)}; median of rounds: "
                   f"wall p50 {middle[0]:.2f} p90 {middle[1]:.2f}, CPU p50 {middle[2]:.2f} p90 {middle[3]:.2f}")
+    print(f"  {load()}")
     print(f"\nTook {time.monotonic() - started:.0f} s")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3):
+    if len(sys.argv) > 3:
         sys.exit(__doc__)
     main(*sys.argv[1:])

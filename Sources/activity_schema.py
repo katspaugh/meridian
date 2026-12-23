@@ -11,8 +11,10 @@ transaction leaves nothing behind and the next open upgrades again. Changes only
 older code keeps working on an upgraded database, and a version from a newer Meridian is left as it is.
 """
 from contextlib import closing
+import errno
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 
 import workstream_log as trace
@@ -32,12 +34,18 @@ class BackupFailed(Exception):
 def migrate(db, path: Path) -> None:
     """Bring the connection that database() just opened on path to LATEST, then switch it to WAL."""
     if version(db) < LATEST:
+        # Only a failed migration stops the open. Otherwise the upgrade rolled back and changed nothing: the database
+        # is as the previous release left it, which this one can use, so the open goes on and the next one tries
+        # again. A full disk, or another process holding the file for longer than the timeout, must not stop hooks.
         try:
             upgrade(db, Path(path))
         except BackupFailed as error:
-            # Nothing changed without a copy to go back to. The database is as the previous release left it, which
-            # this one can use, so the open goes on and the next one tries again: a full disk must not stop hooks.
             trace.error(f"activity upgrade waits for a backup type={type(error.__cause__).__name__}")
+            return
+        except sqlite3.OperationalError as error:
+            if not busy(error):
+                raise
+            trace.error("activity upgrade waits for the lock type=OperationalError")
             return
     journal(db)
 
@@ -90,6 +98,10 @@ def back_up(path, number):
     target.parent.mkdir(mode=0o700, exist_ok=True)
     partial = target.with_name(target.name + ".partial")
     remove(partial)
+    # Every open tries again while the upgrade waits, so a disk without room fails here, before writing a copy.
+    needed = sum(os.path.getsize(f"{path}{suffix}") for suffix in ("", "-wal") if os.path.exists(f"{path}{suffix}"))
+    if shutil.disk_usage(target.parent).free < needed:
+        raise OSError(errno.ENOSPC, "no room for the backup", str(target.parent))
     os.close(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     try:
         # The connection holding the lock cannot be the source of a backup, so a second one reads the same rows.
@@ -124,8 +136,8 @@ def remove(partial):
 
 def journal(db):
     """Use WAL, so that a reader never waits for a writer. The switch needs the file to itself for a moment, so it
-    never waits: while another process is using the database this open goes on as before, and a later one tries
-    again. WAL then stays with the file."""
+    never waits: while another process is using the database, or if the switch fails, this open goes on as before
+    and a later one tries again. WAL then stays with the file."""
     mode = db.execute("PRAGMA journal_mode").fetchone()[0]
     if mode != "wal":
         timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
@@ -136,10 +148,10 @@ def journal(db):
             # a read-only open, as some probes use, fails until another connection opens the file.
             db.execute("PRAGMA user_version").fetchone()
         except sqlite3.OperationalError as error:
+            # Busy: another process is using the file. Anything else is recorded. Either way the upgrade is already
+            # committed and the database works in its old mode, so the open goes on and a later one tries again.
             if not busy(error):
                 trace.error(f"activity WAL switch failed type={type(error).__name__}")
-                raise
-            # Another process is using the file: a later open tries again.
         finally:
             db.execute(f"PRAGMA busy_timeout={int(timeout)}")
         step("wal")

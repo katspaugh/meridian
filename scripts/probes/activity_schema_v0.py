@@ -23,7 +23,7 @@ def main(commit="3f851cd"):
         archive = subprocess.run(["git", "archive", commit, "Sources"], cwd=REPOSITORY, capture_output=True, check=True)
         subprocess.run(["tar", "-x", "-C", sources], input=archive.stdout, check=True)
         subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import streams; streams.database().close()",
-                        str(sources / "Sources")], env=dict(os.environ, MERIDIAN_HOME=str(home)), check=True)
+                        str(sources / "Sources")], env=dict(os.environ, MERIDIAN_HOME=str(home), HOME=str(home)), check=True)
         with sqlite3.connect(home / "activity.sqlite") as db:
             rows = db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
                               "ORDER BY rowid").fetchall()

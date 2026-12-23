@@ -1,5 +1,7 @@
 """activity.sqlite has one numbered schema: it upgrades once and all or nothing, and a reader never waits for a writer."""
 from contextlib import closing
+import errno
+import json
 import os
 from pathlib import Path
 import signal
@@ -42,6 +44,23 @@ if len(sys.argv) > 3:
     while os.path.exists(sys.argv[3]):
         pass
 streams.database().close()
+"""
+
+# A Claude hook command as an agent runs it. With "full" as the first argument, the backup's copy fails as on a full
+# disk: SQLite stops it with SQLITE_FULL, "database or disk is full".
+HOOK = """
+import runpy, sqlite3, sys
+if sys.argv[1] == "full":
+    connect = sqlite3.connect
+    def full(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        if str(path).endswith(".partial"):
+            db.execute("PRAGMA max_page_count=2")
+        return db
+    sqlite3.connect = full
+sys.argv = sys.argv[2:]
+sys.path.insert(0, sys.argv[0].rsplit("/", 1)[0])
+runpy.run_path(sys.argv[0], run_name="__main__")
 """
 
 
@@ -139,10 +158,25 @@ class Home(unittest.TestCase):
         self.addCleanup(db.close)
         return db
 
+    def env(self):
+        # HOME too: the bridge writes its diagnostics under ~/Library/Logs.
+        env = dict(os.environ, MERIDIAN_HOME=str(self.root), HOME=str(self.root))
+        for name in ("MERIDIAN_ISSUE", "MERIDIAN_TERMINAL", "BEADS_DIR"):
+            env.pop(name, None)
+        return env
+
     def child(self, stop="", ready=None):
         args = [sys.executable, "-c", OPEN, str(SOURCES), stop] + ([str(ready)] if ready else [])
-        return subprocess.Popen(args, env=dict(os.environ, MERIDIAN_HOME=str(self.root)), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
+        return subprocess.Popen(args, env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def hook(self, failure=""):
+        """A Notification hook for a terminal this database does not know: it opens the database and changes no row."""
+        event = json.dumps({"hook_event_name": "Notification", "session_id": "sid", "message": "Waiting"})
+        return subprocess.run([sys.executable, "-c", HOOK, failure, str(SOURCES / "streams.py"), "hook", "t-1", "sid"],
+                              env=self.env(), input=event, capture_output=True, text=True, timeout=60)
+
+    def logged(self):
+        return "".join(path.read_text() for path in (self.root / "Library/Logs/Meridian").glob("workstream-*.log"))
 
     def backups(self):
         folder = self.root / "backups"
@@ -183,9 +217,16 @@ class NewDatabaseTests(Home):
         self.open().close()
         migration = Mock(side_effect=Stop)
         with patch.dict(schema.MIGRATIONS, {number: migration for number in schema.MIGRATIONS}):
-            db = self.open()
-        migration.assert_not_called()
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], schema.LATEST)
+            db = self.open()  # A migration called here raises Stop and fails the test.
+            migration.assert_not_called()
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], schema.LATEST)
+            db.close()
+            # The same patch does reach an upgrade: one version behind, the open calls the migration.
+            with closing(self.look()) as plain:
+                plain.execute(f"PRAGMA user_version={schema.LATEST - 1}")
+            with self.assertRaises(Stop):
+                streams.database()
+        migration.assert_called_once()
 
     def test_version_1_is_the_schema_before_it_had_a_number(self):
         # A new table or column is a new migration: databases at version 1 never run version 1 again.
@@ -283,6 +324,69 @@ class UpgradeTests(Home):
         (self.root / "backups").unlink()
         self.assert_upgraded(rows, columns)
 
+    def test_a_hook_goes_on_when_the_backup_cannot_be_written(self):
+        for failure, kind in (("unwritable", "PermissionError"), ("full", "OperationalError")):
+            with self.subTest(failure=failure):
+                self.setUp()
+                rows, columns = version_0(self.path)
+                folder = self.root / "backups"
+                folder.mkdir()
+                if failure == "unwritable":
+                    folder.chmod(0o500)
+                    self.addCleanup(folder.chmod, 0o700)
+                with closing(self.look()) as db:
+                    before = layout(db)
+                done = self.hook(failure)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(f"activity upgrade waits for a backup type={kind}", self.logged())
+                with closing(self.look()) as db:
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+                    self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+                    self.assertEqual(layout(db), before)
+                    self.assertEqual(dump(db), rows)
+                self.assertEqual(self.backups(), [])  # Not even a partial copy.
+                folder.chmod(0o700)
+                done = self.hook()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assert_upgraded(rows, columns)
+
+    def test_no_copy_is_started_without_room_for_it(self):
+        rows, columns = version_0(self.path)
+        db = self.look()
+        with patch.object(schema.shutil, "disk_usage", return_value=Mock(free=1000)), \
+                patch.object(schema.trace, "error") as error, patch.object(schema.sqlite3, "connect") as connect:
+            schema.migrate(db, self.path)
+        db.close()
+        connect.assert_not_called()
+        error.assert_called_once_with("activity upgrade waits for a backup type=OSError")
+        self.assertEqual(os.listdir(self.root / "backups"), [])
+        with closing(self.look()) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+        self.assert_upgraded(rows, columns)
+
+    def test_an_upgrade_that_cannot_get_the_lock_goes_on_at_version_0(self):
+        for begin in ("BEGIN IMMEDIATE", "BEGIN"):  # Another process about to write, or reading as the upgrade commits.
+            with self.subTest(begin=begin):
+                self.setUp()
+                rows, columns = version_0(self.path)
+                holder = self.look()
+                holder.isolation_level = None
+                holder.execute(begin)
+                holder.execute("SELECT count(*) FROM activity").fetchone()
+                db = sqlite3.connect(self.path, timeout=0.2)
+                self.addCleanup(db.close)
+                with patch.object(schema.trace, "error") as error:
+                    schema.migrate(db, self.path)
+                error.assert_called_once_with("activity upgrade waits for the lock type=OperationalError")
+                self.assertFalse(db.in_transaction)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+                self.assertEqual(dump(db), rows)
+                db.close()
+                holder.execute("ROLLBACK")
+                holder.close()
+                self.assert_upgraded(rows, columns)
+
     def test_newer_version_is_left_alone(self):
         rows, columns = version_0(self.path, older=True)
         with closing(sqlite3.connect(self.path)) as db:
@@ -348,16 +452,21 @@ class ConcurrencyTests(Home):
         writer.commit()
         self.assertEqual(reader.execute("SELECT state FROM activity").fetchall(), [("Review",)])
 
-    def test_wal_switch_failure_other_than_busy_is_raised(self):
+    def test_a_wal_switch_failure_is_recorded_and_the_open_goes_on(self):
         with closing(self.open()) as db:
             db.execute("PRAGMA journal_mode=DELETE")
         db = self.look()
-        with patch.object(schema.trace, "error") as error, \
-                self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O error"):
+        with patch.object(schema.trace, "error") as error:
             schema.migrate(Failing(db, "PRAGMA journal_mode=WAL", "disk I/O error"), self.path)
         error.assert_called_once_with("activity WAL switch failed type=OperationalError")
         self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
         self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], schema.LATEST)
+        db.execute("INSERT INTO activity (id) VALUES ('t')")
+        db.commit()
+        db.close()
+        with closing(self.open()) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
 
     def test_wal_switch_never_fails_an_open_and_is_tried_again(self):
         for begin in ("BEGIN", "BEGIN IMMEDIATE"):  # Another process reading, or about to write.
