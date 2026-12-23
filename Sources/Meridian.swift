@@ -634,7 +634,7 @@ struct MainWindowView: View {
             rememberTerminal(terminal.id, in: stream)
             if agent != nil { expandedStreams.insert(stream.id) }
             selectTerminal(stream, agent: agent)
-        case .task: showInspector("blocked", in: stream)
+        case let .task(task): showInspector(task.id, in: stream)
         case let .pull(url): showInspector(url.absoluteString, in: stream)
         case .none: showInspector(nil, in: stream)
         }
@@ -1343,7 +1343,7 @@ struct MainWindowView: View {
     private func openBlocker(_ stream: Stream, _ task: BeadsTask) {
         workstreamQuery = ""
         revealProject(of: stream)
-        showInspector("blocked", in: stream)
+        showInspector(task.id, in: stream)
     }
 
     private func openFromOverview(_ stream: Stream) {

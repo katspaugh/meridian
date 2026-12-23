@@ -54,8 +54,8 @@ extension BeadsTask {
 
     private static let instructions = [
         "allow ", "answer ", "approve ", "choose ", "confirm ", "connect ", "decide ", "dismiss ", "either tell ",
-        "enable ", "give ", "grant ", "in linear, ", "in this workstream, ", "install ", "log in ", "on an iphone",
-        "on the iphone", "open ", "plug ", "provide ", "reply ", "run ", "sign in ", "tell the agent ", "unlock ",
+        "enable ", "give ", "grant ", "in linear, ", "install ", "log in ", "on an iphone",
+        "on the iphone", "open http", "plug ", "provide ", "reply ", "sign in ", "tell the agent ", "unlock ",
     ]
 }
 
@@ -69,7 +69,8 @@ extension PullRequest {
         if broken && viewerIsAuthor != false { return .fixes }
         if state == "DRAFT" { return .draft }
         guard approved == true else { return .review }
-        return !broken && mergeable == "MERGEABLE" && finished == checks ? .merge : .waiting
+        guard !broken, mergeable == "MERGEABLE", let checks, finished == checks else { return .waiting }
+        return .merge
     }
 }
 

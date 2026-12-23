@@ -1,7 +1,7 @@
 import SwiftUI
 import MarkdownUI
 
-/// A place in one workstream's inspector to scroll to: "blocked" or a pull request's URL.
+/// A place in one workstream's inspector to scroll to: a task's ID or a pull request's URL.
 struct InspectorDestination: Equatable {
     let stream, anchor: String
 }
@@ -374,7 +374,7 @@ struct WorkstreamInspector: View {
             if stream.tasks.isEmpty { Text("No tasks yet").foregroundStyle(.secondary) }
             ForEach(groups.filter { $0 != "closed" }, id: \.self) { status in
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(stream.tasks.filter { $0.status == status }) { taskRow($0) }
+                    ForEach(stream.tasks.filter { $0.status == status }) { taskRow($0).id($0.id) }
                 }
                 .id(status)
             }

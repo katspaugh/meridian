@@ -60,6 +60,7 @@ private let inReview = #"{"state":"OPEN","checks":2,"finished":1,"failed":0,"vie
     (#"{"state":"OPEN","approved":true,"mergeable":"MERGEABLE","checks":2,"finished":2,"failed":0}"#, "Ready to merge"),
     (#"{"state":"OPEN","approved":true,"mergeable":"MERGEABLE","checks":2,"finished":1,"failed":0}"#, "Waiting"),
     (#"{"state":"OPEN","approved":true,"mergeable":"UNKNOWN","checks":2,"finished":2,"failed":0}"#, "Waiting"),
+    (#"{"state":"OPEN","approved":true,"mergeable":"MERGEABLE"}"#, "Waiting"),
     (#"{"state":"MERGED"}"#, "Idle"),
 ])
 func pullRequestDecidesTheStatusOfIdleWork(json: String, label: String) throws {
@@ -88,7 +89,8 @@ func pullRequestDecidesTheStatusOfIdleWork(json: String, label: String) throws {
     #expect(label(task("blocked", action: "Approve run 1", waitingOn: "other"), pulls: 1) == "PR in review")
     #expect(label(task("blocked", action: "Approve run 1"), pulls: 1) == "Action needed")
     // An older task whose text does not say who must act never asks for the owner.
-    for action in ["Wait for Sam to approve PR 1, then merge it", "Nothing to do now", "Merge PR 1", "Mahdi replies", nil] {
+    for action in ["Wait for Sam to approve PR 1, then merge it", "Nothing to do now", "Merge PR 1", "Mahdi replies", "Run 123 is awaiting approval",
+                   "Open PR 12 is waiting for Sam", "In this workstream, wait for review", nil] {
         #expect(label(task("blocked", action: action), pulls: 1) == "PR in review")
         #expect(label(task("blocked", action: action)) == "Waiting")
     }

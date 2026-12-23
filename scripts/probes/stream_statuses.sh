@@ -3,7 +3,7 @@
 #
 # Usage: scripts/probes/stream_statuses.sh [streams.py]
 #   Reads rows and pull requests through the given bridge (default: the installed app's), as the app does.
-set -eu
+set -euo pipefail
 BRIDGE=${1:-/Applications/Meridian.app/Contents/Resources/streams.py}
 cd "$(dirname "$0")/../.."
 snapshot=$(mktemp -d)

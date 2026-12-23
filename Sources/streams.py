@@ -945,7 +945,7 @@ def blocked_reminder(blockers):
              for task, title, reason, action, done in blockers[:10]]
     if len(blockers) > 10:
         lines.append(f"- and {len(blockers) - 10} more")
-    return ("\nTasks still marked blocked in this workstream (the owner sees each as waiting on them):\n" + "\n".join(lines) +
+    return ("\nTasks still marked blocked in this workstream (the owner sees each one):\n" + "\n".join(lines) +
             "\nIf the owner's message, a closed prerequisite or your own work has removed a blocker, update that task now: "
             f"{RESUME_BLOCKED} to resume it, or, after bd show CHILD confirms it is still blocked, "
             "bd close CHILD --reason \"...\" when it is done or replaced by another task. Leave the others blocked.")
