@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import sqlite3
 
+import workstream_log as trace
+
 LATEST = 1
 PAGES = 1024  # Pages copied per backup step.
 
@@ -23,10 +25,20 @@ def step(name):
     """Called at each point of an upgrade. Tests and probes replace it to stop the process there."""
 
 
+class BackupFailed(Exception):
+    pass
+
+
 def migrate(db, path: Path) -> None:
     """Bring the connection that database() just opened on path to LATEST, then switch it to WAL."""
     if version(db) < LATEST:
-        upgrade(db, Path(path))
+        try:
+            upgrade(db, Path(path))
+        except BackupFailed as error:
+            # Nothing changed without a copy to go back to. The database is as the previous release left it, which
+            # this one can use, so the open goes on and the next one tries again: a full disk must not stop hooks.
+            trace.error(f"activity upgrade waits for a backup type={type(error.__cause__).__name__}")
+            return
     journal(db)
 
 
@@ -44,7 +56,10 @@ def upgrade(db, path):
             if current < LATEST:
                 # A new database has nothing to lose, and every test would grow a backups folder.
                 if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
-                    back_up(path, current)
+                    try:
+                        back_up(path, current)
+                    except (OSError, sqlite3.Error) as error:
+                        raise BackupFailed() from error
                 for number in range(current + 1, LATEST + 1):
                     MIGRATIONS[number](db)
                     step(f"migration {number}")
@@ -120,14 +135,22 @@ def journal(db):
             # A read through the new WAL makes macOS's SQLite keep -wal and -shm after the last close. Without them
             # a read-only open, as some probes use, fails until another connection opens the file.
             db.execute("PRAGMA user_version").fetchone()
-        except sqlite3.OperationalError:
-            pass  # Busy: tried again on a later open.
+        except sqlite3.OperationalError as error:
+            if not busy(error):
+                trace.error(f"activity WAL switch failed type={type(error).__name__}")
+                raise
+            # Another process is using the file: a later open tries again.
         finally:
             db.execute(f"PRAGMA busy_timeout={int(timeout)}")
         step("wal")
     # Safe with WAL: a power cut can lose the last commits but never corrupts the file. Not so with a rollback journal.
     if mode == "wal":
         db.execute("PRAGMA synchronous=NORMAL")
+
+
+def busy(error):
+    message = str(error).lower()
+    return "locked" in message or "busy" in message
 
 
 def bridge_tables(db):

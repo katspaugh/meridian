@@ -1,11 +1,11 @@
 #!/bin/sh
-# Run Tests/test_activity_schema.py against the Sources of an earlier commit (default 236dc56), to show that the tests
+# Run Tests/test_activity_schema.py against the Sources of an earlier commit (default 3f851cd, the parent of the change), to show that the tests
 # fail without the change. That commit has no activity_schema module, so a stand-in supplies only the names the tests
 # import: LATEST, a step() that does nothing and no migrations. Its database() never calls it.
 # Prints each failing test with the last line of its traceback; set FULL=1 for the whole unittest output.
 # Usage: scripts/probes/activity_schema_red.sh [COMMIT]
 set -u
-base=${1:-236dc56}
+base=${1:-3f851cd}
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 git archive "$base" Sources | tar -x -C "$dir"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Print the schema an earlier commit's database() created, before activity.sqlite had a version number.
 
-Usage: scripts/probes/activity_schema_v0.py [COMMIT] > Tests/activity_schema_v0.sql   (default 236dc56)
+Usage: scripts/probes/activity_schema_v0.py [COMMIT] > Tests/activity_schema_v0.sql   (default 3f851cd)
 The commit's Sources run in a temporary MERIDIAN_HOME, so no real data is opened. Tests build version 0 databases
 from the output and check that version 1 has exactly these tables and columns.
 """
@@ -15,7 +15,7 @@ import tempfile
 REPOSITORY = Path(__file__).resolve().parents[2]
 
 
-def main(commit="236dc56"):
+def main(commit="3f851cd"):
     with tempfile.TemporaryDirectory() as scratch:
         sources, home = Path(scratch) / "tree", Path(scratch) / "home"
         sources.mkdir()

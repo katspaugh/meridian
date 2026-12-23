@@ -2,9 +2,10 @@
 """Upgrade copies of the real activity.sqlite to the numbered schema, and check that nothing is lost.
 
 Usage: scripts/probes/activity_schema_live.py SCRATCH [SOURCE]
-SOURCE defaults to the live ~/Library/Application Support/Meridian/activity.sqlite. It is opened read-only, once, and
-copied with SQLite's backup API; every experiment works on copies of that copy inside SCRATCH, which must not be in
-the live data folder. Only table names, row counts and digests are printed, never row contents.
+SOURCE defaults to the live ~/Library/Application Support/Meridian/activity.sqlite. It is opened read-only twice: once
+for its journal mode and version, once to copy it with SQLite's backup API. Every experiment works on copies of that
+copy inside SCRATCH, which must be a new or empty folder outside the live data folder and not above it: the probe
+deletes inside it. Only table names, row counts and digests are printed, never row contents.
 
 Sections: the upgrade of one copy, ten processes opening a version 0 copy at once (three of them the code of
 5da96ac), SIGKILL at every named step and at sampled statements and moments, the code of 5da96ac reading and writing
@@ -26,7 +27,7 @@ import time
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 LIVE = Path.home() / "Library/Application Support/Meridian"
-BEFORE, OLD = "236dc56", "5da96ac"  # The starting commit, and the release the task names as older code.
+BEFORE, OLD = "3f851cd", "5da96ac"  # The parent of the change, and the release the task names as older code.
 STEPS = ["locked", "backup progress", "backup progress#5", "backup copied", "backup saved", "migration 1", "versioned",
          "committed", "wal"]
 PYTHON = "/usr/bin/python3"
@@ -41,14 +42,16 @@ import streams
 mode, seen = sys.argv[2], {"statements": 0}
 def die():
     os.kill(os.getpid(), signal.SIGKILL)
-if mode.startswith("step "):
+try:
     import activity_schema
-    name, _, nth = mode[5:].partition("#")
-    def step(called):
-        if called == name:
-            seen[name] = seen.get(name, 0) + 1
-            if seen[name] == int(nth or 1):
-                die()
+except ImportError:  # Code from before the change.
+    activity_schema = None
+name, _, nth = mode[5:].partition("#") if mode.startswith("step ") else ("", "", "")
+def step(called):
+    seen[called] = seen.get(called, 0) + 1
+    if called == name and seen[name] == int(nth or 1):
+        die()
+if activity_schema:
     activity_schema.step = step
 if mode.startswith("statement ") or mode == "count":
     limit, connect = int(mode.split()[1]) if mode != "count" else 0, sqlite3.connect
@@ -67,7 +70,8 @@ if len(sys.argv) > 3:
         time.sleep(0.001)
 started = time.perf_counter()
 streams.database().close()
-print(seen["statements"] if mode == "count" else f"{time.perf_counter() - started:.6f}")
+print(seen["statements"] if mode == "count" else
+      f"{time.perf_counter() - started:.6f}" + (" backup saved" if seen.get("backup saved") else ""))
 """
 
 # Runs in a child with the Sources of 5da96ac: its database(), its own functions, then one row written to every table.
@@ -192,32 +196,35 @@ def timing(sources, path, other_open, runs=20):
             holder.execute("SELECT count(*) FROM activity").fetchone()
         script = OPEN.replace("streams.database().close()",
                               "db = streams.database(); db.execute('SELECT count(*) FROM activity').fetchone(); db.close()")
-        return [float(finish(child(sources, path.parent, script=script))[1]) * 1000 for _ in range(runs)]
+        return [float(finish(child(sources, path.parent, script=script))[1].split()[0]) * 1000 for _ in range(runs)]
     finally:
         if holder:
             holder.close()
 
 
-# Runs in a child: 300 opens in one process, as above, and their median and 90th percentile in ms.
+# Runs in a child: 300 opens in one process, as above. Prints the median and 90th percentile in ms of the wall time
+# and of the CPU time the process spent, user and system, which the load from other processes leaves out.
 LOOP = r"""
 import statistics, sys, time
 sys.path.insert(0, sys.argv[1])
 import streams
-times = []
+wall, cpu = [], []
 for _ in range(300):
-    started = time.perf_counter()
+    started, used = time.perf_counter(), time.process_time()
     db = streams.database(); db.execute('SELECT count(*) FROM activity').fetchone(); db.close()
-    times.append((time.perf_counter() - started) * 1000)
-times.sort()
-print(f"{statistics.median(times):.3f} {times[270]:.3f}")
+    wall.append((time.perf_counter() - started) * 1000)
+    cpu.append((time.process_time() - used) * 1000)
+print(" ".join(f"{statistics.median(t):.3f} {sorted(t)[270]:.3f}" for t in (wall, cpu)))
 """
 
 
 def main(scratch, source=LIVE / "activity.sqlite"):
     global NEW
-    scratch, source = Path(scratch).resolve(), Path(source)
-    if scratch == LIVE.resolve() or LIVE.resolve() in scratch.parents:
-        sys.exit("SCRATCH must not be inside the live data folder.")
+    scratch, source, live = Path(scratch).resolve(), Path(source), LIVE.resolve()
+    if scratch == live or live in scratch.parents or scratch in live.parents:
+        sys.exit("SCRATCH must be neither the live data folder, nor inside it, nor above it.")
+    if scratch.exists() and any(scratch.iterdir()):
+        sys.exit("SCRATCH must be a new or empty folder: the probe deletes inside it.")
     scratch.mkdir(parents=True, exist_ok=True)
     NEW, before, old = REPOSITORY / "Sources", checkout(BEFORE, scratch), checkout(OLD, scratch)
     started = time.monotonic()
@@ -247,7 +254,7 @@ def main(scratch, source=LIVE / "activity.sqlite"):
     after = digest(path, shape)
     with closing(sqlite3.connect(path)) as db:
         grown = {t: [c for c in names if c not in shape.get(t, [])] for t, names in columns(db).items()}
-    print(f"  exit={code}, database() took {float(output):.3f} s, version={version}, journal_mode={mode}, integrity={integrity}")
+    print(f"  exit={code}, database() took {float(output.split()[0]):.3f} s, version={version}, journal_mode={mode}, integrity={integrity}")
     print(f"  {'table':<28} {'rows before':>11} {'rows after':>10}  content")
     for table in sorted(expected):
         (count, h), (count_after, h_after) = expected[table], after[table]
@@ -268,7 +275,8 @@ def main(scratch, source=LIVE / "activity.sqlite"):
     for r in ready:
         r.unlink()
     results = [finish(p) for p in processes]
-    print(f"  exit codes: {[c for c, _ in results]}; database() seconds: {[f'{float(o):.3f}' for _, o in results]}")
+    print(f"  exit codes: {[c for c, _ in results]}; database() seconds: {[f'{float(o.split()[0]):.3f}' for _, o in results]}")
+    print(f"  processes that saved the backup: {sum(o.endswith('backup saved') for _, o in results)}")
     version, mode, integrity = facts(home / "activity.sqlite")
     print(f"  version={version} {mode} integrity={integrity}; backups: {leftovers(home)}; "
           f"rows same: {digest(home / 'activity.sqlite', shape) == expected}")
@@ -322,8 +330,8 @@ def main(scratch, source=LIVE / "activity.sqlite"):
 
     print("\n5. Cost of an open: database(), one SELECT and close, each in a fresh process (ms)")
     v0 = copy(master, scratch / "time-before")
-    v1 = copy(scratch / "upgrade/activity.sqlite", scratch / "time-after")
-    finish(child(NEW, v1.parent))  # Back in WAL after the copy.
+    v1 = copy(master, scratch / "time-after")  # The same rows as before, upgraded by this change.
+    finish(child(NEW, v1.parent))
     for label, sources, path in ((f"before ({BEFORE}, version 0, rollback journal)", before, v0),
                                  ("after (this change, version 1, WAL)", NEW, v1)):
         for other_open in (False, True):
@@ -345,9 +353,10 @@ def main(scratch, source=LIVE / "activity.sqlite"):
                 if holder:
                     holder.close()
         for label, results in rounds.items():
+            middle = [statistics.median(r[i] for r in results) for i in range(4)]
             print(f"  {label:<46} {'another connection open' if other_open else 'alone':<24} "
-                  f"p50 of each round {' '.join(f'{m:.2f}' for m, _ in results)}, median {statistics.median(m for m, _ in results):.2f}; "
-                  f"p90 median {statistics.median(q for _, q in results):.2f}")
+                  f"wall p50 by round {' '.join(f'{r[0]:.2f}' for r in results)}; median of rounds: "
+                  f"wall p50 {middle[0]:.2f} p90 {middle[1]:.2f}, CPU p50 {middle[2]:.2f} p90 {middle[3]:.2f}")
     print(f"\nTook {time.monotonic() - started:.0f} s")
 
 

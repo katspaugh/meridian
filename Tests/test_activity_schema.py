@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SOURCES = Path(__file__).resolve().parents[1] / "Sources"
 sys.path.insert(0, str(SOURCES))
@@ -25,11 +25,14 @@ ADDED = {"agy_terminals": ["parked", "started", "folder"], "retro_proposals": ["
          "workstream_reviews": ["implementer_model", "implementer_provider"]}
 STEPS = ["locked", "backup progress", "backup copied", "backup saved", "migration 1", "versioned", "committed", "wal"]
 # A process that opens the database like a bridge call, and stops itself where the first argument says.
+# It prints "backup saved" when it saved the backup.
 OPEN = """
 import os, signal, sys
 sys.path.insert(0, sys.argv[1])
 import streams, activity_schema
 def step(name):
+    if name == "backup saved":
+        print(name, flush=True)
     if name == sys.argv[2]:
         os.kill(os.getpid(), signal.SIGKILL)
 activity_schema.step = step
@@ -44,6 +47,25 @@ streams.database().close()
 
 class Stop(Exception):
     pass
+
+
+class Failing:
+    """A connection whose statements starting with prefix fail with message."""
+
+    def __init__(self, db, prefix, message):
+        object.__setattr__(self, "_parts", (db, prefix, message))
+
+    def execute(self, sql, *args):
+        db, prefix, message = self._parts
+        if sql.startswith(prefix):
+            raise sqlite3.OperationalError(message)
+        return db.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._parts[0], name)
+
+    def __setattr__(self, name, value):
+        setattr(self._parts[0], name, value)
 
 
 def tables(db):
@@ -159,8 +181,10 @@ class NewDatabaseTests(Home):
 
     def test_an_open_at_the_latest_version_runs_no_migration(self):
         self.open().close()
-        with patch.dict(schema.MIGRATIONS, {number: Stop for number in schema.MIGRATIONS}):
+        migration = Mock(side_effect=Stop)
+        with patch.dict(schema.MIGRATIONS, {number: migration for number in schema.MIGRATIONS}):
             db = self.open()
+        migration.assert_not_called()
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], schema.LATEST)
 
     def test_version_1_is_the_schema_before_it_had_a_number(self):
@@ -208,12 +232,12 @@ class UpgradeTests(Home):
                 self.assert_upgraded(rows, columns)
                 self.assertEqual([p.name for p in (self.root / "backups").iterdir()], ["activity-v0.sqlite"])
 
-    def test_two_processes_migrate_at_once(self):
+    def test_ten_processes_migrate_at_once(self):
         rows, columns = version_0(self.path)
         holder = sqlite3.connect(self.path, isolation_level=None)
         self.addCleanup(holder.close)
         holder.execute("BEGIN IMMEDIATE")  # Lines them up behind one lock, as during a busy moment.
-        ready = [self.root / f"ready-{n}" for n in range(4)]
+        ready = [self.root / f"ready-{n}" for n in range(10)]
         children = [self.child(ready=path) for path in ready]
         deadline = time.monotonic() + 60
         while not all(path.exists() for path in ready) and time.monotonic() < deadline:
@@ -225,7 +249,38 @@ class UpgradeTests(Home):
         results = [(child.wait(timeout=60), child.stdout.read()) for child in children]
         for child in children:
             child.stdout.close()
-        self.assertEqual(results, [(0, "")] * 4)
+        self.assertEqual(sorted(results), [(0, "")] * 9 + [(0, "backup saved\n")])  # Exactly one saved it.
+        self.assert_upgraded(rows, columns)
+
+    def test_a_failed_alter_rolls_back_and_leaves_version_0(self):
+        rows, columns = version_0(self.path, older=True)
+        db = sqlite3.connect(self.path, timeout=10)
+        self.addCleanup(db.close)
+        # agy_terminals gains folder, then started: the second fails after the first ran in the same transaction.
+        failing = Failing(db, "ALTER TABLE agy_terminals ADD COLUMN started", "disk I/O error")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O error"):
+            schema.migrate(failing, self.path)
+        db.close()
+        with closing(sqlite3.connect(self.path)) as plain:
+            self.assertEqual(plain.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(dump(plain), rows)
+            self.assertEqual({t: [c[1] for c in plain.execute(f"PRAGMA table_info({t})")] for t in tables(plain)},
+                             columns)
+        self.assert_upgraded(rows, columns)
+
+    def test_backup_failure_leaves_the_database_usable(self):
+        rows, columns = version_0(self.path)
+        (self.root / "backups").write_text("a file where the folder should be")
+        with patch.object(schema.trace, "error") as error:
+            db = self.open()
+            self.assertEqual(db.execute("SELECT count(*) FROM activity").fetchone()[0], 3)
+            db.close()
+        error.assert_called_once_with("activity upgrade waits for a backup type=FileExistsError")
+        with closing(self.look()) as plain:
+            self.assertEqual(plain.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(plain.execute("PRAGMA journal_mode").fetchone()[0], "delete")  # Nothing changed.
+            self.assertEqual(dump(plain), rows)
+        (self.root / "backups").unlink()
         self.assert_upgraded(rows, columns)
 
     def test_newer_version_is_left_alone(self):
@@ -292,6 +347,17 @@ class ConcurrencyTests(Home):
         self.assertLess(time.monotonic() - started, 2)
         writer.commit()
         self.assertEqual(reader.execute("SELECT state FROM activity").fetchall(), [("Review",)])
+
+    def test_wal_switch_failure_other_than_busy_is_raised(self):
+        with closing(self.open()) as db:
+            db.execute("PRAGMA journal_mode=DELETE")
+        db = self.look()
+        with patch.object(schema.trace, "error") as error, \
+                self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O error"):
+            schema.migrate(Failing(db, "PRAGMA journal_mode=WAL", "disk I/O error"), self.path)
+        error.assert_called_once_with("activity WAL switch failed type=OperationalError")
+        self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
+        self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
 
     def test_wal_switch_never_fails_an_open_and_is_tried_again(self):
         for begin in ("BEGIN", "BEGIN IMMEDIATE"):  # Another process reading, or about to write.

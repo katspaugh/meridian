@@ -3,6 +3,7 @@
 of 5da96ac, then with this tree, whose call does the upgrade, then with 5da96ac again.
 
 Usage: scripts/probes/activity_schema_list.py SCRATCH [BEADS_BACKUP] [DATABASE]
+SCRATCH must be a new or empty folder outside the live data folder and not above it.
 BEADS_BACKUP defaults to the live data folder's backups/beads-before-flatten-2026-12-23/after, copied with
 scratch_home.py, which clears the copy's backup remote before anything opens it. DATABASE defaults to the live
 activity.sqlite, opened read-only and copied with SQLite's backup API. `gh` is a stub that fails and counts its calls,
@@ -12,7 +13,6 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -43,12 +43,12 @@ def state(path):
 
 
 def main(scratch, beads=LIVE / "backups/beads-before-flatten-2026-12-23/after", database=LIVE / "activity.sqlite"):
-    scratch = Path(scratch).resolve()
-    if scratch == LIVE.resolve() or LIVE.resolve() in scratch.parents:
-        sys.exit("SCRATCH must not be inside the live data folder.")
-    if scratch.exists():
-        shutil.rmtree(scratch)
-    scratch.mkdir(parents=True)
+    scratch, live = Path(scratch).resolve(), LIVE.resolve()
+    if scratch == live or live in scratch.parents or scratch in live.parents:
+        sys.exit("SCRATCH must be neither the live data folder, nor inside it, nor above it.")
+    if scratch.exists() and any(scratch.iterdir()):
+        sys.exit("SCRATCH must be a new or empty folder.")
+    scratch.mkdir(parents=True, exist_ok=True)
     home, stub = scratch / "home", scratch / "bin"
     subprocess.run([sys.executable, REPOSITORY / "scripts/probes/scratch_home.py", beads, home], check=True,
                    stdout=subprocess.DEVNULL)

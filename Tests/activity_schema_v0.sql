@@ -1,4 +1,4 @@
--- activity.sqlite as database() created it at 236dc56, before PRAGMA user_version was used.
+-- activity.sqlite as database() created it at 3f851cd, before PRAGMA user_version was used.
 -- Made by scripts/probes/activity_schema_v0.py. Version 1 of Sources/activity_schema.py is exactly this.
 CREATE TABLE activity (id TEXT PRIMARY KEY, session TEXT, state TEXT, detail TEXT, transcript TEXT);
 CREATE TABLE workstream_terminals (id TEXT PRIMARY KEY, stream TEXT NOT NULL, provider TEXT NOT NULL, title TEXT NOT NULL);
