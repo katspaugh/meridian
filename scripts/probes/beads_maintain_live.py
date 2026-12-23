@@ -72,6 +72,8 @@ def scenario(source, home, writers, readers):
         thread.join()
     print(f"{home.name}: beads-maintain printed {result}")
     print(f"{home.name}: backups {sorted(p.name for p in (home / 'backups').iterdir())}")
+    if json.loads(result)["status"] == "busy":
+        print(f"{home.name}: the next run, with nobody else there, printed {maintain(home)}")
     if others:
         issues = {i["id"]: i for i in map(json.loads, bd(home, "export", "--all")[0].stdout.strip().split("\n"))}
         wrote = [(args, done) for args, done, _ in log if args[0] != "list" and not done.returncode]

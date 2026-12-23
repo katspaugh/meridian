@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import sqlite3
@@ -47,7 +48,7 @@ class FakeBridge:
     def __init__(self, root, size):
         self.ROOT, self.TERMINALS = root, root / "t"
         self.TERMINALS.mkdir()
-        self.commands, self.opened, self.events = [], [], {}
+        self.commands, self.opened = [], []
         self.on_flatten = lambda: None
         self.flatten_error = None
         self.noms = root / ".beads/embeddeddolt/mx/.dolt/noms"
@@ -72,6 +73,14 @@ class FakeBridge:
     def save(self, issues):
         (self.noms / "issues.json").write_text(json.dumps(issues))
 
+    def log(self, key, event_type, **fields):
+        """The audit event that bd writes beside a change."""
+        path = self.noms / "events.json"
+        events = json.loads(path.read_text()) if path.exists() else {}
+        event = {"id": f"e{sum(map(len, events.values()))}", "event_type": event_type, "created_at": stamp(NOW), **fields}
+        events.setdefault(key, []).insert(0, event)
+        path.write_text(json.dumps(events))
+
     def change(self, key, **fields):
         self.save([{**i, **fields} if i["id"] == key else i for i in self.load()])
 
@@ -95,10 +104,13 @@ class FakeBridge:
                 raise self.flatten_error
             self.resize(1000)
             return "Flattened"
+        if args[1:] == ["dolt", "commit"]:
+            return "Nothing to commit."
         if args[1] == "export":
             return "\n".join(json.dumps(i) for i in self.load(beads))
         if args[1] == "history":
-            return json.dumps(self.events.get(args[2]))
+            path = beads / "embeddeddolt/mx/.dolt/noms/events.json"
+            return json.dumps(json.loads(path.read_text()).get(args[2]) if path.exists() else None)
         raise AssertionError(args)
 
     def ran(self, name):
@@ -251,50 +263,91 @@ class MaintenanceTests(unittest.TestCase):
         bridge.on_flatten = lambda: bridge.change("mx-b", dependencies=[])
         self.assert_stopped(bridge, "mx-b")
 
-    def test_lost_comment_is_not_excused_by_an_update(self):
-        # Beads cannot delete a comment, so no agent's write explains one that is gone.
-        bridge = self.bridge()
-        bridge.on_flatten = lambda: bridge.change("mx-a", comments=[], updated_at=stamp(NOW + 1))
-        self.assert_stopped(bridge, "mx-a")
-
     def test_issue_updated_after_first_clone_is_not_a_failure(self):
         old = {"id": "c1", "text": "hello", "created_at": stamp(NOW - 8000)}
+        later = stamp(NOW + 1)
+
+        def child(b):  # A new child raises a count on an issue that nobody wrote to.
+            b.change("mx-a", dependent_count=7)
+            b.save(b.load() + [issue("mx-a.1")])
+
         writes = {
-            "update": lambda b: b.change("mx-a", title="Renamed", updated_at=stamp(NOW)),
-            # Beads leaves updated_at alone for the next four.
-            "comment": lambda b: b.change("mx-a", comments=[old, {"id": "c2", "text": "new", "created_at": stamp(NOW + 1)}],
-                                          comment_count=2),
-            "dependency": lambda b: b.change("mx-a", dependencies=[
-                {"issue_id": "mx-a", "depends_on_id": "mx-c", "type": "blocks", "created_at": stamp(NOW + 1)}]),
-            "label": lambda b: (b.change("mx-a", labels=["red", "blue"]),
-                                b.events.update({"mx-a": [{"event_type": "label_added", "created_at": stamp(NOW + 1)}]})),
-            # A new child or dependent raises a count on an issue that nobody wrote to.
-            "child": lambda b: (b.change("mx-a", dependent_count=7), b.save(b.load() + [issue("mx-a.1")])),
+            "update": lambda b: (b.change("mx-a", title="Renamed", notes="n", updated_at=later),
+                                 b.log("mx-a", "updated", new_value='{"title":"Renamed","notes":"n"}')),
+            "claim": lambda b: (b.change("mx-a", status="in_progress", assignee="me", started_at=later, updated_at=later),
+                                b.log("mx-a", "claimed", new_value='{"assignee":"me","status":"in_progress"}')),
+            "close": lambda b: (b.change("mx-a", status="closed", closed_at=later, close_reason="done", updated_at=later),
+                                b.log("mx-a", "closed", new_value="done")),
+            "comment": lambda b: b.change("mx-a", comments=[old, {"id": "c2", "text": "new", "created_at": later}]),
+            "label": lambda b: b.change("mx-a", labels=["red", "blue"]),
+            "label removed": lambda b: (b.change("mx-a", labels=["wide"]), b.log("mx-a", "label_removed", comment="Removed label: red")),
+            "dependency": lambda b: b.change("mx-a", dependencies=[{"depends_on_id": "mx-c", "type": "blocks", "created_at": later}]),
+            "dependency removed": lambda b: (b.change("mx-b", dependencies=[]),
+                                             b.log("mx-b", "dependency_removed", new_value="Removed dependency on mx-a")),
+            "child": child,
         }
         for name, write in writes.items():
             with self.subTest(name):
                 bridge = self.bridge()
+                bridge.change("mx-a", labels=["red", "wide"] if name == "label removed" else ["red"])
                 bridge.on_flatten = lambda: write(bridge)
                 result = maintenance.run(bridge, NOW)
                 self.assertEqual(result["status"], "flattened", result)
                 self.assertFalse(self.marker(bridge).exists())
 
-    def test_an_older_event_explains_nothing(self):
+    def test_new_parent_explains_the_old_one(self):
+        # bd update --parent leaves no event.
+        parent = lambda key: [{"depends_on_id": key, "type": "parent-child", "created_at": stamp(NOW)}]
+        for after, status in ((parent("mx-c"), "flattened"), ([], "failed")):
+            with self.subTest(status):
+                bridge = self.bridge()
+                bridge.change("mx-b", dependencies=parent("mx-a"))
+                bridge.on_flatten = lambda: bridge.change("mx-b", dependencies=after)
+                self.assertEqual(maintenance.run(bridge, NOW)["status"], status)
+
+    def test_a_write_excuses_only_what_it_changed(self):
+        later = stamp(NOW + 1)
+        old = {"id": "c1", "text": "hello", "created_at": stamp(NOW - 8000)}
+        losses = {
+            "label beside a new comment": lambda b: b.change(
+                "mx-a", labels=[], comments=[old, {"id": "c2", "text": "new", "created_at": later}]),
+            "label beside another label": lambda b: (b.change("mx-a", labels=["blue"]),
+                                                     b.log("mx-a", "label_added", comment="Added label: blue")),
+            "label beside another label's removal": lambda b: (b.change("mx-a", labels=[]),
+                                                               b.log("mx-a", "label_removed", comment="Removed label: bigred")),
+            "notes beside a new title": lambda b: (b.change("mx-a", title="New", notes="", updated_at=later),
+                                                   b.log("mx-a", "updated", new_value='{"title":"New"}')),
+            "comment beside an update": lambda b: (b.change("mx-a", title="New", comments=[], updated_at=later),
+                                                   b.log("mx-a", "updated", new_value='{"title":"New"}')),
+            "dependency beside another's removal": lambda b: (b.change("mx-a", dependencies=[]), b.log(
+                "mx-a", "dependency_removed", new_value="Removed dependency on mx-c")),
+        }
+        for name, lose in losses.items():
+            with self.subTest(name):
+                bridge = self.bridge()
+                bridge.change("mx-a", notes="keep", dependencies=[
+                    {"depends_on_id": key, "type": "blocks", "created_at": stamp(NOW - 8000)} for key in ("mx-c", "mx-d")])
+                bridge.on_flatten = lambda: lose(bridge)
+                self.assert_stopped(bridge, "mx-a")
+
+    def test_a_write_before_the_first_clone_explains_nothing(self):
+        # In the same second, so only the event itself tells them apart.
         bridge = self.bridge()
-        bridge.events = {"mx-a": [{"event_type": "label_added", "created_at": stamp(NOW - 60)}]}
+        bridge.log("mx-a", "label_removed", comment="Removed label: red")
+        bridge.change("mx-a", updated_at=stamp(NOW))
         bridge.on_flatten = lambda: bridge.change("mx-a", labels=[])
         self.assert_stopped(bridge, "mx-a")
 
-    def test_memory_must_survive_but_may_be_rewritten(self):
-        # A memory carries no time, so a rewritten one cannot be told from a write by an agent.
+    def test_changed_or_missing_memory_stops_further_runs(self):
         memory = {"_type": "memory", "key": "fact", "value": "old"}
-        for kept, status in (([{**memory, "value": "new"}], "flattened"), ([], "failed")):
-            with self.subTest(status):
+        for kept in ([{**memory, "value": "new"}], []):
+            with self.subTest(kept):
                 bridge = self.bridge()
                 bridge.save(bridge.load() + [memory])
                 bridge.on_flatten = lambda: bridge.save(bridge.load()[:2] + kept)
                 result = maintenance.run(bridge, NOW)
-                self.assertEqual(result["status"], status, result)
+                self.assertEqual(result["status"], "failed", result)
+                self.assertIn("memory fact", result["reason"])
 
     # Interrupted and failing runs
 
@@ -354,14 +407,16 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(maintenance.run(bridge, NOW + 1800)["status"], "small")
         self.assertEqual(bridge.ran("export"), 2)
 
-    def test_unreadable_export_leaves_the_comparison_for_the_next_run(self):
+    def test_uncommitted_changes_are_committed_before_the_flatten(self):
+        # bd flatten throws away what is in Dolt's working set.
         bridge = self.bridge()
-        run = bridge.run
-        bridge.run = lambda args, **k: (_ for _ in ()).throw(ValueError("no export")) if args[1] == "export" else run(args, **k)
-        self.assertEqual(maintenance.run(bridge, NOW)["status"], "failed")
-        bridge.run = run
-        bridge.save(bridge.load()[:1])
-        self.assertIn("mx-b", maintenance.run(bridge, NOW + 1800)["reason"])
+        self.assertEqual(maintenance.run(bridge, NOW)["status"], "flattened")
+        self.assertEqual([c[1:3] for c in bridge.commands[:2]], [["dolt", "commit"], ["flatten", "--force"]])
+        bridge = self.bridge()
+        bridge.run = lambda args, **k: (_ for _ in ()).throw(ValueError("read-only")) if args[1] == "dolt" else FakeBridge.run(bridge, args, **k)
+        result = maintenance.run(bridge, NOW)
+        self.assertEqual((result["status"], bridge.ran("flatten")), ("failed", 0))
+        self.assertIn("read-only", result["reason"])
 
     def test_copy_that_cannot_be_removed_does_not_fail_the_run(self):
         # bd's metrics writer can outlive the command and add a file while the copy is being removed.
@@ -377,7 +432,39 @@ class MaintenanceTests(unittest.TestCase):
             result = maintenance.run(bridge, NOW)
         self.assertEqual(result["status"], "flattened", result)
 
+    def test_retried_comparison_keeps_its_second_clone(self):
+        # A write between the two tries must not be able to hide what the first one would have found.
+        bridge = self.bridge()
+        run = bridge.run
+        bridge.on_flatten = lambda: bridge.change("mx-a", labels=[])
+        bridge.run = lambda args, **k: (_ for _ in ()).throw(ValueError("no export")) if args[1] == "export" else run(args, **k)
+        self.assertEqual(maintenance.run(bridge, NOW)["status"], "failed")
+        self.assertFalse(self.marker(bridge).exists())
+        bridge.run = run
+        bridge.change("mx-a", labels=["red"])
+        result = maintenance.run(bridge, NOW + 1800)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertIn("1 changed: mx-a", result["reason"])
+        self.assertTrue(self.marker(bridge).exists())
+
     # Backups
+
+    def test_recovered_comparison_leaves_two_backups(self):
+        bridge = self.bridge()
+        for turn in range(2):
+            bridge.resize(300 * MB)
+            self.assertEqual(maintenance.run(bridge, NOW + turn * 1800)["status"], "flattened")
+        bridge.resize(300 * MB)
+        gate = (bridge.ROOT / ".beads/embeddeddolt.gate.lock").open("a")
+        self.addCleanup(gate.close)
+        bridge.on_flatten = lambda: fcntl.flock(gate, fcntl.LOCK_SH)
+        with patch.object(maintenance, "GATE_WAIT", 0.1):
+            self.assertEqual(maintenance.run(bridge, NOW + 3600)["status"], "busy")
+        waiting = self.backups(bridge)
+        self.assertEqual(len(waiting), 3)
+        fcntl.flock(gate, fcntl.LOCK_UN)
+        self.assertEqual(maintenance.run(bridge, NOW + 5400)["status"], "small")
+        self.assertEqual(self.backups(bridge), waiting[1:])
 
     def test_keeps_two_automatic_backups_and_every_other_folder(self):
         bridge = self.bridge()
@@ -420,12 +507,12 @@ class MaintenanceTests(unittest.TestCase):
     def test_never_deletes_issues(self):
         bridge = self.bridge()
         maintenance.run(bridge, NOW)
-        self.assertEqual({command[1] for command in bridge.commands}, {"flatten", "export"})
+        self.assertEqual({command[1] for command in bridge.commands}, {"dolt", "flatten", "export"})
         tree = ast.parse(Path(maintenance.__file__).read_text())
         words = [node.value for call in ast.walk(tree) if isinstance(call, (ast.Call, ast.List, ast.Tuple))
                  for node in ast.walk(call) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
         self.assertIn("flatten", words)
-        self.assertFalse([w for w in words if {"gc", "prune", "purge", "delete", "compact"} & set(w.lower().split())])
+        self.assertFalse([w for w in words if {"gc", "prune", "purge", "delete", "compact"} & set(re.findall("[a-z]+", w.lower()))])
 
 
 @unittest.skipUnless(BD, "no bd: install Meridian.app or put bd on PATH")
@@ -480,6 +567,7 @@ class RealBeadsTests(unittest.TestCase):
             bd("label", "add", other, "red")
             bd("comment", other, "A comment that must survive")
             bd("close", child, "--reason", "done")
+            bd("--dolt-auto-commit", "batch", "create", "Not committed yet", "--silent")
             shape = lambda: sorted(bd("export", "--all").splitlines())
             before = shape()
             self.assertIn("A comment that must survive", "".join(before))
@@ -489,23 +577,58 @@ class RealBeadsTests(unittest.TestCase):
             self.assertEqual(shape(), before)
             self.assertEqual(len(json.loads(bd("history", other, "--json"))), 1)  # One commit is left.
 
-            # The writes agents make most, during a second run: none of them is a loss.
+            # The writes agents make, during a second run: none of them is a loss.
             for n in range(12):
                 bd("update", parent, "--append-notes", f"note {n}")
+            closing = bd("create", "Closing", "--silent")
             run = streams.run
 
             def busy(args, **kwargs):
                 if args[1] == "flatten":
                     bd("create", "Late child", "--parent", parent, "-t", "task", "--silent")
-                    bd("label", "add", other, "blue")
-                    bd("dep", "add", child, other, "--type", "related")
+                    bd("update", parent, "--title", "Renamed", "--append-notes", "late", "--set-metadata", "k=v", "-s", "blocked")
+                    bd("update", closing, "--claim")
+                    bd("close", closing, "--reason", "late")
+                    bd("reopen", child)
+                    bd("update", child, "--parent", closing)
                     bd("comment", child, "Late comment")
+                    bd("dep", "remove", other, child)
+                    bd("label", "remove", other, "red")
+                    bd("label", "add", other, "blue")
                 return run(args, **kwargs)
 
             with patch.object(streams, "run", busy):
                 result = self.maintain()
             self.assertEqual(result["status"], "flattened", result)
-            self.assertEqual(len(shape()), len(before) + 1)
+            self.assertEqual(result["compared"]["changed"], 4)
+
+    @unittest.skipUnless(shutil.which("dolt"), "no dolt, which changes the store behind bd's back")
+    def test_change_that_bd_did_not_make_stops_further_runs(self):
+        with self.store() as root:
+            bd, run = streams.bd, streams.run
+            title, label, comment, blocked, fine = (bd("create", t, "--silent") for t in ("Title", "Label", "Comment", "Blocked", "Fine"))
+            bd("label", "add", label, "red")
+            bd("comment", comment, "Text")
+            bd("dep", "add", blocked, fine)
+
+            def losing(args, **kwargs):
+                if args[1] == "flatten":
+                    for key in (label, comment, blocked, fine):
+                        bd("update", key, "--append-notes", "An honest write beside the loss")
+                    subprocess.run(["dolt", "sql", "-q", f"update issues set title='Lost' where id='{title}';"
+                                    f"delete from labels where issue_id='{label}'; delete from comments where issue_id='{comment}';"
+                                    f"delete from dependencies where issue_id='{blocked}'; call dolt_commit('-Am', 'loss')"],
+                                   cwd=root / ".beads/embeddeddolt/mx", check=True, capture_output=True,
+                                   env=dict(os.environ, HOME=str(root)))
+                return run(args, **kwargs)
+
+            with patch.object(streams, "run", losing):
+                result = self.maintain()
+            self.assertEqual(result["status"], "failed", result)
+            self.assertIn("4 changed: " + ", ".join(sorted((title, label, comment, blocked))), result["reason"])
+            self.assertEqual(result["compared"]["changed"], 5)
+            self.assertTrue((root / "beads-maintenance-failed.txt").exists())
+            self.assertEqual(self.maintain()["reason"], result["reason"])
 
 
 if __name__ == "__main__":

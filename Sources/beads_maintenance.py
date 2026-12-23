@@ -21,12 +21,15 @@ KEEP = 2
 GATE_WAIT = 300  # Waiting holds nobody up.
 # 3 s for 50 MB and up to 302 s for 1 GB on a busy Mac (scripts/probes). Killing bd flatten is safe; the store stays whole.
 FLATTEN_LIMIT = 600
-EXPORT_LIMIT = 300
+COMMAND_LIMIT = 300
 BACKUP = re.compile(r"beads-auto-\d{8}T\d{6}Z")
 PARTIAL = re.compile(BACKUP.pattern + r"\.partial")
-UNFINISHED = "unfinished"  # In a backup whose comparison is still due; holds the time of the first clone.
-# Counts of other issues' rows: a new child or dependent changes them without a write to this issue.
-DERIVED = ("dependency_count", "dependent_count", "comment_count")
+UNFINISHED = "unfinished"  # In a backup whose comparison is still due.
+COLLECTIONS = ("labels", "dependencies", "comments")
+# Not an issue's own content: counts of rows that belong to others, and the lease an agent's heartbeat renews.
+DERIVED = ("dependency_count", "dependent_count", "comment_count", "lease_expires_at", "heartbeat_at")
+# What a change of status sets besides the fields its event names.
+WITH_STATUS = {"status", "started_at", "closed_at", "close_reason"}
 
 
 class Busy(Exception):
@@ -61,8 +64,10 @@ def maintain(bridge, marker, now, result):
         shutil.rmtree(folder)
     # A run that ended before its comparison, such as in a power cut. Nothing else may happen before it is settled.
     for folder in folders(backups, BACKUP):
-        if (folder / UNFINISHED).exists() and not compare(bridge, folder, marker, result):
-            return
+        if (folder / UNFINISHED).exists():
+            if not compare(bridge, folder, marker, result):
+                return
+            rotate(backups)
     if result["before"] < QUIET_SIZE:
         result["status"] = "small"
         return
@@ -76,6 +81,8 @@ def maintain(bridge, marker, now, result):
     folder = back_up(bridge, backups, now, result)
     started, error = time.monotonic(), None
     try:
+        # bd flatten throws uncommitted changes away, such as those of a bd that was killed or runs in batch mode.
+        bd(bridge, bridge.ROOT, bridge.ROOT / ".beads", "dolt", "commit", timeout=COMMAND_LIMIT)
         bd(bridge, bridge.ROOT, bridge.ROOT / ".beads", "flatten", "--force", timeout=FLATTEN_LIMIT)
     except (ValueError, OSError, subprocess.SubprocessError) as failure:
         error = failure  # It may have changed the store all the same, so compare first.
@@ -90,12 +97,13 @@ def maintain(bridge, marker, now, result):
                             f"{result['after'] / 1e6:.0f} MB. No task changed. Meridian tries again later.")
     else:
         result["status"] = "flattened"
-    for old in folders(backups, BACKUP)[:-KEEP]:
+    rotate(backups)
+
+
+def rotate(backups):
+    settled = [folder for folder in folders(backups, BACKUP) if not (folder / UNFINISHED).exists()]
+    for old in settled[:-KEEP]:
         shutil.rmtree(old)
-
-
-def utc(now):
-    return datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
 
 
 def folders(backups, pattern):
@@ -163,17 +171,17 @@ def clone(source, target):
 def back_up(bridge, backups, now, result):
     backups.mkdir(mode=0o700, exist_ok=True)
     beads = bridge.ROOT / ".beads"
-    folder = backups / utc(now).strftime("beads-auto-%Y%m%dT%H%M%SZ")
+    moment = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
+    folder = backups / moment.strftime("beads-auto-%Y%m%dT%H%M%SZ")
     partial = folder.with_name(folder.name + ".partial")
     partial.mkdir(mode=0o700)
     try:
         with gate(bridge, result):
-            since = utc(now)
             clone(beads, partial / "before")
         for name in ("metadata.json", "config.yaml"):
             if (beads / name).exists():
                 shutil.copyfile(beads / name, partial / "before" / name)
-        (partial / UNFINISHED).write_text(since.strftime("%Y-%m-%dT%H:%M:%S"))
+        (partial / UNFINISHED).touch()
         partial.rename(folder)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
@@ -183,19 +191,20 @@ def back_up(bridge, backups, now, result):
 
 def compare(bridge, folder, marker, result):
     """Whether every issue from before is still in the live store. If not, it leaves the marker that stops all runs."""
-    shutil.rmtree(folder / "after", ignore_errors=True)
-    with gate(bridge, result):
-        clone(bridge.ROOT / ".beads", folder / "after")
-    since = (folder / UNFINISHED).read_text().strip()
+    after = folder / "after"
+    if not after.exists():  # A retry reads the same clone: a later write could hide what the first try would have found.
+        partial = folder / "after.partial"
+        shutil.rmtree(partial, ignore_errors=True)
+        with gate(bridge, result):
+            clone(bridge.ROOT / ".beads", partial)
+        partial.rename(after)
     # bd writes to whatever it opens, so it opens copies of the copies and the backup stays as it was.
-    with opened(bridge, folder, "before") as read:
-        before = export(read)
-    with opened(bridge, folder, "after") as read:
-        after = export(read)
-        missing = sorted(key for key in before if key not in after)
-        changed = [key for key in before if key in after and content(before[key]) != content(after[key])]
-        lost = sorted(key for key in changed if not written_since(read, before[key], after[key], since))
-    result["compared"] = dict(before=len(before), after=len(after), missing=len(missing), changed=len(changed),
+    with opened(bridge, folder, "before") as read_before, opened(bridge, folder, "after") as read_after:
+        old, new = export(read_before), export(read_after)
+        missing = sorted(key for key in old if key not in new)
+        changed = [key for key in old if key in new and content(old[key]) != content(new[key])]
+        lost = sorted(key for key in changed if unexplained(old[key], new[key], lambda: new_events(key, read_before, read_after)))
+    result["compared"] = dict(before=len(old), after=len(new), missing=len(missing), changed=len(changed),
                               unexplained=len(lost))
     if missing or lost:
         found = [f"{len(keys)} {verb}: {', '.join(keys[:5])}{' …' if len(keys) > 5 else ''}"
@@ -217,7 +226,7 @@ def opened(bridge, folder, name):
         clone(folder / name, beads)
         shutil.copyfile(folder / "before/metadata.json", beads / "metadata.json")
         (beads / "config.yaml").write_text("backup:\n  enabled: false\n")
-        yield lambda *args: bd(bridge, home, beads, *args, timeout=EXPORT_LIMIT)
+        yield lambda *args: bd(bridge, home, beads, *args, timeout=COMMAND_LIMIT)
     finally:
         shutil.rmtree(home, ignore_errors=True)  # What cannot go now goes with its backup.
 
@@ -235,23 +244,50 @@ def export(read):
 
 
 def content(record):
-    """An issue's own data. The order of its labels, dependencies and comments means nothing."""
-    return {key: sorted(json.dumps(item, sort_keys=True) for item in value) if isinstance(value, list) else value
-            for key, value in record.items() if value and key not in DERIVED}
+    """A record's own data. Labels, dependencies and comments are keyed, because their order means nothing."""
+    keyed = {
+        "labels": {label: label for label in record.get("labels") or []},
+        "dependencies": {(d["depends_on_id"], d["type"]): d for d in record.get("dependencies") or []},
+        "comments": {comment["id"]: comment for comment in record.get("comments") or []},
+    }
+    return {key: value for key, value in {**record, **keyed}.items() if value and key not in DERIVED}
 
 
-def written_since(read, before, after, since):
-    """Whether an agent's write after the first clone explains the difference. Beads stamps whole seconds."""
-    if "id" not in before:
-        return True  # A memory carries no time of its own.
-    # Beads cannot delete a comment.
-    comments = {comment["id"] for comment in after.get("comments") or []}
-    if any(comment["id"] not in comments for comment in before.get("comments") or []):
-        return False
-    stamps = [after.get("updated_at")]
-    # Comments, dependencies and labels leave updated_at alone.
-    stamps += [item.get("created_at") for key in ("comments", "dependencies") for item in after.get(key) or []]
-    if any(stamp and stamp[:19] >= since for stamp in stamps):
+def new_events(key, read_before, read_after):
+    """The issue's audit events that the first clone does not hold: the writes since."""
+    def events(read):
+        return json.loads(read("history", key, "--events", "--json") or "null") or []
+
+    known = {event["id"] for event in events(read_before)}
+    return [event for event in events(read_after) if event["id"] not in known]
+
+
+def unexplained(before, after, read_events):
+    """Whether something of an issue is gone or different without an agent's write that did just that.
+
+    An event names the fields it set, the label it removed or the other end of the dependency. Labels, dependencies and
+    comments that were only added are no loss.
+    """
+    old, new = content(before), content(after)
+    fields = {key for key in {**old, **new} if key not in COLLECTIONS and old.get(key) != new.get(key)}
+    labels, dependencies, comments = (
+        {key for key, value in old.get(name, {}).items() if new.get(name, {}).get(key) != value} for name in COLLECTIONS)
+    # bd update --parent leaves no event, but it puts the new parent in the old one's place.
+    if any(kind == "parent-child" for _, kind in set(new.get("dependencies", {})) - set(old.get("dependencies", {}))):
+        dependencies = {(key, kind) for key, kind in dependencies if kind != "parent-child"}
+    if comments or "id" not in before:  # Beads cannot delete a comment, and a memory has no events.
         return True
-    events = json.loads(read("history", before["id"], "--events", "--json") or "null") or []
-    return any(event["created_at"][:19] >= since for event in events)
+    if not (fields or labels or dependencies):
+        return False
+    written, notes = set(), set()
+    for event in read_events():
+        kind, value = event["event_type"], event.get("new_value") or ""
+        notes.add((kind, event.get("comment") or value))
+        with contextlib.suppress(ValueError):
+            named = json.loads(value)
+            written |= set(named) | {"updated_at"} if isinstance(named, dict) else set()
+        if kind in ("closed", "reopened") or "status" in written:
+            written |= WITH_STATUS | {"updated_at"}
+    return bool(fields - written
+                or any(("label_removed", f"Removed label: {label}") not in notes for label in labels)
+                or any(("dependency_removed", f"Removed dependency on {key}") not in notes for key, _ in dependencies))
