@@ -1324,25 +1324,40 @@ def terminals():
     return live
 
 
-def mark_vanished(db, keys):
+def mark_vanished(db, vanished):
     """Mark Working rows Offline when their terminal is neither registered nor running, if bridge.lock is free.
 
-    The caller read its rows and sockets without the lock, so a terminal may have started since."""
+    `vanished` holds (terminal, session, transcript) as the caller read them, without the lock: a row, transcript or
+    terminal that is new since then stays. Only these terminals are looked at, because other commands wait meanwhile."""
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")  # Never wait for SQLite while holding bridge.lock.
     with try_bridge_lock() as held:
         if not held:
             return
-        live = terminals() | legacy_sessions()
-        for key in keys:
-            if key not in live:
+        for key, session, transcript in vanished:
+            if not (answers(TERMINALS / key) or transcript and Path(transcript).is_file()):
                 db.execute("""UPDATE activity SET state='Offline',detail='Terminal is no longer registered.'
-                    WHERE id=? AND state='Working' AND (id NOT IN (SELECT id FROM workstream_terminals)
-                                                        OR id IN (SELECT id FROM closed_terminals))""", (key,))
+                    WHERE id=? AND session IS ? AND transcript IS ? AND state='Working'
+                      AND (id NOT IN (SELECT id FROM workstream_terminals)
+                           OR id IN (SELECT id FROM closed_terminals))""", (key, session, transcript))
+
+
+def replace_blockers(db, started, blocked):
+    """Save every blocked task as (stream, task, title, reason, action, prerequisites), unless a refresh that started
+    later has done so. Its time has a setting of its own, because it may have found no blocked task."""
+    db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    latest = float(manager_store.setting(db, "blockers_snapshot", 0))
+    if started < latest <= time.time():  # A time in the future is from before the clock was set back.
+        return
+    db.execute("DELETE FROM current_blockers")
+    db.executemany("INSERT OR REPLACE INTO current_blockers VALUES (?,?,?,?,?,?,?)", [(*row, started) for row in blocked])
+    manager_store.set_setting(db, "blockers_snapshot", repr(started))
 
 
 def streams(*, created=None):
     """Render the sidebar, or just a newly created issue while its terminal starts."""
+    started = time.time()  # Before the issues are read: they are at least this new.
     issues = [created] if created is not None else beads.issues(sys.modules[__name__])
     legacy = legacy_sessions()
     with database() as db:
@@ -1387,7 +1402,7 @@ def streams(*, created=None):
                 # Only a complete inventory can establish that a recorded worker disappeared.
                 if (created is None and state == 'Working' and key not in live
                         and (key not in providers or key in closed) and not (transcript and Path(transcript).is_file())):
-                    vanished.append(key)
+                    vanished.append((key, sid, transcript))
                 continue
             sessions[key] = sid
             runtime[key] = workstream_review.prompt_state(state, detail), detail
@@ -1418,15 +1433,14 @@ def streams(*, created=None):
             trace.record(f"blocker history failed type={type(exc).__name__}")
         prerequisites_closed = {}
         try:
-            now = time.time()
-            # Only a complete snapshot can replace other streams' prompt reminders.
-            if created is None:
-                db.execute("DELETE FROM current_blockers")
             parent_of = {i["id"]: i["parent"] for i in issues if i.get("parent") in parents}
+            blocked = []
             for task, title, reason, action, done in blocked_children([i for i in issues if i["id"] in parent_of], issues):
                 prerequisites_closed[task] = done
-                db.execute("INSERT OR REPLACE INTO current_blockers VALUES (?,?,?,?,?,?,?)",
-                           (parent_of[task], task, title, reason, action, json.dumps(done), now))
+                blocked.append((parent_of[task], task, title, reason, action, json.dumps(done)))
+            # Only a complete snapshot can replace other streams' prompt reminders.
+            if created is None:
+                replace_blockers(db, started, blocked)
         except sqlite3.Error as exc:
             trace.record(f"current blockers failed type={type(exc).__name__}")
         db.commit()

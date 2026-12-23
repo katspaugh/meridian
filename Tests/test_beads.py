@@ -195,7 +195,7 @@ class CacheTests(StoreTestCase):
                 self.assertEqual(beads.issues(self.bridge, fresh=True), [])
 
     def test_errors_and_other_output_raise_and_leave_no_cache(self):
-        for output in ('{"error": "x"}', "not JSON"):
+        for output in ('{"error": "x"}', "not JSON", "{}", "false", "0", '""'):
             with self.subTest(output=output):
                 self.bridge.rows = output
                 self.assertRaises(ValueError, beads.issues, self.bridge)

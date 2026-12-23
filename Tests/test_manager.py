@@ -18,6 +18,7 @@ ALLOW_PERMISSION = {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
 class Bridge:
     def __init__(self, root):
         self.ROOT = root
+        self.TERMINALS = root / "sockets"
         self.path = root / "activity.sqlite"
         self.rows = []
         self.connections = []
@@ -47,6 +48,14 @@ class Bridge:
             yield
         finally:
             self.locked = False
+
+    @contextlib.contextmanager
+    def try_bridge_lock(self):
+        with self.bridge_lock():
+            yield True
+
+    def answers(self, path):
+        return None
 
     def terminal_owner(self, key):
         return key

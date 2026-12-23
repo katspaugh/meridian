@@ -399,11 +399,26 @@ def _hooks_cannot_see(terminal):
     return provider == "codex" and state in ("Review", "Needs you") or state == "Offline" and provider != "shell"
 
 
+def _waiting(row):
+    """The terminals of a workstream with open tasks that only a sweep would notice."""
+    if row.get("state") == "Done" or all(task.get("status") == "closed" for task in row.get("tasks") or []):
+        return []
+    return [t for t in row.get("terminals") or [] if _hooks_cannot_see(t)]
+
+
+def _confirmed(bridge, rows):
+    """Whether the terminals that `rows` call Offline are. A launch saves its row before its terminal starts, so one
+    read halfway, without bridge.lock, looks Offline. False while the lock is busy: the next refresh decides."""
+    with bridge.try_bridge_lock() as held:
+        return held and not any(bridge.answers(bridge.TERMINALS / t["id"])
+                                for row in rows for t in _waiting(row) if t["state"] == "Offline")
+
+
 def signature(rows):
     picked = []
     for row in rows:
-        waiting = [t for t in row.get("terminals") or [] if _hooks_cannot_see(t)]
-        if row.get("state") != "Done" and waiting and any(task.get("status") != "closed" for task in row.get("tasks") or []):
+        waiting = _waiting(row)
+        if waiting:
             picked.append([str(row.get("id") or ""), _pairs(waiting, "id", "state"), _pairs(row.get("tasks"), "id", "status")])
     return _digest(sorted(picked)) if picked else ""
 
@@ -445,7 +460,8 @@ def state(bridge):
     elapsed = time.time() - _number(sweep_time)
     active = any(r.get('state') != 'Done' for r in rows)
     result["sweepDue"] = bool(not result["paused"] and active and elapsed >= SWEEP_INTERVAL
-                              and ((due and due != swept) or elapsed >= ROUTINE_SWEEP_INTERVAL))
+                              and (elapsed >= ROUTINE_SWEEP_INTERVAL
+                                   or (due and due != swept and _confirmed(bridge, folded))))
     import soul_bots
     with transaction(bridge) as db:
         result["bots"] = soul_bots.statuses(bridge, db, rows, result)

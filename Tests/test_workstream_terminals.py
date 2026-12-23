@@ -1634,6 +1634,123 @@ class RefreshLockTests(unittest.TestCase):
         streams.streams()
         self.assertEqual(self.state("term-gone"), "Offline")
 
+    def test_cleanup_keeps_others_waiting_only_briefly(self):
+        # Another command queues for bridge.lock at the moment the refresh has it, while a different terminal is slow.
+        self.listen("term-slow")
+        self.activity("term-gone")
+        waiter = subprocess.Popen([sys.executable, "-c", "import fcntl,sys,time; f=open(sys.argv[1],'a'); print(flush=True); "
+                                   "sys.stdin.readline(); t=time.monotonic(); fcntl.flock(f,fcntl.LOCK_EX); print(time.monotonic()-t)",
+                                   str(self.root / "bridge.lock")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(waiter.communicate)
+        waiter.stdout.readline()
+        real_lock, real_answers = streams.try_bridge_lock, streams.answers
+
+        @contextlib.contextmanager
+        def contended():
+            with real_lock() as held:
+                self.assertTrue(held)
+                waiter.stdin.write("\n")
+                waiter.stdin.flush()
+                yield held
+
+        def slow(path):
+            if path.name == "term-slow":
+                time.sleep(3)
+            return real_answers(path)
+        with patch.object(streams, "try_bridge_lock", contended), patch.object(streams, "answers", slow):
+            streams.streams()
+        self.assertLess(float(waiter.stdout.readline()), 1.5)
+        self.assertEqual(self.state("term-gone"), "Offline")
+
+    def test_vanished_worker_that_changed_since_stays_working(self):
+        transcript = self.root / "transcript.jsonl"
+        other = self.root / "other.jsonl"
+        other.write_text("")
+
+        def update(sql, *args):
+            with streams.database() as db:
+                db.execute("UPDATE activity SET " + sql, args)
+        changes = {"a new session": lambda: update("session='next'"),
+                   "another transcript": lambda: update("transcript=?", str(other)),
+                   "its transcript was written": lambda: transcript.write_text(""),
+                   "its terminal started": lambda: self.listen("term-1")}
+        for name, change in changes.items():
+            with self.subTest(name):
+                self.activity("term-1")
+                update("transcript=?", str(transcript))
+                real = streams.mark_vanished
+
+                def late(*args):
+                    change()
+                    return real(*args)
+                with patch.object(streams, "mark_vanished", late):
+                    streams.streams()
+                self.assertEqual(self.state("term-1"), "Working")
+                transcript.unlink(missing_ok=True)
+
+    def blocked(self, reason):
+        """The stream's one task, blocked for this reason, or being worked on."""
+        meta = dict(blocked_reason=reason) if reason else {}
+        return [self.stream, dict(id="mx-1.1", parent="mx-1", title="Step", status="blocked" if reason else "in_progress",
+                                  metadata=meta)]
+
+    def reminders(self):
+        with streams.database() as db:
+            return [row[0] for row in db.execute("SELECT reason FROM current_blockers")]
+
+    def test_older_refresh_does_not_replace_newer_blockers(self):
+        scan = streams.terminals
+        for older, newer in (("VPN", None), (None, "VPN"), ("VPN", "Key")):
+            with self.subTest(older=older, newer=newer):
+                finished = []
+
+                def overtaken():
+                    if not finished:
+                        finished.append(True)
+                        with patch.object(streams, "bd", return_value=json.dumps(self.blocked(newer))):
+                            streams.streams()
+                    return scan()
+                with patch.object(streams, "bd", return_value=json.dumps(self.blocked(older))), \
+                        patch.object(streams, "terminals", overtaken):
+                    streams.streams()
+                self.assertEqual(self.reminders(), [newer] if newer else [])
+
+    def test_blockers_recover_from_a_clock_set_back(self):
+        with patch.object(streams.time, "time", return_value=time.time() + 3600), \
+                patch.object(streams, "bd", return_value=json.dumps(self.blocked("VPN"))):
+            streams.streams()
+        streams.streams()
+        self.assertEqual(self.reminders(), [])
+
+    def test_a_terminal_caught_starting_does_not_make_a_sweep_due(self):
+        self.stream["metadata"]["provider"] = "claude"
+        self.activity("mx-1", "Ready")  # launch saves this before its terminal starts.
+        store = streams.manager_store
+        with streams.database() as db:
+            store.set_setting(db, "paused", "0")
+            store.set_setting(db, "sweep_signature", "earlier")
+            store.set_setting(db, "sweep_time", str(time.time() - 200))
+        real = streams.streams
+
+        def state(then=lambda: None):
+            def rows():
+                found = real()
+                self.assertEqual(found[0]["terminals"][0]["state"], "Offline")
+                then()
+                return found
+            with patch.object(streams, "streams", rows):
+                due = streams.manager.state(streams)["sweepDue"]
+            with streams.database() as db:
+                self.assertEqual(store.setting(db, "sweep_signature"), "earlier")
+            return due
+        with patch.object(streams, "bd", return_value=json.dumps(self.blocked(None))):
+            with self.subTest("the launch is still running"), self.lock_held_elsewhere():
+                self.assertIs(state(), False)
+            with self.subTest("really offline"):
+                self.assertIs(state(), True)
+            with self.subTest("the launch has finished"):
+                self.assertIs(state(lambda: self.listen("mx-1")), False)
+
     def test_slow_reads_do_not_block_other_writers(self):
         # Refreshes no longer wait for each other on bridge.lock, so a long write transaction would lock them out.
         self.stream["metadata"]["provider"] = "claude"

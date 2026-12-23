@@ -63,7 +63,9 @@ def children(bridge, parent):
 
 
 def _parse(output):
-    found = json.loads(output or "null") or []
+    found = json.loads(output or "null")
+    if found is None:
+        return []
     if not isinstance(found, list):
         raise ValueError("Beads did not return a list of issues.")
     return found
