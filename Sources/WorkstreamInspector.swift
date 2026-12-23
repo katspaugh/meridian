@@ -1,11 +1,17 @@
 import SwiftUI
 import MarkdownUI
 
+/// A place in one workstream's inspector to scroll to: "blocked" or a pull request's URL.
+struct InspectorDestination: Equatable {
+    let stream, anchor: String
+}
+
 struct WorkstreamInspector: View {
     let stream: Stream
     let terminal: WorkstreamTerminal?
     let busy: Bool
-    @Binding var blockerDestination: String?
+    @Binding var destination: InspectorDestination?
+    let status: StreamStatus
     /// The question this workstream was built from, or the workstream built from this question.
     let linked: [Stream]
     /// Build this, for a question workstream.
@@ -31,6 +37,7 @@ struct WorkstreamInspector: View {
     @State private var diffError = ""
 
     @State private var confirmingCompletion = false
+    @State private var showingAllChanges = false
     private var unfinishedTasks: [BeadsTask] { stream.tasks.filter { $0.status != "closed" } }
     private var openChildren: [Stream] { children.filter { $0.state != "Done" } }
     /// Most recently linked first, so the newest work stays above "Show more".
@@ -48,10 +55,14 @@ struct WorkstreamInspector: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            content.onChange(of: blockerDestination, initial: true) { _, destination in
-                guard destination == stream.id else { return }
-                proxy.scrollTo("blocked", anchor: .top)
-                blockerDestination = nil
+            content.onChange(of: destination, initial: true) { _, target in
+                guard let target, target.stream == stream.id else { return }
+                if changes.firstIndex(where: { $0.url.absoluteString == target.anchor }) ?? 0 >= WorkstreamChanges.limit {
+                    showingAllChanges = true
+                }
+                destination = nil
+                // The next pass has laid out a row that "Show more" was hiding.
+                Task { proxy.scrollTo(target.anchor, anchor: .top) }
             }
         }
     }
@@ -63,7 +74,8 @@ struct WorkstreamInspector: View {
                     VStack(alignment: .leading, spacing: 22) {
                         if !changes.isEmpty {
                             WorkstreamChanges(links: changes, pulls: pulls, streamID: stream.id,
-                                              terminal: stream.state != "Done" && viewingParent ? terminal : nil)
+                                              terminal: stream.state != "Done" && viewingParent ? terminal : nil,
+                                              showingAll: $showingAllChanges)
                             if stream.primary != nil {
                                 Button("Share for review…") { sharing = true }
                             }
@@ -100,7 +112,7 @@ struct WorkstreamInspector: View {
             Divider()
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    StatusDot(color: stateColor(stream.displayState))
+                    StatusDot(color: status.color)
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text(nowLine(context.date)).font(.callout.weight(.medium)).lineLimit(2)
                     }
@@ -210,13 +222,13 @@ struct WorkstreamInspector: View {
     }
 
     @ViewBuilder private var completionButton: some View {
-        if case .complete = stream.nextCue(pulls: pulls) {
+        if stream.readyToComplete(pulls: pulls) {
             // Tasks being done says nothing about sub-workstreams; open ones still need confirming.
             Button { if openChildren.isEmpty { toggleCompletion(false) } else { confirmingCompletion = true } } label: {
                 Label {
                     Text("Mark complete")
                 } icon: {
-                    Image(systemName: WorkstreamCue.complete.symbol)
+                    Image(systemName: "checkmark.seal.fill")
                         .symbolEffect(.breathe, isActive: !reduceMotion && !busy && controlActiveState == .key)
                 }
                 .frame(maxWidth: .infinity)
@@ -403,9 +415,9 @@ struct WorkstreamInspector: View {
 
     private func nowLine(_ date: Date) -> String {
         guard let terminal, terminal.state == "Working", let text = terminal.nowText, !text.isEmpty,
-              let started = terminal.nowStarted else { return stream.displayState }
+              let started = terminal.nowStarted else { return status.label }
         let seconds = max(0, Int(date.timeIntervalSince1970 - started))
-        return "\(stream.displayState) · \(text) · " + (seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m")
+        return "\(status.label) · \(text) · " + (seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m")
     }
 
     private func taskRow(_ task: BeadsTask) -> some View {

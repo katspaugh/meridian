@@ -123,6 +123,12 @@ class GitHubFollowUpTests(unittest.TestCase):
                     row = links.pull_details([URL])[URL]
                 self.assertEqual(row.get('waitingForReview', False), waiting)
 
+    def test_only_an_open_approved_pull_is_approved(self):
+        for fields, approved in [({'reviewDecision': 'APPROVED'}, True), ({'reviewDecision': 'REVIEW_REQUIRED'}, False),
+                                 ({'reviewDecision': 'APPROVED', 'state': 'MERGED'}, False)]:
+            with self.subTest(fields=fields):
+                self.assertEqual(links.summarize(json.loads(reply(**fields))).get('approved', False), approved)
+
     def test_unknown_viewer_does_not_hide_a_potential_personal_request(self):
         with patch.object(links, 'command_output', side_effect=[reply(reviewRequests=[{'login': 'sam'}]), '']):
             self.assertNotIn('waitingForReview', links.pull_details([URL])[URL])

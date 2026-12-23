@@ -109,6 +109,8 @@ def summarize(pull):
         # MERGEABLE, CONFLICTING, or UNKNOWN while GitHub is still computing it.
         summary['mergeable'] = pull['mergeable']
     if state == 'OPEN':
+        if pull.get('reviewDecision') == 'APPROVED':
+            summary['approved'] = True
         attention = []
         if pull.get('reviewDecision') == 'CHANGES_REQUESTED':
             attention.append('Changes requested')

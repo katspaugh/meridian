@@ -34,7 +34,7 @@ export default {
         child.stdin.end(JSON.stringify(message))
       })
     }
-    const report = (state, detail, prompt) => call("opencode-event", { state, detail, prompt })
+    const report = (state, detail, extra) => call("opencode-event", { state, detail, ...extra })
 
     // Standing rules with a scope, each once per conversation. Without one, no call starts a bridge process.
     async function rules(message) {
@@ -80,7 +80,7 @@ export default {
           switch (type) {
             case "session.inbox.enqueued":
               if (data.item.type === "user" && !pending.size)
-                await report("Working", "OpenCode received a prompt.", data.item.payload.text)
+                await report("Working", "OpenCode received a prompt.", { prompt: data.item.payload.text })
               break
             case "session.execution.started":
               pending.clear()
@@ -107,7 +107,7 @@ export default {
               await finish(reply.join("\n\n"))
               break
             case "session.execution.failed":
-              await report("Needs you", data.error.message || "OpenCode could not complete its turn.")
+              await report("Needs you", data.error.message || "OpenCode could not complete its turn.", { failed: true })
               break
             case "session.compaction.ended":
               await optional(rules({ compacted: session }))

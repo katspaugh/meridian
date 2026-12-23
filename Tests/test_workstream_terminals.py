@@ -180,10 +180,12 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.child.update(status="blocked", notes="Older progress notes", metadata={
             "blocked_reason": "No mixed-provider workstream",
             "unblock_action": "Add Claude beside Codex, then ask for verification",
+            "waiting_on": "owner",
         })
         task = streams.streams()[0]['tasks'][0]
         self.assertEqual(task['blockedReason'], "No mixed-provider workstream")
         self.assertEqual(task['unblockAction'], "Add Claude beside Codex, then ask for verification")
+        self.assertEqual(task['waitingOn'], "owner")
         self.child.update(status="in_progress", metadata={})
         task = streams.streams()[0]['tasks'][0]
         self.assertEqual(task['status'], "in_progress")
@@ -202,6 +204,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertIn('--set-metadata blocked_reason=', context)
         self.assertIn('--set-metadata unblock_action=', context)
         self.assertIn('--unset-metadata unblock_action', context)
+        self.assertIn('--set-metadata waiting_on=owner', context)
 
     def test_every_prompt_reminds_the_agent_of_blocked_tasks_until_they_are_cleared(self):
         key = self.register(provider="claude", sid="sid")
@@ -216,7 +219,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertIn("The VPN is disconnected", context)
             self.assertIn("Connect NordLayer, then tell the agent", context)
             self.assertIn("bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action "
-                          "--if-status blocked to resume it", context)
+                          "--unset-metadata waiting_on --if-status blocked to resume it", context)
         self.child.update(status="in_progress", metadata={})
         streams.streams()
         context = streams.agent_context(key, "UserPromptSubmit")
@@ -784,6 +787,36 @@ class WorkstreamTerminalsTests(unittest.TestCase):
     def subagent_state(self, key, agent):
         with streams.database() as db:
             return db.execute("SELECT state FROM agents WHERE stream=? AND agent=?", (key, agent)).fetchone()[0]
+
+    def test_only_the_error_an_agent_stopped_on_is_marked_failed(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+        self.live.add(key)
+        failed = lambda: next(t["failed"] for t in streams.streams()[0]["terminals"] if t["id"] == key)
+        self.run_hook(key, "sid", hook_event_name="StopFailure", error_details="Usage limit reached")
+        self.assertEqual(self.activity(key), ("Needs you", "Usage limit reached"))
+        self.assertTrue(failed())
+        self.run_hook(key, "sid", hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertEqual(self.activity(key)[0], "Needs you")
+        self.assertFalse(failed())
+        self.run_hook(key, "sid", hook_event_name="StopFailure")
+        self.assertTrue(failed())
+
+    def test_opencode_failure_is_marked_but_its_permission_request_is_not(self):
+        key = self.register(provider="opencode", state="Working", sid="ses")
+        self.live.add(key)
+        with streams.database() as db:
+            streams.manager_store.set_setting(db, "opencode_launch:" + key, "L")
+        for extra, expected in (({}, False), ({"failed": True}, True)):
+            streams.opencode_session.event(streams, key, "ses", "L", dict(state="Needs you", detail="Text", **extra))
+            terminal = next(t for t in streams.streams()[0]["terminals"] if t["id"] == key)
+            self.assertEqual((terminal["state"], terminal["failed"]), ("Needs you", expected))
+
+    def test_codex_failure_differs_from_its_question(self):
+        failed = streams.codex_session.failed
+        self.assertTrue(failed({"status": {"type": "systemError"}}, None))
+        self.assertTrue(failed({"status": {"type": "idle"}}, {"status": "failed"}))
+        self.assertFalse(failed({"status": {"type": "active", "activeFlags": ["waitingOnUserInput"]}}, {"status": "failed"}))
+        self.assertFalse(failed({"status": {"type": "idle"}}, {"status": "completed"}))
 
     def test_plain_tool_call_does_not_ask_for_attention(self):
         key = self.register(provider="claude", state="Working", detail="Claude is continuing.", sid="sid")

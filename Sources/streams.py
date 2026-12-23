@@ -91,6 +91,8 @@ def database():
     # The tasks the app shows as blocked right now, so each prompt can remind the agent without a slow Beads read.
     db.execute("""CREATE TABLE IF NOT EXISTS current_blockers (stream TEXT, task TEXT, title TEXT, reason TEXT, action TEXT,
         prerequisites TEXT, seen REAL, PRIMARY KEY(stream,task))""")
+    # The detail of each terminal's last error. It counts only while the terminal still shows that detail.
+    db.execute("CREATE TABLE IF NOT EXISTS agent_errors (id TEXT PRIMARY KEY, detail TEXT NOT NULL)")
     links.initialize(db)
     linear.initialize(db)
     subagents.initialize(db)
@@ -866,8 +868,8 @@ Keep all internal tasks directly under {key}. Use bd ready --parent {key} to cho
 Other terminals may share this workstream, folder, worktree, and task list. Check current task ownership before editing; do not overwrite another terminal's changes. Keep the parent title about the shared goal, not just your current assignment.
 Set a child in_progress when starting (bd update CHILD -s in_progress).
 Record discoveries as children and link dependencies with bd dep add BLOCKED PREREQUISITE.
-When marking a task blocked, always record both the specific missing condition and the concrete next action in the same command: bd update CHILD -s blocked --set-metadata blocked_reason="What prevents progress" --set-metadata unblock_action="Exactly what the user should do, where to do it, and how to tell the agent it is ready" --append-notes "Reason and next action". The app displays these fields under Why it’s blocked and To unblock. Use plain language, not internal IDs or vague requests to resolve the blocker. If another task or external event must finish, name it and say whether the user needs to act or just wait. For example: blocked_reason="No workstream has two different live providers to verify the overlapping icons" and unblock_action="In this workstream, use + beside the terminal tabs to add Claude alongside Codex, then tell the agent to verify the sidebar".
-Refresh both fields whenever the blocker changes. When resuming, clear them with bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action. Do not mark a task blocked merely because an optional check is pending if you can still make progress.
+When marking a task blocked, always record both the specific missing condition and the concrete next action in the same command: bd update CHILD -s blocked --set-metadata blocked_reason="What prevents progress" --set-metadata unblock_action="Exactly what the user should do, where to do it, and how to tell the agent it is ready" --set-metadata waiting_on=owner --append-notes "Reason and next action". The app displays these fields under Why it’s blocked and To unblock. Use waiting_on=owner only when the user must act now; it shows the workstream as Action needed. Use waiting_on=other while it waits for a review, a merge, a release or anyone else, even if the user acts afterwards. Use plain language, not internal IDs or vague requests to resolve the blocker. If another task or external event must finish, name it and say whether the user needs to act or just wait. For example: blocked_reason="No workstream has two different live providers to verify the overlapping icons" and unblock_action="In this workstream, use + beside the terminal tabs to add Claude alongside Codex, then tell the agent to verify the sidebar".
+Refresh all three fields whenever the blocker changes. When resuming, clear them with bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action --unset-metadata waiting_on. Do not mark a task blocked merely because an optional check is pending if you can still make progress.
 A blocked task stays blocked until you change it: closing its prerequisite, the owner fixing the problem, or a newer task replacing it does not clear it. When the owner says a blocker is resolved, a prerequisite closes, or the work moves to another task, resume the blocked task or close it with a reason in that same turn.
 Close finished children with bd close CHILD --reason "outcome and verification". Before handing back, reconcile the remaining tasks, including each blocked one, and leave enough notes to resume.
 When you open or change a PR (including pushing commits), or work with a GitHub or Linear issue, register its canonical URL with the workstream by running {link_command} URL. Resolve the PR URL with gh pr view when needed.
@@ -911,7 +913,7 @@ In these examples, replace bd with the command prefix above."""
 
 
 BLOCKERS_FRESH_SECONDS = 60
-RESUME_BLOCKED = "bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action --if-status blocked"
+RESUME_BLOCKED = "bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action --unset-metadata waiting_on --if-status blocked"
 
 
 def blocked_children(candidates, issues):
@@ -947,6 +949,15 @@ def blocked_reminder(blockers):
             "\nIf the owner's message, a closed prerequisite or your own work has removed a blocker, update that task now: "
             f"{RESUME_BLOCKED} to resume it, or, after bd show CHILD confirms it is still blocked, "
             "bd close CHILD --reason \"...\" when it is done or replaced by another task. Leave the others blocked.")
+
+
+def record_error(db, key, detail):
+    """Mark a "Needs you" written with this detail as an error the agent stopped on, not a question."""
+    db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
+
+
+# What providers show for an error without a message, also in rows written before errors were recorded.
+ERROR_DETAILS = ("Claude stopped with an error.", "Codex encountered an error.")
 
 
 def capture_handoff(key, session, detail, current=None):
@@ -1048,6 +1059,8 @@ def hook(key, sid, mode=""):
                 db.execute("UPDATE activity SET state=?,detail=?,transcript=COALESCE(?,transcript) WHERE id=? AND session=?",
                            (state, str(detail) if name == "Stop" else str(detail)[:2000], event.get("transcript_path"),
                             key, sid))
+                if name == "StopFailure":
+                    record_error(db, key, str(detail)[:2000])
                 if name == "Stop" and outcome.state == "Needs you":
                     linear.remember_stopped_question(db, key, sid, str(detail))
         if name in ("SessionStart", "UserPromptSubmit"):
@@ -1178,6 +1191,8 @@ def agy_event(event, result=...):
             return {}
         db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
         agy_session.show(db, key, state, detail, conversation)
+        if state == "Needs you":
+            record_error(db, key, str(detail))
     return {}
 
 
@@ -1340,6 +1355,7 @@ def streams(*, created=None):
         bots_paused = manager_store.paused(db, "reviewer", ROOT)
         primary = linear.cards(db)
         questions = linear.question_state(db)
+        errors = dict(db.execute("SELECT id,detail FROM agent_errors"))
         artifacts = {}
         for key, kind, label, url in db.execute("SELECT stream,kind,label,url FROM links ORDER BY kind DESC,rowid"):
             items = artifacts.setdefault(owners.get(key, key), [])
@@ -1352,6 +1368,7 @@ def streams(*, created=None):
                 {**{k: issue[k] for k in ("id", "title", "status")}, "notes": issue.get("notes") or "",
                  "blockedReason": (issue.get("metadata") or {}).get("blocked_reason"),
                  "unblockAction": (issue.get("metadata") or {}).get("unblock_action"),
+                 "waitingOn": (issue.get("metadata") or {}).get("waiting_on"),
                  "prerequisitesClosed": prerequisites_closed.get(issue["id"], [])}
             )
     rows = []
@@ -1368,6 +1385,7 @@ def streams(*, created=None):
                 state, detail = "Offline", "Start this terminal to continue."
             sid = sessions.get(tid)
             entries.append(dict(id=tid, title=title, provider=provider, state=state, detail=detail,
+                                failed=state == "Needs you" and (detail in ERROR_DETAILS or errors.get(tid) == detail),
                                 live=tid in live, terminalSocket=str(TERMINALS / tid) if tid in attached else None,
                                 session=sid, nowText=tools.get(tid, (None, '', None))[1] if state == 'Working' and tools.get(tid, (None,))[0] == sid else '',
                                 nowStarted=tools.get(tid, (None, '', None))[2] if state == 'Working' and tools.get(tid, (None,))[0] == sid else None,
@@ -1406,7 +1424,7 @@ def streams(*, created=None):
                          builtAs=issue["metadata"].get("builtAs"),
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),
                          parentStream=meta.get("parentStream"), epicBranch=meta.get("epicBranch"),
-                         queuedUpdates=0, subAttention=False))
+                         queuedUpdates=0))
     substreams.annotate(db, rows)
     return rows
 

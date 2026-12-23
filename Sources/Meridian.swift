@@ -14,12 +14,16 @@ struct WorkstreamTerminal: Decodable, Identifiable {
     let session, terminalSocket: String?
     let live, nativeView: Bool
     let agents: [Subagent]
+    /// The agent stopped with an error rather than to ask something.
+    var failed: Bool? = nil
 }
 
 struct BeadsTask: Decodable, Identifiable {
     let id, title, status: String
     let notes: String?
     let blockedReason, unblockAction: String?
+    /// "owner" when a blocked task waits for the owner, "other" when for anything else; nil on older tasks.
+    var waitingOn: String? = nil
 
     private func nonempty(_ value: String?) -> String? {
         let value = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -36,14 +40,6 @@ struct BeadsTask: Decodable, Identifiable {
         return nonempty(unblockAction) ?? "Ask the agent in this workstream what is missing and what you need to do to continue."
     }
 
-    // Older blockers only have a title. Use the recorded next step when one exists.
-    var isReviewWait: Bool {
-        let action = unblockAction ?? ""
-        let instruction = (action.isEmpty ? title : action).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let passive = ["wait for ", "waiting for ", "await ", "awaiting ", "no action "].contains { instruction.hasPrefix($0) }
-        let context = (title + " " + (blockedReason ?? "") + " " + instruction).lowercased()
-        return passive && (context.contains("review") || context.contains("approval"))
-    }
 }
 
 struct WorkstreamLink: Decodable, Identifiable {
@@ -80,18 +76,12 @@ struct Stream: Decodable, Identifiable {
     var epicBranch: String? = nil
     /// Sub-workstream updates waiting for this workstream's agent.
     var queuedUpdates = 0
-    /// A sub-workstream of this one needs the owner.
-    var subAttention = false
 
     var sidebarProviders: [String] {
         let providers = Set(terminals.filter { $0.live && $0.provider != "shell" }.map(\.provider))
         return providers.isEmpty ? [provider] : providers.sorted()
     }
 
-    var needsAttention: Bool {
-        state != "Done" && (state == "Needs you" || subAttention || tasks.contains { $0.status == "blocked" })
-    }
-    var displayState: String { needsAttention ? "Needs you" : state }
 }
 
 extension Stream {
@@ -99,7 +89,7 @@ extension Stream {
         case primary, linearQuestions, lastUserMessage, reviewHistory, kind, fromQuestion, builtAs
         case terminals, agents, tasks, links, pipeline, documents, provider, session, terminalSocket
         case sourceFolder, worktreeBranch, live, nativeView, id, title, folder, reference, state, detail, created
-        case parentStream, epicBranch, queuedUpdates, subAttention
+        case parentStream, epicBranch, queuedUpdates
     }
 
     /// A pipeline or document list the app cannot read is dropped, so it never fails the stream or the list.
@@ -135,7 +125,6 @@ extension Stream {
         parentStream = try container.decodeIfPresent(String.self, forKey: .parentStream)
         epicBranch = try container.decodeIfPresent(String.self, forKey: .epicBranch)
         queuedUpdates = try container.decodeIfPresent(Int.self, forKey: .queuedUpdates) ?? 0
-        subAttention = try container.decodeIfPresent(Bool.self, forKey: .subAttention) ?? false
     }
 }
 
@@ -149,7 +138,7 @@ func stateColor(_ state: String) -> Color {
     }
 }
 
-/// The sidebar's workstream sections. What needs you or is ready for review shows in each
+/// The sidebar's workstream sections. What each one needs shows in its
 /// workstream's status line.
 enum Inbox: String, CaseIterable {
     case active = "Workstreams", done = "Completed"
@@ -511,7 +500,7 @@ struct MainWindowView: View {
     @State private var mountedTerminals = MountedTerminals()
     @State private var mountedBots = MountedTerminals()
     @State private var expandedStreams: Set<String> = []
-    @State private var blockerDestination: String?
+    @State private var inspectorDestination: InspectorDestination?
     @State private var appearance: String?
     @AppStorage("inspectorVisible") private var inspectorVisible = true
     @AppStorage("botPanelVisible") private var botPanelVisible = true
@@ -563,8 +552,8 @@ struct MainWindowView: View {
 
     private func sidebarRow(_ stream: Stream) -> some View {
         let providers = stream.sidebarProviders
-        let cue = stream.nextCue(pulls: store.pulls)
-        let summary = "\(stream.title) · \(stream.isQuestion ? "Question · " : "")\(stream.agentNames) · \(cue?.label ?? stream.stateLabel)"
+        let status = stream.status(pulls: store.pulls, in: store.rows)
+        let summary = "\(stream.title) · \(stream.isQuestion ? "Question · " : "")\(stream.agentNames) · \(status.label)"
         return VStack(alignment: .leading, spacing: 3) {
             Button {
                 selectTerminal(stream, agent: nil)
@@ -607,14 +596,15 @@ struct MainWindowView: View {
             .accessibilityLabel(summary)
             .help(stream.title)
             Group {
-                if let cue {
-                    Button { follow(cue, in: stream) } label: { statusLine(cue.label, color: cue.statusColor) }
+                if status.isLink {
+                    Button { follow(status) } label: { statusLine(status.label, color: status.color) }
                         .buttonStyle(.plain).disabled(switching)
-                        .help(cue.help)
-                        .accessibilityLabel(stream.title + ", " + cue.title)
-                        .accessibilityHint(cue.help)
+                        .help(status.help)
+                        .accessibilityLabel(stream.title + ", " + status.label)
+                        .accessibilityHint(status.help)
                 } else {
-                    statusLine(stream.stateLabel, color: stateColor(stream.displayState))
+                    statusLine(status.label, color: status.color)
+                        .help(status.help)
                         .accessibilityHidden(true)
                 }
             }
@@ -637,17 +627,24 @@ struct MainWindowView: View {
             .padding(.horizontal, 8)
     }
 
-    private func follow(_ cue: WorkstreamCue, in stream: Stream) {
-        switch cue {
-        case let .input(terminal, agent):
+    private func follow(_ status: StreamStatus) {
+        guard let stream = store.rows.first(where: { $0.id == status.streamID }) else { return }
+        switch status.target {
+        case let .terminal(terminal, agent):
             rememberTerminal(terminal.id, in: stream)
             if agent != nil { expandedStreams.insert(stream.id) }
             selectTerminal(stream, agent: agent)
-        case .blocked, .complete:
-            inspectorVisible = true
-            if case .blocked = cue { blockerDestination = stream.id }
-            selectTerminal(stream, agent: nil)
+        case .task: showInspector("blocked", in: stream)
+        case let .pull(url): showInspector(url.absoluteString, in: stream)
+        case .none: showInspector(nil, in: stream)
         }
+    }
+
+    /// Opens the workstream with the inspector scrolled to `anchor`.
+    private func showInspector(_ anchor: String?, in stream: Stream) {
+        inspectorVisible = true
+        inspectorDestination = anchor.map { InspectorDestination(stream: stream.id, anchor: $0) }
+        selectTerminal(stream, agent: nil)
     }
 
     @ViewBuilder private func streamBranch(_ stream: Stream) -> some View {
@@ -683,20 +680,21 @@ struct MainWindowView: View {
 
     /// An unfinished sub-workstream nested under the workstream that manages it.
     private func subStreamRow(_ child: Stream) -> some View {
-        Button {
+        let status = child.status(pulls: store.pulls, in: store.rows)
+        return Button {
             selectTerminal(child, agent: nil)
         } label: {
             HStack(spacing: 8) {
                 AgentIcon(provider: child.provider).frame(width: 14, height: 14)
                 Text(child.title).lineLimit(1)
                 Spacer(minLength: 4)
-                StatusDot(color: stateColor(child.displayState), size: 6)
+                StatusDot(color: status.color, size: 6)
             }
             .padding(.vertical, 2).contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(switching)
-        .help(child.title + " · sub-workstream · " + child.stateLabel)
-        .accessibilityLabel(child.title + ", sub-workstream, " + child.stateLabel)
+        .help(child.title + " · sub-workstream · " + status.label)
+        .accessibilityLabel(child.title + ", sub-workstream, " + status.label)
         .listRowBackground(selectionFill(pane == .workstream && selection == child.id && agentSelection == nil))
     }
 
@@ -837,7 +835,7 @@ struct MainWindowView: View {
                             set: { if $0 { collapsedProjects.remove(project.id) } else { collapsedProjects.insert(project.id) } }
                         )) {
                             let showIdle = !query.isEmpty || showingIdle.contains(project.id)
-                            let idle = Set(project.streams.filter { $0.isIdle(pulls: store.pulls) && $0.id != selection }.map(\.id))
+                            let idle = Set(project.streams.filter { $0.isIdle(pulls: store.pulls, in: store.rows) && $0.id != selection }.map(\.id))
                             ForEach(project.streams.filter { showIdle || !idle.contains($0.id) }) { stream in streamBranch(stream) }
                             if !idle.isEmpty && query.isEmpty {
                                 Button(showIdle ? "Hide idle" : "Show \(idle.count) idle") {
@@ -893,7 +891,7 @@ struct MainWindowView: View {
                     WorkflowSidebarRow(store: workflow, selected: pane == .workflow) { openWorkflow(nil) }
                         .disabled(switching)
                 }
-                BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.displayState == "Working" }.map(\.id)),
+                BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.state == "Working" }.map(\.id)),
                            selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot,
                            addBot: { addingBot = true })
                     .disabled(switching)
@@ -1112,7 +1110,7 @@ struct MainWindowView: View {
 
                         ForEach(botEntries) { bot in
                             let visible = pane == .meridian && selectedBot?.id == bot.id
-                            ManagerView(store: manager, bot: bot, streams: store.rows, openStream: openFromOverview,
+                            ManagerView(store: manager, bot: bot, streams: store.rows, pulls: store.pulls, openStream: openFromOverview,
                                         openBlocker: openBlocker, appearance: appearance, visible: visible,
                                         focusRequest: botFocus)
                                 .id(bot.id)
@@ -1137,7 +1135,7 @@ struct MainWindowView: View {
                                 }
                                 .zIndex(3)
                             } else if let selectedBot, !liveBotIDs.contains(selectedBot.id) {
-                                ManagerView(store: manager, bot: selectedBot, streams: store.rows,
+                                ManagerView(store: manager, bot: selectedBot, streams: store.rows, pulls: store.pulls,
                                             openStream: openFromOverview, openBlocker: openBlocker,
                                             appearance: appearance, visible: true, focusRequest: botFocus)
                                     .id(selectedBot.id)
@@ -1345,7 +1343,7 @@ struct MainWindowView: View {
     private func openBlocker(_ stream: Stream, _ task: BeadsTask) {
         workstreamQuery = ""
         revealProject(of: stream)
-        follow(.blocked(task), in: stream)
+        showInspector("blocked", in: stream)
     }
 
     private func openFromOverview(_ stream: Stream) {
@@ -1375,7 +1373,8 @@ struct MainWindowView: View {
 
     private func inspector(_ stream: Stream) -> some View {
         WorkstreamInspector(stream: stream,
-                            terminal: selectedTerminal(stream), busy: store.busy, blockerDestination: $blockerDestination,
+                            terminal: selectedTerminal(stream), busy: store.busy, destination: $inspectorDestination,
+                            status: stream.status(pulls: store.pulls, in: store.rows),
                             linked: store.rows.filter { $0.id == stream.fromQuestion || $0.id == stream.builtAs
                                 || ($0.fromQuestion != nil && $0.fromQuestion == stream.id) },
                             buildThis: stream.isQuestion ? { buildFromQuestion(stream) } : nil,

@@ -15,6 +15,7 @@ struct ManagerView: View {
     @ObservedObject var store: ManagerStore
     let bot: SoulBot
     let streams: [Stream]
+    let pulls: [String: PullRequest]
     let openStream: (Stream) -> Void
     let openBlocker: (Stream, BeadsTask) -> Void
     let appearance: String?
@@ -189,11 +190,11 @@ struct ManagerView: View {
         .card()
     }
 
-    /// Blocked tasks in workstreams the cards above don't cover, waiting on you rather than on a reviewer.
+    /// Blocked tasks in workstreams the cards above don't cover, that wait for you to act.
     @ViewBuilder private var otherBlockers: some View {
         let covered = Set(asks.map(\.stream))
         let blocked = streams.filter { $0.state != "Done" && !covered.contains($0.id) }.flatMap { stream in
-            stream.tasks.filter { $0.status == "blocked" && !$0.isReviewWait }.map { (stream: stream, task: $0) }
+            stream.tasks.filter { $0.needsOwner }.map { (stream: stream, task: $0) }
         }
         if !blocked.isEmpty {
             DisclosureGroup(isExpanded: $otherBlockersExpanded) {
@@ -229,7 +230,7 @@ struct ManagerView: View {
     private func streamLabel(_ id: String) -> some View {
         let stream = stream(id)
         return HStack(spacing: 5) {
-            if let stream { Circle().fill(stateColor(stream.displayState)).frame(width: 6, height: 6) }
+            if let stream { Circle().fill(stream.status(pulls: pulls, in: streams).color).frame(width: 6, height: 6) }
             Text(stream?.title ?? id).lineLimit(1)
         }
     }

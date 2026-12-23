@@ -15,11 +15,11 @@ private func stream(_ extra: [String: Any]) throws -> Meridian.Stream {
     let question = try stream(["kind": "question", "builtAs": "mx-b"])
     #expect(question.isQuestion)
     #expect(question.builtAs == "mx-b")
-    #expect(question.stateLabel == "Answered")
+    #expect(question.status(pulls: [:]).label == "Answered")
     let build = try stream(["kind": "build", "fromQuestion": "mx-q"])
     #expect(!build.isQuestion)
     #expect(build.fromQuestion == "mx-q")
-    #expect(build.stateLabel == "Ready for review")
+    #expect(build.status(pulls: [:]).label == "Idle")
     // Lists from before question streams have no kind.
     #expect(try !stream([:]).isQuestion)
 }

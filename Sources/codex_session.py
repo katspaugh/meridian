@@ -91,13 +91,18 @@ def endpoint(directory, key):
     return directory / ("codex-" + hashlib.sha256(key.encode()).hexdigest()[:16] + ".sock")
 
 
+def failed(thread, turn):
+    kind = thread["status"]["type"]
+    return kind == "systemError" or bool(turn) and turn["status"] == "failed" and kind != "active"
+
+
 def status(thread, turn):
     state = thread["status"]
     if "waitingOnApproval" in state.get("activeFlags", []):
         return "Needs you", "Codex is waiting for approval."
     if "waitingOnUserInput" in state.get("activeFlags", []):
         return "Needs you", "Codex has a question."
-    if state["type"] == "systemError" or (turn and turn["status"] == "failed" and state["type"] != "active"):
+    if failed(thread, turn):
         return "Needs you", ((turn or {}).get("error") or {}).get("message") or "Codex encountered an error."
     if state["type"] == "active":
         return "Working", "Codex is working on your request."
@@ -212,6 +217,8 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
         else:
             previous = identity
             db.execute("UPDATE activity SET session=?,state=?,detail=? WHERE id=?", (identity,state,detail,key))
+            if state == "Needs you" and not thread["status"].get("activeFlags") and failed(thread, latest):
+                db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
         if new_turn and latest:
             for item in latest["items"]:
                 if item["type"] == "agentMessage":

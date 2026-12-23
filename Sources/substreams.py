@@ -656,13 +656,11 @@ def hook_outcome(bridge, key, sid, event):
 
 
 def annotate(db, rows):
-    """Parent rows wait on, and draw attention from, their sub-workstreams."""
+    """Parent rows wait on their sub-workstreams."""
     counts = dict(db.execute("SELECT parent, count(*) FROM substream_events WHERE delivered IS NULL GROUP BY parent"))
     for row in rows:
         kids = [r for r in rows if r.get("parentStream") == row["id"] and r["state"] != "Done"]
         row["queuedUpdates"] = counts.get(row["id"], 0)
-        row["subAttention"] = any(k["state"] == "Needs you" or k.get("subAttention")
-                                  or any(t.get("status") == "blocked" for t in k.get("tasks") or []) for k in kids)
         if row["state"] not in ("Review", "Ready"):
             continue
         working = sum(1 for k in kids if k["state"] == "Working")

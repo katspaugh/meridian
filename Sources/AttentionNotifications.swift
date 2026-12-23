@@ -178,7 +178,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
                 guard let (stream, reason, terminalID) = requests[id] else { continue }
                 let content = UNMutableNotificationContent()
                 content.title = stream.title
-                content.subtitle = "Needs you"
+                content.subtitle = stream.terminals.contains { $0.id == id && $0.failed == true } ? "Agent error" : "Needs you"
                 content.body = reason
                 content.threadIdentifier = stream.id
                 content.userInfo = ["stream": stream.id, "terminal": terminalID]

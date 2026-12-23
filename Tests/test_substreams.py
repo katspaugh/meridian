@@ -1016,7 +1016,7 @@ class RowTests(EventCase):
         with streams.bridge_lock():
             return {row["id"]: row for row in streams.streams()}
 
-    def test_rows_mark_parent_waiting_and_child_attention(self):
+    def test_rows_mark_parent_waiting_and_queued_updates(self):
         self.live.update({self.epic, self.child})
         self.set_state(self.epic, "Review")
         self.set_state(self.child, "Working")
@@ -1025,13 +1025,11 @@ class RowTests(EventCase):
         self.assertEqual(rows[self.epic]["parentStream"], None)
         self.assertEqual(rows[self.epic]["state"], "Working")
         self.assertEqual(rows[self.epic]["detail"], "Waiting on 1 sub-workstream")
-        self.assertFalse(rows[self.epic]["subAttention"])
         self.set_state(self.child, "Needs you")
         with streams.database() as db:
             substreams.queue(db, self.epic, self.child, "stopped", "Question.")
             substreams.queue(db, self.epic, self.child, "stopped", "Another.")
         rows = self.rows()
-        self.assertTrue(rows[self.epic]["subAttention"])
         self.assertEqual(rows[self.epic]["queuedUpdates"], 2)
         self.assertEqual(rows[self.epic]["detail"], "2 updates for the manager")
 

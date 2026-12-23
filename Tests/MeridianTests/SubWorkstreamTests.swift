@@ -3,13 +3,13 @@ import Testing
 @testable import Meridian
 
 private func row(_ id: String, parent: String? = nil, state: String = "Working", created: String = "",
-                 subAttention: Bool = false) -> Meridian.Stream {
-    Meridian.Stream(terminals: [], agents: [], tasks: [], links: [], pipeline: nil,
+                 tasks: [BeadsTask] = []) -> Meridian.Stream {
+    Meridian.Stream(terminals: [], agents: [], tasks: tasks, links: [], pipeline: nil,
                     documents: [], provider: "claude", session: nil, terminalSocket: nil,
                     sourceFolder: nil, worktreeBranch: nil, primary: nil, linearQuestions: nil,
                     live: false, nativeView: false, id: id, title: id, folder: "/tmp",
                     reference: "", state: state, detail: "", created: created,
-                    parentStream: parent, subAttention: subAttention)
+                    parentStream: parent)
 }
 
 @Test func topLevelExcludesChildren() {
@@ -32,10 +32,18 @@ private func row(_ id: String, parent: String? = nil, state: String = "Working",
     #expect(rows.sidebarRoots.filter(Inbox.active.includes).map(\.id) == ["epic"])
 }
 
-@Test func parentNeedsAttentionWhenChildDoes() {
-    #expect(row("epic", subAttention: true).needsAttention)
-    #expect(!row("epic").needsAttention)
-    #expect(!row("epic", state: "Done", subAttention: true).needsAttention)
+@Test func parentShowsAChildsRequestButNotItsWait() {
+    func child(_ waitingOn: String) -> Meridian.Stream {
+        row("part", parent: "epic", state: "Ready", tasks: [
+            BeadsTask(id: "1", title: "Capture", status: "blocked", notes: nil, blockedReason: nil, unblockAction: nil,
+                      waitingOn: waitingOn)])
+    }
+    let epic = row("epic", state: "Review"), done = row("epic", state: "Done"), busy = row("epic")
+    #expect(epic.status(pulls: [:], in: [epic, child("owner")]).label == "Action needed")
+    #expect(epic.status(pulls: [:], in: [epic, child("owner")]).streamID == "part")
+    #expect(epic.status(pulls: [:], in: [epic, child("other")]).label == "Idle")
+    #expect(done.status(pulls: [:], in: [done, child("owner")]).label == "Completed")
+    #expect(busy.status(pulls: [:], in: [busy, child("owner")]).label == "Working")
 }
 
 @Test func bridgeRunsAsTheOwnerEvenWhenLaunchedFromAnAgentTerminal() {

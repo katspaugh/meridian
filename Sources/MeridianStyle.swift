@@ -68,44 +68,7 @@ struct ThinMeter: View {
     }
 }
 
-extension WorkstreamCue {
-    /// The short status shown under a workstream in the sidebar.
-    var label: String {
-        switch self {
-        case .input: return "Needs input"
-        case .blocked: return "Blocked"
-        case .complete: return "Ready to complete"
-        }
-    }
-
-    var statusColor: Color {
-        switch self {
-        case .input: return .orange
-        case .blocked: return .red
-        case .complete: return .green
-        }
-    }
-}
-
 extension Stream {
-    /// The status line for a workstream without a pending cue.
-    var stateLabel: String {
-        switch displayState {
-        case "Needs you": return "Needs input"
-        case "Review": return isQuestion ? "Answered" : "Ready for review"
-        case "Working": return "Working"
-        case "Done": return "Completed"
-        case "Ready": return "Idle"
-        default: return displayState
-        }
-    }
-
-    /// An agent at its prompt with nothing to do or review. Offline and queued streams stay visible.
-    func isIdle(pulls: [String: PullRequest]) -> Bool {
-        displayState == "Ready" && nextCue(pulls: pulls) == nil
-            && !agents.contains { $0.state == "Working" || $0.state == "Needs you" }
-    }
-
     var agentNames: String {
         sidebarProviders.map { provider in
             switch provider {

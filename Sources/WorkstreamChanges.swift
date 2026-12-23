@@ -7,7 +7,8 @@ struct PullRequest: Decodable {
     let title, state, head: String?
     let failures: [FailedCheck]?
     let attention: [String]?
-    let waitingForReview, viewerIsAuthor: Bool?
+    let waitingForReview, viewerIsAuthor, approved: Bool?
+    let mergeable: String?
     let additions, deletions, checks, finished, failed: Int?
 }
 
@@ -32,17 +33,17 @@ struct WorkstreamChanges: View {
     let streamID: String
     let terminal: WorkstreamTerminal?
 
-    @State private var showingAll = false
-    private let limit = 5
+    @Binding var showingAll: Bool
+    static let limit = 5
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionLabel(links.count == 1 ? "Pull request" : "Pull requests", count: links.count == 1 ? nil : links.count)
-            ForEach(showingAll ? links : Array(links.prefix(limit))) { link in
+            ForEach(showingAll ? links : Array(links.prefix(Self.limit))) { link in
                 PullRequestRow(link: link, pull: pulls[link.url.absoluteString], streamID: streamID, terminal: terminal)
-                    .padding(12).card()
+                    .padding(12).card().id(link.url.absoluteString)
             }
-            if links.count > limit {
+            if links.count > Self.limit {
                 Button(showingAll ? "Show less" : "Show more") { showingAll.toggle() }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
             }

@@ -484,7 +484,7 @@ private struct MountedBotDeckView: View {
                 ManagerView(
                     store: store,
                     bot: bot,
-                    streams: [],
+                    streams: [], pulls: [:],
                     openStream: { _ in },
                     openBlocker: { _, _ in },
                     appearance: "",
