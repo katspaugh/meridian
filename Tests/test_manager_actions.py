@@ -32,7 +32,6 @@ class Bridge(test_manager.Bridge):
     def __init__(self, test):
         super().__init__(test.root)
         self.test = test
-        self.TERMINALS = test.root / "sockets"
         self.live = set()
         self.launched = []
         self.launch_error = None
@@ -322,6 +321,11 @@ class SignatureTests(Fixture):
         self.rows[0]["state"] = "Review"
         self.assertIs(manager.state(self.bridge)["briefingStale"], True)
 
+    def test_hourly_sweep_does_not_wait_for_the_lock(self):
+        self.rows = [self.stream(tasks=[])]
+        with patch.object(self.bridge, "try_bridge_lock", lambda: contextlib.nullcontext(False)):
+            self.assertIs(manager.state(self.bridge)["sweepDue"], True)
+
     def test_what_qualifies_for_a_sweep(self):
         codex_waiting = self.terminal("c1", "codex", "Needs you")
         claude_offline = self.terminal("t2", "claude", "Offline")
@@ -403,9 +407,9 @@ class SignatureTests(Fixture):
             store.set_setting(db, "paused", "0")
         self.assertIs(manager.state(self.bridge)["sweepDue"], True)
 
-    def test_state_takes_one_snapshot_under_the_lock(self):
+    def test_state_takes_one_snapshot_without_the_lock(self):
         self.assertIs(manager.state(self.bridge)["briefingStale"], True)
-        self.assertEqual(self.bridge.locked_during_streams, [True])
+        self.assertEqual(self.bridge.locked_during_streams, [False])
         self.assertTrue(all(test_manager.Fixture.closed(db) for db in self.bridge.connections))
 
 

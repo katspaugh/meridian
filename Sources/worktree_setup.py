@@ -72,7 +72,7 @@ def fetch_default(repository):
 
 def refresh(folder):
     """Fetch the default branch of the checkout that holds `folder` ahead of `base`. Callers run this before
-    taking bridge.lock, which the app's refresh and every agent hook wait on, so a slow remote stalls nothing."""
+    taking bridge.lock, which every other command and agent hook waits on, so a slow remote stalls nothing."""
     top = output(folder, "rev-parse", "--show-toplevel") if Path(folder).is_dir() else None
     if top:
         repository = Path(top).resolve()

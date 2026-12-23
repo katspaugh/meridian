@@ -16,6 +16,7 @@ import workstream_links
 
 class Workspace:
     __file__ = "/test app/streams.py"
+    ROOT = Path("/test home without a Beads store")
 
     def __init__(self):
         self.db = sqlite3.connect(":memory:")

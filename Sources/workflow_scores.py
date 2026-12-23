@@ -9,10 +9,10 @@ Definitions follow docs/superpowers/specs/2026-12-08-workflow-view-design.md, se
   in the period after a rejection before it is never a first pass.
 - `handoffs` is the number of episodes: each is one piece of work handed to review, however many rounds it took.
 """
-import json
 from pathlib import Path
 import time
 
+import beads
 import manager_reviews
 import manager_store
 import pipeline_tracker as tracker
@@ -41,10 +41,8 @@ def summary(bridge, period, project, now=None):
     # On a fresh data directory bd may print nothing, null or other non-list JSON, or exit non-zero (ValueError from the bridge's
     # run, OSError when bd cannot start). Each means no streams yet; review history still counts.
     try:
-        issues = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json") or "null") or []
+        issues = beads.issues(bridge)
     except (ValueError, OSError):
-        issues = []
-    if not isinstance(issues, list):
         issues = []
     parents = {i["id"]: i for i in issues if isinstance(i, dict) and "id" in i and not i.get("parent")
                and isinstance(i.get("metadata"), dict) and i["metadata"].get("folder")}

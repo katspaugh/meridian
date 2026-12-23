@@ -1,7 +1,7 @@
 """Local workflow history the app otherwise keeps only in memory: when a workstream's pull requests merged."""
-import json
 import time
 
+import beads
 import manager_store
 import pipeline_tracker as tracker
 import workstream_links as links
@@ -40,11 +40,11 @@ def reference_streams(bridge):
     """{canonical GitHub URL: streams} from Beads external references. A stream opened from a PR may have
     no links row yet: the sidebar refresh copies the reference into links later."""
     try:
-        issues = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json") or "null")
+        issues = beads.issues(bridge)
     except (ValueError, OSError):
         return {}
     found = {}
-    for issue in issues if isinstance(issues, list) else []:
+    for issue in issues:
         if (not isinstance(issue, dict) or issue.get("parent") or not issue.get("id")
                 or not isinstance(issue.get("metadata"), dict) or not issue["metadata"].get("folder")):
             continue

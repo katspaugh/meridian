@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 
+import beads
 import manager
 import manager_store
 import workstream_links as links
@@ -66,7 +67,7 @@ def default_branch(folder):
 def create(bridge, parent, title, brief, provider=None, terminal=None):
     """Start a sub-workstream of `parent`. Returns its key and warnings for the parent agent.
 
-    Fetches and pushes run without bridge.lock, which the app's refresh and every hook wait on;
+    Fetches and pushes run without bridge.lock, which every other command and hook waits on;
     the cap check, the new workstream and its launch hold it."""
     issue, _ = bridge.terminal_issue(parent, allow_closed=True)
     if issue["id"] != parent or issue["status"] == "closed":
@@ -159,7 +160,7 @@ def guide(bridge, key, session_start, *, metadata=None):
         return text
     text += duties(bridge, key)
     if session_start:
-        issues = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []
+        issues = beads.issues(bridge)
         lines = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children(issues, key) if c["status"] != "closed"]
         with bridge.database() as db:
             count = queued(db, key)
@@ -199,7 +200,7 @@ def set_epic(bridge, parent, branch):
     if git(root, "fetch", "--quiet", "--no-tags", "origin", f"+{branch}:refs/remotes/origin/{branch}",
            check=False).returncode:
         raise ValueError(f"Cannot find {branch} on origin. Push it first.")
-    issues = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []
+    issues = beads.issues(bridge)
     open_keys = {c["id"] for c in children(issues, parent) if c["status"] != "closed"}
     with bridge.database() as db:
         others = sorted(s for s, epic in db.execute("SELECT stream,epic FROM substream_links WHERE parent=?", (parent,))
@@ -466,7 +467,7 @@ def poll_pulls(bridge):
     with bridge.database() as db:
         rows = db.execute("SELECT stream,parent,epic FROM substream_links ORDER BY rowid").fetchall()
     if rows:
-        issues = {i["id"]: i for i in json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []}
+        issues = {i["id"]: i for i in beads.issues(bridge)}
         for stream, parent, epic in rows:
             item = issues.get(stream)
             if not item or item["status"] == "closed":
@@ -658,12 +659,15 @@ def hook_outcome(bridge, key, sid, event):
 def annotate(db, rows):
     """Parent rows wait on their sub-workstreams."""
     counts = dict(db.execute("SELECT parent, count(*) FROM substream_events WHERE delivered IS NULL GROUP BY parent"))
+    kids = {}
     for row in rows:
-        kids = [r for r in rows if r.get("parentStream") == row["id"] and r["state"] != "Done"]
+        if row.get("parentStream"):
+            kids.setdefault(row["parentStream"], []).append(row)
+    for row in rows:
         row["queuedUpdates"] = counts.get(row["id"], 0)
         if row["state"] not in ("Review", "Ready"):
             continue
-        working = sum(1 for k in kids if k["state"] == "Working")
+        working = sum(1 for k in kids.get(row["id"], []) if k["state"] == "Working")
         if working:
             row["state"] = "Working"
             row["detail"] = f"Waiting on {working} sub-workstream" + ("" if working == 1 else "s")
@@ -714,7 +718,7 @@ def status(bridge, parent):
 
 
 def check_cap(bridge, parent):
-    issues = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []
+    issues = beads.issues(bridge, fresh=True)
     if len([c for c in children(issues, parent) if c["status"] != "closed"]) >= LIMIT:
         raise ValueError(f"This workstream already has {LIMIT} active sub-workstreams. Merge or close one first.")
 
