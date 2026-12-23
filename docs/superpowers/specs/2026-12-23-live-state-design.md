@@ -62,7 +62,7 @@ Two causes:
 
 New module `Sources/beads.py`.
 
-**Change signal.** Every `bd` write (create, update, dep, close) rewrote `embeddeddolt/<db>/.dolt/noms/manifest` and grew the journal beside it. Reads (`list`, `show`, `ready`) changed neither. `last-touched` changes on reads, so it is not a signal. The signature is the manifest's bytes plus the name, size and mtime of each file directly in `noms/`.
+**Change signal.** Every `bd` write (create, update, dep, close) rewrote `embeddeddolt/<db>/.dolt/noms/manifest` with a new root hash and grew the journal beside it. Reads (`list`, `show`, `ready`) change neither the content nor the size, but once a journal exists they rewrite both files, so modification times are not a signal. `last-touched` changes on reads too. The signature is the manifest's bytes plus the name and size of each file directly in `noms/`, without the temporary `nbs_manifest_*` files that every command creates.
 
 This is an undocumented detail of Dolt, so:
 

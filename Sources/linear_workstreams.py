@@ -12,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
+import beads
 import manager_store
 import worktree_setup
 
@@ -298,7 +299,8 @@ def command(bridge, action, args, api, *, start=False):
             # A new workstream fetches origin's default branch; do it before bridge.lock.
             worktree_setup.refresh(Path(args[1]).expanduser())
         with bridge.bridge_lock():
-            rows = json.loads(bridge.bd("list", "--all", "--limit", "0", "--json")) or []
+            # A stream another process just created must be found, or this one starts a second.
+            rows = beads.issues(bridge, fresh=True)
             # Once hydrated, a legacy bare reference is bound to an immutable issue ID.
             with bridge.database() as db:
                 known = {key: json.loads(raw)["id"] for key, raw in db.execute("SELECT stream,current FROM linear_primary")}

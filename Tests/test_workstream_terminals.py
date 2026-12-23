@@ -1,8 +1,10 @@
 """Runtime isolation and compatibility checks; never start a real agent."""
+import concurrent.futures
 import contextlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 from pathlib import Path
 import sys
@@ -1492,6 +1494,189 @@ class WorktreeCreationTests(unittest.TestCase):
         self.assertEqual(self.git('branch', '--list', 'meridian/*'), '')
         self.assertEqual(list((self.home / 'worktrees').iterdir()), [])
 
+class RefreshLockTests(unittest.TestCase):
+    """The sidebar refresh runs without bridge.lock, on real sockets and the real lock file."""
+    HOLDER = "import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX); print('held',flush=True); sys.stdin.read()"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.sockets = self.root / "sockets"
+        self.sockets.mkdir(mode=0o700)
+        (self.root / "work").mkdir()
+        self.stream = dict(id="mx-1", title="Stream", status="open",
+                           metadata=dict(folder=str(self.root / "work"), provider="shell"))
+        for change in (patch.object(streams, "ROOT", self.root), patch.object(streams, "TERMINALS", self.sockets),
+                       patch.object(streams, "legacy_sessions", return_value=set()),
+                       patch.object(streams, "bd", side_effect=lambda *args: json.dumps([self.stream]))):
+            change.start()
+            self.addCleanup(change.stop)
+
+    @contextlib.contextmanager
+    def lock_held_elsewhere(self):
+        holder = subprocess.Popen([sys.executable, "-c", self.HOLDER, str(self.root / "bridge.lock")],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline(), "held\n")
+            yield
+        finally:
+            holder.communicate()
+
+    def dead_socket(self, key):
+        with streams.socket.socket(streams.socket.AF_UNIX) as killed:
+            killed.bind(str(self.sockets / key))
+        return self.sockets / key
+
+    def listen(self, key):
+        """A new daemon at this terminal's socket path."""
+        (self.sockets / key).unlink(missing_ok=True)
+        daemon = streams.socket.socket(streams.socket.AF_UNIX)
+        self.addCleanup(daemon.close)
+        daemon.bind(str(self.sockets / key))
+        daemon.listen()
+
+    def activity(self, key, state="Working"):
+        with streams.database() as db:
+            db.execute("INSERT OR REPLACE INTO activity VALUES (?,'s',?,'Running',NULL)", (key, state))
+
+    def state(self, key):
+        with streams.database() as db:
+            return db.execute("SELECT state FROM activity WHERE id=?", (key,)).fetchone()[0]
+
+    def test_list_runs_while_the_lock_is_held(self):
+        (self.root / ".beads").mkdir()
+        (self.root / ".beads/metadata.json").write_text("{}")
+        tools = self.root / "bin"
+        tools.mkdir()
+        (tools / "bd").write_text("#!/bin/sh\necho '" + json.dumps([self.stream]) + "'\n")
+        (tools / "bd").chmod(0o700)
+        env = dict(os.environ, MERIDIAN_HOME=str(self.root), PATH=str(tools) + os.pathsep + os.environ["PATH"])
+        sockets = streams.meridian_paths.terminal_paths(self.root, self.root)[1]
+        self.addCleanup(lambda: sockets.exists() and sockets.rmdir())
+        with self.lock_held_elsewhere():
+            for action in ("list", "manager-state"):
+                with self.subTest(action):
+                    try:
+                        done = subprocess.run([sys.executable, streams.__file__, action], env=env, timeout=5,
+                                              capture_output=True, text=True)
+                    except subprocess.TimeoutExpired:
+                        self.fail(action + " waited for bridge.lock")
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    if action == "list":
+                        self.assertEqual([row["id"] for row in json.loads(done.stdout)], ["mx-1"])
+
+    def test_dead_socket_is_removed_only_under_the_lock(self):
+        path = self.dead_socket("mx-1")
+        with self.lock_held_elsewhere():
+            self.assertEqual(streams.terminals(), set())
+            self.assertTrue(path.is_socket(), "removed while a launch may be replacing it")
+        self.assertEqual(streams.terminals(), set())
+        self.assertFalse(path.exists())
+
+    def test_replaced_socket_is_not_removed(self):
+        path = self.dead_socket("mx-1")
+        real = streams.fcntl.flock
+
+        def replaced(*args):
+            self.listen("mx-1")
+            return real(*args)
+        with patch.object(streams.fcntl, "flock", replaced):
+            self.assertEqual(streams.terminals(), {"mx-1"})
+        self.assertTrue(path.is_socket())
+
+    def test_launch_replaces_a_dead_socket(self):
+        path, run = self.dead_socket("mx-1"), streams.run
+
+        def dtach(args, **kwargs):
+            if args[0] != "dtach":
+                return run(args, **kwargs)
+            # The real one exits with "Address already in use".
+            self.assertFalse(path.exists(), "dtach -n cannot start over a dead socket")
+            self.listen("mx-1")
+        with patch.object(streams, "run", dtach), patch.object(streams.shutil, "which", return_value="/bin/dtach"):
+            streams.main("open", "mx-1")
+        self.assertEqual(streams.terminals(), {"mx-1"})
+
+    def test_terminal_started_during_refresh_stays_working(self):
+        with self.subTest("its row in the sidebar"):
+            database, started = streams.database, []
+
+            def start_first():
+                if not started:
+                    started.append(True)
+                    self.listen("mx-1")
+                    with database() as db:
+                        streams.register_original(db, self.stream)
+                    self.activity("mx-1")
+                return database()
+            with patch.object(streams, "database", start_first):
+                row, = streams.streams()
+            self.assertEqual((row["state"], row["live"]), ("Working", True))
+        with self.subTest("its saved state"):
+            self.activity("term-new")
+            scan = streams.terminals
+
+            def start_after():
+                found = scan()
+                if "term-new" not in found:
+                    self.listen("term-new")
+                return found
+            with patch.object(streams, "terminals", start_after):
+                streams.streams()
+            self.assertEqual(self.state("term-new"), "Working")
+
+    def test_vanished_worker_goes_offline(self):
+        self.activity("term-gone")
+        with self.lock_held_elsewhere():
+            streams.streams()
+            self.assertEqual(self.state("term-gone"), "Working", "decided without bridge.lock")
+        streams.streams()
+        self.assertEqual(self.state("term-gone"), "Offline")
+
+    def test_slow_reads_do_not_block_other_writers(self):
+        # Refreshes no longer wait for each other on bridge.lock, so a long write transaction would lock them out.
+        self.stream["metadata"]["provider"] = "claude"
+        (self.root / "transcript.jsonl").write_text("")
+        with streams.database() as db:
+            streams.register_original(db, self.stream)
+            db.execute("INSERT INTO activity VALUES ('mx-1','s','Review','Done',?)", (str(self.root / "transcript.jsonl"),))
+        blocked = []
+
+        def checked(name, real):
+            def call(*args, **kwargs):
+                other = sqlite3.connect(self.root / "activity.sqlite", timeout=0, isolation_level=None)
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError:
+                    blocked.append(name)
+                finally:
+                    other.close()
+                return real(*args, **kwargs)
+            return patch.object(owner, name, call)
+        with contextlib.ExitStack() as patches:
+            reads = [(streams, "terminals"), (streams.subagents, "discover"), (streams.links, "backfill"),
+                     (streams.workstream_review, "history"), (streams.tracker, "snapshot")]
+            for owner, name in reads:
+                patches.enter_context(checked(name, getattr(owner, name)))
+            streams.streams()
+        self.assertEqual(blocked, [])
+
+    def test_try_bridge_lock_never_waits_and_knows_its_own_process(self):
+        def attempt():
+            with streams.try_bridge_lock() as held:
+                return held
+        with self.lock_held_elsewhere():
+            self.assertFalse(attempt())
+        with streams.bridge_lock():
+            self.assertTrue(attempt())
+            # Another thread does not hold what this one holds, and the attempt above released nothing.
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                self.assertFalse(pool.submit(attempt).result())
+        with streams.try_bridge_lock() as held, concurrent.futures.ThreadPoolExecutor() as pool:
+            self.assertTrue(held)
+            self.assertFalse(pool.submit(attempt).result())
+        self.assertTrue(attempt())
 
 
 if __name__ == '__main__':

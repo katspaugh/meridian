@@ -427,8 +427,7 @@ def watch_comments(bridge):
 
 def state(bridge):
     import substreams
-    with bridge.bridge_lock():
-        rows = bridge.streams()
+    rows = bridge.streams()  # Without bridge.lock, like list: the app asks every few seconds.
     # Signatures match what sweep() stores: sub-workstreams folded into their parents.
     folded = substreams.managed(rows)
     due = signature(folded)

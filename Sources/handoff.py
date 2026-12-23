@@ -1,11 +1,11 @@
 """Hand a terminal's work to another agent: a bounded prompt built from the workstream, and a new tab that starts with it."""
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 
 import agy_session
+import beads
 import linear_workstreams as linear
 import manager
 import manager_reviews
@@ -226,7 +226,7 @@ def build(bridge, source):
     """The prompt that hands `source`'s work over. Reads only; call it without bridge.lock, since git may be slow."""
     issue, provider = bridge.terminal_issue(source, allow_closed=True)
     stream = issue["id"]
-    children = json.loads(bridge.bd("list", "--parent", stream, "--all", "--limit", "0", "--json")) or []
+    children = beads.children(bridge, stream)
     with bridge.database() as db:
         title = db.execute("SELECT title FROM workstream_terminals WHERE id=?", (source,)).fetchone()[0]
         state, *activity = db.execute("SELECT state,session,detail,transcript FROM activity WHERE id=?",

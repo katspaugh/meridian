@@ -15,6 +15,7 @@ import struct
 import subprocess
 import tempfile
 import termios
+import threading
 import time
 import sys
 import uuid
@@ -23,6 +24,7 @@ from urllib.parse import unquote, urlsplit
 # The bridge runs inside the signed app bundle.
 sys.dont_write_bytecode = True
 import workstream_log as trace
+import beads
 import workstream_links as links
 import linear_workstreams as linear
 import subagents
@@ -78,7 +80,15 @@ def bd(*args):
     env = dict(os.environ, HOME=str(ROOT), BEADS_DIR=str(ROOT/".beads"))
     if not (ROOT/".beads/metadata.json").exists():
         run(["bd", "init", "--quiet", "--stealth", "--prefix", "mx"], cwd=ROOT, env=env)
-    return run(["bd", *args], cwd=ROOT, env=env)
+    deadline = time.monotonic() + beads.GATE_WAIT
+    while True:
+        try:
+            return run(["bd", *args], cwd=ROOT, env=env)
+        except ValueError as error:
+            # Maintenance holds the store for a few seconds. bd refuses before it does anything, so repeating is safe.
+            if beads.GATE_BUSY not in str(error) or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.25)
 
 
 def database():
@@ -107,13 +117,42 @@ def database():
     return db
 
 
+# Whether this thread is inside bridge_lock(). A second open of the file would find it busy.
+lock_state = threading.local()
+
+
 @contextlib.contextmanager
 def bridge_lock():
     with (ROOT/"bridge.lock").open("a") as lock:
         trace.record("waiting for bridge.lock")
         fcntl.flock(lock, fcntl.LOCK_EX)
         trace.record("acquired bridge.lock")
-        yield
+        lock_state.held = True
+        try:
+            yield
+        finally:
+            lock_state.held = False
+
+
+@contextlib.contextmanager
+def try_bridge_lock():
+    """Yield True while holding bridge.lock, which the caller may hold already, or False when another process or
+    thread has it. Never waits, so a refresh can use it for the few changes that need the lock."""
+    if getattr(lock_state, "held", False):
+        yield True
+        return
+    with (ROOT/"bridge.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
+        except BlockingIOError:
+            trace.record("bridge.lock busy, cleanup left to the next refresh")
+            held = False
+        lock_state.held = held
+        try:
+            yield held
+        finally:
+            lock_state.held = False
 
 
 PROVIDERS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "opencode": "OpenCode", "shell": "Terminal"}
@@ -888,7 +927,7 @@ In these examples, replace bd with the command prefix above."""
     blockers = []
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
-        children = [] if new_stream else json.loads(bd("list", "--parent", key, "--all", "--limit", "0", "--json")) or []
+        children = [] if new_stream else beads.children(sys.modules[__name__], key)
         current = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"]
         guide += "\nOpen child tasks at session start:\n" + ("\n".join(current[:40]) or "(none)")
         guide += worktree_setup.guide(metadata)
@@ -1253,32 +1292,59 @@ def terminal_directory():
     return TERMINALS
 
 
+def answers(path):
+    """Whether a daemon listens on this socket; None when the socket is gone."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1)
+        try:
+            probe.connect(str(path))
+        except FileNotFoundError:
+            return None
+        except ConnectionRefusedError:
+            return False
+    return True
+
+
 def terminals():
+    """The terminals whose daemon answers. Needs no lock, but removes dead sockets only when it can take it."""
     trace.record("discovering terminal sockets")
-    live = set()
-    for path in terminal_directory().iterdir():
-        if path.name.endswith(".sock") or not path.is_socket():
-            continue
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-            probe.settimeout(1)
-            try:
-                probe.connect(str(path))
-            except FileNotFoundError:
-                continue
-            except ConnectionRefusedError:
-                # A killed daemon leaves its socket behind. Launch and list
-                # are serialized by bridge.lock, so a replacement is safe.
-                path.unlink(missing_ok=True)
-                continue
-        live.add(path.name)
+    sockets = [path for path in terminal_directory().iterdir() if not path.name.endswith(".sock") and path.is_socket()]
+    found = {path: answers(path) for path in sockets}
+    live = {path.name for path, answer in found.items() if answer}
+    dead = [path for path, answer in found.items() if answer is False]
+    if dead:
+        # A killed daemon leaves its socket behind, and dtach cannot start over it. Every launch holds
+        # bridge.lock, so only a look from inside the lock can tell a dead socket from a new daemon's.
+        with try_bridge_lock() as held:
+            for path in dead if held else ():
+                if answers(path):
+                    live.add(path.name)
+                else:
+                    path.unlink(missing_ok=True)
     return live
+
+
+def mark_vanished(db, keys):
+    """Mark Working rows Offline when their terminal is neither registered nor running, if bridge.lock is free.
+
+    The caller read its rows and sockets without the lock, so a terminal may have started since."""
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")  # Never wait for SQLite while holding bridge.lock.
+    with try_bridge_lock() as held:
+        if not held:
+            return
+        live = terminals() | legacy_sessions()
+        for key in keys:
+            if key not in live:
+                db.execute("""UPDATE activity SET state='Offline',detail='Terminal is no longer registered.'
+                    WHERE id=? AND state='Working' AND (id NOT IN (SELECT id FROM workstream_terminals)
+                                                        OR id IN (SELECT id FROM closed_terminals))""", (key,))
 
 
 def streams(*, created=None):
     """Render the sidebar, or just a newly created issue while its terminal starts."""
-    issues = [created] if created is not None else json.loads(bd("list", "--all", "--limit", "0", "--json")) or []
-    attached = terminals()
-    live = attached | legacy_sessions()
+    issues = [created] if created is not None else beads.issues(sys.modules[__name__])
+    legacy = legacy_sessions()
     with database() as db:
         runtime = {}
         agents = {}
@@ -1308,13 +1374,20 @@ def streams(*, created=None):
             manager_store.set_setting(db, 'project:' + issue['id'], manager_store.project_key(meta))
             if meta.get('kind') == 'question':
                 manager_store.mark_question(db, issue['id'])
-        sessions = {}
-        for key, sid, state, detail, transcript in db.execute("SELECT id,session,state,detail,transcript FROM activity"):
+        activity = db.execute("SELECT id,session,state,detail,transcript FROM activity").fetchall()
+        # Several refreshes and hooks run at once. Reading sockets, transcripts and reviews can take seconds, so
+        # each group of writes is committed before the next slow read, and nobody waits out SQLite's timeout.
+        db.commit()
+        # After the rows: a terminal that started since is then live, not a recorded one without a daemon.
+        attached = terminals()
+        live = attached | legacy
+        sessions, vanished = {}, []
+        for key, sid, state, detail, transcript in activity:
             if key not in folders or key in closed:
                 # Only a complete inventory can establish that a recorded worker disappeared.
                 if (created is None and state == 'Working' and key not in live
                         and (key not in providers or key in closed) and not (transcript and Path(transcript).is_file())):
-                    db.execute("UPDATE activity SET state='Offline',detail='Terminal is no longer registered.' WHERE id=?", (key,))
+                    vanished.append(key)
                 continue
             sessions[key] = sid
             runtime[key] = workstream_review.prompt_state(state, detail), detail
@@ -1329,7 +1402,12 @@ def streams(*, created=None):
                                for i,t,r,st in db.execute("SELECT id,title,role,state FROM codex_children WHERE stream=?", (key,))]
                 continue
             agents[key] = subagents.discover(db, key, sid, transcript, key in live)
+            db.commit()
             links.backfill(db, key, transcript, folders.get(key))
+            db.commit()
+        if vanished:
+            mark_vanished(db, vanished)
+            db.commit()
         for issue in parents.values():
             links.collect(db, issue['id'], issue.get('external_ref') or '')
         try:
@@ -1351,6 +1429,7 @@ def streams(*, created=None):
                            (parent_of[task], task, title, reason, action, json.dumps(done), now))
         except sqlite3.Error as exc:
             trace.record(f"current blockers failed type={type(exc).__name__}")
+        db.commit()
         reviews = {key: workstream_review.history(db, key) for key in parents}
         bots_paused = manager_store.paused(db, "reviewer", ROOT)
         primary = linear.cards(db)
@@ -2239,7 +2318,7 @@ def main(action, *args):
             subprocess.run(["/usr/bin/less", "-+F"], stdin=transcript, env=dict(os.environ, LESSSECURE="1"))
         return
     if action == "pulls":
-        # Network lookups stay outside bridge.lock so they never delay the list refresh.
+        # Network lookups stay outside bridge.lock so they never delay another command.
         merges = {}
         found = links.pull_details(args, merges)
         try:
@@ -2332,12 +2411,14 @@ def main(action, *args):
             os.execvp("tmux", LEGACY_TMUX + ["attach-session", "-t", "=" + key])
         raise ValueError("The terminal exited. Start it again to resume the workstream.")
     if action == "create" and "--question" not in args and len(args) > 1:
-        # Fetch before bridge.lock: the app's refresh and every agent hook wait on it.
+        # Fetch before bridge.lock: every other command and agent hook waits on it.
         worktree_setup.refresh(Path(args[1]).expanduser())
+    if action == "list":
+        # Without bridge.lock: the app asks every few seconds, and every other command would queue behind it.
+        print(json.dumps(streams()))
+        return
     with bridge_lock():
-        if action == "list":
-            print(json.dumps(streams()))
-        elif action == "create":
+        if action == "create":
             if start:
                 print_start(start_created(create_action(args, return_issue=True)))
             else:

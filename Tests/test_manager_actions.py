@@ -403,9 +403,9 @@ class SignatureTests(Fixture):
             store.set_setting(db, "paused", "0")
         self.assertIs(manager.state(self.bridge)["sweepDue"], True)
 
-    def test_state_takes_one_snapshot_under_the_lock(self):
+    def test_state_takes_one_snapshot_without_the_lock(self):
         self.assertIs(manager.state(self.bridge)["briefingStale"], True)
-        self.assertEqual(self.bridge.locked_during_streams, [True])
+        self.assertEqual(self.bridge.locked_during_streams, [False])
         self.assertTrue(all(test_manager.Fixture.closed(db) for db in self.bridge.connections))
 
 
