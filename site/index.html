@@ -493,7 +493,7 @@
         <div class="section-head centered">
           <p class="eyebrow">DUAL REVIEWERS</p>
           <h2 class="section-title">Two independent reviewers on completed handoffs</h2>
-          <p class="section-sub">Fable (Claude) and Codex inspect completed handoffs (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff) — reviewing the diff, verification run, and screenshots in fresh high-effort sessions. Actionable findings route back automatically; you merge when both pass.</p>
+          <p class="section-sub">Fable (Claude) and Codex inspect completed handoffs (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff) — reviewing the diff, verification run, and screenshots in fresh high-effort sessions. Each change is reviewed once, just before its pull request opens. Actionable findings route back automatically; after that, follow-up comes from GitHub.</p>
         </div>
 
         <div class="stage-viewport" data-animate-stage>
@@ -580,7 +580,7 @@
                 <ul class="rev-checklist">
                   <li><span>✓</span>Fable &amp; Codex passed</li>
                   <li><span>✓</span>CI green · no conflicts</li>
-                  <li><span>✓</span>Reviewed commit == PR head</li>
+                  <li><span>✓</span>No unpushed changes</li>
                 </ul>
                 <div class="rev-ready-actions">
                   <span class="m-mc-btn primary">Merge PR</span>
@@ -746,7 +746,7 @@
                 <span class="m-status-live"><span class="m-dot dot-emerald"></span>active</span>
               </div>
               <h3 class="hub-title" id="bot-title">Manager</h3>
-              <p class="hub-desc" id="bot-desc">Briefs you across every active workstream, surfaces blockers and decisions in the From Manager card, and nudges you to merge only when CI is green, no conflicts exist, and the PR head matches the reviewed commit.</p>
+              <p class="hub-desc" id="bot-desc">Briefs you across every active workstream, surfaces blockers and decisions in the From Manager card, and nudges you to merge only when CI is green, no conflicts exist, and nothing is left unpushed.</p>
               <div class="hub-terminal" id="bot-snippet">
                 <div class="ht-line"><span class="t-ok">✓</span> PR #421 · checks 6/6 · dual review passed</div>
                 <div class="ht-line"><span class="t-amber">!</span> Speed up checkout · needs your answer on cache TTL</div>
@@ -901,8 +901,8 @@
                 </div>
                 <div class="lv-rev-step s3">
                   <span class="lv-step-num">03</span>
-                  <div><strong>Fresh round passes 2/2</strong><span>Manager surfaces Ready to merge card</span></div>
-                  <span class="m-d-tag tag-emerald">passed</span>
+                  <div><strong>Pull request opens</strong><span>Follow-up comes from GitHub reviewers</span></div>
+                  <span class="m-d-tag tag-emerald">opened</span>
                 </div>
               </div>
             </div>

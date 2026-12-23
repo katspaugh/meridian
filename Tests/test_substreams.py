@@ -337,11 +337,11 @@ class EventTests(EventCase):
     LABELED = "Done.\n\n<!-- meridian-review\nRequest: Nest the rows.\nEvidence: Ran the tests.\n  All passed.\n-->"
 
     def test_handoff_waits_for_review_verdict(self):
+        self.finish_review(["Reviewing", "Passed"])  # What the handoff queued.
         with patch.object(streams.workstream_review, "capture", return_value=("Review", "Done")):
             streams.capture_handoff(self.child, "sid", 'Done\n<!-- meridian-review {"request":"a","evidence":"b"} -->')
             streams.capture_handoff(self.child, "sid", self.LABELED)
         self.assertEqual(self.events(), [])
-        self.finish_review(["Reviewing", "Passed"])
         substreams.report_reviews(streams)
         self.assertEqual(self.events(), [])
         with streams.database() as db:
@@ -350,6 +350,10 @@ class EventTests(EventCase):
         substreams.report_reviews(streams)
         self.assertEqual([e[0] for e in self.events()], ["review"])
         self.assertIn("passed", self.events()[0][1])
+        # A later handoff starts no review, so the parent hears of the stop instead of waiting for a verdict.
+        with patch.object(streams.workstream_review, "capture", return_value=("Review", "Done")):
+            streams.capture_handoff(self.child, "sid", self.LABELED)
+        self.assertEqual(self.events()[1:], [("stopped", "Done.", None)])
 
     def test_owner_turn_sends_note_not_question(self):
         with streams.database() as db:
@@ -696,13 +700,83 @@ class PullTests(PullCase):
         self.assertIsNone(substreams.ensure_epic_pr(streams, self.epic))
         self.assertFalse(any(call[:2] == ["pr", "create"] for call in self.gh()["calls"]))
 
-    def test_merge_refuses_without_passed_review_on_head(self):
+    def test_merge_waits_for_the_review_and_pushed_changes(self):
         self.open_pull()
-        with self.assertRaisesRegex(ValueError, "has not passed review"):
+        with self.assertRaisesRegex(ValueError, "has not finished its review"):
             substreams.merge(streams, self.epic, self.child)
         self.pass_review()
         (Path(self.child_meta["worktreeRoot"]) / "later.txt").write_text("later\n")
-        with self.assertRaisesRegex(ValueError, "changed since its review"):
+        with self.assertRaisesRegex(ValueError, "without uncommitted files: later.txt"):
+            substreams.merge(streams, self.epic, self.child)
+
+    def push_fix(self):
+        folder = Path(self.child_meta["worktreeRoot"])
+        (folder / "rows.txt").write_text("fixed rows\n")
+        git(folder, "commit", "-qam", "fix")
+        with self.assertRaisesRegex(ValueError, "Push the sub-workstream's commits"):
+            substreams.merge(streams, self.epic, self.child)
+        git(folder, "push", "-q", "origin", self.child_meta["worktreeBranch"])
+        self.set_pull(12, headRefOid=git(folder, "rev-parse", "HEAD"))
+
+    def ready(self):
+        return [text for kind, text, _ in self.events() if kind == "ready"]
+
+    def test_fixes_after_the_only_review_can_be_merged(self):
+        self.open_pull()
+        self.pass_review()
+        with streams.database() as db:
+            db.execute("UPDATE workstream_reviewers SET status='Changes requested' WHERE provider='codex'")
+        self.poll()
+        self.assertEqual(self.ready(), [])
+        with self.assertRaisesRegex(ValueError, "has not finished its review"):
+            substreams.merge(streams, self.epic, self.child)  # The findings have not reached the agent.
+        with streams.database() as db:
+            db.execute("UPDATE workstream_reviews SET delivered=1")
+        self.set_state(self.child, "Working")
+        self.live.add(self.child)
+        self.poll()
+        self.assertEqual(self.ready(), [])
+        with self.assertRaisesRegex(ValueError, "still working"):
+            substreams.merge(streams, self.epic, self.child)
+        self.set_state(self.child, "Review")
+        self.poll()
+        self.assertIn("the code has not changed since", self.ready()[0])
+        self.push_fix()
+        self.poll()
+        self.assertIn("the code changed after the review. Check those changes", self.ready()[1])
+        # The parent must name the head it checked; the head it saw before a later push does not count.
+        head = git(Path(self.child_meta["worktreeRoot"]), "rev-parse", "HEAD")
+        for checked in ("", git(Path(self.child_meta["worktreeRoot"]), "rev-parse", "HEAD~1")):
+            with self.assertRaisesRegex(ValueError, f"not the code its reviewers passed.* {self.child} {head}"):
+                substreams.merge(streams, self.epic, self.child, checked)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            streams.main("substream-merge", self.epic, self.child, head)
+        self.assertTrue(out.getvalue().startswith("Merged."))
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+
+    def test_a_push_from_elsewhere_is_not_called_reviewed(self):
+        self.open_pull()
+        self.pass_review()
+        folder = Path(self.child_meta["worktreeRoot"])
+        tree = git(folder, "rev-parse", "HEAD~1^{tree}")
+        self.set_pull(12, headRefOid=git(folder, "commit-tree", "-p", "HEAD", "-m", "remote", tree))
+        self.poll()
+        self.assertIn("the code changed after the review", self.ready()[0])
+
+    def test_a_merged_pull_requests_review_does_not_cover_the_next(self):
+        self.open_pull()
+        self.pass_review()
+        with streams.database() as db:
+            db.execute("UPDATE workstream_reviews SET created=?", (time.time(),))
+        substreams.merge(streams, self.epic, self.child)
+        self.beads.get(self.child)["status"] = "open"  # The owner reopens it for more work.
+        self.set_pull(12, state="MERGED")
+        with streams.database() as db:
+            self.assertIsNone(substreams.settled_review(db, self.child))
+        state = self.gh()
+        state["pulls"][0].update(state="OPEN", number=13, url="https://github.com/o/r/pull/13")
+        self.state.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ValueError, "PR #13 has not finished its review"):
             substreams.merge(streams, self.epic, self.child)
 
     def test_merge_refuses_wrong_base_and_failing_checks(self):
@@ -1093,7 +1167,7 @@ class ReviewFixTests(PullCase):
         self.open_pull()
         self.pass_review()
         self.set_pull(12, headRefOid="0" * 40)
-        with self.assertRaisesRegex(ValueError, "Push the sub-workstream's reviewed commits"):
+        with self.assertRaisesRegex(ValueError, "Push the sub-workstream's commits"):
             substreams.merge(streams, self.epic, self.child)
 
     def test_parent_stop_ignores_finished_reviewer_terminals(self):

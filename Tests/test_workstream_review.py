@@ -60,6 +60,13 @@ class ReviewerTests(unittest.TestCase):
     def queue(self):
         return review.handoff(bridge, self.owner, self.packet)
 
+    def merged(self):
+        """The stream's pull request merged, so its next handoff may start a round."""
+        with bridge.database() as db:
+            bridge.manager_store.set_setting(db, "github_login", "me")
+            db.execute("INSERT INTO pr_merges VALUES (?,?,?,?)",
+                       (self.stream, "https://github.com/o/r/pull/%f" % time.time(), "me", time.time()))
+
     def history(self):
         with bridge.database() as db:
             return review.history(db, self.stream)
@@ -255,10 +262,11 @@ class ReviewerTests(unittest.TestCase):
         bridge.bot_profiles.save(bridge, {"prompt":"Use new criteria."}, "reviewer")
         (self.folder / "extra").write_text("revised\n")
         self.assertNotEqual(review.current_revision(bridge,self.stream), item["revision"])
+        self.merged()
         self.assertNotEqual(self.queue(), first)
         new, old = self.history()
         self.assertIn("Use new criteria.",new["rules"])
-        self.assertEqual(old, item)
+        self.assertEqual(old, dict(item, merged=True))
         self.assertEqual(set(r["terminal"] for r in new["reviewers"]).intersection(
                          r["terminal"] for r in old["reviewers"]), set())
 
@@ -268,11 +276,12 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(self.history()[0]["rules"], prompt + "\n\n" + review.FORMAT)
         project = bridge.manager_store.project_key(self.env.parent["metadata"])
         bridge.manager_store.save_rule(bridge.ROOT, project, "Never skip the migration test.")
+        self.merged()
         self.queue()
         rules = bridge.manager_store.project_rules(bridge.ROOT, project)
         self.assertEqual(self.history()[0]["rules"], prompt + "\n\nProject standing rules the change must follow:\n"
                          + rules + "\n\n" + review.FORMAT)
-        self.assertEqual(len(self.history()), 2)  # A rule change makes the same snapshot a new review.
+        self.assertEqual(len(self.history()), 2)  # A rule change makes the same snapshot a new review for the next pull request.
 
     def test_dispatch_pause_and_automatic_finding_delivery(self):
         self.queue()
@@ -306,10 +315,108 @@ class ReviewerTests(unittest.TestCase):
             review.tick(bridge)  # A failed peer delivery stays pending and shows as awaiting delivery.
             tell.assert_called_once()
         self.assertTrue(self.history()[0]["awaitingDelivery"])
-        (self.folder / "src").write_text("fixed\n")
+
+    def reviewed(self, code="CHANGES REQUESTED\nsrc:1 breaks the request."):
+        """One finished round, its findings delivered. Returns the text sent to the agent, if any."""
         self.queue()
+        self.unpause()
         review.tick(bridge)
-        self.assertEqual(len(set(self.started)), 4)
+        self.complete_pair(code)
+        with patch.object(review.manager, "tell", return_value=True) as tell:
+            review.tick(bridge)
+        return tell.call_args.args[2] if tell.called else None
+
+    def guide(self):
+        with bridge.database() as db:
+            return review.guide(db, self.stream)
+
+    def test_a_fix_gets_no_second_round(self):
+        self.assertEqual(self.guide(), review.HANDOFF_GUIDE)
+        sent = self.reviewed()
+        self.assertIn("go on to the pull request", sent)
+        self.assertNotIn("fresh handoff", sent)
+        self.assertNotIn("have changed since", sent)
+        self.assertEqual(self.guide(), review.REVIEWED_GUIDE)
+        self.assertEqual(bridge.streams()[0]["state"], "Review")  # Not stuck on the delivered findings.
+        (self.folder / "src").write_text("fixed\n")
+        only = self.history()[0]["id"]
+        self.assertEqual(self.queue(), only)
+        # Another terminal of the same workstream has no round of its own either.
+        second = self.env.register(state="Review")
+        self.assertEqual(review.handoff(bridge, second, self.packet), only)
+        review.tick(bridge)
+        self.assertEqual([h["id"] for h in self.history()], [only])
+        self.assertEqual(len(self.started), 2)
+
+    def test_a_handoff_during_the_review_starts_nothing(self):
+        only = self.queue()
+        (self.folder / "src").write_text("edited meanwhile\n")
+        self.assertEqual(self.queue(), only)
+        self.assertEqual(len(self.history()), 1)
+
+    def test_two_terminals_handing_off_together_get_one_round(self):
+        # Both pass the first check before either queues; the check under the write lock decides.
+        real, calls = review.round_used, []
+        def stale_first(db, stream):
+            calls.append(stream)
+            return None if len(calls) == 1 else real(db, stream)
+        only = self.queue()
+        (self.folder / "src").write_text("other\n")
+        with patch.object(review, "round_used", side_effect=stale_first):
+            self.assertEqual(self.queue(), only)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(self.history()), 1)
+
+    def test_a_merged_pull_request_makes_room_for_one_more_round(self):
+        first = self.reviewed(code="PASS\nVerified.") or self.history()[0]["id"]
+        (self.folder / "src").write_text("next task\n")
+        with bridge.database() as db:
+            bridge.manager_store.set_setting(db, "github_login", "me")
+            db.execute("INSERT INTO pr_merges VALUES (?,?,?,?)", (self.stream, "https://github.com/o/r/pull/1", "other", time.time()))
+        self.assertEqual(self.queue(), first)  # A linked pull request of someone else's is only a reference.
+        with bridge.database() as db:
+            db.execute("INSERT INTO pr_merges VALUES (?,?,?,?)", (self.stream, "https://github.com/o/r/pull/2", "me", time.time()))
+        self.assertEqual(self.guide(), review.HANDOFF_GUIDE)
+        # The merged pull request's review does not count for the next one's ready card.
+        row = next(r for r in bridge.streams() if r["id"] == self.stream)
+        pull = dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE")
+        note = lambda current, head: bridge.manager.ready_note(row, pull, lambda: current, lambda: head)
+        self.assertEqual(note("new", "new"), "CI green, no conflicts, no Meridian review.")
+        self.assertIsNone(note("edited", "new"))
+        row["reviewHistory"][0]["status"] = "Reviewing"
+        self.assertIsNone(note("new", "new"))
+        second = self.queue()
+        self.assertNotEqual(second, first)
+        (self.folder / "src").write_text("next task, edited\n")
+        self.assertEqual(self.queue(), second)
+
+    def test_only_a_round_without_findings_can_be_retried_after_a_failure(self):
+        first = self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.complete_pair("unrecognized response")
+        self.assertEqual(self.history()[0]["status"], "Incomplete")
+        second = self.queue()
+        self.assertNotEqual(second, first)
+        with bridge.database() as db:
+            db.execute("UPDATE workstream_reviewers SET status='Failed' WHERE review=? AND provider='claude'", (second,))
+            db.execute("UPDATE workstream_reviewers SET status='Changes requested' WHERE review=? AND provider='codex'", (second,))
+        self.assertEqual(self.queue(), second)
+
+    def test_ready_note_after_the_only_round_requested_changes(self):
+        self.reviewed()
+        commit = lambda text: self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", text)
+        commit("after")
+        def note():
+            pull = dict(state="OPEN", checks=1, finished=1, failed=0, mergeable="MERGEABLE", head=self.git("rev-parse", "HEAD"))
+            row = next(r for r in bridge.streams() if r["id"] == self.stream)
+            return bridge.manager.ready_note(row, pull, lambda: review.current_revision(bridge, self.stream),
+                                             lambda: review.head_tree(bridge, self.stream, pull["head"]))
+        self.assertIsNone(note())  # Nothing changed since the findings.
+        (self.folder / "src").write_text("fixed\n")
+        self.assertIsNone(note())  # The fix is not in the pull request yet.
+        commit("fixed")
+        self.assertEqual(note(), "CI green, no conflicts. Code changed since Reviewer requested changes.")
 
     def test_review_queues_only_installed_reviewers(self):
         self.agents = {"codex"}
@@ -361,9 +468,11 @@ class ReviewerTests(unittest.TestCase):
         (self.folder / "src").write_text("edited after the review\n")
         row = next(r for r in bridge.streams() if r["id"] == self.stream)
         self.assertIsNone(bridge.manager.ready_note(row, pull, revision, tree))
-        # Only the revision gate failed: the reviewed revision still passes every other gate on this row.
-        self.assertEqual(bridge.manager.ready_note(row, pull, lambda: row["reviewHistory"][0]["revision"], tree),
-                         "CI green, no conflicts, Reviewer passed.")
+        # Pushed, for example after a comment on GitHub, the edit is ready again, and the note says it was not reviewed.
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", "follow-up")
+        pull["head"] = self.git("rev-parse", "HEAD")
+        self.assertEqual(bridge.manager.ready_note(row, pull, revision, tree),
+                         "CI green, no conflicts. Code changed after Reviewer passed.")
 
     def test_head_tree_names_only_heads_this_worktree_knows(self):
         head = self.git("rev-parse", "HEAD")
@@ -408,13 +517,7 @@ class ReviewerTests(unittest.TestCase):
         # scratch.txt is not handoff evidence, so the head still lacks reviewed content.
         self.assertIsNone(note())
         (self.folder / "scratch.txt").unlink()
-        self.started = []
-        self.queue()
-        review.tick(bridge)
-        self.complete_pair(code="PASS\nVerified.")
-        row = next(r for r in bridge.streams() if r["id"] == self.stream)
-        self.assertEqual(row["reviewHistory"][0]["status"], "Passed")
-        self.assertEqual(note(), "CI green, no conflicts, Reviewer passed.")
+        self.assertEqual(note(), "CI green, no conflicts. Code changed after Reviewer passed.")
         self.assertEqual(self.git("status", "--porcelain").splitlines(), ["?? after.png", "?? run.log"])  # Nothing staged.
 
     def test_head_tree_adds_back_only_the_literal_evidence_paths(self):
@@ -433,7 +536,7 @@ class ReviewerTests(unittest.TestCase):
         self.assertNotEqual(review.head_tree(bridge, self.stream, head), self.git("rev-parse", "HEAD^{tree}"))
 
     def test_pull_messages_reads_a_real_stream_row(self):
-        # The streams producer's row: two review rounds newest first, and an owner terminal with a Working subagent.
+        # The streams producer's row: a review that requested changes, and an owner terminal with a Working subagent.
         self.queue()
         self.unpause()
         review.tick(bridge)
@@ -441,12 +544,8 @@ class ReviewerTests(unittest.TestCase):
         with patch.object(review.manager, "tell", return_value=True):
             review.tick(bridge)
         (self.folder / "src").write_text("fixed\n")
-        self.started = []
-        self.queue()
-        review.tick(bridge)
-        self.complete_pair(code="PASS\nVerified.")
         self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qam", "fixed")
-        abc123 = self.git("rev-parse", "HEAD")  # The pushed head carries the reviewed tree.
+        abc123 = self.git("rev-parse", "HEAD")  # The pushed head carries the fix.
         url = "https://github.com/example/project/pull/12"
         check = dict(__typename="CheckRun", name="ci", status="COMPLETED", conclusion="SUCCESS")
         pull = bridge.links.summarize(dict(title="Fix", state="OPEN", isDraft=False, statusCheckRollup=[check],
@@ -462,23 +561,23 @@ class ReviewerTests(unittest.TestCase):
                 ready = [m for m in bridge.manager_store.messages(db) if m["kind"] == "ready"]
                 return ready, bridge.manager_store.setting(db, "pr_ready:" + self.stream + ":" + url)
         row = next(r for r in bridge.streams() if r["id"] == self.stream)
-        self.assertEqual([h["status"] for h in row["reviewHistory"]], ["Passed", "Changes requested"])
-        self.assertGreater(row["reviewHistory"][0]["id"], row["reviewHistory"][1]["id"])
-        self.assertEqual(row["reviewHistory"][0]["revision"], review.current_revision(bridge, self.stream))
+        self.assertEqual([h["status"] for h in row["reviewHistory"]], ["Changes requested"])
+        self.assertNotEqual(row["reviewHistory"][0]["revision"], review.current_revision(bridge, self.stream))
         owner = next(t for t in row["terminals"] if t["id"] == self.owner)
         self.assertEqual([a["state"] for a in owner["agents"]], ["Working"])
         self.assertEqual(poll(), ([], None))  # A working agent holds the card back and leaves the head unsignalled.
         with bridge.database() as db:
             db.execute("DELETE FROM codex_children")
         (card,), head = poll()
-        self.assertEqual(card["text"], "PR #12 is ready to merge. CI green, no conflicts, Reviewer passed.")
+        self.assertEqual(card["text"], "PR #12 is ready to merge. CI green, no conflicts. "
+                                       "Code changed since Reviewer requested changes.")
         self.assertEqual(head, abc123)
         self.assertEqual(poll(), ([card], abc123))  # A second poll on the same head and tree keeps the card up.
-        # An edit after the passing review leaves the head and review history as they were; the real git
+        # An unpushed edit leaves the head and review history as they were; the real git
         # revision differs, so the next poll withdraws the card, and reverting the edit brings it back.
         (self.folder / "src").write_text("edited after the review\n")
         row = next(r for r in bridge.streams() if r["id"] == self.stream)
-        self.assertEqual([h["status"] for h in row["reviewHistory"]], ["Passed", "Changes requested"])
+        self.assertEqual([h["status"] for h in row["reviewHistory"]], ["Changes requested"])
         # A poll without this pull request's details (lookup failed) cannot recheck it, so it withdraws too.
         bridge.manager.pull_messages(bridge, {})
         with bridge.database() as db:
@@ -501,16 +600,17 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(review.capture(bridge, self.owner, "extra-session", reply), ("Review", "The change is ready."))
         self.assertEqual(self.history(), [])
 
-    def test_changed_files_prevent_stale_feedback(self):
+    def test_findings_are_sent_even_when_files_changed_meanwhile(self):
         self.queue()
         self.unpause()
         review.tick(bridge)
         self.complete_pair()
         (self.folder / "src").write_text("changed again\n")
-        with patch.object(review.manager, "tell") as tell:
+        with patch.object(review.manager, "tell", return_value=True) as tell:
             review.tick(bridge)
-            tell.assert_not_called()
-        self.assertEqual(self.history()[0]["status"], "Previous revision")
+            tell.assert_called_once()
+        self.assertIn("files have changed since that review", tell.call_args.args[2])
+        self.assertEqual((self.history()[0]["status"], self.history()[0]["delivered"]), ("Changes requested", True))
 
     def test_invalid_verdict_never_passes_and_closed_reviewer_never_becomes_shell(self):
         self.queue()
@@ -715,6 +815,7 @@ Local evidence: run.log
         self.packet["files"] = ["src"]
         self.queue()
         self.assertIn("after", Path(self.history()[0]["diff"]).read_text())
+        self.merged()
         self.packet["files"] = ["../activity.sqlite"]
         with self.assertRaisesRegex(ValueError, "workstream file"):
             self.queue()

@@ -874,7 +874,8 @@ When you open or change a PR (including pushing commits), or work with a GitHub 
 Linear syncs to Slack. In Claude Code, you may post Linear comments, replies, issue edits, status changes and new issues directly. In Codex, Antigravity, or OpenCode, every Linear write is a draft until the user approves its exact text: show the draft in your reply and make the call only after the user approves it. GitHub comments and replies may be posted directly.
 The user owns completion of the parent. Simple questions can be answered directly.
 In these examples, replace bd with the command prefix above."""
-    guide += workstream_review.HANDOFF_GUIDE
+    with database() as db:
+        guide += workstream_review.guide(db, key)
     if event == "SessionStart" and metadata is None:
         try:
             metadata = json.loads(bd("show", key, "--json"))[0].get("metadata") or {}
@@ -1384,7 +1385,8 @@ def streams(*, created=None):
             created=tracker.timestamp(issue.get("created_at") or ""), own_worktree=bool(meta.get("worktreeRoot")),
             closed=issue["status"] == "closed", waiting=state in ("Needs you", "Review"),
             active_agents=sum(1 for a in stream_agents if a.get("state") in ("Working", "Needs you")), now=time.time())
-        if reviews[key] and state not in ("Needs you", "Working"):
+        # Delivered findings are the agent's work now, and no later review will replace this one.
+        if reviews[key] and not reviews[key][0]["delivered"] and state not in ("Needs you", "Working"):
             latest = reviews[key][0]["status"]
             if latest in ("Reviewing", "Queued"):
                 state, detail = "Working", "Reviewer · " + ("queued while Reviewer is paused" if latest == "Queued" and bots_paused else latest)
@@ -1989,8 +1991,8 @@ def main(action, *args):
         print("Sent." if result == "sent" else "Queued until the sub-workstream is idle.")
         return
     if action == "substream-merge":
-        parent, stream = args
-        print(substreams.merge(sys.modules[__name__], parent, stream))
+        parent, stream, *checked = args
+        print(substreams.merge(sys.modules[__name__], parent, stream, *checked))
         return
     if action == "substream-close":
         parent, stream, reason = args

@@ -275,9 +275,9 @@ class ProactiveTests(Fixture):
                 with self.subTest(status=status):
                     history(status)
                     self.assertEqual(self.poll(), [])
-            current.assert_not_called()  # Only a Passed review needs the revision.
+            current.assert_not_called()  # Only a finished review needs the revision.
             history('Passed')
-            self.assertEqual(self.poll(), [])
+            self.assertEqual(self.poll(), [])  # The worktree is at r2, the pull request's head at r1.
             current.assert_called_with(self.bridge, 'w1')
             current.return_value = 'r1'
             msg, = self.poll()

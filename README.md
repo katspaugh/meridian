@@ -4,7 +4,7 @@
 
 Meridian is an ADE: an agentic development environment. Your coding agents, Claude Code and Codex CLI, do the work, and Meridian gives each task a **workstream**. In a Git project, that gives the agent its own branch and working copy. You can start another task while the first one runs, see which agent needs an answer, and come back to its terminal, task list, and pull request together.
 
-Around the workstreams, Meridian runs the rest of a software factory. Bots take in work from GitHub and Linear, two reviewers check every implementation handoff, and a retrospective turns repeated review findings into rules for the next task. You stay the owner: you approve each rule and merge each pull request.
+Around the workstreams, Meridian runs the rest of a software factory. Bots take in work from GitHub and Linear, two reviewers check each change once before its pull request opens, and a retrospective turns repeated review findings into rules for the next task. You stay the owner: you approve each rule and merge each pull request.
 
 ![Meridian showing bots, a Codex workstream, and the task inspector with example data.](docs/images/meridian-bots.png)
 
@@ -22,7 +22,7 @@ Select **Workflow** above **Bots** in the sidebar to see the whole factory on on
 
 - **Intake.** Work arrives from **⌘N**, from **Scout**, which routes new GitHub and Linear feedback to the right workstream, and from **Review buddy**, which picks up review requests addressed to you.
 - **Implement.** A workstream agent works in the workstream's own worktree and records its plan as tasks. A large task can be split into sub-workstreams, each with its own terminal, branch and pull request.
-- **Review.** When an agent hands off an implementation, the Fable and Codex reviewers check it against the request. If either one requests changes, the work goes back to **Implement**. That is the red arc.
+- **Review.** Just before an agent opens a pull request, the Fable and Codex reviewers check the change against the request, once. If either one requests changes, the work goes back to **Implement**. That is the red arc. The agent fixes the findings and goes on to the pull request; from there, follow-up comes from reviewers on GitHub.
 - **Merged.** You merge the pull request. Reviewers only comment.
 - **Questions.** **⌘⇧N** asks the read-only **Researcher**. Click **Build this** on an answer to start a workstream from it.
 

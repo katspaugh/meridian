@@ -236,6 +236,12 @@ def handed_off(reply):
     return workstream_review.split_handoff(reply) is not None
 
 
+def awaiting_verdict(db, stream):
+    """Whether a review of this sub-workstream has a verdict its parent has not been sent."""
+    return db.execute("""SELECT 1 FROM workstream_reviews r WHERE r.stream=? AND NOT EXISTS
+                         (SELECT 1 FROM substream_reported WHERE key='review:'||r.id)""", (stream,)).fetchone() is not None
+
+
 def turn_ended(bridge, key, reply, current=None):
     """Queue what a sub-workstream's finished turn means for its parent. `current(db)`, when given, says whether
     the turn that wrote `reply` is still the terminal's; it is checked in the transaction that queues the event."""
@@ -247,17 +253,25 @@ def turn_ended(bridge, key, reply, current=None):
         if current is not None and not current(db):
             return
         row = link(db, stream)
-        if not row or handed_off(reply):
+        if not row:
+            return
+        found = workstream_review.split_handoff(reply)
+        if found and awaiting_verdict(db, stream):
             return  # A handoff reaches the parent with its review verdict.
+        if found:
+            reply = found[0]  # It started no review, so the parent hears of this stop like any other.
         if owner_spoke_last(db, key):
             queue(db, row[0], stream, "owner", "The owner is working with this sub-workstream directly.")
         else:
             queue(db, row[0], stream, "stopped", numbered(" ".join(reply.split()))[:600] or "Finished its turn.")
 
 
-VERDICTS = {"Passed": "Review passed. Meridian tells you when its CI is green.",
-            "Changes requested": "Reviewers requested changes; the findings went to the sub-workstream.",
-            "Incomplete": "Review could not finish. Look at the sub-workstream's review in Meridian."}
+VERDICTS = {"Passed": "Review passed. If its pull request is not open yet, tell it to open it. "
+                      "Meridian tells you when its CI is green.",
+            "Changes requested": "Reviewers requested changes; the findings go to the sub-workstream. There is no second "
+                                 "review: check its fixes yourself before you merge.",
+            "Incomplete": "Review could not finish. Look at the sub-workstream's review in Meridian. If neither "
+                          "reviewer requested changes, it can hand off again."}
 
 
 def report_reviews(bridge):
@@ -281,7 +295,11 @@ def pull_text(kind, url, extra=""):
             "wrong-base": f"{number} targets {extra} instead of the epic branch. It was asked to retarget it.",
             "wrong-base-merged": f"{number} was merged into {extra}, not the epic branch. Its changes are not in the "
                                  "epic, and the sub-workstream stays open.",
-            "ready": f"{number} passed review and its CI is green. Merge it with {extra} SUB."}[kind]
+            "ready": f"{number} passed review and its CI is green. Merge it with {extra} SUB.",
+            "ready-changed": f"{number} had its review and its CI is green, but the code changed after the review. "
+                             f"Check those changes, then merge it with {extra} SUB HEAD, the commit you checked.",
+            "ready-unfixed": f"{number} has a green CI, but its reviewers requested changes and the code has not changed "
+                             f"since. Settle the findings with it before you merge it with {extra} SUB HEAD, the commit you checked."}[kind]
 
 
 def target_terminal(bridge, db, parent):
@@ -469,8 +487,11 @@ def relation(bridge, parent, stream):
     return row
 
 
-def merge(bridge, parent, stream):
-    """Squash-merge a reviewed sub-workstream pull request into the epic branch. Returns what to tell the parent."""
+def merge(bridge, parent, stream, checked=""):
+    """Squash-merge a reviewed sub-workstream pull request into the epic branch. Returns what to tell the parent.
+
+    `checked` is the head commit whose changes since the review the parent has read. Nothing reviews those again, so
+    without it such a pull request is refused."""
     epic = relation(bridge, parent, stream)[1]
     meta = issue(bridge, stream)["metadata"]
     root = meta["worktreeRoot"]
@@ -481,22 +502,27 @@ def merge(bridge, parent, stream):
     if pull["baseRefName"] != epic:
         raise ValueError(f"PR #{number} targets {pull['baseRefName']}, not the epic branch {epic}. Retarget it first.")
     with bridge.database() as db:
-        review = passed_review(db, stream)
+        review = settled_review(db, stream)
+        busy = working(bridge, db, stream)
     if not review:
-        raise ValueError(f"PR #{number} has not passed review. Wait for the sub-workstream's review.")
-    if workstream_review.current_revision(bridge, stream, review[2]) != review[1]:
-        raise ValueError(f"PR #{number} changed since its review. Ask the sub-workstream to hand it off again.")
-    # Untracked files are part of the reviewed tree but never of the PR; only handoff evidence may stay untracked.
+        raise ValueError(f"PR #{number} has not finished its review. Wait for the sub-workstream's review.")
+    if busy:
+        raise ValueError(f"The sub-workstream is still working on PR #{number}. Wait until it stops.")
+    # Untracked files are never part of the PR; only handoff evidence may stay untracked.
     handoff = json.loads((Path(review[2]) / "handoff.json").read_text())
     evidence = set(handoff.get("attachmentPaths", [])) | set(handoff.get("localPaths", []))
     untracked = [f for f in git(root, "ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if f]
     missing = sorted(set(untracked) - evidence)
     if missing:
-        raise ValueError(f"PR #{number} would merge without files the review saw: {', '.join(missing[:5])}. "
-                         "Ask the sub-workstream to commit or remove them and hand off again.")
+        raise ValueError(f"PR #{number} would merge without uncommitted files: {', '.join(missing[:5])}. "
+                         "Ask the sub-workstream to commit or remove them.")
     head = git(root, "rev-parse", "HEAD").stdout.strip()
     if git(root, "status", "--porcelain", "--untracked-files=no").stdout.strip() or pull.get("headRefOid") != head:
-        raise ValueError(f"Push the sub-workstream's reviewed commits before merging PR #{number}.")
+        raise ValueError(f"Push the sub-workstream's commits before merging PR #{number}.")
+    if (review[3] or workstream_review.head_tree(bridge, stream, head) != review[1]) and checked != head:
+        raise ValueError(f"PR #{number} is not the code its reviewers passed, and it gets no second review. Read its "
+                         f"findings and changes in {root}, then merge it with "
+                         f"{command(bridge, 'substream-merge', parent)} {stream} {head}.")
     green = checks_green(root, number)
     if green is None:
         raise ValueError(f"CI on PR #{number} has not reported yet. Meridian tells you when it is green.")
@@ -711,9 +737,10 @@ def duties(bridge, key):
     after = f"then fetch origin {epic}" if epic else "then git pull"
     return ("\nYou manage this workstream's sub-workstreams. Meridian types their updates into this terminal. "
             f"Check them with {command(bridge, 'substreams', key)}. Answer one with "
-            f"{command(bridge, 'tell', key)} SUB \"message\". Once a sub-workstream's review passed and its CI is "
-            f"green, merge its pull request into the epic branch{' ' + epic if epic else ''} with "
-            f"{command(bridge, 'substream-merge', key)} SUB, {after}. If two conflict, tell the right one to merge "
+            f"{command(bridge, 'tell', key)} SUB \"message\". Each sub-workstream is reviewed once, before its "
+            "pull request opens. When Meridian says it is ready, check any changes made after that review and that "
+            f"its CI is green, then merge its pull request into the epic branch{' ' + epic if epic else ''} with "
+            f"{command(bridge, 'substream-merge', key)} SUB (add the head commit you checked if the code changed after its review), {after}. If two conflict, tell the right one to merge "
             "the epic branch. Abandon one with "
             f"{command(bridge, 'substream-close', key)} SUB \"reason\". Never merge the epic pull request or "
             "anything into the default branch: that is the owner's decision. Do not open another pull request from "
@@ -861,31 +888,49 @@ def close_merged(bridge, stream, url):
     with bridge.database() as db:
         if db.execute("SELECT 1 FROM substream_reported WHERE key=?", ("closed-sub:" + url,)).fetchone():
             return
+        manager_store.set_setting(db, "review_merge:" + stream, str(time.time()))
     # Open tasks stay open, as with Mark complete; the sub-workstream itself is finished.
     bridge.bd("close", stream, "--force", "--reason", "Merged into the epic branch")
     with bridge.database() as db:
         once(db, "closed-sub:" + url)
 
 
-def passed_review(db, stream):
-    review = db.execute("SELECT id,revision,packet FROM workstream_reviews WHERE stream=? ORDER BY id DESC LIMIT 1",
-                        (stream,)).fetchone()
+def settled_review(db, stream):
+    """(id, revision, packet, delivered) of the latest review once it passed or its findings were delivered, else
+    None. A review from before the last merge does not cover the current pull request."""
+    review = db.execute("""SELECT id,revision,packet,delivered FROM workstream_reviews WHERE stream=? AND created>=?
+                           ORDER BY id DESC LIMIT 1""", (stream, workstream_review.last_merge(db, stream))).fetchone()
     statuses = [s for s, in db.execute("SELECT status FROM workstream_reviewers WHERE review=?",
                                        (review[0],))] if review else []
-    return review if review and workstream_review.stage(statuses) == "Passed" else None
+    return review if review and (review[3] == 1 or workstream_review.stage(statuses) == "Passed") else None
+
+
+def working(bridge, db, stream):
+    """Whether an agent of the stream is in the middle of a turn, such as one fixing the review's findings. An
+    agent whose terminal is gone never ends its turn, so it does not count."""
+    rows = db.execute("""SELECT t.id FROM workstream_terminals t JOIN activity a ON a.id=t.id
+        WHERE t.stream=? AND a.state='Working' AND t.id NOT LIKE 'review-%'
+        AND NOT EXISTS (SELECT 1 FROM closed_terminals c WHERE c.id=t.id)""", (stream,)).fetchall()
+    return bool(rows) and any(t in bridge.terminals() for t, in rows)
 
 
 def notify_ready(bridge, stream, parent, meta, pull):
     """Tell the parent once per head when a reviewed pull request's CI turns green."""
     key = f"ready:{pull['url']}:{pull.get('headRefOid', '')}"
     with bridge.database() as db:
-        if not passed_review(db, stream) or db.execute("SELECT 1 FROM substream_reported WHERE key=?", (key,)).fetchone():
+        review = settled_review(db, stream)
+        if not review or working(bridge, db, stream) or db.execute("SELECT 1 FROM substream_reported WHERE key=?", (key,)).fetchone():
             return
+    # The pull request's head decides, not the worktree: a push from elsewhere, or an unpushed edit, is a change too.
+    if workstream_review.head_tree(bridge, stream, pull.get("headRefOid", "")) != review[1]:
+        kind = "ready-changed"
+    else:
+        kind = "ready-unfixed" if review[3] else "ready"  # Findings are delivered only when changes were requested.
     if checks_green(meta["worktreeRoot"], str(pull["number"])) is not True:
         return
     with bridge.database() as db:
         if once(db, key):
-            queue(db, parent, stream, "ready", pull_text("ready", pull["url"], command(bridge, "substream-merge", parent)))
+            queue(db, parent, stream, "ready", pull_text(kind, pull["url"], command(bridge, "substream-merge", parent)))
 
 
 def checks_green(root, number):

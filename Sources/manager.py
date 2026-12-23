@@ -933,8 +933,9 @@ def ready_note(row, pull, current_revision, head_tree):
     """The card's second line when the pull request is ready to merge; None while any gate fails.
 
     `current_revision` and `head_tree` run git and open their own connection, so they are called last and only
-    when they decide. A passing review counts only when the pull request's head carries the reviewed tree, so
-    a push from elsewhere that leaves this worktree untouched is not called reviewed."""
+    when they decide. A stream is reviewed once, before its pull request opens, so later commits do not hold the card
+    back, but the note says when the code is not what Reviewer saw. The pull request's head must carry this
+    worktree's files: an unpushed edit, or a push from elsewhere, holds it back."""
     if not ci_green(pull):
         return None
     # GitHub reports UNKNOWN until it has computed mergeability; only a known MERGEABLE passes.
@@ -952,15 +953,27 @@ def ready_note(row, pull, current_revision, head_tree):
     if not history:
         return 'CI green, no conflicts, no Meridian review.'
     latest = history[0]
-    if latest.get('status') != 'Passed' or not latest.get('revision'):
+    passed = latest.get('status') == 'Passed'
+    # A review from before the last merge covers finished work, but one still running or with findings to send blocks.
+    earlier = latest.get('merged')
+    settled = passed or latest.get('delivered') or earlier and latest.get('status') in ('Incomplete', 'Previous revision')
+    if not settled or not latest.get('revision'):
         return None
     try:
-        if current_revision() != latest['revision'] or head_tree() != latest['revision']:
+        current = current_revision()
+        if not current or head_tree() != current:
             return None
     except Exception as exc:
         workstream_log.record(f'manager ready revision failed type={type(exc).__name__}')
         return None
-    return 'CI green, no conflicts, Reviewer passed.'
+    if earlier:
+        return 'CI green, no conflicts, no Meridian review.'
+    if current != latest['revision']:
+        # A card holds 100 characters, so these stay short.
+        return 'CI green, no conflicts. ' + ('Code changed after Reviewer passed.' if passed
+                                             else 'Code changed since Reviewer requested changes.')
+    # Requested changes with nothing changed since: the agent has not started on them, or disagrees. The owner decides.
+    return 'CI green, no conflicts, Reviewer passed.' if passed else None
 
 
 def ready_card(db, stream, url, hidden=False):
@@ -1043,8 +1056,8 @@ def pull_messages(bridge, found):
     poll without the pull request's details withdraws it, so a card saying Reviewer passed never offers Merge for a different head. A paused Manager posts
     and restores nothing but still withdraws.
 
-    Every poll rechecks every gate, including current_revision() for a reviewed stream, so an edit to the
-    working tree after a passing review withdraws the card even while the head and review stay the same."""
+    Every poll rechecks every gate, including current_revision() for a reviewed stream, so an unpushed edit to
+    the working tree withdraws the card even while the head and review stay the same."""
     import workstream_review
     with bridge.bridge_lock():
         rows = bridge.streams()
