@@ -2041,6 +2041,10 @@ def main(action, *args):
         import usage_limits
         print(json.dumps(usage_limits.report(ROOT)))
         return
+    if action == "beads-maintain":
+        import beads_maintenance
+        print(json.dumps(beads_maintenance.run(sys.modules[__name__])))
+        return
     if action == "workstream-diff":
         print(json.dumps(workstream_review.current_changes(sys.modules[__name__], *args)))
         return
