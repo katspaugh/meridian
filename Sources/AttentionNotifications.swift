@@ -11,6 +11,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     let store = Store()
     let manager = ManagerStore()
     let workflow = WorkflowStore()
+    let maintenance = BeadsMaintenance()
     /// No bridge call runs until setup passes for this launch.
     let setup = SetupModel()
     /// The workstream terminal on screen; sweeps never type into it while the app is active.
@@ -100,6 +101,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
         }
         Task {
             while !Task.isCancelled {
+                maintenance.tick()
                 await store.refresh()
                 if store.loadError.isEmpty {
                     await update(store.rows)
@@ -250,6 +252,49 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
             terminalDestination = response.notification.request.content.userInfo["terminal"] as? String
             destination = id
             NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+}
+
+/// Asks the bridge to keep the Beads store small, once after launch and then every 30 minutes. A run takes seconds
+/// to minutes, so it goes on beside the refresh loop and never overlaps the last one.
+@MainActor
+final class BeadsMaintenance: ObservableObject {
+    static let interval: TimeInterval = 30 * 60
+    /// Why the store could not be kept small. It stays until a run succeeds or finds nothing to do.
+    @Published private(set) var error = ""
+    private var lastRun = Date.distantPast
+    private var running = false
+    private let run: ([String]) async throws -> Data
+    private struct Outcome: Decodable { let status, reason: String }
+
+    init(run: @escaping ([String]) async throws -> Data = { try await Bridge.run($0) }) {
+        self.run = run
+    }
+
+    func tick(now: Date = Date()) {
+        guard !running, now.timeIntervalSince(lastRun) >= Self.interval else { return }
+        lastRun = now
+        running = true
+        Task {
+            defer { running = false }
+            do {
+                let outcome = try JSONDecoder().decode(Outcome.self, from: try await run(["beads-maintain"]))
+                error = outcome.status == "failed" ? outcome.reason : ""
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// Shows beside the list's load error: each refresh clears that one, and it holds back notifications.
+struct BeadsMaintenanceNotice: View {
+    @ObservedObject var maintenance: BeadsMaintenance
+
+    var body: some View {
+        if !maintenance.error.isEmpty {
+            Text(maintenance.error).foregroundStyle(.red).textSelection(.enabled).padding(8)
         }
     }
 }

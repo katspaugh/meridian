@@ -1012,6 +1012,7 @@ struct MainWindowView: View {
             } detail: {
                 VStack(spacing: 0) {
                     if !store.loadError.isEmpty { Text(store.loadError).foregroundStyle(.red).padding(8) }
+                    BeadsMaintenanceNotice(maintenance: notifications.maintenance)
                     let showingWorkstream = pane == .workstream && selected != nil
                     let currentTerminal = selected.flatMap(selectedTerminal)
                     let workstreamEntries = mountedTerminals.workstreamTerminals(
