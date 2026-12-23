@@ -119,7 +119,7 @@
     intake: {
       kicker: 'INTAKE · ⌘N',
       title: 'New Workstream',
-      desc: 'Start an independent task in a Git repo or local folder. In Git repos, Meridian creates a fresh meridian/<id> branch from origin’s latest default branch (starting at the checkout’s current commit without an origin remote, or the last fetched default branch if origin can’t be reached). On APFS, ignored dependency and build folders are copy-on-write cloned (rewriting internal links into the worktree where possible) and .env and .env.* files stay shared symlinks. Without cloning (non-APFS, another volume, symlinked node_modules, or when a clone would still lead into the checkout), node_modules falls back to a shared symlink and other build folders are omitted. Non-Git folders are edited in place.',
+      desc: 'Start an independent task in a Git repo or local folder. In Git repos, Meridian creates a fresh meridian/<id> branch from origin’s latest default branch (starting at the checkout’s current commit without an origin remote, or the last fetched default branch if origin can’t be reached). On APFS, ignored dependency and build folders are copy-on-write cloned (rewriting internal links into the worktree where possible) when the containing folder exists in the worktree and nothing is there yet (preserving populated destinations and skipping anything Git would show), while .env and .env.* files stay shared symlinks. Without cloning (non-APFS, another volume, symlinked node_modules, or when a clone would still lead into the checkout), node_modules falls back to a shared symlink and other build folders are omitted. Non-Git folders are edited in place.',
       metrics: [
         ['Workstreams (example 30d)', '11'],
         ['Default branch fetch', 'Automatic'],
@@ -162,12 +162,12 @@
         ['Quit resilience', 'dtach'],
         ['Task persistence', 'Beads'],
       ],
-      note: 'Agents receive your project’s approved standing rules automatically at the start of each session.',
+      note: 'Agents read Always-on standing rules at session start and with each prompt; agents with hooks receive file/command rules right after a matching tool call and get handoff rules returned once so review starts from the next handoff (Codex and both reviewers read every rule upfront with its scope noted).',
     },
     review: {
       kicker: 'REVIEW NODE',
       title: 'Dual Independent Review',
-      desc: 'Runs on every completed implementation handoff. Fable (Claude) and Codex each receive the captured diff (up to 2 MB), verification evidence, and up to four screenshots in fresh high-effort sessions.',
+      desc: 'Runs on completed implementation handoffs (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff). Fable (Claude) and Codex each receive the captured diff (up to 2 MB), verification evidence, and up to four screenshots in fresh high-effort sessions.',
       metrics: [
         ['Reviews (example 30d)', '18'],
         ['Passed first review', '14 of 18'],
@@ -239,7 +239,7 @@
     rules: {
       kicker: 'STANDING RULES',
       title: 'Project Standing Rules',
-      desc: 'Approved rules are injected into workstream agents, the Researcher, and both reviewers on every future task — turning repeated review catches into durable team habits.',
+      desc: 'Approved rules apply Always (agents read them at session start and with each prompt, alongside the Researcher) or only when scoped: agents with hooks read file/command rules right after a matching tool call and get handoff rules returned once so review starts from the next handoff; Codex and both reviewers read every rule upfront with its scope noted — turning repeated review catches into durable team habits.',
       metrics: [
         ['Pending (example)', '2'],
         ['Active rules (example)', '4'],
@@ -311,7 +311,7 @@
     reviewer: {
       badge: 'AUTOMATIC · FABLE + CODEX',
       title: 'Reviewer',
-      desc: 'Captures every finished implementation handoff (diff, verification evidence, and up to four screenshots) and launches fresh high-effort Fable and Codex reviewers in parallel.',
+      desc: 'Captures finished implementation handoffs (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff) with the diff, verification evidence, and up to four screenshots, then launches fresh high-effort Fable and Codex reviewers in parallel.',
       sources: ['handoff'],
       lines: [
         '<span class="t-ok">✓</span> Fable reviewer · passed (verified line 42 monotonic guard)',

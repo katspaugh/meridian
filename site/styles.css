@@ -230,6 +230,10 @@ button {
   padding: 16px 24px 20px;
   border-top: 1px solid var(--line);
   background: rgba(7, 9, 13, 0.96);
+  max-height: calc(100vh - 64px);
+  max-height: calc(100dvh - 64px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .mobile-menu[hidden] {
