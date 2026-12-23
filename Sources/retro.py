@@ -67,8 +67,9 @@ def initialize(db):
     if "triggers" not in {row[1] for row in db.execute("PRAGMA table_info(retro_proposals)")}:
         try:
             db.execute("ALTER TABLE retro_proposals ADD COLUMN triggers TEXT")
-        except sqlite3.OperationalError:
-            pass  # Another bridge added it first.
+        except sqlite3.OperationalError as error:
+            if "duplicate column" not in str(error):
+                raise  # Only another bridge adding it first is expected.
     db.execute("CREATE TABLE IF NOT EXISTS retro_assessed (review INTEGER PRIMARY KEY, time REAL)")
 
 

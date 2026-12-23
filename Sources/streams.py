@@ -24,6 +24,7 @@ from urllib.parse import unquote, urlsplit
 # The bridge runs inside the signed app bundle.
 sys.dont_write_bytecode = True
 import workstream_log as trace
+import activity_schema
 import beads
 import workstream_links as links
 import linear_workstreams as linear
@@ -93,26 +94,13 @@ def bd(*args):
 
 def database():
     trace.record("activity database open")
-    db = sqlite3.connect(ROOT/"activity.sqlite", timeout=10)
-    db.execute("CREATE TABLE IF NOT EXISTS activity (id TEXT PRIMARY KEY, session TEXT, state TEXT, detail TEXT, transcript TEXT)")
-    db.execute("CREATE TABLE IF NOT EXISTS workstream_terminals (id TEXT PRIMARY KEY, stream TEXT NOT NULL, provider TEXT NOT NULL, title TEXT NOT NULL)")
-    db.execute("CREATE TABLE IF NOT EXISTS closed_terminals (id TEXT PRIMARY KEY)")
-    db.execute("CREATE TABLE IF NOT EXISTS codex_children (stream TEXT, id TEXT, title TEXT, role TEXT, state TEXT, PRIMARY KEY(stream,id))")
-    # The tasks the app shows as blocked right now, so each prompt can remind the agent without a slow Beads read.
-    db.execute("""CREATE TABLE IF NOT EXISTS current_blockers (stream TEXT, task TEXT, title TEXT, reason TEXT, action TEXT,
-        prerequisites TEXT, seen REAL, PRIMARY KEY(stream,task))""")
-    # The detail of each terminal's last error. It counts only while the terminal still shows that detail.
-    db.execute("CREATE TABLE IF NOT EXISTS agent_errors (id TEXT PRIMARY KEY, detail TEXT NOT NULL)")
-    links.initialize(db)
-    linear.initialize(db)
-    subagents.initialize(db)
-    tracker.initialize(db)
-    manager_store.initialize(db)
-    workflow_data.initialize(db)
-    substreams.initialize(db)
-    agy_session.initialize(db)
-    scoped_rules.initialize(db)
-    checkpoints.initialize(db)
+    path = ROOT/"activity.sqlite"
+    db = sqlite3.connect(path, timeout=10)
+    try:
+        activity_schema.migrate(db, path)
+    except BaseException:
+        db.close()
+        raise
     trace.record("activity database ready")
     return db
 
