@@ -86,7 +86,7 @@
         <p class="hero-sub">
           Run dozens of autonomous coding agents without the mental fatigue.
           Isolate Claude Code, Codex, OpenCode, and Antigravity in Git worktrees while bots route feedback,
-          dual reviewers check every handoff, and Retro turns repeat findings into standing rules.
+          dual reviewers check completed handoffs, and Retro turns repeat findings into standing rules.
         </p>
 
         <div class="hero-ctas">
@@ -296,7 +296,7 @@
                   <span class="wf-example-pill">Example data</span>
                 </div>
                 <h3 class="wf-detail-title" id="wf-detail-title">Dual Independent Review</h3>
-                <p class="wf-detail-desc" id="wf-detail-desc">Runs on every completed implementation handoff. Fable (Claude) and Codex each receive the captured diff (up to 2 MB), verification evidence, and up to four screenshots in fresh high-effort sessions.</p>
+                <p class="wf-detail-desc" id="wf-detail-desc">Runs on completed implementation handoffs (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff). Fable (Claude) and Codex each receive the captured diff (up to 2 MB), verification evidence, and up to four screenshots in fresh high-effort sessions.</p>
                 <div class="wf-detail-metrics" id="wf-detail-metrics">
                   <div><span>Reviews (example 30d)</span><strong>18</strong></div>
                   <div><span>Passed first review</span><strong>14 of 18</strong></div>
@@ -304,7 +304,7 @@
                   <div><span>Reviewers only comment</span><strong>You merge</strong></div>
                 </div>
                 <div class="wf-detail-note" id="wf-detail-note">
-                  Both reviewers receive shared Reviewer instructions plus your project's approved standing rules.
+                  Both reviewers receive shared Reviewer instructions plus your project’s approved standing rules.
                 </div>
               </aside>
             </div>
@@ -482,7 +482,7 @@
               </div>
             </div>
           </div>
-          <p class="stage-caption">In Git repos on APFS, ignored dependency and build folders (node_modules, .venv, .build, target, Pods) are copy-on-write cloned (rewriting internal links into the worktree where possible) and .env and .env.* files stay shared symlinks; when cloning isn’t possible (non-APFS, another volume, symlinked node_modules, or when a clone would still lead into the checkout), node_modules falls back to a shared symlink and other build folders are omitted.</p>
+          <p class="stage-caption">In Git repos on APFS, ignored dependency and build folders (node_modules, .venv, .build, target, Pods) are copy-on-write cloned (rewriting internal links into the worktree where possible) when the containing folder exists in the worktree and nothing is there yet (preserving populated destinations and skipping anything Git would show), while .env and .env.* files stay shared symlinks; when cloning isn’t possible (non-APFS, another volume, symlinked node_modules, or when a clone would still lead into the checkout), node_modules falls back to a shared symlink and other build folders are omitted.</p>
         </div>
       </div>
     </section>
@@ -492,8 +492,8 @@
       <div class="container">
         <div class="section-head centered">
           <p class="eyebrow">DUAL REVIEWERS</p>
-          <h2 class="section-title">Two independent reviewers on every handoff</h2>
-          <p class="section-sub">Fable (Claude) and Codex inspect every completed diff, verification run, and screenshot in fresh high-effort sessions. Actionable findings route back automatically; you merge when both pass.</p>
+          <h2 class="section-title">Two independent reviewers on completed handoffs</h2>
+          <p class="section-sub">Fable (Claude) and Codex inspect completed handoffs (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff) — reviewing the diff, verification run, and screenshots in fresh high-effort sessions. Actionable findings route back automatically; you merge when both pass.</p>
         </div>
 
         <div class="stage-viewport" data-animate-stage>
@@ -670,7 +670,7 @@
           <h2 class="section-title">Bots around your workstreams</h2>
           <p class="section-sub">
             Open source. Runs on your own Claude Code or Codex on your Mac.
-            Bots watch GitHub and Linear, review every handoff, and keep your workstreams moving —
+            Bots watch GitHub and Linear, review completed handoffs, and keep your workstreams moving —
             while you stay the owner of every rule and default-branch merge.
           </p>
           <div class="section-actions">
@@ -787,7 +787,7 @@
             </div>
             <div class="f-card">
               <div class="f-card-head"><span class="m-dot dot-purple"></span>Compounding rules</div>
-              <div class="f-card-body">Approved standing rules inject into future agents, Researcher, and both reviewers</div>
+              <div class="f-card-body">Agents read Always-on standing rules at session start and with each prompt (alongside the Researcher); agents with hooks get file/command rules right after a matching tool call and handoff rules returned once so review starts from the next handoff (Codex and both reviewers read every rule upfront with its scope noted)</div>
             </div>
           </div>
         </div>
@@ -839,7 +839,7 @@
               <h3>Parallel worktrees, zero dependency tax</h3>
               <p>Press <strong>⌘N</strong> to spin up a fresh <code>meridian/&lt;id&gt;</code> branch from origin’s latest default branch without disturbing your main checkout (starting at the checkout’s current commit without an <code>origin</code> remote, or the last fetched default branch if origin can’t be reached). Need a second agent or shell on the same files? Hit <strong>+</strong> beside the terminal tabs.</p>
               <ul class="loop-points">
-                <li>On APFS, ignored <code>node_modules</code>, <code>.venv</code>, <code>.build</code>, <code>target</code>, and <code>Pods</code> are copy-on-write cloned (rewriting internal links into the worktree where possible) and <code>.env</code> and <code>.env.*</code> files stay shared symlinks</li>
+                <li>On APFS, ignored <code>node_modules</code>, <code>.venv</code>, <code>.build</code>, <code>target</code>, and <code>Pods</code> are copy-on-write cloned (rewriting internal links into the worktree where possible) when the containing folder exists in the worktree and nothing is there yet (preserving populated destinations and skipping anything Git would show), while <code>.env</code> and <code>.env.*</code> files stay shared symlinks</li>
                 <li>Without cloning (non-APFS, another volume, symlinked <code>node_modules</code>, or when a clone would still lead into the checkout), <code>node_modules</code> falls back to a shared symlink and other build folders are omitted; non-Git folders edit in place</li>
                 <li>Click <strong>Show changes</strong> to inspect uncommitted &amp; committed edits in FileMerge</li>
               </ul>
@@ -879,8 +879,8 @@
           <div class="loop-panel" id="loop-panel-review" role="tabpanel" aria-labelledby="loop-tab-review" data-loop-panel="review" hidden>
             <div class="loop-copy">
               <span class="loop-kicker">AUTOMATIC HANDOFF CHECKS</span>
-              <h3>Two fresh reviewers on every handoff</h3>
-              <p>When a workstream agent finishes an implementation, Meridian captures the diff (up to 2 MB, including uncommitted files), verification output, and up to four screenshots, then dispatches both <strong>Fable</strong> (Claude) and <strong>Codex</strong> in fresh high-effort review sessions.</p>
+              <h3>Two fresh reviewers on completed handoffs</h3>
+              <p>When a workstream agent finishes an implementation (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff), Meridian captures the diff (up to 2 MB, including uncommitted files), verification output, and up to four screenshots, then dispatches both <strong>Fable</strong> (Claude) and <strong>Codex</strong> in fresh high-effort review sessions.</p>
               <ul class="loop-points">
                 <li>Findings automatically route back to the originating agent once idle</li>
                 <li>Local recordings and logs stay on your Mac as local evidence</li>
@@ -1122,7 +1122,7 @@
               <div class="ba-sym-row"><code>.env · .env.*</code><span class="ba-arrow">⇄</span><span class="m-d-tag tag-cream">linked</span></div>
             </div>
             <h3>Instant APFS worktree setup</h3>
-            <p>On APFS, Git-ignored <code>node_modules</code>, <code>.venv</code>, <code>.build</code>, <code>target</code>, and <code>Pods</code> are copy-on-write cloned (rewriting internal links into the worktree where possible) and <code>.env</code> and <code>.env.*</code> files stay shared symlinks; when cloning isn’t possible (non-APFS, another volume, symlinked <code>node_modules</code>, or when a clone would still lead into the checkout), <code>node_modules</code> falls back to a shared symlink and other build folders are omitted.</p>
+            <p>On APFS, Git-ignored <code>node_modules</code>, <code>.venv</code>, <code>.build</code>, <code>target</code>, and <code>Pods</code> are copy-on-write cloned (rewriting internal links into the worktree where possible) when the containing folder exists in the worktree and nothing is there yet (preserving populated destinations and skipping anything Git would show), while <code>.env</code> and <code>.env.*</code> files stay shared symlinks; when cloning isn’t possible (non-APFS, another volume, symlinked <code>node_modules</code>, or when a clone would still lead into the checkout), <code>node_modules</code> falls back to a shared symlink and other build folders are omitted.</p>
           </article>
 
           <!-- Card 3 -->

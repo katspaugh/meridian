@@ -7,12 +7,17 @@ CDP mouse clicks and keyboard events (zero external Python dependencies), and ve
   provenance by re-rendering scripts/probes/og-card.html via headless Chrome and
   comparing SHA-256 against committed site/assets/og-image.png
 - Exact README donation URL parity (GitHub Sponsors + PayPal) and repo file link existence
-- Condition-bound APFS copy-on-write + link rewriting + ".env and .env.*" shared symlinks + exact fallback
-  assertions across all 4 sections, plus 28 negative inversion/omission self-tests and origin-fallback checks
-- Persistent "Example data" badge, complete expected description, and all 4/4 exact metric rows across real
-  clicks on ALL 11/11 Workflow nodes, plus settled (>160ms) pointer vs keyboard Tab+Enter focus-visible checks
-  on normal (implement) and retro/badge (rules) nodes, verifying the inner "2 proposed" badge stays purple and
-  un-ringed before selection, on pointer selection, and on keyboard focus
+- Docs-anchored APFS copy-on-write + eligibility + link rewriting + ".env and .env.*" shared symlinks +
+  exact fallback assertions verified against git show HEAD:docs/workstreams.md (32 negative inversions
+  rejected), origin-fallback checks, and scoped standing-rules + review-handoff parity against
+  git show HEAD:docs/bots.md (with negative hook-attribution & every-handoff regression self-tests)
+- Document title and Open Graph / Twitter metadata assertions (slogan, subtitle, OG image URL)
+- Static site/index.html source check + live initial DOM check for #wf-detail (kicker, selected review
+  node, title, desc, note, 4 metrics, Example data pill) + persistent "Example data" badge, complete
+  expected description, note, and all 4/4 exact metric rows across real clicks on ALL 11/11 Workflow nodes,
+  plus settled (>160ms) pointer vs keyboard Tab+Enter focus-visible checks on normal (implement) and
+  retro/badge (rules) nodes, verifying the inner "2 proposed" badge stays purple and un-ringed before
+  selection, on pointer selection, and on keyboard focus
 - Back-to-top #top navigation from a scrolled position for both header and footer brand links
 - Reduced-motion-at-load behavior (terminal opacity, SVG SMIL pause, hidden dots, scroll-behavior)
 - Frame-to-frame SVG motion movement and zero stray (0,0) pulse dots across all six animated sections
@@ -21,10 +26,9 @@ CDP mouse clicks and keyboard events (zero external Python dependencies), and ve
   tabs (switching back to worktrees + ArrowRight), 4/4 Agents + 6/6 Bento hover transitions & clipping checks,
   all 8/8 FAQ items, sticky anchor scroll, full CTA install command visibility, and DOM-enumerated clipboard
   readback (with unique pre-click sentinel seeding) on all 3/3 copy buttons + stubbed CTA copy failure handling
-- Mobile 390px: per-section clipping checks (asserting non-zero inspected containers in every section including
-  #workflow-stage), horizontal scrolling + click activation of offscreen Workflow Retro node, drawer auto-close
-  on persistent brand/Install links and resize to 1024px, and non-overlapping Copy button in expanded source-build instructions
-- Optional --check-external flag performing live HTTP HEAD checks on external links in site/index.html
+- Mobile 390x844 portrait (per-section non-clipping, horizontal workflow scroll+click, non-overlapping source-build
+  Copy button, drawer auto-close on Install/brand/1024px resize) + 844x390 landscape drawer scrolling/reachability
+- Optional --check-external flag performing live HTTP HEAD checks on all external hrefs + raw install.sh URL
 - End-of-run scan across all HTTP, Network.loadingFailed, and JS/console events, with temp profile cleanup
 """
 import argparse
@@ -295,11 +299,100 @@ def extract_readme_support_urls(readme_text: str):
     return sponsor.group(0), paypal.group(0)
 
 
+def load_reference_docs(repo_root: Path):
+    """Load canonical APFS/eligibility/origin/scoped-rules facts directly from committed HEAD via git show."""
+    ref_rev = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"], text=True).strip()
+    ws_doc = subprocess.check_output(
+        ["git", "-C", str(repo_root), "show", "HEAD:docs/workstreams.md"],
+        text=True,
+    )
+    bots_doc = subprocess.check_output(
+        ["git", "-C", str(repo_root), "show", "HEAD:docs/bots.md"],
+        text=True,
+    )
+    m_folders = re.search(
+        r"Every `([^`]+)`, `([^`]+)`, `([^`]+)`, `([^`]+)` and `([^`]+)` folder becomes an APFS copy-on-write clone",
+        ws_doc,
+    )
+    assert m_folders, f"Could not extract APFS folder list from {ref_rev}:docs/workstreams.md"
+    apfs_folders = list(m_folders.groups())
+    for required_doc_fact in (
+        "containing folder exists in the new worktree and nothing is there yet",
+        "Meridian keeps it as it is",
+        "Links that lead into the checkout",
+        "are changed to point at the same path in the worktree",
+        "Every `.env` and `.env.*` file, also inside a cloned folder, is a symlink to the original checkout",
+        "Without cloning, `node_modules` is linked.",
+        "checkout is on another volume or not on APFS",
+        "when its `node_modules` is itself a symlink",
+        "when a clone would still lead into the checkout",
+        "The other folders are left out then",
+        "Meridian leaves out anything it cannot hide from Git",
+        "Without an `origin` remote, it starts at the checkout’s current commit.",
+        "If origin can’t be reached, the worktree starts from the last fetched default branch",
+    ):
+        assert required_doc_fact in ws_doc, f"Expected fact missing in {ref_rev}:docs/workstreams.md: {required_doc_fact}"
+    for required_bots_fact in (
+        "A standing rule applies **Always** unless you give it a scope.",
+        "Agents read a rule that always applies when a session starts and with each prompt.",
+        "For certain files or commands",
+        "The agent reads the rule right after that tool call",
+        "At handoff",
+        "Meridian sends the handoff back once with the rule, and the review starts from the agent's next handoff.",
+        "Codex has no hooks for this, so Codex sessions start with every rule, and each scoped one says when it applies. Reviewers also read every rule that way.",
+    ):
+        assert required_bots_fact in bots_doc, f"Expected fact missing in {ref_rev}:docs/bots.md: {required_bots_fact}"
+    return ref_rev, apfs_folders, {
+        "always_prompt": "when a session starts and with each prompt" in bots_doc,
+        "after_tool_call": "right after that tool call" in bots_doc,
+        "handoff_before_review": "sends the handoff back once with the rule, and the review starts from the agent's next handoff" in bots_doc,
+        "codex_and_reviewers_upfront": "Codex sessions start with every rule" in bots_doc and "Reviewers also read every rule that way" in bots_doc,
+    }
+
+
+def verify_initial_static_wf_detail(site_html: str):
+    """Verify initial static #wf-detail HTML and selected node directly in site/index.html before JS runs."""
+    selected = re.findall(
+        r'class="[^"]*\bwf-node\b[^"]*\bis-selected\b[^"]*"[^>]*data-wf-node="([^"]+)"',
+        site_html,
+    )
+    assert selected == ["review"], f"Static HTML selected wf-node mismatch: {selected}"
+
+    def extract_id(elem_id: str) -> str:
+        m = re.search(rf'id="{re.escape(elem_id)}"[^>]*>(.*?)</[^>]+>', site_html, re.S)
+        assert m, f"Missing static HTML element #{elem_id}"
+        return re.sub(r"\s+", " ", m.group(1)).strip()
+
+    assert extract_id("wf-detail-kicker") == "REVIEW NODE"
+    assert extract_id("wf-detail-title") == "Dual Independent Review"
+    assert extract_id("wf-detail-desc") == (
+        "Runs on completed implementation handoffs (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff). "
+        "Fable (Claude) and Codex each receive the captured diff (up to 2 MB), verification evidence, "
+        "and up to four screenshots in fresh high-effort sessions."
+    )
+    assert extract_id("wf-detail-note") == (
+        "Both reviewers receive shared Reviewer instructions plus your project’s approved standing rules."
+    )
+    m_pill = re.search(r'class="wf-example-pill"[^>]*>(.*?)</span>', site_html, re.S)
+    assert m_pill and m_pill.group(1).strip() == "Example data", "Missing static HTML Example data pill"
+    m_metrics = re.search(r'id="wf-detail-metrics"[^>]*>(.*?)</div>\s*<div class="wf-detail-note"', site_html, re.S)
+    assert m_metrics, "Missing static HTML #wf-detail-metrics"
+    pairs = re.findall(r'<div><span>(.*?)</span><strong>(.*?)</strong></div>', m_metrics.group(1))
+    assert pairs == [
+        ("Reviews (example 30d)", "18"),
+        ("Passed first review", "14 of 18"),
+        ("Changes requested", "4"),
+        ("Reviewers only comment", "You merge"),
+    ], f"Static HTML #wf-detail-metrics mismatch: {pairs}"
+
+
 def check_external_links(site_html: str):
-    """Run live HTTP HEAD checks on external href links in site/index.html."""
-    urls = sorted(set(re.findall(r'href="(https://[^"]+)"', site_html)))
+    """Run live HTTP HEAD checks on all external href links and the install.sh script URL in site/index.html."""
+    urls = set(re.findall(r'href="(https://[^"]+)"', site_html))
+    install_urls = re.findall(r'https://raw\.githubusercontent\.com/[^\s<"\'|]+', site_html)
+    urls.update(install_urls)
     results = []
-    for u in urls:
+    for u in sorted(urls):
         proc = subprocess.run(
             ["curl", "-sSLI", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code} %{url_effective}", u],
             capture_output=True,
@@ -318,6 +411,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--screenshots", type=Path, default=None)
     parser.add_argument("--check-external", action="store_true", help="Run live HTTP HEAD checks on external hrefs")
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow running against an uncommitted working tree")
     args = parser.parse_args()
     skipped_checks = []
 
@@ -339,8 +433,16 @@ def main():
     og_sha = verify_og_provenance(repo_root, site_dir / "assets" / "og-image.png")
 
     site_html = index_path.read_text(encoding="utf-8")
+    verify_initial_static_wf_detail(site_html)
     repo_links = verify_repo_links(site_html, repo_root)
     readme_sponsor, readme_paypal = extract_readme_support_urls((repo_root / "README.md").read_text(encoding="utf-8"))
+    doc_ref_rev, doc_apfs_folders, doc_bots_semantics = load_reference_docs(repo_root)
+    assert all(doc_bots_semantics.values()), f"Reference bots doc missing semantics: {doc_bots_semantics}"
+    git_head = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True).strip()
+    git_porcelain = subprocess.check_output(["git", "-C", str(repo_root), "status", "--porcelain"], text=True).strip()
+    git_clean = git_porcelain == ""
+    if not args.allow_dirty:
+        assert git_clean, f"Working tree is dirty (pass --allow-dirty for local dev):\n{git_porcelain}"
 
     httpd, http_port = start_server(site_dir)
     cdp_port = free_port()
@@ -534,10 +636,44 @@ def main():
               loopWorktrees: Array.from(document.querySelectorAll('#loop-panel-worktrees p, #loop-panel-worktrees li')).map(el => el.textContent.trim()).join('\\n'),
               bentoApfs: document.querySelector('#features .bento-card:nth-of-type(2) p').textContent.trim(),
             };
+            const meta = (sel) => document.querySelector(sel)?.getAttribute('content') || null;
             return {
               scrollWidth: document.documentElement.scrollWidth,
               clientWidth: document.documentElement.clientWidth,
               title: document.title,
+              metadata: {
+                description: meta('meta[name="description"]'),
+                ogTitle: meta('meta[property="og:title"]'),
+                ogDescription: meta('meta[property="og:description"]'),
+                ogImage: meta('meta[property="og:image"]'),
+                twitterCard: meta('meta[name="twitter:card"]'),
+                twitterTitle: meta('meta[name="twitter:title"]'),
+                twitterDescription: meta('meta[name="twitter:description"]'),
+                twitterImage: meta('meta[name="twitter:image"]'),
+              },
+              factoryRulesText: document.querySelector('.factory-outcomes .f-card:last-of-type .f-card-body').textContent.trim(),
+              reviewTexts: {
+                reviewersSub: document.querySelector('#reviewers .section-sub').textContent.trim(),
+                loopReviewCopy: document.querySelector('#loop-panel-review p').textContent.trim(),
+              },
+              reviewHeadingsAndLeads: {
+                heroSub: document.querySelector('.hero-sub').textContent.trim().replace(/\\s+/g, ' '),
+                reviewersHeading: document.querySelector('#reviewers .section-title').textContent.trim(),
+                factorySub: document.querySelector('#factory .section-sub').textContent.trim().replace(/\\s+/g, ' '),
+                loopReviewHeading: document.querySelector('#loop-panel-review h3').textContent.trim(),
+              },
+              initialWfDetail: {
+                selectedKey: document.querySelector('.wf-node.is-selected')?.dataset.wfNode || null,
+                selectedCount: document.querySelectorAll('.wf-node.is-selected').length,
+                kicker: document.getElementById('wf-detail-kicker').textContent.trim(),
+                title: document.getElementById('wf-detail-title').textContent.trim(),
+                desc: document.getElementById('wf-detail-desc').textContent.trim(),
+                note: document.getElementById('wf-detail-note').textContent.trim(),
+                metrics: Array.from(document.querySelectorAll('#wf-detail-metrics > div')).map(row => ([
+                  row.querySelector('span')?.textContent.trim(),
+                  row.querySelector('strong')?.textContent.trim()
+                ])),
+              },
               h1: document.querySelector('h1').textContent.trim().replace(/\\s+/g, ' '),
               heroSub: document.querySelector('.hero-sub').textContent.trim().replace(/\\s+/g, ' '),
               stageTabCount: document.querySelectorAll('.stage-tab').length,
@@ -556,12 +692,15 @@ def main():
             };
         })()""")
 
+        folders_comma_pat = ", ".join(re.escape(f) for f in doc_apfs_folders)
+        folders_and_pat = ", ".join(re.escape(f) for f in doc_apfs_folders[:-1]) + ", and " + re.escape(doc_apfs_folders[-1])
+
         def assert_complete_apfs_copy(label: str, text: str):
             norm = "\n".join(re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines() if line.strip())
             required_clauses = (
                 (
-                    "APFS condition anchored at sentence boundary bound to ignored-folder copy-on-write clone, link rewriting, and .env shared symlinks",
-                    r"(?:^|[\n.;]\s*)(?:In Git repos on APFS|On APFS),\s+(?:Git-)?ignored\s+(?:dependency and build folders(?:\s*\(node_modules, \.venv, \.build, target, Pods\))?|node_modules, \.venv, \.build, target, and Pods)\s+are copy-on-write cloned \(rewriting internal links into the worktree where possible\)\s+and \.env and \.env\.\* files stay shared symlinks",
+                    "APFS condition anchored at sentence boundary bound to docs-extracted ignored folders, copy-on-write clone, link rewriting, eligibility guards, and independent .env shared symlinks",
+                    rf"(?:^|[\n.;]\s*)(?:In Git repos on APFS|On APFS),\s+(?:Git-)?ignored\s+(?:dependency and build folders(?:\s*\({folders_comma_pat}\))?|{folders_and_pat})\s+are copy-on-write cloned \(rewriting internal links into the worktree where possible\)\s+when the containing folder exists in the worktree and nothing is there yet \(preserving populated destinations and skipping anything Git would show\),\s+while \.env and \.env\.\* files stay shared symlinks",
                 ),
                 (
                     "no-cloning lead-in anchored at clause boundary bound to exact triggers and node_modules symlink + omitted-folders outcome",
@@ -578,6 +717,7 @@ def main():
                 ("inverted_non_apfs", re.sub(r"(?:In Git repos on APFS|On APFS),", "On non-APFS,", norm, count=1)),
                 ("missing_ignored_subject", re.sub(r"(?:Git-)?ignored\s+", "", norm, count=1)),
                 ("missing_link_rewrite", norm.replace(" (rewriting internal links into the worktree where possible)", "")),
+                ("missing_eligibility_guard", norm.replace(" when the containing folder exists in the worktree and nothing is there yet (preserving populated destinations and skipping anything Git would show)", "")),
                 ("env_copied", norm.replace(".env and .env.* files stay shared symlinks", ".env and .env.* files are copied")),
                 ("inverted_no_cloning_leadin", re.sub(r"(?:Without cloning|when cloning isn[’']t possible)", "With cloning", norm, count=1)),
                 ("dropped_still_qualifier", norm.replace("when a clone would still lead into the checkout", "when a clone has links into the checkout")),
@@ -600,6 +740,72 @@ def main():
             assert re.search(r"last fetched default branch if origin can[’']t be reached", norm), \
                 f"Missing unreachable-origin fallback in {label}: {norm}"
 
+        def assert_scoped_rules_semantics(label: str, text: str):
+            norm = re.sub(r"\s+", " ", text).strip()
+            required_semantics = (
+                (
+                    "Always-on rules attributed to all agents (not hooks-only) at session start + each prompt",
+                    r"(?<!with hooks )(?:Agents read Always-on standing rules|Always \(agents read them) at session start and with each prompt",
+                ),
+                (
+                    "both deferred mechanisms (files/commands and handoff -> next handoff) bound to agents with hooks",
+                    r"(?i)agents with hooks[^.;]*files?/commands? rules?[^.;]*after (?:a matching |the )tool call[^.;]*and (?:get )?handoff rules returned once so review starts from the next handoff",
+                ),
+                ("Codex and both reviewers read every rule upfront with scope noted", r"Codex and both reviewers read every rule upfront with its scope noted"),
+            )
+            missing = [name for name, pat in required_semantics if not re.search(pat, norm)]
+            assert not missing, f"Inaccurate scoped standing-rules semantics in {label}: missing {missing}\n  text={norm}"
+
+        def assert_scoped_rules_rejects_misattribution(label: str, text: str) -> int:
+            norm = re.sub(r"\s+", " ", text).strip()
+            mutations = (
+                ("misattributed_handoff", re.sub(r",?\s+and (?:get )?handoff rules", "; all agents get handoff rules", norm, count=1)),
+                ("hooks_only_always_on", re.sub(r"(?:Agents read Always-on|Always \(agents read them)", "Agents with hooks read Always-on", norm, count=1)),
+            )
+            rejected = 0
+            for mut_name, mutated in mutations:
+                assert mutated != norm, f"Negative scoped-rules mutation {mut_name} did not alter {label}"
+                try:
+                    assert_scoped_rules_semantics(f"{label}:{mut_name}", mutated)
+                except AssertionError:
+                    rejected += 1
+                else:
+                    raise AssertionError(f"Scoped-rules assertion failed to reject {mut_name} on {label}")
+            return rejected
+
+        EVERY_HANDOFF_RE = re.compile(r"\bevery\s+(?:[a-z0-9-]+\s+){0,4}(?:handoff|diff)\b", re.I)
+
+        def assert_qualified_review_handoff(label: str, text: str) -> int:
+            norm = re.sub(r"\s+", " ", text).strip()
+            assert re.search(r"after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff", norm), \
+                f"Review description missing explicit next-handoff sequence in {label}: {norm}"
+            hits = len(EVERY_HANDOFF_RE.findall(norm))
+            assert hits == 0, f"Unqualified 'every ... handoff/diff' claim remained in {label}: {norm}"
+            return hits
+
+        def assert_no_every_handoff(label: str, text: str) -> int:
+            norm = re.sub(r"\s+", " ", text).strip()
+            hits = len(EVERY_HANDOFF_RE.findall(norm))
+            assert hits == 0, f"Unqualified 'every ... handoff/diff' claim remained in {label}: {norm}"
+            return hits
+
+        def assert_review_checks_reject_regressions() -> int:
+            samples = (
+                "Two independent reviewers on every completed handoff",
+                "Runs on every completed implementation handoff.",
+                "Fable and Codex inspect every completed diff",
+                "Captures every finished implementation handoff",
+            )
+            rejected = 0
+            for sample in samples:
+                try:
+                    assert_no_every_handoff("regression_sample", sample)
+                except AssertionError:
+                    rejected += 1
+                else:
+                    raise AssertionError(f"Review check failed to reject regression sample: {sample}")
+            return rejected
+
         assert desktop_layout["scrollWidth"] <= desktop_layout["clientWidth"], f"Desktop overflow: {desktop_layout}"
         assert desktop_layout["stageTabCount"] == 0, f"Hero stage tabs should be removed: {desktop_layout}"
         assert all(desktop_layout["sectionIds"]), f"Missing unfolded showcase sections: {desktop_layout}"
@@ -607,16 +813,60 @@ def main():
         assert desktop_layout["h1"] == "Your personal agentic software factory.", f"Unexpected hero slogan: {desktop_layout['h1']}"
         assert "Run dozens of autonomous coding agents without the mental fatigue." in desktop_layout["heroSub"], \
             f"Missing hero subtitle lead: {desktop_layout['heroSub']}"
+        expected_title = "Meridian — Your Personal Agentic Software Factory for macOS"
+        expected_og_image = "https://katspaugh.github.io/meridian/assets/og-image.png"
+        meta = desktop_layout["metadata"]
+        assert desktop_layout["title"] == expected_title, f"Unexpected document.title: {desktop_layout['title']}"
+        assert meta["ogTitle"] == expected_title and meta["twitterTitle"] == expected_title, f"OG/Twitter title mismatch: {meta}"
+        assert "Your personal agentic software factory." in (meta["description"] or "") and "Run dozens of autonomous coding agents without the mental fatigue." in (meta["description"] or ""), \
+            f"Meta description mismatch: {meta['description']}"
+        assert "Run dozens of autonomous coding agents without the mental fatigue." in (meta["ogDescription"] or ""), \
+            f"OG description mismatch: {meta['ogDescription']}"
+        assert meta["twitterCard"] == "summary_large_image" and meta["twitterDescription"] == "Your personal agentic software factory. Run dozens of autonomous coding agents without the mental fatigue.", \
+            f"Twitter metadata mismatch: {meta}"
+        assert meta["ogImage"] == expected_og_image and meta["twitterImage"] == expected_og_image, \
+            f"OG/Twitter image URL mismatch: {meta}"
+        verified_rules_surfaces = []
+        rules_negative_rejected = 0
+        assert_scoped_rules_semantics("factoryRulesCard", desktop_layout["factoryRulesText"])
+        rules_negative_rejected += assert_scoped_rules_rejects_misattribution("factoryRulesCard", desktop_layout["factoryRulesText"])
+        verified_rules_surfaces.append("factoryRulesCard")
+        verified_review_surfaces = []
+        every_handoff_hits = 0
+        for r_label, r_txt in desktop_layout["reviewTexts"].items():
+            every_handoff_hits += assert_qualified_review_handoff(r_label, r_txt)
+            verified_review_surfaces.append(r_label)
+        verified_review_headings = []
+        for h_label, h_txt in desktop_layout["reviewHeadingsAndLeads"].items():
+            every_handoff_hits += assert_no_every_handoff(h_label, h_txt)
+            verified_review_headings.append(h_label)
+        review_regressions_rejected = assert_review_checks_reject_regressions()
+        assert desktop_layout["initialWfDetail"] == {
+            "selectedKey": "review",
+            "selectedCount": 1,
+            "kicker": "REVIEW NODE",
+            "title": "Dual Independent Review",
+            "desc": "Runs on completed implementation handoffs (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff). Fable (Claude) and Codex each receive the captured diff (up to 2 MB), verification evidence, and up to four screenshots in fresh high-effort sessions.",
+            "note": "Both reviewers receive shared Reviewer instructions plus your project’s approved standing rules.",
+            "metrics": [
+                ["Reviews (example 30d)", "18"],
+                ["Passed first review", "14 of 18"],
+                ["Changes requested", "4"],
+                ["Reviewers only comment", "You merge"],
+            ],
+        }, f"Initial live #wf-detail state diverged from WF_NODES.review: {desktop_layout['initialWfDetail']}"
         assert desktop_layout["ctaBtnCount"] == 2 and desktop_layout["supportBtnCount"] == 2, \
             f"Expected 2 install CTA buttons and 2 separate support-strip buttons: {desktop_layout}"
         assert desktop_layout["wfExampleLabeled"], f"Workflow illustrative metrics not labeled as example data: {desktop_layout}"
         verified_apfs_sections = []
+        verified_origin_sections = []
         apfs_negative_rejected = 0
         for label, txt in desktop_layout["apfsTexts"].items():
             assert_complete_apfs_copy(label, txt)
             apfs_negative_rejected += assert_apfs_rejects_inversions(label, txt)
             verified_apfs_sections.append(label)
         assert_origin_fallback_copy("loopWorktrees", desktop_layout["apfsTexts"]["loopWorktrees"])
+        verified_origin_sections.append("loopWorktrees")
         assert desktop_layout["authorLink"] == "katspaugh", f"Missing katspaugh credit link: {desktop_layout}"
         assert len(desktop_layout["sponsorHrefs"]) == 2 and all(h == readme_sponsor for h in desktop_layout["sponsorHrefs"]), \
             f"Sponsor hrefs {desktop_layout['sponsorHrefs']} != README {readme_sponsor}"
@@ -664,19 +914,20 @@ def main():
         }, f"Unselected Standing rules badge style mismatch: {unselected_rules_badge}"
 
         # Verify REAL MOUSE CLICKS on ALL 11/11 Workflow nodes, checking DOM count parity,
-        # COMPLETE expected description and ALL 4/4 exact metric rows, persistent Example data badge,
+        # COMPLETE expected description, note, and ALL 4/4 exact metric rows, persistent Example data badge,
         # unique selection, settled (>160ms) pointer strokes, and intact purple badge inside Standing rules
         all_wf_nodes = (
             (
                 "intake",
                 "New Workstream",
-                "Start an independent task in a Git repo or local folder. In Git repos, Meridian creates a fresh meridian/<id> branch from origin’s latest default branch (starting at the checkout’s current commit without an origin remote, or the last fetched default branch if origin can’t be reached). On APFS, ignored dependency and build folders are copy-on-write cloned (rewriting internal links into the worktree where possible) and .env and .env.* files stay shared symlinks. Without cloning (non-APFS, another volume, symlinked node_modules, or when a clone would still lead into the checkout), node_modules falls back to a shared symlink and other build folders are omitted. Non-Git folders are edited in place.",
+                "Start an independent task in a Git repo or local folder. In Git repos, Meridian creates a fresh meridian/<id> branch from origin’s latest default branch (starting at the checkout’s current commit without an origin remote, or the last fetched default branch if origin can’t be reached). On APFS, ignored dependency and build folders are copy-on-write cloned (rewriting internal links into the worktree where possible) when the containing folder exists in the worktree and nothing is there yet (preserving populated destinations and skipping anything Git would show), while .env and .env.* files stay shared symlinks. Without cloning (non-APFS, another volume, symlinked node_modules, or when a clone would still lead into the checkout), node_modules falls back to a shared symlink and other build folders are omitted. Non-Git folders are edited in place.",
                 [
                     ["Workstreams (example 30d)", "11"],
                     ["Default branch fetch", "Automatic"],
                     ["Deps & build (APFS)", "Cloned / fallback"],
                     ["Agents supported", "4 CLIs + shell"],
                 ],
+                "Press + beside the terminal tabs when you want a second agent or plain shell sharing the exact same worktree.",
             ),
             (
                 "scout",
@@ -688,6 +939,7 @@ def main():
                     ["Linear question poll", "~45 sec"],
                     ["Conflict handoffs", "Automatic"],
                 ],
+                "Can reopen a completed stream and restart an offline agent when new actionable feedback arrives.",
             ),
             (
                 "buddy",
@@ -699,6 +951,7 @@ def main():
                     ["Project hooks from PR", "Skipped"],
                     ["Team requests", "Skipped"],
                 ],
+                "Review buddy never approves, requests changes, merges, or pushes — it prepares inline review feedback for you.",
             ),
             (
                 "implement",
@@ -710,17 +963,19 @@ def main():
                     ["Quit resilience", "dtach"],
                     ["Task persistence", "Beads"],
                 ],
+                "Agents read Always-on standing rules at session start and with each prompt; agents with hooks receive file/command rules right after a matching tool call and get handoff rules returned once so review starts from the next handoff (Codex and both reviewers read every rule upfront with its scope noted).",
             ),
             (
                 "review",
                 "Dual Independent Review",
-                "Runs on every completed implementation handoff. Fable (Claude) and Codex each receive the captured diff (up to 2 MB), verification evidence, and up to four screenshots in fresh high-effort sessions.",
+                "Runs on completed implementation handoffs (after any handoff-scoped standing rule returns the first handoff once so review starts from the next handoff). Fable (Claude) and Codex each receive the captured diff (up to 2 MB), verification evidence, and up to four screenshots in fresh high-effort sessions.",
                 [
                     ["Reviews (example 30d)", "18"],
                     ["Passed first review", "14 of 18"],
                     ["Changes requested", "4"],
                     ["Reviewers only comment", "You merge"],
                 ],
+                "Both reviewers receive shared Reviewer instructions plus your project’s approved standing rules.",
             ),
             (
                 "merged",
@@ -732,6 +987,7 @@ def main():
                     ["Clean merge signals", "Fed to Retro"],
                     ["Repo footprint", "Zero files"],
                 ],
+                "Clean merges that passed by round 2 also feed Retro so practices that worked well can become standing rules.",
             ),
             (
                 "ask",
@@ -743,6 +999,7 @@ def main():
                     ["Default agent", "Claude / Codex"],
                     ["Branch created", "None"],
                 ],
+                "Choose the default agent for questions right from Workflow → Ask a question.",
             ),
             (
                 "researcher",
@@ -754,6 +1011,7 @@ def main():
                     ["Repository writes", "None"],
                     ["Standing rules loaded", "Yes"],
                 ],
+                "Customize Researcher instructions or restore the built-in default anytime.",
             ),
             (
                 "answered",
@@ -765,6 +1023,7 @@ def main():
                     ["New worktree created", "On click"],
                     ["Tracked in Workflow", "Blue dashed arc"],
                 ],
+                "Questions that only needed an explanation stay archived cleanly without cluttering your branches.",
             ),
             (
                 "retro",
@@ -776,17 +1035,19 @@ def main():
                     ["Evidence threshold", "≥ 2 streams"],
                     ["Autonomous edits", "Never"],
                 ],
+                "Every proposal shows its rationale and linked reviews. Rejected proposals are never repeated.",
             ),
             (
                 "rules",
                 "Project Standing Rules",
-                "Approved rules are injected into workstream agents, the Researcher, and both reviewers on every future task — turning repeated review catches into durable team habits.",
+                "Approved rules apply Always (agents read them at session start and with each prompt, alongside the Researcher) or only when scoped: agents with hooks read file/command rules right after a matching tool call and get handoff rules returned once so review starts from the next handoff; Codex and both reviewers read every rule upfront with its scope noted — turning repeated review catches into durable team habits.",
                 [
                     ["Pending (example)", "2"],
                     ["Active rules (example)", "4"],
                     ["Stored in", "Meridian data"],
                     ["Written to Git repo", "Never"],
                 ],
+                "Review the full rule text or line diff, then click Save, Apply, or No. First-review pass rate tracks impact over time.",
             ),
         )
         dom_wf_count = client.eval_js("document.querySelectorAll('.wf-node').length")
@@ -794,7 +1055,7 @@ def main():
 
         pointer_implement = None
         pointer_rules = None
-        for node_key, expected_title, expected_desc, expected_metrics in all_wf_nodes:
+        for node_key, expected_title, expected_desc, expected_metrics, expected_note in all_wf_nodes:
             client.click_selector(f'[data-wf-node="{node_key}"]')
             time.sleep(0.28 if node_key in ("implement", "rules") else 0.08)
             sel_state = client.eval_js(f"""(() => {{
@@ -810,6 +1071,7 @@ def main():
                 return {{
                   title: document.getElementById('wf-detail-title').textContent.trim(),
                   desc: document.getElementById('wf-detail-desc').textContent.trim(),
+                  note: document.getElementById('wf-detail-note').textContent.trim(),
                   metrics,
                   examplePillText: pill ? pill.textContent.trim() : null,
                   examplePillVisible: Boolean(pr && pr.width > 0 && pr.height > 0),
@@ -826,8 +1088,8 @@ def main():
                   }} : null
                 }};
             }})()""")
-            assert sel_state["title"] == expected_title and sel_state["desc"] == expected_desc, \
-                f"Workflow inspector title/desc mismatch for {node_key}: {sel_state}"
+            assert sel_state["title"] == expected_title and sel_state["desc"] == expected_desc and sel_state["note"] == expected_note, \
+                f"Workflow inspector title/desc/note mismatch for {node_key}: {sel_state}"
             assert sel_state["metrics"] == expected_metrics, \
                 f"Workflow inspector 4/4 metrics mismatch for {node_key}: actual={sel_state['metrics']} expected={expected_metrics}"
             assert sel_state["selectedCount"] == 1 and sel_state["selectedKey"] == node_key, \
@@ -839,18 +1101,28 @@ def main():
             if node_key == "implement":
                 assert sel_state["boxStroke"] == "rgb(56, 189, 248)" and sel_state["boxStrokeWidth"] == "2px", \
                     f"Settled pointer-selected implement stroke mismatch: {sel_state}"
+                assert_scoped_rules_semantics("workflowImplementNote", sel_state["note"])
+                rules_negative_rejected += assert_scoped_rules_rejects_misattribution("workflowImplementNote", sel_state["note"])
+                verified_rules_surfaces.append("workflowImplementNote")
                 pointer_implement = (sel_state["boxStroke"], sel_state["boxStrokeWidth"])
+            if node_key == "review":
+                every_handoff_hits += assert_qualified_review_handoff("workflowReviewDesc", sel_state["desc"])
+                verified_review_surfaces.append("workflowReviewDesc")
             if node_key == "rules":
                 assert sel_state["boxStroke"] == "rgb(192, 132, 252)" and sel_state["boxStrokeWidth"] == "2px", \
                     f"Settled pointer-selected rules stroke mismatch: {sel_state}"
                 assert sel_state["badgeStyle"] == {"fill": "rgb(147, 51, 234)", "stroke": "none", "filter": "none"}, \
                     f"Standing rules inner badge polluted by node styles on pointer click: {sel_state['badgeStyle']}"
+                assert_scoped_rules_semantics("workflowRulesDesc", sel_state["desc"])
+                rules_negative_rejected += assert_scoped_rules_rejects_misattribution("workflowRulesDesc", sel_state["desc"])
+                verified_rules_surfaces.append("workflowRulesDesc")
                 pointer_rules = (sel_state["boxStroke"], sel_state["boxStrokeWidth"])
             if node_key == "intake":
                 assert_complete_apfs_copy("workflowIntakeNode", sel_state["desc"])
                 apfs_negative_rejected += assert_apfs_rejects_inversions("workflowIntakeNode", sel_state["desc"])
                 verified_apfs_sections.append("workflowIntakeNode")
                 assert_origin_fallback_copy("workflowIntakeNode", sel_state["desc"])
+                verified_origin_sections.append("workflowIntakeNode")
                 assert "edited in place" in sel_state["desc"], f"Missing non-Git qualification in intake node: {sel_state['desc']}"
 
         # Verify settled (>160ms) keyboard Tab + Enter focus-visible treatment on BOTH:
@@ -944,15 +1216,40 @@ def main():
         )
         dom_bot_count = client.eval_js("document.querySelectorAll('.bot-pill').length")
         assert dom_bot_count == len(all_bots), f"DOM .bot-pill count {dom_bot_count} != {len(all_bots)}"
+        factory_board_checks = {}
         for bot_key, expected_bot_title, expected_sources in all_bots:
             client.click_selector(f'.bot-pill[data-bot="{bot_key}"]')
             time.sleep(0.08)
-            bot_state = client.eval_js("""({
-                title: document.getElementById('bot-title').textContent.trim(),
-                highlighted: Array.from(document.querySelectorAll('.f-card.is-highlighted')).map(el => el.dataset.source)
-            })""")
+            bot_state = client.eval_js("""(() => {
+                const board = document.querySelector('#factory .factory-board');
+                const br = board.getBoundingClientRect();
+                const cards = Array.from(board.querySelectorAll('.f-card, .hub-card'));
+                const clipped = cards.filter(el => {
+                  const r = el.getBoundingClientRect();
+                  return r.width === 0 || r.height === 0
+                    || r.left < br.left - 1 || r.right > br.right + 1
+                    || r.top < br.top - 1 || r.bottom > br.bottom + 1;
+                }).length;
+                const overflowEls = Array.from(board.querySelectorAll('.f-card, .hub-card, .f-card-body, .hub-desc')).filter(el => (
+                  el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1
+                )).length;
+                return {
+                  title: document.getElementById('bot-title').textContent.trim(),
+                  desc: document.getElementById('bot-desc').textContent.trim(),
+                  highlighted: Array.from(document.querySelectorAll('.f-card.is-highlighted')).map(el => el.dataset.source),
+                  inspectedCards: cards.length,
+                  clipped,
+                  overflowEls
+                };
+            })()""")
             assert bot_state["title"] == expected_bot_title and set(bot_state["highlighted"]) == expected_sources, \
                 f"Bot click failed for {bot_key}: {bot_state}"
+            assert bot_state["inspectedCards"] == 7 and bot_state["clipped"] == 0 and bot_state["overflowEls"] == 0, \
+                f"Desktop #factory board clipping/overflow on bot {bot_key}: {bot_state}"
+            factory_board_checks[bot_key] = bot_state["inspectedCards"]
+            if bot_key == "reviewer":
+                every_handoff_hits += assert_qualified_review_handoff("reviewerBotDesc", bot_state["desc"])
+                verified_review_surfaces.append("reviewerBotDesc")
 
         # Press ArrowRight directly from Manager (currently active & focused) -> Scout
         client.press_key("ArrowRight", "ArrowRight", 39)
@@ -960,7 +1257,7 @@ def main():
         assert client.eval_js("document.getElementById('bot-title').textContent.trim()") == "Scout", \
             "Bot ArrowRight directly from Manager did not advance to Scout"
         if args.screenshots:
-            client.eval_js("document.getElementById('factory').scrollIntoView({block: 'start', behavior: 'instant'})")
+            client.eval_js("document.querySelector('#factory .factory-board').scrollIntoView({block: 'center', behavior: 'instant'})")
             time.sleep(0.25)
             client.screenshot(args.screenshots / "04-desktop-factory.png")
 
@@ -1253,7 +1550,54 @@ def main():
             time.sleep(0.15)
             client.screenshot(args.screenshots / "07-mobile-hero.png")
 
-        # Reopen drawer and resize above 920px (1024px) to verify breakpoint auto-close
+        # Verify Mobile LANDSCAPE (844x390): drawer constrains to viewport height, scrolls internally,
+        # and makes the last link ("Install for macOS") reachable & clickable inside the 390px viewport
+        client.call("Emulation.setDeviceMetricsOverride", {
+            "width": 844, "height": 390, "deviceScaleFactor": 2, "mobile": True
+        })
+        client.eval_js("window.scrollTo({top: 0, behavior: 'instant'})")
+        time.sleep(0.15)
+        client.click_selector(".nav-toggle", scroll=False)
+        time.sleep(0.12)
+        landscape_drawer = client.eval_js("""(() => {
+            const menu = document.getElementById('mobile-menu');
+            const mr = menu.getBoundingClientRect();
+            const cs = getComputedStyle(menu);
+            menu.scrollTop = menu.scrollHeight;
+            const last = menu.querySelector('a:last-child');
+            const lr = last.getBoundingClientRect();
+            return {
+              hidden: menu.hidden,
+              overflowY: cs.overflowY,
+              menuBottom: mr.bottom,
+              scrollHeight: menu.scrollHeight,
+              clientHeight: menu.clientHeight,
+              scrollTop: menu.scrollTop,
+              lastText: last.textContent.trim(),
+              lastTop: lr.top,
+              lastBottom: lr.bottom,
+              vh: window.innerHeight
+            };
+        })()""")
+        assert not landscape_drawer["hidden"] and landscape_drawer["overflowY"] == "auto", \
+            f"Landscape drawer missing internal scroll: {landscape_drawer}"
+        assert landscape_drawer["menuBottom"] <= landscape_drawer["vh"] + 1 and landscape_drawer["scrollHeight"] > landscape_drawer["clientHeight"], \
+            f"Landscape drawer not constrained/scrollable at 844x390: {landscape_drawer}"
+        assert landscape_drawer["lastText"] == "Install for macOS" and landscape_drawer["lastTop"] >= 60 and landscape_drawer["lastBottom"] <= landscape_drawer["vh"] + 1, \
+            f"Last landscape drawer link unreachable inside 390px viewport: {landscape_drawer}"
+        if args.screenshots:
+            client.screenshot(args.screenshots / "08-mobile-landscape-drawer.png")
+        client.click_selector("#mobile-menu a:last-child", scroll=False)
+        time.sleep(0.15)
+        assert client.eval_js("document.getElementById('mobile-menu').hidden && document.querySelector('.nav-toggle').getAttribute('aria-expanded') === 'false'"), \
+            "Clicking last link in landscape mobile drawer did not close drawer"
+
+        # Reopen drawer at portrait 390x844 and resize above 920px (1024px) to verify breakpoint auto-close
+        client.call("Emulation.setDeviceMetricsOverride", {
+            "width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True
+        })
+        client.eval_js("window.scrollTo({top: 0, behavior: 'instant'})")
+        time.sleep(0.1)
         client.click_selector(".nav-toggle", scroll=False)
         time.sleep(0.1)
         assert client.eval_js("!document.getElementById('mobile-menu').hidden")
@@ -1301,8 +1645,10 @@ def main():
             skipped_checks.append("external_http_head_checks (pass --check-external to run)")
 
         print("PASS: Meridian site verified in headless Chrome")
+        print(f"  Git HEAD: {git_head} (clean={git_clean})")
         print(f"  Served subpath: {SUBPATH}/index.html (external runtime requests={len(external_requests)})")
         print(f"  Hero slogan: {desktop_layout['h1']} | Subtitle lead: {desktop_layout['heroSub'].split('.')[0]}.")
+        print(f"  Metadata & OG/Twitter tags (9/9): title='{desktop_layout['title']}', og:image/twitter:image={expected_og_image}")
         print(f"  Unfolded sections: #workflow-stage (hero), #workstreams, #reviewers, #substreams (stage tabs={desktop_layout['stageTabCount']})")
         print(f"  README donation parity: Sponsors (x{len(desktop_layout['sponsorHrefs'])}) == {readme_sponsor} | PayPal (x{len(desktop_layout['paypalHrefs'])}) == {readme_paypal}")
         print(f"  Static PNG assets: icon.png={icon_dims[0]}x{icon_dims[1]} (SHA-256={icon_sha} matches docs/images/icon.png), og-image.png={og_dims[0]}x{og_dims[1]} (SHA-256={og_sha[:16]} matches live render of og-card.html)")
@@ -1312,10 +1658,14 @@ def main():
         print(f"  Desktop 1440px: scrollWidth={desktop_layout['scrollWidth']}px/{desktop_layout['clientWidth']}px, dtach pill overlap={desktop_layout['pillOverlapsLeft'] or desktop_layout['pillOverlapsRight']}, CTA cmd truncated={desktop_layout['ctaCmdTruncated']}, sticky anchor scrollY={after_y:.0f}px top={anchor_top:.1f}px")
         print(f"  Back-to-top #top links: header brand {header_before_y:.0f}px -> {header_after_y:.0f}px, footer brand {footer_before_y:.0f}px -> {footer_after_y:.0f}px")
         print(f"  Tablet widths verified ({', '.join(f'{w}px' for w in tablet_widths)}): nav overflow=0, doc overflow=0")
-        print(f"  APFS condition-to-outcome rules verified across {len(verified_apfs_sections)} sections ({', '.join(verified_apfs_sections)}; {apfs_negative_rejected}/{len(verified_apfs_sections) * 7} negative inversions rejected) + origin fallbacks verified")
-        print(f"  Workflow nodes ({dom_wf_count}/{len(all_wf_nodes)}): real mouse clicks verified full description, all 4/4 metrics & persistent 'Example data' badge; settled strokes implement pointer={pointer_implement} vs Tab+Enter=({kbd_state['boxStroke']}, {kbd_state['boxStrokeWidth']}), rules pointer={pointer_rules} vs Tab+Enter=({kbd_rules['boxStroke']}, {kbd_rules['boxStrokeWidth']}); Standing rules badge fill={unselected_rules_badge['fill']} stroke={unselected_rules_badge['stroke']} across unselected/pointer/keyboard")
+        print(f"  Docs-anchored (git show HEAD:docs/ @ {doc_ref_rev}) APFS ({', '.join(doc_apfs_folders)}) + eligibility verified across {len(verified_apfs_sections)} sections ({', '.join(verified_apfs_sections)}; {apfs_negative_rejected}/{len(verified_apfs_sections) * 8} negative inversions rejected)")
+        print(f"  Docs-anchored (git show HEAD:docs/ @ {doc_ref_rev}) origin fallbacks verified across {len(verified_origin_sections)} sections ({', '.join(verified_origin_sections)})")
+        print(f"  Docs-anchored (git show HEAD:docs/ @ {doc_ref_rev}) scoped standing-rules semantics (Always-on for all agents; both deferred mechanisms bound to agents with hooks; Codex/reviewers upfront) verified across {len(verified_rules_surfaces)} surfaces ({', '.join(verified_rules_surfaces)}; {rules_negative_rejected}/{len(verified_rules_surfaces) * 2} misattribution cases rejected)")
+        print(f"  Docs-anchored (git show HEAD:docs/ @ {doc_ref_rev}) review-handoff qualification (explicit next-handoff sequence) verified across {len(verified_review_surfaces)} descriptions ({', '.join(verified_review_surfaces)}) and {len(verified_review_headings)} headings/leads ({', '.join(verified_review_headings)}; {every_handoff_hits} unqualified 'every ... handoff/diff' hits, {review_regressions_rejected}/4 regression samples rejected)")
+        print(f"  Desktop #factory board ({len(factory_board_checks)}/6 bots): inspected cards per bot={factory_board_checks} (0 clipped across both axes, 0 content overflow)")
+        print(f"  Workflow nodes ({dom_wf_count}/{len(all_wf_nodes)}): static HTML source + initial live DOM Review state + real mouse clicks verified full description, note, all 4/4 metrics & persistent 'Example data' badge; settled strokes implement pointer={pointer_implement} vs Tab+Enter=({kbd_state['boxStroke']}, {kbd_state['boxStrokeWidth']}), rules pointer={pointer_rules} vs Tab+Enter=({kbd_rules['boxStroke']}, {kbd_rules['boxStrokeWidth']}); Standing rules badge fill={unselected_rules_badge['fill']} stroke={unselected_rules_badge['stroke']} across unselected/pointer/keyboard")
         print(f"  Interactive sections: {dom_bot_count}/{len(all_bots)} bot tabs (switch-back to manager + direct ArrowRight->Scout), {dom_loop_count}/{len(all_loops)} loop tabs (switch-back to worktrees + ArrowRight), {hover_verified['agents']}/4 agent + {hover_verified['bento']}/6 bento hover transitions & non-clipping, {dom_faq_count}/{dom_faq_count} FAQ items toggled, and {len(verified_copy_targets)}/{len(dom_copy_targets)} DOM copy buttons ({', '.join(verified_copy_targets)}) sentinel-seeded readback + CTA failure verified")
-        print(f"  Mobile 390px: inspected containers per section={inspected_mobile_counts} (0 clipped); workflow scrolled & clicked Retro (svgW={mobile_wf['svgW']:.0f}px); source-block Copy non-overlapping (preRight={src_check['preRight']:.1f} <= btnLeft={src_check['btnLeft']:.1f}); drawer closed on Install, brand, and 1024px resize")
+        print(f"  Mobile 390x844 & 844x390 landscape: inspected containers per section={inspected_mobile_counts} (0 clipped); workflow scrolled & clicked Retro (svgW={mobile_wf['svgW']:.0f}px); source-block Copy non-overlapping (preRight={src_check['preRight']:.1f} <= btnLeft={src_check['btnLeft']:.1f}); landscape drawer menuBottom={landscape_drawer['menuBottom']:.0f}px/390px scroll={landscape_drawer['scrollHeight']}px>{landscape_drawer['clientHeight']}px last link '{landscape_drawer['lastText']}' bottom={landscape_drawer['lastBottom']:.0f}px clicked; drawer closed on Install, brand, and 1024px resize")
         if external_link_results:
             print(f"  External link live HEAD checks ({len(external_link_results)}):")
             for code, effective, orig in external_link_results:
