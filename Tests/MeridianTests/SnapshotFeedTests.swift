@@ -40,6 +40,9 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     var holdManager = false
     var heldManager: CheckedContinuation<Void, Never>?
     var botsFail = false
+    var managerFails = false
+    /// Whether the states manager-state returns call the bot due.
+    var managerDue = false
     lazy var store = Store(run: { [unowned self] args, _ in
         calls.append(args[0])
         if args[0] == "start" { return Data(#"{"id":"mx-new","stream":\#(row("mx-new"))}"#.utf8) }
@@ -50,7 +53,8 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
         calls.append(args[0])
         if args[0] == "bot-run", botsFail { throw SetupError.toolsMissing }
         if args[0] == "manager-state", holdManager { await withCheckedContinuation { heldManager = $0 } }
-        return Data((args[0] == "manager-state" ? managerState(briefing: "polled") : "{}").utf8)
+        if args[0] == "manager-state", managerFails { throw SetupError.toolsMissing }
+        return Data((args[0] == "manager-state" ? managerState(due: managerDue, briefing: "polled") : "{}").utf8)
     }, clock: { [unowned self] in now })
     lazy var feed = SnapshotFeed(store: store, manager: manager, clock: { [unowned self] in Date(timeIntervalSince1970: now) },
                                  makeProcess: { [unowned self] in
@@ -215,41 +219,35 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     #expect(h.manager.due(bot()))
     let before = h.now
     h.now += 1
-    await h.manager.runBot("reviewer")
-    #expect(h.calls == ["bot-run"], "a scheduled run waits for watch's next state")
-    // Built before the run ended, it can still call the bot due: never start it again on that.
+    h.holdManager = true
+    let run = Task { await h.manager.runBot("reviewer") }
+    for _ in 0..<10_000 where h.heldManager == nil { await Task.yield() }
+    guard h.heldManager != nil else { Issue.record("manager-state was not called"); return }
+    #expect(h.calls == ["bot-run", "manager-state"], "a run asks for the state when it ends, also while watch runs")
+    // Built during the run, it can still call the bot due, and the refresh after the run fails here.
     h.process.send(snapshot([], built: before + 0.5, manager: managerState(due: true)))
+    h.managerFails = true
+    h.heldManager?.resume()
+    await run.value
     #expect(!h.manager.due(bot()))
     h.process.send(snapshot([], built: h.now + 1, manager: managerState(due: true)))
     #expect(h.manager.due(bot()))
-    await h.manager.runBot("reviewer", manual: true)
-    #expect(h.calls == ["bot-run", "bot-run", "manager-state"], "the owner's click still refreshes at once")
 }
 
-@MainActor @Test func aFailedRunIsRetriedOnceWatchFindsTheStateUnchanged() async {
+@MainActor @Test func aFailedRunThatChangesNothingIsStartedAgainByTheLoop() async {
     let h = Harness()
     h.botsFail = true
+    h.managerDue = true  // The failed run changed nothing.
     h.tick()
     h.process.send(snapshot([], built: h.now, manager: managerState(due: true)))
     let bot = { h.manager.state!.bots[0] }
     #expect(await h.feed.refreshManager())
     h.now += 1
     await h.manager.runBot("reviewer")
-    #expect(h.manager.failures["reviewer"] != nil && !h.manager.due(bot()))
-    // The failed run changed nothing, so watch sends no snapshot, only when it built the same state again.
-    h.process.send(#"{"type":"alive","built":\#(h.now - 0.5)}"# + "\n")
-    #expect(await h.feed.refreshManager() && !h.manager.due(bot()), "built before the run ended")
-    h.process.send(#"{"type":"alive","built":\#(h.now + 10)}"# + "\n")
+    #expect(h.manager.failures["reviewer"] != nil)
+    // watch sends nothing, since nothing changed; the state the run asked for is newer than the run and still due.
     #expect(await h.feed.refreshManager() && h.manager.due(bot()))
-    #expect(h.calls == ["bot-run"])
-    // A plain alive line, or one after the Manager state went missing, confirms nothing.
-    h.now += 20
-    await h.manager.runBot("reviewer")
-    h.process.send(#"{"type":"alive"}"# + "\n")
-    #expect(await h.feed.refreshManager() == false)
-    h.process.send(snapshot([], built: h.now - 1, manager: nil))
-    h.process.send(#"{"type":"alive","built":\#(h.now + 10)}"# + "\n")
-    #expect(!h.manager.due(bot()))
+    #expect(h.calls == ["bot-run", "manager-state"])
 }
 
 @MainActor @Test func aSnapshotThatComesDuringAFallbackRefreshIsActedOn() async {
@@ -257,7 +255,8 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     h.tick()
     h.holdManager = true
     let fallback = Task { await h.feed.refreshManager() }
-    while h.heldManager == nil { await Task.yield() }
+    for _ in 0..<10_000 where h.heldManager == nil { await Task.yield() }
+    guard h.heldManager != nil else { Issue.record("manager-state was not called"); return }
     // watch comes up while manager-state runs; its newer state keeps the older answer out.
     h.now += 1
     h.process.send(snapshot([], built: h.now, manager: managerState(due: true, briefing: "fed")))

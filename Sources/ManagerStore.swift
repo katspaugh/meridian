@@ -23,14 +23,11 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
     /// loop has acted on.
     private var stateBuilt = -Double.infinity
     private var takenBuilt = -Double.infinity
-    /// When each bot's last run here ended. A state built before then may still call it due.
+    /// When each bot's last run here ended. A state built before then may still call it due: one from watch that
+    /// was built during the run, shown because the refresh after the run failed.
     private var finished = [String: Double]()
-    /// The shown state is watch's latest, so watch's word that a later build found it unchanged makes it that new.
-    private var shownFromFeed = false
     private let run: ([String]) async throws -> Data
     private let clock: () -> Double
-    /// Set while watch pushes states, so a scheduled run need not ask for one.
-    var followsFeed: () -> Bool = { false }
 
     init(run: @escaping ([String]) async throws -> Data = { try await Bridge.run($0) },
          clock: @escaping () -> Double = { Date().timeIntervalSince1970 }) {
@@ -43,7 +40,7 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
         let built = clock()
         do {
             let data = try await run(["manager-state"])
-            return apply(try JSONDecoder().decode(ManagerState.self, from: data), built: built, fromFeed: false)
+            return apply(try JSONDecoder().decode(ManagerState.self, from: data), built: built)
         } catch {
             if built >= stateBuilt { loadError = error.localizedDescription }
             return false
@@ -51,25 +48,14 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
     }
 
     /// Shows a state built at `built`, unless a newer one is shown. Returns whether it was shown.
-    @discardableResult func apply(_ loaded: ManagerState, built: Double, fromFeed: Bool) -> Bool {
+    @discardableResult func apply(_ loaded: ManagerState, built: Double) -> Bool {
         // A time in the future is from before the clock was set back.
         guard built >= stateBuilt || stateBuilt > clock() else { return false }
         stateBuilt = built
-        shownFromFeed = fromFeed
         loadError = nil
         state = loaded
         return true
     }
-
-    /// watch built the state again at `built` and found it unchanged. The shown state is then as new as that build,
-    /// so a bot that is still due after its last run, say a failed one, is started again, as when every loop asked.
-    func confirm(built: Double) {
-        guard shownFromFeed, built > stateBuilt || stateBuilt > clock() else { return }
-        stateBuilt = built
-    }
-
-    /// watch sent a snapshot without a Manager state: the shown one is no longer its latest.
-    func feedStateMissing() { shownFromFeed = false }
 
     /// An error from watch, shown like a failed manager-state call until a state comes again.
     func showError(_ message: String) { loadError = message }
@@ -82,7 +68,7 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
 
     /// Whether the loop may start this bot: it is due in a state built after its last run here ended.
     func due(_ bot: SoulBot) -> Bool {
-        bot.due && !running.contains(bot.id) && stateBuilt > (finished[bot.id] ?? -Double.infinity)
+        bot.due && !running.contains(bot.id) && stateBuilt >= (finished[bot.id] ?? -Double.infinity)
     }
 
     func runBot(_ bot: String, excluding terminal: String? = nil, manual: Bool = false) async {
@@ -93,8 +79,9 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
             _ = try await run(["bot-run", bot, manual ? "manual" : "scheduled"] + (terminal.map { [$0] } ?? []))
         } catch { failures[bot] = error.localizedDescription }
         finished[bot] = clock()
-        // The run's writes reach watch, which sends the next state; the owner's own click still refreshes at once.
-        if manual || !followsFeed() { await refresh() }
+        // Also while watch runs: a run that changed nothing, say a failed one, gives watch nothing to send, and the
+        // loop starts a bot that is still due only on a state built after the run.
+        await refresh()
     }
 
     func setEnabled(_ enabled: Bool, for bot: String) async {

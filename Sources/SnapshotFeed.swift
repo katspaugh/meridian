@@ -83,7 +83,6 @@ import Foundation
         self.manager = manager
         self.clock = clock
         self.makeProcess = makeProcess
-        manager.followsFeed = { [weak self] in self?.isLive == true }
     }
 
     /// Starts watch now and looks after it once a second. Call after setup passed.
@@ -181,12 +180,11 @@ import Foundation
         case "snapshot":
             guard line.version == Self.version, let rows = line.streams, let built = line.built else { return }
             store.apply(rows, built: built)
-            if let state = line.manager { manager.apply(state, built: built, fromFeed: true) } else { manager.feedStateMissing() }
+            if let state = line.manager { manager.apply(state, built: built) }
             isLive = true
             delay = 1
         case "alive":
-            // After a build that found nothing new, watch says when it was built.
-            if isLive, let built = line.built { manager.confirm(built: built) }
+            break  // Heard from, which is all an alive line says.
         case "error":
             if line.source == "manager" {
                 manager.showError(line.message ?? "")
