@@ -59,7 +59,7 @@ After each update macOS may ask again for access to folders.
 
 ### Build from source
 
-You'll also need Swift 6.2 or newer (`swift --version`) and Rust from [rustup.rs](https://rustup.rs). `core/rust-toolchain.toml` selects the Rust version. The build downloads the pinned Beads and dtach helpers. It also fetches a pinned Zig to build `meridian-host`, the process that keeps each terminal's screen. The first build of `meridian-host` takes 3 to 4 minutes. The build also makes `meridian`, the Rust core that will own agents' states. Later builds reuse both until `core/` changes. People who only install Meridian need neither Rust nor Zig.
+You'll also need Swift 6.2 or newer (`swift --version`) and Rust from [rustup.rs](https://rustup.rs). `core/rust-toolchain.toml` selects the Rust version. The build downloads the pinned Beads and dtach helpers, and the pinned Tree-sitter sources of the code graph helper. It also fetches a pinned Zig to build `meridian-host`, the process that keeps each terminal's screen. The first build of `meridian-host` takes 3 to 4 minutes. The build also makes `meridian`, the Rust core that will own agents' states. Later builds reuse both until `core/` changes. People who only install Meridian need neither Rust nor Zig.
 
 ```sh
 git clone https://github.com/katspaugh/meridian.git

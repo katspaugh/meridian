@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -893,3 +894,95 @@ Local evidence: run.log
         saved = self.bridge_main("review-requests", stdin=payload)
         self.assertEqual(saved["review_requests"], {"o/r": str(bridge.ROOT)})
         self.assertEqual(self.bridge_main("review-requests", app=False), saved)
+
+    def test_handoff_writes_blast_radius_and_passes_to_run_model(self):
+        if not review.code_graph.find_helper():
+            self.skipTest("meridian-ts helper not built")
+        (self.folder / "lib.py").write_text("def calc_price(n):\n    return n * 10\n")
+        (self.folder / "caller.py").write_text("from lib import calc_price\ndef checkout(n):\n    return calc_price(n)\n")
+        self.git("add", "lib.py", "caller.py")
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-qm", "add py files")
+        self.env.parent["metadata"]["worktreeBase"] = self.git("rev-parse", "HEAD")
+        (self.folder / "lib.py").write_text("def calc_price(n, discount):\n    return n * 10 - discount\n")
+
+        self.queue()
+        packet_dir = Path(self.history()[0]["diff"]).parent
+        impact_file = packet_dir / "impact.txt"
+        self.assertTrue(impact_file.is_file())
+        impact_text = impact_file.read_text()
+        self.assertIn("calc_price", impact_text)
+        self.assertIn("caller.py:3", impact_text)
+
+        seen_inputs = []
+        def fake_run(args, **kwargs):
+            seen_inputs.append(kwargs["input"])
+            if "claude" in args[0]:
+                out = json.dumps(dict(type="result", is_error=False, result="PASS\nOK", modelUsage={"fable": {}})) + "\n"
+                return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+            out_path = Path(args[args.index("-o") + 1])
+            out_path.write_text("PASS\nOK")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with patch.object(review.subprocess, "run", side_effect=fake_run):
+            review.run_model("claude", "fable", packet_dir, "rules")
+            review.run_model("codex", "gpt-test", packet_dir, "rules")
+        claude_payload = json.loads(json.loads(seen_inputs[0])["message"]["content"][0]["text"])
+        codex_payload = json.loads(seen_inputs[1])
+        self.assertIn("caller.py:3", claude_payload["blastRadius"])
+        self.assertIn("caller.py:3", codex_payload["blastRadius"])
+
+    def test_handoff_succeeds_when_blast_radius_fails(self):
+        with patch.object(review.code_graph, "review_impact", side_effect=TimeoutError("too slow")):
+            self.queue()
+        packet_dir = Path(self.history()[0]["diff"]).parent
+        self.assertFalse((packet_dir / "impact.txt").exists())
+
+    @unittest.skipUnless(review.code_graph.find_helper(), "meridian-ts helper not built")
+    def test_handoff_goes_on_when_the_blast_radius_really_times_out(self):
+        slow = self.folder.parent / "slow-helper"
+        slow.write_text("#!/bin/sh\nsleep 30\n")
+        slow.chmod(0o755)
+        (self.folder / "lib.py").write_text("def price(n):\n    return n\n")
+        self.git("add", "lib.py")
+        real, raised = review.code_graph.review_impact, []
+
+        def limited(*args):
+            try:
+                return real(*args, timeout=0.5)
+            except subprocess.TimeoutExpired as error:
+                raised.append(error)
+                raise
+
+        with patch.dict(os.environ, MERIDIAN_TS_BIN=str(slow)), patch.object(review.code_graph, "review_impact", limited):
+            self.queue()
+        self.assertEqual(len(raised), 1)
+        self.assertFalse((Path(self.history()[0]["diff"]).parent / "impact.txt").exists())
+
+    def test_handoff_and_review_survive_an_impact_file_that_cannot_be_written_or_read(self):
+        write = Path.write_text
+
+        def failing(path, text, *args, **options):
+            if path.name == "impact.txt":
+                write(path, text[:3], *args, **options)
+                raise OSError("disk full")
+            return write(path, text, *args, **options)
+
+        with patch.object(review.code_graph, "review_impact", return_value="callers"), patch.object(Path, "write_text", failing):
+            self.queue()
+        packet = Path(self.history()[0]["diff"]).parent
+        self.assertFalse((packet / "impact.txt").exists())
+        inputs = []
+
+        def answer(args, **options):
+            inputs.append(options["input"])
+            Path(args[args.index("-o") + 1]).write_text("PASS\nOK")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with patch.object(review.subprocess, "run", side_effect=answer):
+            review.run_model("codex", "gpt-test", packet, "rules")
+            (packet / "impact.txt").write_bytes(b"\xff\xfe")
+            review.run_model("codex", "gpt-test", packet, "rules")
+            (packet / "impact.txt").unlink()
+            (packet / "impact.txt").mkdir()
+            review.run_model("codex", "gpt-test", packet, "rules")
+        self.assertEqual(["blastRadius" in json.loads(text) for text in inputs], [False] * 3)
