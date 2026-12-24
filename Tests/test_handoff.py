@@ -670,7 +670,17 @@ class BridgeProcessTests(unittest.TestCase):
     def setUp(self):
         # Short, because macOS limits socket paths.
         temp = tempfile.TemporaryDirectory(dir="/tmp", prefix="mho-")
-        self.addCleanup(temp.cleanup)
+        def remove():
+            # A program whose host the cleanup ended still reports its exit into this folder for a moment.
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    return temp.cleanup()
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(.1)
+        self.addCleanup(remove)
         self.root = Path(temp.name).resolve()
         # The layout build.sh gives Contents/Resources.
         resources = self.root / "Resources"
