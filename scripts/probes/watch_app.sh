@@ -105,8 +105,10 @@ ok=yes
 now() { /usr/bin/python3 -c 'import time; print(time.time())'; }
 since() { /usr/bin/python3 -c "import sys, time; print(f'{time.time() - float(sys.argv[1]):.2f}')" "$1"; }
 expect() { if eval "$1"; then echo "  ok: $2"; else echo "  FAIL: $2"; ok=no; fi; }
+mark() { echo "$(now) - [$1]" >> "$T/calls"; }
 
 echo "== idle, on the feed"
+mark "first launch"
 launch
 watch=$(wait_watch)
 echo "watch pid $watch, parent $(ps -o ppid= -p "$watch" | tr -d ' '): $(ps -o args= -p "$watch" | sed "s|$T|COPY|")"
@@ -118,6 +120,7 @@ expect '[[ ! $counts =~ substream-tick=[01]\  ]]' "the 3-second loop still ticks
 
 echo "== watch killed, and each new one too, for 12 s"
 # The app restarts watch after 1, 2, 4 and 8 s. Killing each new one keeps the app on its fallback for a while.
+mark "watch killed, and each new one for 12 s"
 kill -9 "$watch"
 killed=$watch
 ( until=$((SECONDS + 12)); while [ $SECONDS -lt $until ]; do
@@ -128,8 +131,10 @@ wait
 echo "over those 12 s: $counts; watch processes killed: $killed $(tr '\n' ' ' < "$T/killed")"
 expect '[[ ! $counts =~ list=0\  ]] && [[ ! $counts =~ manager-state=0\  ]]' "list and manager-state ran while watch was down"
 stopped=$(now)
+mark "killing stopped"
 while new=$(calls watch); [ -z "$new" ] && [ "$(since "$stopped" | cut -d. -f1)" -lt 30 ]; do sleep 0.1; done
 expect '[ -n "$new" ]' "a new watch $new started $(since "$stopped") s after the killing stopped"
+mark "new watch $new up"
 sleep 5
 counts=$(sample 12)
 echo "over the next 12 s: $counts"
@@ -137,6 +142,7 @@ expect '[[ $counts == *"list=0 manager-state=0 "* ]]' "back on the feed: no list
 
 echo "== the app quits"
 watch=$(calls watch)
+mark "asked to quit"
 kill -USR1 "$app"
 quit=$(now) limit=$((SECONDS + 15))
 while alive "$watch" && [ $SECONDS -lt $limit ]; do sleep 0.05; done
@@ -148,6 +154,7 @@ expect 'grep -q "PROBE applicationWillTerminate" "$T/app.log"' "it quit through 
 app=
 
 echo "== the app is killed with SIGKILL"
+mark "second launch"
 launch
 watch=$(wait_watch)
 sleep 3
@@ -156,5 +163,8 @@ killed=$(now) limit=$((SECONDS + 15))
 while alive "$watch" && [ $SECONDS -lt $limit ]; do sleep 0.05; done
 expect '! alive "$watch"' "watch $watch exited $(since "$killed") s after SIGKILL to app $app"
 app=
-echo "every bridge call the app started, by action: $(awk '{print $3}' "$T/calls" | sort | uniq -c | tr -s ' ' | tr '\n' ',')"
+echo "every bridge call the app started, by action: $(awk '$2 != "-" {print $3}' "$T/calls" | sort | uniq -c | tr -s ' ' | tr '\n' ',')"
+echo "list, manager-state and watch calls, in seconds since the first launch:"
+awk 'NR == 1 { start = $1 } $2 == "-" || $3 == "list" || $3 == "manager-state" || $3 == "watch" {
+    printf "  %6.2f %s\n", $1 - start, $2 == "-" ? substr($0, index($0, "[")) : $3 }' "$T/calls"
 [ $ok = yes ] && echo PASS || { echo FAIL; exit 1; }
