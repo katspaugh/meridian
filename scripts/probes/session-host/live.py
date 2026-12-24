@@ -2,13 +2,13 @@
 import os, select, socket, struct, subprocess, sys, time, signal, tempfile
 H = sys.argv[1]; d = tempfile.mkdtemp(dir='/tmp', prefix='mhs'); p = d + '/s'
 def attach():
-    s = socket.socket(socket.AF_UNIX); s.connect(p); s.sendall(bytes([1]) + bytes(9)); return s
+    s = socket.socket(socket.AF_UNIX); s.connect(p); s.sendall(bytes([1]) + bytes(9) + bytes([4, 3]) + struct.pack('HHHH', 30, 100, 0, 0)); return s
 def push(s, b):
     for i in range(0, len(b), 8): s.sendall(bytes([0, len(b[i:i+8])]) + b[i:i+8].ljust(8, b'\0'))
 def read(s, until, t=5):
     out, end = b'', time.time() + t
     while time.time() < end and until not in out:
-        if select.select([s], [], [], .05)[0]: 
+        if select.select([s], [], [], .05)[0]:
             x = s.recv(65536)
             if not x: break
             out += x

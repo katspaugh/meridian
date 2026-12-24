@@ -25,7 +25,7 @@ Stage 1 removes the cost of polling. It does not change who may write state. Tod
 3. An outside action is done once, or is shown as unfinished, also after a crash.
 4. States, events and commands are defined once. Swift and Python code for them is generated.
 5. Adding an agent CLI means adding one adapter.
-6. The core and the session host build and pass their tests on Linux from the first step.
+6. The core and the session host build and pass their tests on Linux from step 2, when the first CI exists.
 7. At the end the app ships no Python, and nobody needs the Command Line Tools for it.
 
 Measured targets, on the owner's Mac with many agents running:
@@ -75,7 +75,7 @@ agents: meridian … ────┘          (core)      ├── bd, git, gh,
 
 - One process per terminal, as today, so a crash costs one terminal. It holds the PTY and the screen, using `libghostty-vt`, the terminal core of Ghostty itself.
 - It speaks dtach's socket protocol on the same path. `DtachConnection`, `dtach -p` and running dtach sessions keep working. Old sessions stay on dtach until they end.
-- A client sends its size, then attaches. The host answers with the screen as ordinary terminal output (scrollback, both screens, styles, modes, cursor), then passes on new output. The width trick, the Codex mouse seed and the 24-surface limit go once no dtach session is left.
+- A client attaches and sends its size, as `DtachConnection` does now. The host waits for the size, then answers with the screen as ordinary terminal output (scrollback, both screens, styles, modes, cursor; wrapped lines whole), then passes on new output. The width trick, the Codex mouse seed and the 24-surface limit go once no dtach session is left.
 - With no view attached, the host answers the program's terminal queries. With a view attached, the view does, as now.
 - Scrollback is limited to 10 MB for each terminal and is compressed after 10 idle seconds.
 - It can replace itself with a newer binary and keep the program, screen and connections. Meridian never does this by itself on an update: a running host simply stays on its version. It is there from the first version because it cannot be added to hosts that already run.
@@ -125,23 +125,24 @@ Steps 1 and 2 do not depend on each other and run at the same time, after stage 
 
 ## Prototype
 
-`scripts/probes/session-host`, 300 lines, throwaway. Results from 2026-12-24:
+`scripts/probes/session-host`, throwaway. Results from 2026-12-24:
 
-- **Same screen.** Output of vim, less, top, a shell, Claude Code and Codex was cut at 40 points each. In 600 of 600 comparisons (15 recordings, among them a full-screen program over a used shell) a new view had the same text, styles, modes and cursor as the host, and was still the same after the rest of the output. Removing one part of the restore on purpose made the comparison fail.
-- **In the app.** The present terminal view, unchanged, was attached to a program that had printed 60 lines and ignores resizes. Through dtach it stayed blank. Through the prototype it showed the text, colour codes, Cyrillic and Chinese included.
-- **Replacing the binary.** Three runs with 16 or 17 replacements each while a shell printed 40,000 lines: no line lost, repeated or out of order, same connection, 1 to 4 ms each.
+- **Same screen.** Output of vim, less, top, two shells, Claude Code and Codex was recorded, and nine variants were made from it (leaving the full screen, a full-screen program over a used shell). Each was cut at 40 points. In 640 of 640 comparisons a new view had the same text, styles, modes and cursor as the host. It was still the same after a change of width and after the rest of the output. Leaving out a part of the restore on purpose made the comparison fail. Both sides of this comparison are `libghostty-vt`.
+- **In the app.** The present terminal view, unchanged, opened a program that had printed 60 lines and ignores resizes. Through dtach it stayed blank. Through the prototype it showed the text, Cyrillic and Chinese included. vim and the start screen of Claude Code also opened through the prototype. Only text was read back, not colours, and the view's Ghostty is another version than the host's.
+- **Two mistakes it found.** The host must wait for the view's size before it sends the screen, because `DtachConnection` attaches first. And it must send wrapped lines whole: the view's first size is smaller than its final one, and lines cut at the first width stay cut.
+- **Replacing the binary.** In each run a shell printed 40,000 lines while the host was replaced 16 to 20 times, in one run by a differently built binary. No line was lost, repeated or out of order, the connection stayed, and each replacement took 1 to 4 ms. The two builds used the same version of `libghostty-vt`.
 - **Cost.** 1.8 MB of memory for an idle terminal and 2.6 MB after 160 KB of output; dtach needs 0.4 MB. With 165 terminals that is about 0.4 GB instead of 35 MB. The worst case is the 10 MB scrollback limit for each terminal. Building the screen took at most 12 ms on a busy Mac.
 
-Not shown by the prototype: Antigravity and OpenCode, Intel Macs, long real sessions, many clients at once.
+Not shown: Antigravity and OpenCode, a working agent in a long session, colours in the app's view, Linux and Intel Macs, many clients at once, and a replacement across versions of `libghostty-vt`.
 
 **Tern.** `lib/term` is not needed: `libghostty-vt` has the parser Ghostty uses, and its output is what a Ghostty view reads. From Tern we take the socket peer check (`daemon/transport.rs`), the order of steps in an upgrade (`handoff.rs`) and, if needed, `responsibility.rs`, with its licence text.
 
 ## Risks
 
-- **`libghostty-vt` is young.** Its Rust binding is used at a pinned commit, not a release, and its interface may change. Only one file of the host uses it. Its snapshot format carries no promise between versions, so an upgrade also passes the screen as terminal output.
+- **`libghostty-vt` is young.** Its Rust binding is used at a pinned commit, not a release, and its interface may change. Only one file of the host uses it. Its snapshot format carries no promise between versions, so a replacement also passes the screen as terminal output. The prototype did not try that path.
 - **Zig is needed to build it.** `scripts/helpers.sh` fetches the pinned version and checks its sum, as it does for `bd` and dtach. The first build takes 3 to 4 minutes. People who install Meridian need neither Rust nor Zig.
 - **Differences nobody wrote down.** The Python tests run against the core through the same commands wherever possible; the shadow week finds others.
-- **macOS privacy prompts.** Programs may ask under a different name when their parent changes. Step 1 checks folder, network and notification prompts before and after.
+- **macOS privacy prompts.** Programs may ask under a different name when their parent changes. Step 1 checks folder, network and notification prompts before and after. A process that replaces its own binary keeps the identity it started with, and for that reason Tern starts a successor process on macOS instead. Which of the two the host uses is open until step 1 has compared them.
 - **It stops halfway.** After each step the app is complete and simpler than before, so stopping is allowed.
 
 ## For the owner to decide

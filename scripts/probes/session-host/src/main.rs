@@ -23,7 +23,7 @@ fn prepare(t: &mut Terminal<'static>) -> R<()> {
 }
 fn format(t: &Terminal, f: Format, extras: Extras) -> R<Vec<u8>> {
     let mut x = Formatter::new(t)?;
-    x.set_format(f)?.set_trim(false)?.set_unwrap(false)?.set_extras(extras)?;
+    x.set_format(f)?.set_trim(false)?.set_unwrap(f == Format::Vt && env::var("HARD").is_err())?.set_extras(extras)?;
     Ok(x.format_alloc(None)?.to_vec())
 }
 fn saved(t: &Terminal) -> R<Vec<u8>> { Ok(t.encode_snapshot_alloc(None)?.map(|b| b.to_vec()).unwrap_or_default()) }
@@ -52,7 +52,7 @@ fn view(t: &Terminal) -> R<(Vec<u8>, Vec<u8>, String)> {
 fn fidelity(file: &str, cols: u16, rows: u16) -> R<()> {
     let data = fs::read(file)?;
     let mut full = screen(cols, rows)?;
-    let (mut same, mut after, mut native, cuts) = (0, 0, 0, 40);
+    let (mut same, mut after, mut native, mut resized, cuts) = (0, 0, 0, 0, 40);
     let (mut worst, mut biggest, mut notes) = (0f64, 0, Vec::new());
     let mut whole = screen(cols, rows)?;
     whole.vt_write(&data);
@@ -73,6 +73,10 @@ fn fidelity(file: &str, cols: u16, rows: u16) -> R<()> {
             notes.push(format!("cut {cut}: text {} style/modes {} | host {} | client {}", a.0 == b.0, a.1 == b.1, a.2, b.2));
             if env::var("DUMP").is_ok() { fs::write(format!("{file}.host"), &a.1)?; fs::write(format!("{file}.client"), &b.1)?; }
         }
+        // The same after both change their width, so soft-wrapped lines must still be known as such.
+        let (mut x, mut y) = (restored(&saved(&full)?)?, restored(&saved(&client)?)?);
+        for cols in [cols / 2, cols + 20] { x.resize(cols, rows, 8, 16)?; y.resize(cols, rows, 8, 16)?; }
+        if view(&x)?.0 == view(&y)?.0 { resized += 1 }
         client.vt_write(&data[cut..]);
         let last = view(&client)?;
         if last == end { after += 1 } else if notes.len() < 1 {
@@ -84,7 +88,7 @@ fn fidelity(file: &str, cols: u16, rows: u16) -> R<()> {
         copy.vt_write(&data[cut..]);
         if equal && view(&copy)? == end { native += 1 }
     }
-    println!("{}: {} bytes; redraw same {same}/{cuts}, same at the end {after}/{cuts}; own snapshot {native}/{cuts}; redraw at most {worst:.1} ms, {} KB",
+    println!("{}: {} bytes; redraw same {same}/{cuts}, same after a resize {resized}/{cuts}, same at the end {after}/{cuts}; own snapshot {native}/{cuts}; redraw at most {worst:.1} ms, {} KB",
              file.rsplit('/').next().unwrap(), data.len(), biggest / 1024);
     for n in notes { println!("   {n}") }
     Ok(())
@@ -112,7 +116,7 @@ fn keep_on_exec(fd: RawFd, keep: bool) { unsafe { libc::fcntl(fd, libc::F_SETFD,
 static UPGRADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 extern "C" fn upgrade(_: i32) { UPGRADE.store(true, std::sync::atomic::Ordering::SeqCst); }
 
-struct Client { io: UnixStream, input: Vec<u8>, output: Vec<u8>, attached: bool }
+struct Client { io: UnixStream, input: Vec<u8>, output: Vec<u8>, attached: bool, waiting: bool }
 
 fn spawn(cols: u16, rows: u16, command: &[String]) -> R<(RawFd, i32)> {
     let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
@@ -131,7 +135,7 @@ fn host(path: &str, mut t: Terminal<'static>, pty: RawFd, pid: i32, listener: Un
     unsafe { libc::signal(libc::SIGUSR1, upgrade as *const () as usize); libc::signal(libc::SIGPIPE, libc::SIG_IGN); }
     nonblocking(pty);
     listener.set_nonblocking(true)?;
-    let mut clients: Vec<Client> = old.into_iter().map(|io| Client { io, input: vec![], output: vec![], attached: true }).collect();
+    let mut clients: Vec<Client> = old.into_iter().map(|io| Client { io, input: vec![], output: vec![], attached: true, waiting: false }).collect();
     let (mut keys, mut buffer) = (Vec::<u8>::new(), vec![0u8; 65536]);
     loop {
         if UPGRADE.swap(false, std::sync::atomic::Ordering::SeqCst) && clients.iter().all(|c| c.output.is_empty()) {
@@ -179,7 +183,8 @@ fn host(path: &str, mut t: Terminal<'static>, pty: RawFd, pid: i32, listener: Un
                 let p: Vec<u8> = c.input.drain(..10).collect();
                 match p[0] {
                     0 => keys.extend_from_slice(&p[2..2 + (p[1] as usize).min(8)]),
-                    1 => { c.output.extend(redraw(&t)?); c.attached = true }
+                    // Clients say their size right after they attach: the screen waits for it, so that it is made for that size.
+                    1 => c.waiting = true,
                     2 => c.attached = false,
                     3 | 4 => {
                         let n = |i| u16::from_ne_bytes([p[i], p[i + 1]]);
@@ -188,6 +193,7 @@ fn host(path: &str, mut t: Terminal<'static>, pty: RawFd, pid: i32, listener: Un
                             t.resize(w.ws_col, w.ws_row, 8, 16)?;
                             unsafe { libc::ioctl(pty, libc::TIOCSWINSZ, &w) };
                         }
+                        if std::mem::take(&mut c.waiting) { c.output.extend(redraw(&t)?); c.attached = true }
                     }
                     _ => {}
                 }
@@ -195,7 +201,7 @@ fn host(path: &str, mut t: Terminal<'static>, pty: RawFd, pid: i32, listener: Un
             if !c.output.is_empty() && let Ok(n) = c.io.write(&c.output) { c.output.drain(..n); }
         }
         if !keys.is_empty() { let n = unsafe { libc::write(pty, keys.as_ptr().cast(), keys.len()) }; if n > 0 { keys.drain(..n as usize); } }
-        if polls[1].revents & libc::POLLIN != 0 && let Ok((io, _)) = listener.accept() { io.set_nonblocking(true)?; clients.push(Client { io, input: vec![], output: vec![], attached: false }) }
+        if polls[1].revents & libc::POLLIN != 0 && let Ok((io, _)) = listener.accept() { io.set_nonblocking(true)?; clients.push(Client { io, input: vec![], output: vec![], attached: false, waiting: false }) }
     }
     let _ = fs::remove_file(path);
     unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
