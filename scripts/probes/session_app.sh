@@ -145,7 +145,7 @@ sockets=$folder
 echo "terminals $keys (Claude, Codex, Antigravity, OpenCode, shell, Claude on dtach) in $sockets"
 hosts() {
     for key in ${keys//,/ }; do
-        host=$(/usr/sbin/lsof -t -a -c meridian-host -c dtach "$sockets/$key" 2>/dev/null | head -1)
+        host=$(/usr/sbin/lsof -t -a -c meridian-host -c dtach "$sockets/$key" 2>/dev/null | head -1 || true)
         echo "$key runs under $(ps -o comm= -p "$host" 2>/dev/null || echo nothing) pid ${host:-none}"
     done
 }
@@ -243,13 +243,13 @@ for row in json.load(sys.stdin):
     done
     echo "the previous release's close button on the shell:"
     PATH="$T/bin:/usr/bin:/bin" python3 -W ignore "$T/Previous.app/Contents/Resources/streams.py" close-terminal "$shellkey" 2>&1 | sed 's/^/  /' || true
-    host=$(/usr/sbin/lsof -t -a -c meridian-host "$sockets/$shellkey" 2>/dev/null | head -1)
+    host=$(/usr/sbin/lsof -t -a -c meridian-host "$sockets/$shellkey" 2>/dev/null | head -1 || true)
     echo "  the shell's host afterwards: ${host:-gone}"
 fi
 echo "the new build closes the dtach terminal, as its close button does:"
 bridge close-terminal "$dtachkey" 2>&1 | sed 's/^/  /' || true
 for _ in $(seq 50); do [ -e "$sockets/$dtachkey" ] || break; sleep 0.1; done
-host=$(/usr/sbin/lsof -t -a -c dtach "$sockets/$dtachkey" 2>/dev/null | head -1)
+host=$(/usr/sbin/lsof -t -a -c dtach "$sockets/$dtachkey" 2>/dev/null | head -1 || true)
 if [ -z "$host" ] && [ ! -e "$sockets/$dtachkey" ]; then echo "PASS no dtach and no socket left for $dtachkey"
 else failed=1; echo "FAIL $dtachkey still has dtach ${host:-none} or its socket"; fi
 [ $failed = 0 ] && echo PASS || echo FAIL
