@@ -1,6 +1,6 @@
 # From Manager to Lead: design
 
-Date: 2026-12-24. Status: draft for owner approval.
+Date: 2026-12-24. Status: approved by the owner. Builder check pending.
 
 Builds on the workstream manager (`2026-11-10-workstream-manager-design.md`), the proactive manager (`2026-11-10-proactive-manager-design.md`), sub-workstreams (`2026-12-07-sub-workstreams-design.md`) and the ready-to-merge signal (`2026-12-11-ready-to-merge-and-retro-successes-design.md`). They still hold, except where "Earlier decisions this changes" says otherwise.
 
