@@ -7,6 +7,4 @@ description = "Meridian's shared words: states, reasons and review results, and 
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-
-[dev-dependencies]
 serde_json = "1"
