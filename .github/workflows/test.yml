@@ -87,3 +87,10 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
+      - name: The generated Swift, Python and JavaScript are current
+        if: steps.core.outputs.present == 'true'
+        working-directory: core
+        run: |
+          cargo run --locked -q -p meridian-proto --bin generate
+          git diff --exit-code
+          test -z "$(git status --porcelain ..)"
