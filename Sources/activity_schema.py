@@ -198,10 +198,15 @@ def version_1(db):
 
 def version_2(db):
     """Why a terminal needs the owner, as a reason beside its words, so that nothing reads it out of the text. A reason
-    counts only while its detail is still the row's detail: the previous version writes activity without touching this
-    table, and its next write makes the reason invalid by itself. agent_errors stays for that version, which still
-    writes and reads it; its rows are the first reasons."""
+    counts only while its detail is still the row's detail. The previous version writes activity without touching this
+    table, so a trigger forgets the reason whenever a row's state or detail changes, whoever writes it: otherwise that
+    version could write another state and then the same detail again, and the old reason would count once more. This
+    version writes the row first and its reason after. agent_errors stays for the previous version, which still writes
+    and reads it; its rows are the first reasons."""
     db.execute("CREATE TABLE IF NOT EXISTS activity_reasons (id TEXT PRIMARY KEY, detail TEXT NOT NULL, reason TEXT NOT NULL)")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS activity_reasons_follow AFTER UPDATE OF state, detail ON activity
+                  WHEN NEW.state IS NOT OLD.state OR NEW.detail IS NOT OLD.detail
+                  BEGIN DELETE FROM activity_reasons WHERE id = NEW.id; END""")
     db.execute("INSERT OR IGNORE INTO activity_reasons (id, detail, reason) SELECT id, detail, ? FROM agent_errors",
                (Reason.ERROR,))
 

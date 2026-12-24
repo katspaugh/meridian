@@ -254,10 +254,30 @@ class NewDatabaseTests(Home):
             db.execute("INSERT INTO agent_errors VALUES ('t-1', 'Claude stopped with an error.')")
             schema.MIGRATIONS[2](db)
             self.assertEqual(layout(db), self.latest_layout())
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall(),
+                             [("activity_reasons_follow",)])
             self.assertEqual(db.execute("SELECT * FROM activity_reasons").fetchall(),
                              [("t-1", "Claude stopped with an error.", "error")])
             # The previous version still writes and reads agent_errors.
             self.assertEqual(db.execute("SELECT * FROM agent_errors").fetchall(), [("t-1", "Claude stopped with an error.")])
+
+    def test_a_write_by_the_previous_version_forgets_the_reason(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            schema.MIGRATIONS[1](db)
+            schema.MIGRATIONS[2](db)
+            db.execute("INSERT INTO activity VALUES ('t-1', 's', 'Needs you', 'Allow ls?', NULL)")
+            schema.remember_reason(db, "t-1", "Allow ls?", "permission")
+            # A write that changes neither state nor detail keeps it, as does one to another column.
+            db.execute("UPDATE activity SET state='Needs you', detail='Allow ls?', transcript='x' WHERE id='t-1'")
+            self.assertEqual(schema.reason(db, "t-1", "Allow ls?"), "permission")
+            # The previous version, which knows no reasons: another state, then the same detail again.
+            db.execute("UPDATE activity SET state='Working', detail='Claude is continuing.' WHERE id='t-1'")
+            db.execute("UPDATE activity SET state='Needs you', detail='Allow ls?' WHERE id='t-1'")
+            self.assertIsNone(schema.reason(db, "t-1", "Allow ls?"))
+            # This version writes the row first and the reason after, so its own reason stays.
+            db.execute("UPDATE activity SET state='Needs you', detail='Which file?' WHERE id='t-1'")
+            schema.remember_reason(db, "t-1", "Which file?", "question")
+            self.assertEqual(schema.reason(db, "t-1", "Which file?"), "question")
 
     def test_version_1_upgrades_to_2_and_keeps_every_row(self):
         rows, columns = version_0(self.path)

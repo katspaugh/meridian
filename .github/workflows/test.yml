@@ -67,12 +67,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Look for the core
-        id: core
-        run: |
-          if [ -f core/Cargo.toml ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "No core/Cargo.toml: nothing to do."; fi
       - name: Cache cargo
-        if: steps.core.outputs.present == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -81,7 +76,6 @@ jobs:
             core/target
           key: cargo-${{ matrix.os }}-${{ hashFiles('core/Cargo.lock', 'core/rust-toolchain.toml') }}
       - name: Format, lint and test
-        if: steps.core.outputs.present == 'true'
         working-directory: core
         run: |
           rustup show active-toolchain || rustup toolchain install
@@ -89,7 +83,6 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
       - name: The generated Swift, Python and JavaScript are current
-        if: steps.core.outputs.present == 'true'
         working-directory: core
         run: |
           cargo run --locked -q -p meridian-proto --bin generate
