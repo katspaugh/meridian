@@ -719,7 +719,7 @@ class LeadSweepTests(Fixture):
         self.rows[0]["tasks"] = [dict(id="w1.1", title="Wire it", status="open")]
 
         def consult(*args, **kwargs):
-            self.rows[0]["tasks"] = [dict(id="w1.1", title="Wire it", status="closed")]
+            self.rows[0] = dict(self.rows[0], tasks=[dict(id="w1.1", title="Wire it", status="closed")])
             return dict(summary="Looked.", briefing="All moving.", actions=[self.tell()])
         self.consult.side_effect = consult
         with self.at(0):
