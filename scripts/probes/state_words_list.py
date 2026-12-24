@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compares what the sidebar reads, `streams.py list` and `manager-state`, between two versions of Sources on a real
-amount of data, and times both. About a minute.
+amount of data, and times both in alternating rounds. About a minute.
 
 Usage: scripts/probes/state_words_list.py SCRATCH_HOME [BEFORE [AFTER]]
 SCRATCH_HOME comes from scratch_home.py and scratch_activity.py --without-pipelines. BEFORE and AFTER are commits
@@ -79,21 +79,33 @@ def main(home, before=None, after=None):
         bin_dir = temp / "bin"
         bin_dir.mkdir()
         shutil.copy(BD, bin_dir / "bd")
-        results = {}
+        sides = {}
         for name, commit in (("before", before), ("after", after)):
             code = sources(commit, temp)
             copy, user = temp / f"home-{name}", temp / f"user-{name}"
             subprocess.run(["cp", "-cR", home, copy], check=True)
             user.mkdir()
-            # The first call upgrades the schema where the version has a newer one; the second is the steady state.
+            # The first call upgrades the schema where the version has a newer one; the rest are the steady state.
             for action in ("list", "manager-state"):
                 run(code, copy, user, bin_dir, action)
-            results[name] = {action: run(code, copy, user, bin_dir, action) for action in ("list", "manager-state")}
+            sides[name] = (commit, code, copy, user)
+        # Three rounds that alternate the versions, as the Mac's load drifts; the median time of each.
+        times = {(name, action): [] for name in sides for action in ("list", "manager-state")}
+        results = {name: {} for name in sides}
+        for _ in range(3):
+            for name, (commit, code, copy, user) in sides.items():
+                for action in ("list", "manager-state"):
+                    output, seconds, size = run(code, copy, user, bin_dir, action)
+                    times[name, action].append(seconds)
+                    results[name][action] = (output, seconds, size)
+        for name, (commit, code, copy, user) in sides.items():
             version = subprocess.run(["sqlite3", copy / "activity.sqlite", "PRAGMA user_version"], capture_output=True,
                                      text=True).stdout.strip()
             print(f"{name}: {commit or 'working tree'}, schema version {version}, "
-                  + ", ".join(f"{action} {seconds:.2f} s {size // 1024} KB"
-                              for action, (_, seconds, size) in results[name].items()))
+                  + ", ".join(f"{action} median {sorted(times[name, action])[1]:.2f} s of "
+                              f"{' '.join(f'{t:.2f}' for t in times[name, action])}, {results[name][action][2] // 1024} KB"
+                              for action in ("list", "manager-state")))
+        print(f"load average {' '.join(f'{x:.1f}' for x in os.getloadavg())}")
         found = 0
         for action in ("list", "manager-state"):
             for line in differences(results["before"][action][0], results["after"][action][0], action):

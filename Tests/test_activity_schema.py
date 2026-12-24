@@ -22,10 +22,13 @@ with tempfile.TemporaryDirectory() as home:
 import activity_schema as schema
 
 VERSION_0 = (Path(__file__).with_name("activity_schema_v0.sql")).read_text()
+# What each version after 1 adds.
+LATER = {2: (Path(__file__).with_name("activity_schema_v2.sql")).read_text()}
 # Columns that earlier releases added to existing tables, newest first within each table.
 ADDED = {"agy_terminals": ["parked", "started", "folder"], "retro_proposals": ["triggers"],
          "workstream_reviews": ["implementer_model", "implementer_provider"]}
-STEPS = ["locked", "backup progress", "backup copied", "backup saved", "migration 1", "versioned", "committed", "wal"]
+STEPS = ["locked", "backup progress", "backup copied", "backup saved", "migration 1", "migration 2", "versioned",
+         "committed", "wal"]
 # A process that opens the database like a bridge call, and stops itself where the first argument says.
 # It prints "backup saved" when it saved the backup.
 OPEN = """
@@ -186,15 +189,25 @@ class Home(unittest.TestCase):
         db = self.open()
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], schema.LATEST)
         self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-        self.assertEqual(dump(db, columns), rows)
-        self.assertEqual(layout(db), self.fresh_layout())
+        # Version 2 starts its reasons from the errors agent_errors held.
+        reasons = [(key, detail, "error") for key, detail in rows["agent_errors"]]
+        self.assertEqual(dump(db, columns), dict(rows, activity_reasons=reasons))
+        self.assertEqual(layout(db), self.latest_layout())
         self.assertEqual(self.backups(), ["activity-v0.sqlite"])
         with closing(sqlite3.connect(self.root / "backups/activity-v0.sqlite")) as backup:
             self.assertEqual(dump(backup), rows)
 
     def fresh_layout(self):
+        """Version 1."""
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript(VERSION_0)
+            return layout(db)
+
+    def latest_layout(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(VERSION_0)
+            for number in range(2, schema.LATEST + 1):
+                db.executescript(LATER[number])
             return layout(db)
 
 
@@ -202,7 +215,7 @@ class NewDatabaseTests(Home):
     def test_new_database(self):
         db = self.open()
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], schema.LATEST)
-        self.assertEqual(layout(db), self.fresh_layout())
+        self.assertEqual(layout(db), self.latest_layout())
         self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
         self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
@@ -234,6 +247,32 @@ class NewDatabaseTests(Home):
             schema.MIGRATIONS[1](db)
             self.assertEqual(layout(db), self.fresh_layout(),
                              "Version 1 changed. Add the change to activity_schema.MIGRATIONS as a new version instead.")
+
+    def test_version_2_adds_only_the_reasons(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            schema.MIGRATIONS[1](db)
+            db.execute("INSERT INTO agent_errors VALUES ('t-1', 'Claude stopped with an error.')")
+            schema.MIGRATIONS[2](db)
+            self.assertEqual(layout(db), self.latest_layout())
+            self.assertEqual(db.execute("SELECT * FROM activity_reasons").fetchall(),
+                             [("t-1", "Claude stopped with an error.", "error")])
+            # The previous version still writes and reads agent_errors.
+            self.assertEqual(db.execute("SELECT * FROM agent_errors").fetchall(), [("t-1", "Claude stopped with an error.")])
+
+    def test_version_1_upgrades_to_2_and_keeps_every_row(self):
+        rows, columns = version_0(self.path)
+        with closing(sqlite3.connect(self.path)) as db:
+            schema.MIGRATIONS[1](db)
+            db.execute("PRAGMA user_version=1")
+            db.commit()
+            rows = dump(db)
+        db = self.open()
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], schema.LATEST)
+        reasons = [(key, detail, "error") for key, detail in rows["agent_errors"]]
+        self.assertEqual(dump(db), dict(rows, activity_reasons=reasons))
+        self.assertEqual(self.backups(), ["activity-v1.sqlite"])
+        with closing(sqlite3.connect(self.root / "backups/activity-v1.sqlite")) as backup:
+            self.assertEqual(dump(backup), rows)
 
 
 class UpgradeTests(Home):

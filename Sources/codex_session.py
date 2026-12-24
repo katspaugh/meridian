@@ -10,7 +10,8 @@ import struct
 import subprocess
 import time
 
-from generated_states import State
+import activity_schema
+from generated_states import Reason, State
 import manager_store
 import pipeline_tracker as tracker
 import workstream_log as trace
@@ -220,6 +221,7 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
             db.execute("UPDATE activity SET session=?,state=?,detail=? WHERE id=?", (identity,state,detail,key))
             if state == State.NEEDS_YOU and not thread["status"].get("activeFlags") and failed(thread, latest):
                 db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
+                activity_schema.remember_reason(db, key, detail, Reason.ERROR)
         if new_turn and latest:
             for item in latest["items"]:
                 if item["type"] == "agentMessage":

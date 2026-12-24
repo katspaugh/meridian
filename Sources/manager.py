@@ -9,7 +9,8 @@ import subprocess
 import time
 import unicodedata
 
-from generated_states import PullAttention, ReviewStatus, State
+import activity_schema
+from generated_states import PullAttention, Reason, ReviewStatus, State
 import manager_brain as brain
 import manager_store as store
 import peer_message
@@ -195,8 +196,10 @@ def review(bridge, key, sid, event):
         if not store.allow_consult(db, key):
             return NOTHING
         if not subagent:
-            db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?",
-                       (State.WORKING, REVIEWING[trigger].format(tool=tool), key, sid))
+            line = REVIEWING[trigger].format(tool=tool)
+            if db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?",
+                          (State.WORKING, line, key, sid)).rowcount:
+                activity_schema.remember_reason(db, key, line, Reason.REVIEWING)
     # Only the snapshot is taken under the bridge lock; the consult runs without it.
     with bridge.bridge_lock():
         rows = bridge.streams()
@@ -518,7 +521,7 @@ def _tellable(bridge, terminal, expected_session):
         row = db.execute("""SELECT t.provider, a.state, a.session, a.detail FROM workstream_terminals t JOIN activity a ON a.id=t.id
                             WHERE t.id=?""", (terminal,)).fetchone()
         if (not row or row[0] not in ("claude", "codex", "agy", "opencode")
-                or workstream_review.prompt_state(row[1], row[3]) not in TELLABLE):
+                or workstream_review.prompt_state(row[1], row[3], activity_schema.reason(db, terminal, row[3])) not in TELLABLE):
             return None
         if expected_session and (row[2] != expected_session or row[1] != State.REVIEW):
             return None

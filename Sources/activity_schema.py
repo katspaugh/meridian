@@ -17,9 +17,10 @@ from pathlib import Path
 import shutil
 import sqlite3
 
+from generated_states import Reason
 import workstream_log as trace
 
-LATEST = 1
+LATEST = 2
 PAGES = 1024  # Pages copied per backup step.
 
 
@@ -195,4 +196,55 @@ def version_1(db):
         module.initialize(db)
 
 
-MIGRATIONS = {1: version_1}
+def version_2(db):
+    """Why a terminal needs the owner, as a reason beside its words, so that nothing reads it out of the text. A reason
+    counts only while its detail is still the row's detail: the previous version writes activity without touching this
+    table, and its next write makes the reason invalid by itself. agent_errors stays for that version, which still
+    writes and reads it; its rows are the first reasons."""
+    db.execute("CREATE TABLE IF NOT EXISTS activity_reasons (id TEXT PRIMARY KEY, detail TEXT NOT NULL, reason TEXT NOT NULL)")
+    db.execute("INSERT OR IGNORE INTO activity_reasons (id, detail, reason) SELECT id, detail, ? FROM agent_errors",
+               (Reason.ERROR,))
+
+
+MIGRATIONS = {1: version_1, 2: version_2}
+
+
+def missing(error):
+    """Whether the database has no activity_reasons yet: its upgrade waits for the lock or a backup, and the open went
+    on at version 1. Every row is then judged by its text, as before."""
+    return "no such table: activity_reasons" in str(error)
+
+
+def remember_reason(db, key, detail, reason):
+    """Record why the terminal's row, now showing detail, is in its state; None forgets any earlier reason."""
+    try:
+        if reason is None:
+            db.execute("DELETE FROM activity_reasons WHERE id=?", (key,))
+        else:
+            db.execute("INSERT OR REPLACE INTO activity_reasons (id, detail, reason) VALUES (?,?,?)",
+                       (key, str(detail), reason))
+    except sqlite3.OperationalError as error:
+        if not missing(error):
+            raise
+
+
+def reason(db, key, detail):
+    """The terminal's reason while its row still shows detail, else None: the row was written without one, by the
+    previous version or for another state, and is judged by its text."""
+    try:
+        row = db.execute("SELECT reason FROM activity_reasons WHERE id=? AND detail=?", (key, str(detail or ""))).fetchone()
+    except sqlite3.OperationalError as error:
+        if not missing(error):
+            raise
+        return None
+    return row[0] if row else None
+
+
+def reasons(db):
+    """Every terminal's reason with the detail it was written for, read once for a whole list."""
+    try:
+        return {key: (detail, why) for key, detail, why in db.execute("SELECT id, detail, reason FROM activity_reasons")}
+    except sqlite3.OperationalError as error:
+        if not missing(error):
+            raise
+        return {}

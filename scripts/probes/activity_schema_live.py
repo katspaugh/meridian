@@ -8,9 +8,10 @@ copy inside SCRATCH, a path that does not exist yet, outside the live data folde
 mkdtemp when none is given, and deletes only folders it made in this run. Only table names, row counts and digests
 are printed, never row contents.
 
-Sections: the upgrade of one copy, ten processes opening a version 0 copy at once (three of them the code of
-5da96ac), SIGKILL at every named step and at sampled statements and moments, the code of 5da96ac reading and writing
-the upgraded copy, and the cost of an open before and after on the same rows, in alternating runs.
+Sections: the upgrade of one copy, ten processes opening a copy at its present version at once (three of them the
+older code), SIGKILL at every named step and at sampled statements and moments, the older code reading and writing the
+upgraded copy, and the cost of an open before and after on the same rows, in alternating runs. The upgrade goes from
+the copy's version to this checkout's LATEST: from 1 to 2 for the live database of 2026-12-24.
 """
 from contextlib import closing
 import hashlib
@@ -28,9 +29,17 @@ import time
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 LIVE = Path.home() / "Library/Application Support/Meridian"
-BEFORE, OLD = "3f851cd", "5da96ac"  # The parent of the change, and the release the task names as older code.
-STEPS = ["locked", "backup progress", "backup progress#5", "backup copied", "backup saved", "migration 1", "versioned",
-         "committed", "wal"]
+# The parent of the change, and the older code that must keep working on the upgraded copy: version 2's base, which
+# the installed app runs. (Version 1 was measured with 3f851cd and 5da96ac.)
+BEFORE, OLD = "25d6e4a", "25d6e4a"
+LATEST = int(next(line.split("=")[1] for line in (REPOSITORY / "Sources/activity_schema.py").read_text().splitlines()
+                  if line.startswith("LATEST =")))
+
+
+def steps(start):
+    """The named steps of an upgrade from version start, in order."""
+    return (["locked", "backup progress", "backup progress#5", "backup copied", "backup saved"]
+            + [f"migration {n}" for n in range(start + 1, LATEST + 1)] + ["versioned", "committed", "wal"])
 PYTHON = "/usr/bin/python3"
 
 # Runs in a child: open the database with the Sources in argv[1], stopping where argv[2] says.
@@ -75,7 +84,7 @@ print(seen["statements"] if mode == "count" else
       f"{time.perf_counter() - started:.6f}" + (" backup saved" if seen.get("backup saved") else ""))
 """
 
-# Runs in a child with the Sources of 5da96ac: its database(), its own functions, then one row written to every table.
+# Runs in a child with the older Sources: its database(), its own functions, then one row written to every table.
 OLD_CODE = r"""
 import sys, time
 sys.path.insert(0, sys.argv[1])
@@ -97,7 +106,7 @@ with streams.database() as db:
                   for c in info]
         db.execute(f"INSERT OR REPLACE INTO {table} VALUES ({','.join('?' * len(info))})", values)
         written += 1
-print(f"5da96ac: read {len(counts)} tables, wrote through its own functions and one row to each of {written} tables")
+print(f"older code: read {len(counts)} tables, wrote through its own functions and one row to each of {written} tables")
 """
 
 
@@ -184,14 +193,24 @@ def check(home, expected, shape, label):
     code, output = finish(child(NEW, home))
     path = home / "activity.sqlite"
     version, mode, integrity = facts(path)
-    same = digest(path, shape) == expected
-    backup = home / "backups/activity-v0.sqlite"
+    same = digest(path, shape) == expected and reasons_match(path)
+    backup = home / f"backups/activity-v{START}.sqlite"
     backup_same = backup.exists() and digest(backup, shape) == expected
-    ok = code == 0 and version == 1 and integrity == "ok" and same and backup_same and \
-        leftovers(home) == ["activity-v0.sqlite"]
+    ok = code == 0 and version == LATEST and integrity == "ok" and same and backup_same and \
+        leftovers(home) == [f"activity-v{START}.sqlite"]
     print(f"  {label:<28} next open exit={code} version={version} {mode} integrity={integrity} rows same={same} "
           f"backups={leftovers(home)} backup rows same={backup_same} -> {'ok' if ok else 'FAILED ' + output}")
     return ok
+
+
+def reasons_match(path):
+    """Version 2 starts its reasons from agent_errors: one "error" for each of its rows."""
+    with closing(reader(path)) as db:
+        names = tables(db)
+        if "activity_reasons" not in names:
+            return LATEST < 2
+        errors = db.execute("SELECT id, detail, 'error' FROM agent_errors ORDER BY id").fetchall()
+        return db.execute("SELECT id, detail, reason FROM activity_reasons ORDER BY id").fetchall() == errors
 
 
 def fresh_open(sources, path):
@@ -237,7 +256,7 @@ def fresh(scratch):
 
 
 def main(scratch=None, source=LIVE / "activity.sqlite"):
-    global NEW
+    global NEW, START
     scratch, source = fresh(scratch), Path(source)
     NEW, before, old = REPOSITORY / "Sources", checkout(BEFORE, scratch), checkout(OLD, scratch)
     started = time.monotonic()
@@ -249,6 +268,7 @@ def main(scratch=None, source=LIVE / "activity.sqlite"):
     with closing(sqlite3.connect(source.absolute().as_uri() + "?mode=ro", uri=True, timeout=30)) as live:
         live_mode = live.execute("PRAGMA journal_mode").fetchone()[0]
         live_version = live.execute("PRAGMA user_version").fetchone()[0]
+    START = live_version
     copied = time.monotonic()
     master = copy(source, scratch / "master", read_only=True) if source != scratch / "master/activity.sqlite" else source
     print(f"Copied {source.name} ({source.stat().st_size / 1e6:.1f} MB, journal_mode={live_mode}, "
@@ -274,10 +294,14 @@ def main(scratch=None, source=LIVE / "activity.sqlite"):
         print(f"  {table:<28} {count:>11} {count_after:>10}  {'same' if h == h_after else 'DIFFERENT'}")
     print(f"  every table same: {after == expected}; new tables: {sorted(set(grown) - set(shape)) or 'none'}; "
           f"new columns: {({t: c for t, c in grown.items() if c and t in shape}) or 'none'}")
-    print(f"  backup: {leftovers(home)}, rows same as before: {digest(home / 'backups/activity-v0.sqlite', shape) == expected}, "
-          f"mode {oct(os.stat(home / 'backups/activity-v0.sqlite').st_mode & 0o777)}")
+    backup = home / f"backups/activity-v{START}.sqlite"
+    print(f"  backup: {leftovers(home)}, rows same as before: {digest(backup, shape) == expected}, "
+          f"mode {oct(os.stat(backup).st_mode & 0o777)}")
+    with closing(reader(path)) as db:
+        counted = db.execute("SELECT count(*) FROM activity_reasons").fetchone()[0] if LATEST >= 2 else 0
+    print(f"  reasons: {counted}, one for each row of agent_errors: {reasons_match(path)}")
 
-    print("\n2. Ten processes with this change and three with 5da96ac open a version 0 copy at once")
+    print(f"\n2. Ten processes with this change and three with {OLD} open a version {START} copy at once")
     home = scratch / "ten"
     copy(master, home)
     ready = [home / f"ready-{n}" for n in range(13)]
@@ -300,7 +324,7 @@ def main(scratch=None, source=LIVE / "activity.sqlite"):
     statements = int(finish(child(NEW, home, "count"))[1])
     print(f"  a full upgrade of this copy runs {statements} SQL statements")
     passed = total = 0
-    points = [f"step {name}" for name in STEPS] + \
+    points = [f"step {name}" for name in steps(START)] + \
              [f"statement {k}" for k in sorted({1, 2, statements} | set(random.sample(range(3, statements), 9)))]
     for point in points:
         copy(master, home)
@@ -333,7 +357,7 @@ def main(scratch=None, source=LIVE / "activity.sqlite"):
     print(f"  {passed} of {total} kills left a database that opened and upgraded with every row; "
           f"{late} timed runs finished before their signal and were run again")
 
-    print("\n4. The code of 5da96ac on the upgraded copy")
+    print(f"\n4. The code of {OLD} on the upgraded copy")
     home = scratch / "upgrade"
     code, output = finish(child(old, home, script=OLD_CODE))
     print(f"  exit={code}: {output}")
@@ -346,8 +370,8 @@ def main(scratch=None, source=LIVE / "activity.sqlite"):
     v1 = copy(master, scratch / "time-after")  # The same rows as before, upgraded by this change.
     finish(child(NEW, v1.parent))
     print(f"  40 fresh processes each, alternating, database(), one SELECT and close in each; {load()}")
-    variants = ((f"before ({BEFORE}, version 0, rollback journal)", before, v0),
-                ("after (this change, version 1, WAL)", NEW, v1))
+    variants = ((f"before ({BEFORE}, version {START})", before, v0),
+                (f"after (this change, version {LATEST})", NEW, v1))
     for other_open in (False, True):
         times = {label: [] for label, _, _ in variants}
         holders = [sqlite3.connect(path) for _, _, path in variants] if other_open else []
@@ -364,8 +388,8 @@ def main(scratch=None, source=LIVE / "activity.sqlite"):
                   f"max {max(values):6.2f}")
     print(f"  {load()}")
     print(f"  300 opens in one process, in five rounds that alternate before and after, as the Mac's load drifts; {load()}")
-    variants = ((f"before ({BEFORE}, version 0, rollback journal)", before, v0),
-                ("after (this change, version 1, WAL)", NEW, v1))
+    variants = ((f"before ({BEFORE}, version {START})", before, v0),
+                (f"after (this change, version {LATEST})", NEW, v1))
     for other_open in (False, True):
         rounds = {label: [] for label, _, _ in variants}
         for _ in range(5):

@@ -23,7 +23,7 @@ from urllib.parse import unquote, urlsplit
 
 # The bridge runs inside the signed app bundle.
 sys.dont_write_bytecode = True
-from generated_states import ReviewStatus, State
+from generated_states import Reason, ReviewStatus, State
 import workstream_log as trace
 import activity_schema
 import beads
@@ -981,12 +981,51 @@ def blocked_reminder(blockers):
 
 
 def record_error(db, key, detail):
-    """Mark a "Needs you" written with this detail as an error the agent stopped on, not a question."""
+    """Mark a "Needs you" written with this detail as an error the agent stopped on, not a question. agent_errors is
+    for the previous version, which reads only that."""
     db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
+    activity_schema.remember_reason(db, key, detail, Reason.ERROR)
+
+
+def set_state(db, key, state, detail, reason=None, *, session=...):
+    """Write the terminal's state and detail with the reason it is in that state, or forget an earlier reason, in the
+    caller's transaction. With session, only while the row is still that session's. Returns whether it wrote."""
+    guard, values = ("", ()) if session is ... else (" AND session=?", (session,))
+    if not db.execute("UPDATE activity SET state=?,detail=? WHERE id=?" + guard, (state, str(detail), key, *values)).rowcount:
+        return False
+    activity_schema.remember_reason(db, key, detail, reason)
+    return True
+
+
+def reason(db, key, detail):
+    """The reason recorded with the terminal's detail, or None for a row to judge by its text."""
+    return activity_schema.reason(db, key, detail)
 
 
 # What providers show for an error without a message, also in rows written before errors were recorded.
 ERROR_DETAILS = ("Claude stopped with an error.", "Codex encountered an error.")
+# How Meridian's own lines began while it reviewed a request, in rows written without a reason.
+REVIEWING_PREFIXES = ("Meridian is ", "The manager is ")
+# The reason a Claude hook's own "Needs you" has. A manager's outcome has none, and is judged by its text as before.
+HOOK_REASONS = {"PermissionRequest": Reason.PERMISSION, "PreToolUse": Reason.QUESTION, "StopFailure": Reason.ERROR}
+NOTIFICATION_REASONS = {"permission_prompt": Reason.PERMISSION, "elicitation_dialog": Reason.QUESTION}
+
+
+def failed(state, detail, why, recorded_error):
+    """Whether a terminal stopped on an error rather than to ask: by its reason, or for a row without one, by its text
+    and by the error agent_errors holds for it."""
+    if state != State.NEEDS_YOU:
+        return False
+    if why is not None:
+        return why == Reason.ERROR
+    return detail in ERROR_DETAILS or recorded_error == detail
+
+
+def reviewing(detail, why):
+    """Whether Meridian, not the owner, is handling the terminal's request."""
+    if why is not None:
+        return why == Reason.REVIEWING
+    return str(detail or "").startswith(REVIEWING_PREFIXES)
 
 
 def capture_handoff(key, session, detail, current=None):
@@ -1081,13 +1120,20 @@ def hook(key, sid, mode=""):
             checkpoints.boundary(sys.modules[__name__], key, *([] if name == "UserPromptSubmit" else [str(detail)]))
         with database() as db:
             # A permission prompt's notification follows it within seconds, while the manager may still settle it.
-            reviewing = name == "Notification" and str((db.execute(
-                "SELECT detail FROM activity WHERE id=? AND session=?", (key, sid)).fetchone() or [""])[0] or ""
-            ).startswith(("Meridian is ", "The manager is "))
-            if not reviewing:
-                db.execute("UPDATE activity SET state=?,detail=?,transcript=COALESCE(?,transcript) WHERE id=? AND session=?",
-                           (state, str(detail) if name == "Stop" else str(detail)[:2000], event.get("transcript_path"),
-                            key, sid))
+            held = False
+            if name == "Notification":
+                shown = str((db.execute("SELECT detail FROM activity WHERE id=? AND session=?", (key, sid)).fetchone()
+                             or [""])[0] or "")
+                held = reviewing(shown, reason(db, key, shown))
+            if not held:
+                written = str(detail) if name == "Stop" else str(detail)[:2000]
+                if db.execute("UPDATE activity SET state=?,detail=?,transcript=COALESCE(?,transcript) WHERE id=? AND session=?",
+                              (state, written, event.get("transcript_path"), key, sid)).rowcount:
+                    why = None
+                    if state == State.NEEDS_YOU and not outcome.state:
+                        why = (NOTIFICATION_REASONS.get(event.get("notification_type")) if name == "Notification"
+                               else HOOK_REASONS.get(name))
+                    activity_schema.remember_reason(db, key, written, why)
                 if name == "StopFailure":
                     record_error(db, key, str(detail)[:2000])
                 if name == "Stop" and outcome.state == State.NEEDS_YOU:
@@ -1425,6 +1471,8 @@ def streams(*, created=None, own=None):
             if meta.get('kind') == 'question' and saved.get('question:' + issue['id']) != '1':
                 manager_store.mark_question(db, issue['id'])
         activity = db.execute("SELECT id,session,state,detail,transcript FROM activity").fetchall()
+        # Each reason with the detail it was written for: it counts only while the row still shows that detail.
+        reasons = activity_schema.reasons(db)
         # Several refreshes and hooks run at once. Reading sockets, transcripts and reviews can take seconds, so
         # each group of writes is committed before the next slow read, and nobody waits out SQLite's timeout.
         db.commit()
@@ -1441,7 +1489,8 @@ def streams(*, created=None, own=None):
                     vanished.append((key, sid, transcript))
                 continue
             sessions[key] = sid
-            runtime[key] = workstream_review.prompt_state(state, detail), detail
+            why = reasons.get(key, (None, None))
+            runtime[key] = workstream_review.prompt_state(state, detail, why[1] if why[0] == detail else None), detail
             if providers.get(key) == "shell":
                 continue
             if providers.get(key) in ("agy", "opencode"):
@@ -1525,8 +1574,10 @@ def streams(*, created=None, own=None):
             if tid in runtime and tid not in live and (state != State.REVIEW or provider == "shell"):
                 state, detail = State.OFFLINE, "Start this terminal to continue."
             sid = sessions.get(tid)
+            why = reasons.get(tid, (None, None))
+            why = why[1] if why[0] == detail else None
             entries.append(dict(id=tid, title=title, provider=provider, state=state, detail=detail,
-                                failed=state == State.NEEDS_YOU and (detail in ERROR_DETAILS or errors.get(tid) == detail),
+                                failed=failed(state, detail, why, errors.get(tid)), **({"reason": why} if why else {}),
                                 live=tid in live, terminalSocket=str(TERMINALS / tid) if tid in attached else None,
                                 session=sid, nowText=tools.get(tid, (None, '', None))[1] if state == State.WORKING and tools.get(tid, (None,))[0] == sid else '',
                                 nowStarted=tools.get(tid, (None, '', None))[2] if state == State.WORKING and tools.get(tid, (None,))[0] == sid else None,

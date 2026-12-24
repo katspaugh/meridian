@@ -114,8 +114,7 @@ def event(bridge, key, sid, launch, message):
         if state == State.REVIEW:
             state, detail = bridge.capture_handoff(key, sid, detail, current=current)
         if current(db):
-            db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?", (state, detail, key, sid))
-            if message.get("failed"):
+            if bridge.set_state(db, key, state, detail, session=sid) and message.get("failed"):
                 bridge.record_error(db, key, detail)
     if message.get("prompt"):
         bridge.checkpoints.boundary(bridge, key)

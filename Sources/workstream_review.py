@@ -15,7 +15,7 @@ import textwrap
 import time
 import uuid
 
-from generated_states import ReviewStatus, State
+from generated_states import Reason, ReviewStatus, State
 import bot_profiles
 import manager
 import manager_store
@@ -60,9 +60,11 @@ DIFF_TOO_LARGE = "The review diff exceeds 2 MB. Split the change before handing 
 CAPTURE_ERROR = "Reviewer could not capture this change: "
 
 
-def prompt_state(state, detail):
-    # Older running agent processes can keep publishing their cached stop result.
-    if state == State.NEEDS_YOU and (detail or "").startswith(CAPTURE_ERROR):
+def prompt_state(state, detail, reason=None):
+    """The state that decides whether the terminal may take a prompt. A "Needs you" that Meridian's reviewer holds is
+    finished work, as Review. Older running agent processes can keep publishing their cached stop result, a capture
+    error, without a reason: those are read by their text."""
+    if state == State.NEEDS_YOU and (reason == Reason.REVIEWING if reason else (detail or "").startswith(CAPTURE_ERROR)):
         return State.REVIEW
     return state
 

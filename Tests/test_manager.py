@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+SCHEMA_V2 = Path(__file__).with_name("activity_schema_v2.sql")
 import manager
 import manager_store as store
 
@@ -380,6 +381,14 @@ class ManagerReviewTests(Fixture):
         self.assertEqual(seen[:3], [("Working", "Meridian is reviewing a permission request for Bash."), True, False])
         self.assertEqual(seen[3], ("Working", "Meridian is reviewing where this work stands."))
         self.assertEqual(self.bridge.locked_during_streams, [True, True])
+
+    def test_the_reviewing_line_has_its_reason(self):
+        with self.db() as db:
+            db.executescript(SCHEMA_V2.read_text())
+        seen = []
+        self.consult.side_effect = lambda *a, **k: seen.append(self.query("SELECT * FROM activity_reasons"))
+        manager.review(self.bridge, "t1", "s", self.event("Stop"))
+        self.assertEqual(seen, [[("t1", "Meridian is reviewing where this work stands.", "reviewing")]])
 
     def test_reviewing_detail_for_questions_and_plans(self):
         seen = []
