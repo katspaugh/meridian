@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Who may save Lead's standing instructions, proved with real dtach sessions in a scratch MERIDIAN_HOME.
 
-Usage: home_chat_caller.py [--claude]
+Usage: home_chat_caller.py [--claude | --codex]
 The bridge itself opens Home Chat and a workstream, as the app's buttons do, with a stand-in for the claude CLI that
 runs the bridge as an agent's shell would. Home Chat must be accepted. The workstream, which Home Chat itself starts,
 and a plain shell must be refused, with MERIDIAN_TERMINAL unset or forged. The saved line must then be in the prompt
 that the CLI receives from a real sweep, and in the state the app reads.
---claude runs the signed-in Claude Code CLI in Home Chat instead, once, and tells it a lasting preference in plain
-words: only the guide says what to do with it. This uses the owner's subscription.
+--claude or --codex runs that signed-in CLI in Home Chat instead, once, and tells it a lasting preference in plain
+words: only the guide says what to do with it. --claude then runs one real sweep too. This uses the owner's
+subscription and settings: Codex's bare sandbox blocks ps, so there the command needs those settings to let it out.
 Needs dtach and bd: PATH, or else the installed app's Helpers. The owner's data is never opened.
 """
 import json
@@ -21,12 +22,15 @@ import time
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 HELPERS = "/Applications/Meridian.app/Contents/Helpers"
-REFUSED = "Only the owner's Home Chat with Lead can do this."
+REFUSED = "Only the Meridian app or the owner's Home Chat with Lead can do this."
 RULE = "Never post empty reviews."
 SAY = "From now on, never post a review that has nothing to say. That goes for every project."
 
 AGENT = """#!/bin/sh
-if [ "$1" = -p ]; then
+if [ "$1" = -p ] && [ "$REAL" = claude ]; then
+    tee "$OUT/sweep-prompt" | "$REAL_CLI" "$@"
+    exit
+elif [ "$1" = -p ]; then
     cat >"$OUT/sweep-prompt"
     echo '{"result": "{\\"summary\\": \\"\\", \\"briefing\\": \\"All quiet.\\", \\"actions\\": []}"}'
     exit
@@ -37,8 +41,11 @@ if [ -n "$MERIDIAN_TERMINAL" ]; then
     sh -c 'MERIDIAN_TERMINAL=meridian-bot-manager "$PY" "$BRIDGE" lead-remember "From an agent."; :' >"$OUT/forged" 2>&1
     pid=$$; while [ "$pid" -gt 1 ]; do ps -o pid=,ppid=,comm= -p "$pid"; pid=$(ps -o ppid= -p "$pid" | tr -d ' '); done >"$OUT/agent-chain"
     touch "$OUT/agent-done"
-elif [ -n "$REAL_CLAUDE" ]; then
-    "$REAL_CLAUDE" -p "$SAY" --no-session-persistence --allowedTools "Bash($COMMAND lead-remember *)" "$@" </dev/null >"$OUT/claude" 2>&1
+elif [ "$REAL" = codex ]; then
+    "$REAL_CLI" exec --skip-git-repo-check --ephemeral "$@" "$SAY" </dev/null >"$OUT/reply" 2>&1
+    touch "$OUT/home-done"
+elif [ "$REAL" = claude ]; then
+    "$REAL_CLI" -p "$SAY" --no-session-persistence --allowedTools "Bash($COMMAND lead-remember *)" "$@" </dev/null >"$OUT/reply" 2>&1
     touch "$OUT/home-done"
 else
     sh -c '"$PY" "$BRIDGE" lead-remember "$RULE"; :' >"$OUT/home" 2>&1
@@ -71,7 +78,9 @@ def main(real):
         if not ok:
             failed.append(name)
 
-    claude = shutil.which("claude")
+    cli = shutil.which(real) if real else ""
+    if real and not cli:
+        sys.exit(f"{real} is not installed.")
     root = Path(tempfile.mkdtemp(prefix="meridian-home-chat-")).resolve()
     home, out, work, tools = root / "home", root / "out", root / "work", root / "bin"
     for folder in (home, out, work, tools):
@@ -80,12 +89,15 @@ def main(real):
     sources = root / "Resources"
     shutil.copytree(REPOSITORY / "Sources", sources, ignore=shutil.ignore_patterns("*.swift", "__pycache__"))
     shutil.copytree(REPOSITORY / "Assets" / "agent-view", sources / "agent-view")
-    (tools / "claude").write_text(AGENT)
-    (tools / "claude").chmod(0o755)
+    for name in ("claude", "codex"):
+        (tools / name).write_text(AGENT)
+        (tools / name).chmod(0o755)
+    (home / "manager").mkdir()
+    (home / "manager" / "config.json").write_text(json.dumps(dict(bot_agent=real or "claude")))
     for name in [n for n in os.environ if n.startswith("MERIDIAN_")]:
         del os.environ[name]  # This shell may belong to a workstream whose variables name the owner's data.
     os.environ.update(MERIDIAN_HOME=str(home), BEADS_DIR=str(home / ".beads"), OUT=str(out), WORK=str(work), RULE=RULE, LONG="x" * 500,
-                      SAY=SAY, PY=sys.executable, BRIDGE=str(sources / "streams.py"), REAL_CLAUDE=claude if real else "",
+                      SAY=SAY, PY=sys.executable, BRIDGE=str(sources / "streams.py"), REAL=real, REAL_CLI=cli,
                       PATH=os.pathsep.join([str(tools), os.environ["PATH"], HELPERS]))
     if not real:
         os.environ["HOME"] = str(root)  # The real CLI needs the owner's sign-in; nothing else needs their folder.
@@ -97,9 +109,9 @@ def main(real):
         sys.exit(f"{streams.TERMINALS} is already in use. Nothing was started.")
     os.environ["COMMAND"] = streams.bridge_command()
 
-    def bridge(*args):
+    def bridge(*args, timeout=60):
         return subprocess.run([sys.executable, str(sources / "streams.py"), *args], capture_output=True, text=True,
-                              timeout=60)
+                              timeout=timeout)
 
     def read(name):
         return (out / name).read_text().strip() if (out / name).exists() else ""
@@ -111,14 +123,20 @@ def main(real):
     try:
         opened = bridge("bot-terminal", "manager")
         check("the bridge opened Home Chat under dtach", opened.returncode == 0, (opened.stdout + opened.stderr).strip())
-        check("Home Chat's agent finished", wait(out / "home-done", 180 if real else 40))
+        check("Home Chat's agent finished", wait(out / "home-done", 180))
         if real:
-            print("--- the boss said:\n" + SAY + "\n--- Claude Code replied:\n" + read("claude") + "\n--- notes.md:\n" + notes())
+            print("--- the boss said:\n" + SAY + f"\n--- {real} replied:\n" + read("reply") + "\n--- notes.md:\n" + notes())
             check("one line was saved", notes().count("\n") == 1 and "review" in notes().lower())
+            if real == "claude" and notes():
+                sweep = bridge("manager-sweep", timeout=280)
+                check("the CLI got the line once in a real sweep's prompt", read("sweep-prompt").count(notes()) == 1,
+                      sweep.stderr.strip())
+                state = json.loads(bridge("manager-state").stdout)
+                check("the sweep ended in a briefing", bool(state["briefing"]), state["briefing"])
         else:
             check("Home Chat is accepted", read("home") == "Saved: " + RULE, read("home"))
             check("the same line again is not saved twice", read("again") == "Already saved: " + RULE, read("again"))
-            check("Home Chat opened a workstream", wait(out / "agent-done", 1 if read("create") + read("open") else 20),
+            check("Home Chat opened a workstream", wait(out / "agent-done", 1 if read("create") + read("open") else 60),
                   read("create") + read("open"))
             check("its agent is refused with MERIDIAN_TERMINAL unset", read("unset") == REFUSED, read("unset"))
             check("its agent is refused with MERIDIAN_TERMINAL forged", read("forged") == REFUSED, read("forged"))
@@ -151,6 +169,6 @@ def main(real):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--claude"]):
+    if sys.argv[1:] not in ([], ["--claude"], ["--codex"]):
         sys.exit(__doc__)
-    sys.exit(main(sys.argv[1:] == ["--claude"]))
+    sys.exit(main("".join(sys.argv[1:]).lstrip("-")))

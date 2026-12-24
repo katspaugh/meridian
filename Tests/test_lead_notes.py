@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as home:
         import streams
 brain = streams.manager.brain
 
-REFUSED = "Only the owner's Home Chat with Lead can do this."
+REFUSED = "Only the Meridian app or the owner's Home Chat with Lead can do this."
 RULE = "Never post empty reviews."
 
 
@@ -131,6 +131,21 @@ class LeadNotesTests(unittest.TestCase):
         save.join(10)
         self.assertEqual(added, [[]])
         self.assertEqual(self.notes.read_text(encoding="utf-8"), f"- {RULE}\n")
+
+    def test_two_processes_saving_at_once_keep_each_line_once(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import manager_brain; print('ready', flush=True); "
+                "sys.stdin.readline(); [manager_brain.remember(sys.argv[2], [f'Line {n}']) for n in range(300)]")
+        savers = [subprocess.Popen([sys.executable, "-c", code, str(Path(brain.__file__).parent), str(self.root)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(2)]
+        for saver in savers:
+            self.assertEqual(saver.stdout.readline(), "ready\n")
+        for saver in savers:
+            saver.stdin.write("\n")
+            saver.stdin.flush()
+        for saver in savers:
+            saver.communicate(timeout=60)
+            self.assertEqual(saver.returncode, 0)
+        self.assertEqual(self.notes.read_text(encoding="utf-8").splitlines(), [f"- Line {n}" for n in range(300)])
 
     def test_a_line_given_as_a_bullet_is_the_same_line(self):
         self.remember()

@@ -2009,17 +2009,21 @@ def called_by_home_chat():
     """Whether one of this process's ancestors is the dtach daemon that serves Home Chat with Lead.
 
     Agents control their own environment, so only the kernel's process table counts. A workstream started from
-    Home Chat does not: its own daemon detaches from the process that launched it.
+    Home Chat does not: its own daemon detaches from the process that launched it. Accepted limit: while Home Chat is
+    closed, a process of the same user could serve its socket name, but such a process can edit the notes directly.
     """
     processes = session_processes(TERMINALS / "meridian-bot-manager")
     return bool(processes) and os.getpid() in processes[1]
 
 
-HOME_CHAT_ONLY = "Only the owner's Home Chat with Lead can do this."
+HOME_CHAT_ONLY = "Only the Meridian app or the owner's Home Chat with Lead can do this."
 
 
 def lead_remember(text):
-    """Keep one standing instruction from the owner in the notes that every assessment reads."""
+    """Keep one standing instruction from the owner in the notes that every assessment reads.
+
+    Only the app and Home Chat with Lead may add one.
+    """
     if not (called_by_app() or called_by_home_chat()):
         raise ValueError(HOME_CHAT_ONLY)
     line = manager.brain.note_line(text)
