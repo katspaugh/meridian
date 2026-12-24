@@ -210,12 +210,41 @@ enum Bridge {
     @Published var error = ""
     @Published var loadError = ""
     @Published var pulls = [String: PullRequest]()
-    private var refreshID = 0
+    /// When the shown rows were built: `list` calls and watch's snapshots both apply only if they are newer.
+    private var rowsBuilt = -Double.infinity
+    /// Workstreams created in this app, with when: an answer built before then cannot know them yet.
+    private var created = [String: Double]()
     private let run: ([String], Bool) async throws -> Data
+    private let clock: () -> Double
 
-    init(run: @escaping ([String], Bool) async throws -> Data = { try await Bridge.run($0, traceRefresh: $1) }) {
+    init(run: @escaping ([String], Bool) async throws -> Data = { try await Bridge.run($0, traceRefresh: $1) },
+         clock: @escaping () -> Double = { Date().timeIntervalSince1970 }) {
         self.run = run
+        self.clock = clock
     }
+
+    /// Shows rows built at `built` (seconds since 1970, taken before anything was read), unless newer ones are shown.
+    /// Returns whether they were shown.
+    @discardableResult func apply(_ rows: [Stream], built: Double) -> Bool {
+        let now = clock()
+        // A time in the future is from before the clock was set back.
+        guard built >= rowsBuilt || rowsBuilt > now else { return false }
+        rowsBuilt = built
+        var shown = rows
+        for (id, time) in created {
+            if built >= time || time > now {
+                created[id] = nil
+            } else if !rows.contains(where: { $0.id == id }), let row = self.rows.first(where: { $0.id == id }) {
+                shown.insert(row, at: 0)
+            }
+        }
+        self.rows = shown
+        loadError = ""
+        return true
+    }
+
+    /// An error from watch, shown like a failed `list` until rows come again.
+    func showError(_ message: String) { loadError = message }
 
     /// Merged pull requests no longer change, so only the others are looked up again.
     func refreshPulls(_ urls: [URL]) async {
@@ -228,14 +257,11 @@ enum Bridge {
         pulls.merge(found) { _, new in new }
     }
     func refresh(traced: Bool = false) async {
-        refreshID += 1
-        let id = refreshID
+        let built = clock()
         do {
             let data = try await run(["list"], traced)
-            guard id == refreshID else { return }
-            rows = try JSONDecoder().decode([Stream].self, from: data)
-            loadError = ""
-        } catch { if id == refreshID { loadError = error.localizedDescription } }
+            apply(try JSONDecoder().decode([Stream].self, from: data), built: built)
+        } catch { if built >= rowsBuilt { loadError = error.localizedDescription } }
     }
     func perform(_ args: [String]) async -> String? {
         guard !busy else { return nil }
@@ -263,8 +289,8 @@ enum Bridge {
             let data = try await run(["start"] + args, true)
             let result = try JSONDecoder().decode(StartResult.self, from: data)
             if let stream = result.stream {
-                // A poll that read the list before creation must not remove the selected row.
-                refreshID += 1
+                // A refresh or snapshot that read the list before creation must not remove the selected row.
+                created[stream.id] = clock()
                 rows = [stream] + rows.filter { $0.id != stream.id }
             } else {
                 // Existing matches need their current tabs. Also recovers a failed first snapshot.

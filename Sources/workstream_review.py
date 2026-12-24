@@ -88,15 +88,25 @@ def initialize(db):
 
 def last_merge(db, stream):
     """When the stream's own pull request last merged, or 0. Reviews before that belong to finished work."""
+    return last_merges(db, [stream])[stream]
+
+
+def last_merges(db, streams):
+    """last_merge for each of `streams`, read in one pass."""
     viewer = (manager_store.setting(db, "github_login") or "").casefold()
     # Meridian's own merge of a sub-workstream is known at once; other merges come from the pull request poll.
-    merged = float(manager_store.setting(db, "review_merge:" + stream) or 0)
+    merged = {stream: 0.0 for stream in streams}
+    for key, value in db.execute("SELECT key,value FROM manager_settings WHERE key LIKE 'review\\_merge:%' ESCAPE '\\'"):
+        stream = key[len("review_merge:"):]
+        if stream in merged:
+            merged[stream] = float(value or 0)
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_merges'").fetchone():
         # Someone else's merged pull request may be linked for reference; it ends no round here.
         # Until the owner's login is known, no merge counts.
-        found = db.execute("SELECT MAX(merged_at) FROM pr_merges WHERE stream=? AND author<>'' AND author=?",
-                           (stream, viewer)).fetchone()[0]
-        merged = max(merged, found or 0)
+        for stream, found in db.execute("""SELECT stream,MAX(merged_at) FROM pr_merges WHERE author<>'' AND author=?
+                                           GROUP BY stream""", (viewer,)):
+            if stream in merged:
+                merged[stream] = max(merged[stream], found or 0)
     return merged
 
 
@@ -603,33 +613,68 @@ def stage(statuses):
     return "Passed"
 
 
+# A review's handoff.json, by path, with the file's mtime and size when it was read: it is written once, and every
+# refresh shows every review.
+_handoffs = {}
+
+
+def _handoff(path):
+    file = path / "handoff.json"
+    try:
+        stat = file.stat()
+        key = stat.st_mtime_ns, stat.st_size
+        cached = _handoffs.get(file)
+        if cached and cached[0] == key:
+            return cached[1]
+        handoff = json.loads(file.read_text())
+        _handoffs[file] = key, handoff
+        return handoff
+    except (ValueError, OSError):
+        return dict(request="", evidence="Review materials are unavailable.", images=[])
+
+
 def history(db, stream):
-    result = []
-    owners = set()
-    merged = last_merge(db, stream)
-    for i, revision, packet, rules, delivered, owner, session, created in db.execute(
-            "SELECT id,revision,packet,rules,delivered,owner,session,created FROM workstream_reviews WHERE stream=? ORDER BY id DESC", (stream,)):
-        rows = [dict(terminal=key, name=NAMES[p], model=model, status=status, detail=detail)
-                for key,p,model,status,detail in db.execute(
-                    "SELECT terminal,provider,model,status,detail FROM workstream_reviewers WHERE review=? ORDER BY rowid", (i,))]
-        path = Path(packet)
-        try:
-            handoff = json.loads((path / "handoff.json").read_text())
-        except (ValueError, OSError):
-            handoff = dict(request="", evidence="Review materials are unavailable.", images=[])
-        statuses = [r["status"] for r in rows]
-        awaiting = (owner not in owners and not delivered and "Changes requested" in statuses
-                    and not any(s in ACTIVE for s in statuses)
-                    and db.execute("""SELECT 1 FROM activity a WHERE a.id=? AND a.session=? AND a.state='Review'
-                                   AND NOT EXISTS (SELECT 1 FROM closed_terminals WHERE id=a.id)""",
-                                   (owner, session)).fetchone() is not None)
-        owners.add(owner)
-        result.append(dict(id=i, revision=revision, rules=rules, awaitingDelivery=awaiting, delivered=delivered == 1,
-                           merged=created < merged,
-                           status="Previous revision" if delivered == 2 else stage(statuses),
-                           request=handoff["request"], evidence=handoff["evidence"], diff=str(path / "change.diff"),
-                           images=[str(path / n) for n in handoff["images"]],
-                           localEvidence=[str(path / n) for n in handoff.get("localEvidence", [])], reviewers=rows))
+    return histories(db, [stream])[stream]
+
+
+def histories(db, streams):
+    """Each stream's reviews, newest first, read in one pass over the review tables."""
+    merges = last_merges(db, streams)
+    wanted = set(streams)
+    reviews = {stream: [] for stream in streams}
+    for row in db.execute("SELECT id,stream,revision,packet,rules,delivered,owner,session,created "
+                          "FROM workstream_reviews ORDER BY id DESC"):
+        if row[1] in wanted:
+            reviews[row[1]].append(row)
+    reviewers = {}
+    if any(reviews.values()):
+        for review, key, p, model, status, detail in db.execute(
+                "SELECT review,terminal,provider,model,status,detail FROM workstream_reviewers ORDER BY rowid"):
+            reviewers.setdefault(review, []).append(dict(terminal=key, name=NAMES[p], model=model, status=status,
+                                                         detail=detail))
+    result = {}
+    for stream in streams:
+        result[stream] = entries = []
+        owners = set()
+        merged = merges[stream]
+        for i, _, revision, packet, rules, delivered, owner, session, created in reviews[stream]:
+            rows = reviewers.get(i, [])
+            path = Path(packet)
+            handoff = _handoff(path)
+            statuses = [r["status"] for r in rows]
+            awaiting = (owner not in owners and not delivered and "Changes requested" in statuses
+                        and not any(s in ACTIVE for s in statuses)
+                        and db.execute("""SELECT 1 FROM activity a WHERE a.id=? AND a.session=? AND a.state='Review'
+                                       AND NOT EXISTS (SELECT 1 FROM closed_terminals WHERE id=a.id)""",
+                                       (owner, session)).fetchone() is not None)
+            owners.add(owner)
+            entries.append(dict(id=i, revision=revision, rules=rules, awaitingDelivery=awaiting,
+                                delivered=delivered == 1, merged=created < merged,
+                                status="Previous revision" if delivered == 2 else stage(statuses),
+                                request=handoff["request"], evidence=handoff["evidence"], diff=str(path / "change.diff"),
+                                images=[str(path / n) for n in handoff["images"]],
+                                localEvidence=[str(path / n) for n in handoff.get("localEvidence", [])],
+                                reviewers=[dict(row) for row in rows]))
     return result
 
 

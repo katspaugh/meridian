@@ -19,23 +19,56 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
     @Published private(set) var running: Set<String> = []
     @Published private(set) var failures: [String: String] = [:]
     @Published private(set) var pendingEnabled: [String: Bool] = [:]
-    private var refreshID = 0
+    /// When the shown state was built (seconds since 1970, before anything was read), and the newest the refresh
+    /// loop has acted on.
+    private var stateBuilt = -Double.infinity
+    private var takenBuilt = -Double.infinity
+    /// When each bot's last run here ended. A state built before then may still call it due: one from watch that
+    /// was built during the run, shown because the refresh after the run failed.
+    private var finished = [String: Double]()
+    private let run: ([String]) async throws -> Data
+    private let clock: () -> Double
+
+    init(run: @escaping ([String]) async throws -> Data = { try await Bridge.run($0) },
+         clock: @escaping () -> Double = { Date().timeIntervalSince1970 }) {
+        self.run = run
+        self.clock = clock
+    }
 
     /// Returns whether a fresh state was loaded; on failure the previous state stays.
     @discardableResult func refresh() async -> Bool {
-        refreshID += 1
-        let id = refreshID
+        let built = clock()
         do {
-            let data = try await Bridge.run(["manager-state"])
-            let loaded = try JSONDecoder().decode(ManagerState.self, from: data)
-            guard id == refreshID else { return false }
-            loadError = nil
-            state = loaded
-            return true
+            let data = try await run(["manager-state"])
+            return apply(try JSONDecoder().decode(ManagerState.self, from: data), built: built)
         } catch {
-            if id == refreshID { loadError = error.localizedDescription }
+            if built >= stateBuilt { loadError = error.localizedDescription }
             return false
         }
+    }
+
+    /// Shows a state built at `built`, unless a newer one is shown. Returns whether it was shown.
+    @discardableResult func apply(_ loaded: ManagerState, built: Double) -> Bool {
+        // A time in the future is from before the clock was set back.
+        guard built >= stateBuilt || stateBuilt > clock() else { return false }
+        stateBuilt = built
+        loadError = nil
+        state = loaded
+        return true
+    }
+
+    /// An error from watch, shown like a failed manager-state call until a state comes again.
+    func showError(_ message: String) { loadError = message }
+
+    /// Whether a state came since the last call: the refresh loop starts due bots only then.
+    func takeNewState() -> Bool {
+        defer { takenBuilt = stateBuilt }
+        return stateBuilt > takenBuilt
+    }
+
+    /// Whether the loop may start this bot: it is due in a state built after its last run here ended.
+    func due(_ bot: SoulBot) -> Bool {
+        bot.due && !running.contains(bot.id) && stateBuilt >= (finished[bot.id] ?? -Double.infinity)
     }
 
     func runBot(_ bot: String, excluding terminal: String? = nil, manual: Bool = false) async {
@@ -43,8 +76,11 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
         failures[bot] = nil
         defer { running.remove(bot) }
         do {
-            _ = try await Bridge.run(["bot-run", bot, manual ? "manual" : "scheduled"] + (terminal.map { [$0] } ?? []))
+            _ = try await run(["bot-run", bot, manual ? "manual" : "scheduled"] + (terminal.map { [$0] } ?? []))
         } catch { failures[bot] = error.localizedDescription }
+        finished[bot] = clock()
+        // Also while watch runs: a run that changed nothing, say a failed one, gives watch nothing to send, and the
+        // loop starts a bot that is still due only on a state built after the run.
         await refresh()
     }
 
@@ -53,29 +89,29 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
         pendingEnabled[bot] = enabled
         defer { pendingEnabled[bot] = nil }
         do {
-            _ = try await Bridge.run(["bot-pause", bot, enabled ? "0" : "1"])
+            _ = try await run(["bot-pause", bot, enabled ? "0" : "1"])
             failures[bot] = nil
         } catch { failures[bot] = error.localizedDescription }
         await refresh()
     }
     func markSeen(_ bot: String, events: [ManagerEvent]) async {
         let ids = events.filter { $0.bot == bot && !$0.seen }.map { String($0.id) }
-        if !ids.isEmpty { await run(["manager-seen"] + ids) }
+        if !ids.isEmpty { await perform(["manager-seen"] + ids) }
     }
 
-    func dismiss(_ ask: ManagerAsk) async { await run(["manager-dismiss", String(ask.id)]) }
+    func dismiss(_ ask: ManagerAsk) async { await perform(["manager-dismiss", String(ask.id)]) }
 
     func act(_ message: ManagerMessage, _ action: String, index: Int? = nil) async -> Bool {
         let args = ["manager-message", String(message.id), String(message.revision), action] + (index.map { [String($0)] } ?? [])
-        let data = try? await Bridge.run(args)
+        let data = try? await run(args)
         await refresh()
         return data.flatMap { try? JSONDecoder().decode(ManagerActionResult.self, from: $0) }?.ok == true
     }
-    func askAction(_ ask: ManagerAsk, _ action: String) async { await run(["manager-ask-action", String(ask.id), action]) }
-    func readAsk(_ ask: ManagerAsk) async { await run(["manager-ask-seen", String(ask.id)]) }
+    func askAction(_ ask: ManagerAsk, _ action: String) async { await perform(["manager-ask-action", String(ask.id), action]) }
+    func readAsk(_ ask: ManagerAsk) async { await perform(["manager-ask-seen", String(ask.id)]) }
 
-    private func run(_ args: [String]) async {
-        _ = try? await Bridge.run(args)
+    private func perform(_ args: [String]) async {
+        _ = try? await run(args)
         await refresh()
     }
 }
