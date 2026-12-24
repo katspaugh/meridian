@@ -11,6 +11,7 @@ import time
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
+from generated_states import State
 import manager_brain as brain
 import manager_store as store
 import workstream_links as links
@@ -488,7 +489,7 @@ def checkout(rows, target):
     if not repo:
         return None
     seen = set()
-    for row in sorted(rows, key=lambda row: row.get('state') == 'Done'):
+    for row in sorted(rows, key=lambda row: row.get('state') == State.DONE):
         for folder in (row.get('repository'), row.get('sourceFolder')):
             if not folder or folder in seen:
                 continue
@@ -542,7 +543,7 @@ def choose_stream(matches, plan):
     previous = next((row for row in matches if row['id'] == plan.get('stream')), None)
     return previous or min(matches, key=lambda row: (
         not agent_terminals(row),
-        row.get('state') == 'Done', row['id']))
+        row.get('state') == State.DONE, row['id']))
 
 
 def concise(text, limit=160):
@@ -722,7 +723,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
                 with transaction(bridge) as db:
                     waiting(db, row['id'], '', [key], trigger, 'workstream is unavailable')
                 continue
-            if current.get('state') == 'Done':
+            if current.get('state') == State.DONE:
                 try:
                     bridge.bd('reopen', row['id'])
                 except Exception:
@@ -740,9 +741,9 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
             continue
         # An idle agent in the same stream can accept feedback even when its sibling is working.
         terminal = min(terminals, key=lambda t: (
-            not t.get('live', t.get('state') != 'Offline'),
-            t.get('state') not in ('Review', 'Ready'), t.get('id') in (exclude, focused), t['id']))
-        action = 'restart' if not terminal.get('live', terminal.get('state') != 'Offline') else 'tell'
+            not t.get('live', t.get('state') != State.OFFLINE),
+            t.get('state') not in (State.REVIEW, State.READY), t.get('id') in (exclude, focused), t['id']))
+        action = 'restart' if not terminal.get('live', terminal.get('state') != State.OFFLINE) else 'tell'
         deliveries.setdefault((row['id'], terminal['id'], action), []).append((key, message))
     for (stream, terminal, action), batch in deliveries.items():
         message, summary = '', 'Restart for new comment feedback.'

@@ -148,9 +148,9 @@ struct WorkstreamTerminalBar: View {
             HStack(spacing: 6) {
                 AgentIcon(provider: terminal.provider)
                 Text(terminal.title)
-                if terminal.state == "Needs you" {
+                if terminal.state == .needsYou {
                     Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
-                } else if ["Working", "Review"].contains(terminal.state) {
+                } else if [.working, .review].contains(terminal.state) {
                     Circle().fill(stateColor(terminal.state)).frame(width: 6, height: 6)
                 }
             }
@@ -160,9 +160,9 @@ struct WorkstreamTerminalBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(switching)
-        .accessibilityLabel(terminal.title + " · " + terminal.state)
+        .accessibilityLabel(terminal.title + " · " + terminal.state.word)
         .accessibilityAddTraits(selectedID == terminal.id ? .isSelected : [])
-        .help(terminal.title + " · " + terminal.state)
+        .help(terminal.title + " · " + terminal.state.word)
         .contextMenu {
             if Self.canHandOff(terminal, allowsAdd: allowsAdd) {
                 Menu("Hand off to…") {

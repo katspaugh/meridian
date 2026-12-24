@@ -1,0 +1,90 @@
+name: Tests
+
+# Every pull request, whatever its base, and every push to main. No secrets: the tests reach no GitHub, Linear or agent.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    # macOS 27 with Xcode 27.0, as on the owner's Mac.
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the helpers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/helpers
+          key: helpers-${{ runner.arch }}-${{ hashFiles('scripts/helpers.sh') }}
+      - name: Fetch bd and build dtach
+        run: |
+          scripts/helpers.sh arm64 "$RUNNER_TEMP/helpers"
+          echo "$RUNNER_TEMP/helpers" >> "$GITHUB_PATH"
+      - name: Fetch dolt, which a Beads test uses to change the store behind bd's back
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/dolt.tar.gz" \
+            https://github.com/dolthub/dolt/releases/download/v2.7.2/dolt-darwin-arm64.tar.gz
+          echo "a0da85bfca2f029e891aa9f417ca39f6b65e58f3b8d030fc45315f96c0eee99e  $RUNNER_TEMP/dolt.tar.gz" | shasum -a 256 -c
+          tar -xzf "$RUNNER_TEMP/dolt.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/dolt-darwin-arm64/bin" >> "$GITHUB_PATH"
+      - name: Python tests
+        env:
+          MERIDIAN_PTY_TESTS: "1"
+        run: /usr/bin/python3 scripts/test_parallel.py -j 3
+
+  swift:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    env:
+      # Xcode 27.0, as on the owner's Mac. The SwiftPM of Xcode 26 copies the asset catalog instead of compiling it.
+      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache SwiftPM
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: swiftpm-${{ runner.arch }}-${{ hashFiles('Package.resolved') }}
+      - run: swift --version
+      - run: swift build
+      - run: swift test
+
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-${{ matrix.os }}-${{ hashFiles('core/Cargo.lock', 'core/rust-toolchain.toml') }}
+      - name: Format, lint and test
+        working-directory: core
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      - name: The generated Swift, Python and JavaScript are current
+        working-directory: core
+        run: |
+          cargo run --locked -q -p meridian-proto --bin generate
+          git diff --exit-code
+          test -z "$(git status --porcelain ..)"

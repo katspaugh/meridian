@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from generated_states import State
 import agy_session
 import beads
 import linear_workstreams as linear
@@ -230,7 +231,7 @@ def build(bridge, source):
     with bridge.database() as db:
         title = db.execute("SELECT title FROM workstream_terminals WHERE id=?", (source,)).fetchone()[0]
         state, *activity = db.execute("SELECT state,session,detail,transcript FROM activity WHERE id=?",
-                                      (source,)).fetchone() or ("Queued", None, "", None)
+                                      (source,)).fetchone() or (State.QUEUED, None, "", None)
         primary = linear.cards(db, stream).get(stream)
         reviews = workstream_review.history(db, stream)
         limits = manager_reviews.RULES if manager_reviews.review_stream(db, stream) else (

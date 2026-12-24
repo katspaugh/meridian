@@ -17,7 +17,7 @@ private func stream(state: String, linkedPR: Bool, pipelinePR: Bool) -> Meridian
                            documents: [], provider: "codex", session: nil, terminalSocket: nil,
                            sourceFolder: nil, worktreeBranch: nil, primary: nil, linearQuestions: nil,
                            live: false, nativeView: false, id: "stream", title: "Work", folder: "/tmp",
-                           reference: "", state: state, detail: "", created: "")
+                           reference: "", state: stateWord(state), detail: "", created: "")
 }
 
 @Test(arguments: ["Idle", "Review", "Working"])

@@ -97,7 +97,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
         feed.start()
         Task {
             while !Task.isCancelled {
-                for stream in store.rows where stream.state != "Done" {
+                for stream in store.rows where stream.state != .done {
                     for thread in stream.linearQuestions ?? [] where thread.reply == nil || thread.pending {
                         let action = thread.reply == nil ? "linear-poll" : "linear-deliver"
                         do { _ = try await Bridge.run([action, stream.id, String(thread.ask)]) }
@@ -167,12 +167,12 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     private func update(_ streams: [Stream]) async {
         var presented = Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? [])
         var requests: [String: (Stream, String, String)] = [:]
-        for stream in streams where stream.state != "Done" && stream.live {
+        for stream in streams where stream.state != .done && stream.live {
             for terminal in stream.terminals where terminal.live {
-                if terminal.state == "Needs you" {
+                if terminal.state == .needsYou {
                     requests[terminal.id] = (stream, terminal.title + ": " + terminal.detail, terminal.id)
                 }
-                for agent in terminal.agents where agent.state == "Needs you" {
+                for agent in terminal.agents where agent.state == .needsYou {
                     requests[terminal.id + "/" + agent.id] = (stream, agent.title + " needs your attention.", terminal.id)
                 }
             }

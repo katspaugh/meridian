@@ -907,6 +907,147 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                       message="Claude needs your permission to use Bash")
         self.assertEqual(self.activity(key), ("Needs you", "Claude needs your permission to use Bash"))
 
+    def reason(self, key, why, detail=None):
+        """Record a reason as this version does, for the row's detail or for another one."""
+        with streams.database() as db:
+            shown = db.execute("SELECT detail FROM activity WHERE id=?", (key,)).fetchone()[0]
+            streams.activity_schema.remember_reason(db, key, shown if detail is None else detail, why)
+
+    def terminal(self, key):
+        return next(t for t in streams.streams()[0]["terminals"] if t["id"] == key)
+
+    def test_failed_comes_from_the_reason(self):
+        Reason = streams.Reason
+        key = self.register(provider="claude", state="Needs you", detail="Quota gone for today.", sid="sid")
+        self.live.add(key)
+        self.assertEqual((self.terminal(key)["failed"], self.terminal(key).get("reason")), (False, None))
+        self.reason(key, Reason.ERROR)
+        self.assertEqual((self.terminal(key)["failed"], self.terminal(key)["reason"]), (True, "error"))
+        # A reason says more than the text: this question only reads like an error.
+        self.register(key, provider="claude", state="Needs you", detail="Claude stopped with an error.", sid="sid")
+        self.reason(key, Reason.QUESTION)
+        self.assertFalse(self.terminal(key)["failed"])
+
+    def test_a_row_without_a_reason_is_judged_by_its_text(self):
+        # As the previous version writes it: activity and agent_errors, no reason.
+        key = self.register(provider="claude", state="Needs you", detail="Claude stopped with an error.", sid="sid")
+        self.live.add(key)
+        self.assertTrue(self.terminal(key)["failed"])
+        self.register(key, provider="claude", state="Needs you", detail="Out of credit.", sid="sid")
+        self.assertFalse(self.terminal(key)["failed"])
+        with streams.database() as db:
+            db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, "Out of credit."))
+        self.assertTrue(self.terminal(key)["failed"])
+
+    def test_a_stale_reason_is_ignored(self):
+        key = self.register(provider="claude", state="Needs you", detail="Which file?", sid="sid")
+        self.live.add(key)
+        # An error recorded for an earlier detail of the same terminal, as when the previous version wrote since.
+        self.reason(key, streams.Reason.ERROR, detail="Claude stopped with an error.")
+        terminal = self.terminal(key)
+        self.assertEqual((terminal["failed"], terminal.get("reason")), (False, None))
+        with streams.database() as db:
+            self.assertIsNone(streams.reason(db, key, "Which file?"))
+            self.assertEqual(streams.reason(db, key, "Claude stopped with an error."), "error")
+
+    def test_hooks_write_the_reason_with_the_state(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+        reason = lambda: self.reason_of(key)
+        self.run_hook(key, "sid", hook_event_name="StopFailure", error_details="Usage limit reached")
+        self.assertEqual(reason(), "error")
+        self.run_hook(key, "sid", hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertEqual(reason(), "permission")
+        self.run_hook(key, "sid", hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input={})
+        self.assertEqual(reason(), "question")
+        self.run_hook(key, "sid", hook_event_name="UserPromptSubmit", prompt="Go on")
+        self.assertIsNone(reason())
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
+
+    def reason_of(self, key):
+        with streams.database() as db:
+            shown = db.execute("SELECT detail FROM activity WHERE id=?", (key,)).fetchone()[0]
+            return streams.reason(db, key, shown)
+
+    def test_a_reviewing_reason_holds_the_notification(self):
+        notify = dict(hook_event_name="Notification", notification_type="permission_prompt",
+                      message="Claude needs your permission to use Bash")
+        # A line that does not start as Meridian's used to, with the reason this version writes.
+        key = self.register(provider="claude", state="Working", detail="Checking the request.", sid="sid")
+        self.reason(key, streams.Reason.REVIEWING)
+        self.run_hook(key, "sid", **notify)
+        self.assertEqual(self.activity(key), ("Working", "Checking the request."))
+        # Without a reason, as the previous version wrote it: the text decides, as before.
+        self.register(key, provider="claude", state="Working", detail="Meridian is reviewing a permission request for Bash.",
+                      sid="sid")
+        with streams.database() as db:
+            db.execute("DELETE FROM activity_reasons")
+        self.run_hook(key, "sid", **notify)
+        self.assertEqual(self.activity(key)[1], "Meridian is reviewing a permission request for Bash.")
+        # A reviewing reason left from an earlier line of the terminal does not hold it.
+        self.register(key, provider="claude", state="Working", detail="Claude is continuing.", sid="sid")
+        self.reason(key, streams.Reason.REVIEWING, detail="Checking the request.")
+        self.run_hook(key, "sid", **notify)
+        self.assertEqual(self.activity(key), ("Needs you", "Claude needs your permission to use Bash"))
+        self.assertEqual(self.reason_of(key), "permission")
+
+    def test_prompt_state_comes_from_the_reason(self):
+        prompt_state, Reason, State = streams.workstream_review.prompt_state, streams.Reason, streams.State
+        capture = streams.workstream_review.CAPTURE_ERROR + "boom"
+        # Without a reason, as an older agent process publishes a capture error: by its text.
+        self.assertEqual(prompt_state(State.NEEDS_YOU, capture), State.REVIEW)
+        self.assertEqual(prompt_state(State.NEEDS_YOU, "Which file?"), State.NEEDS_YOU)
+        # With one: Meridian's reviewer holds it, whatever the text; any other reason needs the owner.
+        self.assertEqual(prompt_state(State.NEEDS_YOU, "Reviewer stopped.", Reason.REVIEWING), State.REVIEW)
+        self.assertEqual(prompt_state(State.NEEDS_YOU, capture, Reason.QUESTION), State.NEEDS_YOU)
+        self.assertEqual(prompt_state(State.REVIEW, capture, Reason.QUESTION), State.REVIEW)
+        # In the list, a stale reason is ignored and the text decides.
+        key = self.register(provider="claude", state="Needs you", detail=capture, sid="sid")
+        self.live.add(key)
+        self.reason(key, Reason.QUESTION, detail="An earlier question.")
+        self.assertEqual(self.terminal(key)["state"], "Review")
+        self.reason(key, Reason.QUESTION)
+        self.assertEqual(self.terminal(key)["state"], "Needs you")
+
+    def test_set_state_writes_the_reason_only_with_its_row(self):
+        key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid="ses")
+        with streams.database() as db:
+            self.assertTrue(streams.set_state(db, key, streams.State.NEEDS_YOU, "Allow ls?", streams.Reason.PERMISSION,
+                                              session="ses"))
+            # A write for another session changes neither the row nor its reason.
+            self.assertFalse(streams.set_state(db, key, streams.State.READY, "Ready", session="old"))
+            self.assertEqual(streams.reason(db, key, "Allow ls?"), "permission")
+            self.assertTrue(streams.set_state(db, key, streams.State.WORKING, "OpenCode is working."))
+            self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
+        self.assertEqual(self.activity(key), ("Working", "OpenCode is working."))
+
+    def test_a_stale_failure_leaves_the_current_session_alone(self):
+        key = self.register(provider="claude", state="Working", sid="new")
+        self.run_hook(key, "new", hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertEqual(self.reason_of(key), "permission")
+        # The previous session's process fails late: its row is gone, so neither its error nor a reason is written.
+        self.run_hook(key, "old", hook_event_name="StopFailure", error_details="Usage limit reached")
+        self.assertEqual(self.reason_of(key), "permission")
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM agent_errors WHERE id=?", (key,)).fetchone()[0], 0)
+
+    def test_set_state_for_a_session_matches_a_row_without_one(self):
+        key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid=None)
+        with streams.database() as db:
+            self.assertTrue(streams.set_state(db, key, streams.State.READY, "Ready", session=None))
+        self.assertEqual(self.activity(key), ("Ready", "Ready"))
+
+    def test_reasons_wait_for_the_upgrade(self):
+        # An upgrade that waits for the lock leaves the database at version 1, without the table: the text decides.
+        key = self.register(provider="claude", state="Needs you", detail="Claude stopped with an error.", sid="sid")
+        self.live.add(key)
+        with streams.database() as db:
+            db.execute("DROP TABLE activity_reasons")
+            streams.record_error(db, key, "Claude stopped with an error.")
+            self.assertIsNone(streams.reason(db, key, "Claude stopped with an error."))
+            self.assertEqual(streams.activity_schema.reasons(db), {})
+        self.assertTrue(self.terminal(key)["failed"])
+
     def test_prompt_is_reviewed_and_still_receives_agent_context(self):
         key = self.register(provider="claude", state="Ready", sid="sid")
         out = json.loads(self.run_hook(key, "sid", hook_event_name="UserPromptSubmit", prompt="Go"))

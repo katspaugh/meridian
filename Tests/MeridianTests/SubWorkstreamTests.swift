@@ -8,7 +8,7 @@ private func row(_ id: String, parent: String? = nil, state: String = "Working",
                     documents: [], provider: "claude", session: nil, terminalSocket: nil,
                     sourceFolder: nil, worktreeBranch: nil, primary: nil, linearQuestions: nil,
                     live: false, nativeView: false, id: id, title: id, folder: "/tmp",
-                    reference: "", state: state, detail: "", created: created,
+                    reference: "", state: stateWord(state), detail: "", created: created,
                     parentStream: parent)
 }
 

@@ -20,6 +20,9 @@ import worktree_setup
 
 SOURCES = Path(__file__).resolve().parents[1] / "Sources"
 BD = Path("/Applications/Meridian.app/Contents/Helpers/bd")
+# Without the installed app, as in CI, the bd that scripts/helpers.sh put on PATH: the same pinned version.
+if not BD.exists() and shutil.which("bd"):
+    BD = Path(shutil.which("bd"))
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
 
 

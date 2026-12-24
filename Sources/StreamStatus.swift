@@ -64,7 +64,8 @@ extension PullRequest {
     var statusKind: StreamStatus.Kind? {
         guard state == "OPEN" || state == "DRAFT" else { return nil }
         let problems = attention ?? []
-        let broken = (failed ?? 0) > 0 || problems.contains("Merge conflict") || problems.contains("Changes requested")
+        let broken = (failed ?? 0) > 0 || problems.contains(PullAttention.mergeConflict.rawValue)
+            || problems.contains(PullAttention.changesRequested.rawValue)
         // Only its author can fix a pull request; someone else's stays in review.
         if broken && viewerIsAuthor != false { return .fixes }
         if state == "DRAFT" { return .draft }
@@ -91,22 +92,22 @@ extension Stream {
     }
 
     private var isWorking: Bool {
-        if agents.contains(where: { $0.state == "Working" }) || terminals.contains(where: { $0.state == "Working" }) { return true }
+        if agents.contains(where: { $0.state == .working }) || terminals.contains(where: { $0.state == .working }) { return true }
         // The bridge also says "Working" while findings wait to reach the agent, which can take hours. Nothing runs then.
-        return state == "Working" && reviewHistory.first?.status != "Changes requested"
+        return state == .working && reviewHistory.first?.status != .changesRequested
     }
 
     /// All tasks are closed and every pull request is merged or closed.
     func readyToComplete(pulls: [String: PullRequest]) -> Bool {
-        state != "Done" && !isWorking && waitingTerminal == nil
+        state != .done && !isWorking && waitingTerminal == nil
             && !tasks.isEmpty && tasks.allSatisfy { $0.status == "closed" } && allPullsResolved(in: pulls)
     }
 
     /// The live terminal, and subagent if it is one, that stopped for the owner. Questions come before errors.
     private var waitingTerminal: (terminal: WorkstreamTerminal, agent: Subagent?)? {
         let waiting = terminals.filter(\.live).compactMap { terminal -> (terminal: WorkstreamTerminal, agent: Subagent?)? in
-            if terminal.state == "Needs you" { return (terminal, nil) }
-            return terminal.agents.first { $0.state == "Needs you" }.map { (terminal, $0) }
+            if terminal.state == .needsYou { return (terminal, nil) }
+            return terminal.agents.first { $0.state == .needsYou }.map { (terminal, $0) }
         }
         return waiting.first { $0.agent != nil || $0.terminal.failed != true } ?? waiting.first
     }
@@ -124,7 +125,7 @@ extension Stream {
                   _ target: StreamStatus.Target = .none) -> StreamStatus {
             StreamStatus(kind: kind, label: label, help: help, target: target, streamID: id)
         }
-        if state == "Done" { return make(.completed, "Completed", "This workstream is complete.") }
+        if state == .done { return make(.completed, "Completed", "This workstream is complete.") }
         if let (terminal, agent) = waitingTerminal {
             let name = agent?.title ?? terminal.title
             return agent == nil && terminal.failed == true
@@ -155,14 +156,14 @@ extension Stream {
         if readyToComplete(pulls: pulls) {
             return make(.complete, "Ready to complete", "All tasks are done. Open the inspector to mark this workstream complete.")
         }
-        if state == "Offline" || state == "Queued" { return make(.idle, state, detail) }
-        return isQuestion && state == "Review"
+        if state == .offline || state == .queued { return make(.idle, state.word, detail) }
+        return isQuestion && state == .review
             ? make(.idle, "Answered", "The answer is ready in the conversation.")
             : make(.idle, "Idle", "The agent has finished and is waiting for instructions.")
     }
 
     /// An agent at an empty prompt with nothing to do. Finished work, offline and queued streams stay visible.
     func isIdle(pulls: [String: PullRequest], in rows: [Stream] = []) -> Bool {
-        state == "Ready" && status(pulls: pulls, in: rows).kind == .idle
+        state == .ready && status(pulls: pulls, in: rows).kind == .idle
     }
 }
