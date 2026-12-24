@@ -509,7 +509,7 @@ def state(bridge, rows=None):
         if not due and swept:
             # Nothing is waiting now, so the same wait coming back later is new and due again.
             store.set_setting(db, "sweep_signature", "")
-        result["commitments"] = lead.recent(db)
+        result["commitments"] = lead.recent(db, active={r.get("id") for r in rows if r.get("state") != "Done"})
         # A row whose check time passed, or a message whose follow-up is due.
         look = bool(lead.due(db) or lead.actions_due(db))
     active_ids = {r.get('id') for r in rows if r.get('state') != 'Done'}
@@ -793,7 +793,9 @@ def sweep(bridge, exclude=None):
                 lead.waits(db, question, ask["stream"], terminal, text)
             elif question is not None:
                 shown.add(question)
-    missed = _act(bridge, reply, known, "sweep", str(reply.get("summary") or ""), exclude, paused, rows)
+    # Read again: what changed during the consult did not come of the messages sent now.
+    fresh = _snapshot(bridge)[0] if reply.get("actions") else rows
+    missed = _act(bridge, reply, known, "sweep", str(reply.get("summary") or ""), exclude, paused, fresh)
     if missed:
         with transaction(bridge) as db:
             store.set_setting(db, "briefing", reply["briefing"].rstrip() + "\n\n" + not_carried_out(missed, rows))

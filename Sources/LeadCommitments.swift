@@ -136,8 +136,8 @@ struct LeadGroups {
         onIt = open.filter { !isOwners($0) && !isOthers($0) }
         let week = now.timeIntervalSince1970 - 7 * 86_400
         let dropped = named.filter(\.isDropped).map { LeadRow(commitment: $0, asks: []) }
-        closed = (quiet.filter { $0.commitment?.state == "done" } + dropped)
-            .filter { ($0.commitment?.updated ?? 0) >= week }
+        // The bridge sends a dropped row for as long as its workstream is active.
+        closed = (quiet.filter { $0.commitment?.state == "done" && ($0.commitment?.updated ?? 0) >= week } + dropped)
             .sorted { ($0.commitment?.updated ?? 0) > ($1.commitment?.updated ?? 0) }
     }
 
@@ -193,7 +193,7 @@ struct LeadCommitmentsList<Card: View>: View {
                 DisclosureGroup(isExpanded: $showsDone) {
                     rows(groups.closed).padding(.top, 8)
                 } label: {
-                    SectionLabel("Closed this week", count: groups.closed.count)
+                    SectionLabel("Closed", count: groups.closed.count)
                 }
                 .padding(.horizontal, 4)
             }

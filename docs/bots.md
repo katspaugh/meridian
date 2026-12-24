@@ -15,11 +15,11 @@ Lead’s briefing lists what Lead looks after: one row for each active workstrea
 
 - **Needs you**: Lead has a question, or the next step is yours. Click a row with a question to unfold its card.
 - **Lead is on it** and **Waiting on others**: nothing for you to do. The row says what happens next and when Lead looks again.
-- **Closed this week**: what finished, or what you dropped, in the last seven days.
+- **Closed**: what finished in the last seven days, and what you dropped.
 
-Lead asks each question once. A question in other words, or a new push, does not bring it back. **Dismiss** means “seen, not now”: a dismissed approval returns when your review is requested again, and any other question can return after your next prompt in that workstream.
+Lead asks each question once. A question in other words, or a new push, does not bring it back. **Dismiss** means “seen, not now”: a dismissed approval returns when your review is requested again. Another question about a pull request stays away until that pull request is merged or closed. Anything else can return after your next prompt in that workstream.
 
-Use a row’s menu to take the work over with **I’ll take it**, and **Give back to Lead** to return it. **Drop** ends Lead’s part and moves the row to **Closed this week**, where **Give back to Lead** undoes it; the workstream itself stays.
+Use a row’s menu to take the work over with **I’ll take it**, and **Give back to Lead** to return it. **Drop** ends Lead’s part and moves the row to **Closed**, where **Give back to Lead** undoes it; the workstream itself stays.
 
 To give Lead a lasting instruction, say it in Lead Home Chat, for example “never post empty reviews”. Lead saves it as one line in `manager/notes.md` in the Meridian data directory and reads it in every later assessment. Edit the file to change or remove a line.
 

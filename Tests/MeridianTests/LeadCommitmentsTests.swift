@@ -86,7 +86,8 @@ private func groups(_ commitments: [String], asks: [String] = []) throws -> Lead
 }
 
 @Test func aDroppedRowIsClosedAndCanBeGivenBack() throws {
-    let dropped = try groups([rowJSON("gone", waitingOn: "owner", holder: "dropped", state: "dropped")])
+    let dropped = try groups([rowJSON("gone", waitingOn: "owner", holder: "dropped", state: "dropped",
+                                      updated: now.timeIntervalSince1970 - 30 * day)])
     #expect((dropped.needsYou + dropped.onIt + dropped.waiting).isEmpty)
     #expect(dropped.closed.map(\.id) == ["gone"])
     #expect(dropped.closed.first?.commitment?.holderChoices == [.lead])
@@ -126,7 +127,7 @@ private func groups(_ commitments: [String], asks: [String] = []) throws -> Lead
         rowJSON("latest", state: "done", updated: now.timeIntervalSince1970 - 60),
         rowJSON("old", state: "done", updated: now.timeIntervalSince1970 - 8 * day)])
     #expect(groups.onIt.map(\.stream) == ["sooner", "later"])
-    #expect(groups.closed.map(\.stream) == ["latest", "first"], "Closed this week leaves out older rows.")
+    #expect(groups.closed.map(\.stream) == ["latest", "first"], "Closed leaves out rows done over a week ago.")
 }
 
 @Test func rowSaysWhatItWaitsForAndWhen() throws {
@@ -412,7 +413,7 @@ func rowMenuHandsOverThroughTheRealBridge() async throws {
     try await choose("Give back to Lead", from: ["Open workstream", "Give back to Lead", "Drop"]) { try row().holder == "lead" }
     try await choose("Drop", from: ["Open workstream", "I’ll take it", "Drop"]) { try row().state == "dropped" }
     #expect(LeadGroups(commitments: try #require(store.state?.commitments), asks: [], now: Date()).onIt.isEmpty)
-    // The row is folded away under Closed this week now; its menu makes this call.
+    // The row is folded away under Closed now; its menu makes this call.
     #expect(try row().holderChoices == [.lead])
     await store.setHolder(.lead, for: "mx-1")
     #expect(try row().state == "open" && row().holder == "lead")

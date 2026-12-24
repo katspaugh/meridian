@@ -133,10 +133,12 @@ def commitments(db, state=None):
     return [dict(zip(KEYS, values)) for values in db.execute(query + " ORDER BY check_at, stream", args)]
 
 
-def recent(db, now=None):
-    """What the app lists: every open commitment, and those closed in the last week."""
+def recent(db, now=None, active=()):
+    """What the app lists: every open commitment, those closed in the last week, and what the owner dropped while the
+    workstream is in `active`, since the list is the only place to give it back."""
     since = store.clock(now) - RECENT
-    return [c for c in commitments(db) if c["state"] == "open" or c["updated"] >= since]
+    return [c for c in commitments(db) if c["state"] == "open" or c["updated"] >= since
+            or c["state"] == "dropped" and c["stream"] in active]
 
 
 def _changes(fields):
@@ -295,6 +297,8 @@ def context(db, streams=None, now=None):
             asked.append(f"- Question {q['id']} · {q['stream']} · {q['kind']}" + (f" · {q['pull']}" if q["pull"] else "")
                          + f" · first asked {_age(now - q['asked'])} ago"
                          + (" · the boss put it off" if q["status"] == "put_off" else "") + "\n  " + q["text"])
+    asked += [f"- Question {q['id']} · {q['stream']} · first asked {_age(now - q['asked'])} ago\n  {q['text']}"
+              for q in (older_questions(db) if ready(db) else []) if wanted(q["stream"])]
     done = []
     for a in actions(db, now=now):
         if wanted(a["stream"]):
@@ -392,14 +396,14 @@ def _write_lock(db):
 
 def ask(db, stream, terminal, kind, pull, text, options, recommendation, now=None):
     """Ask the owner, unless this was asked before. The shown question's id, or None when it is put off or waits.
-    A workstream the owner dropped asks nothing.
+    A workstream the owner took over or dropped asks nothing.
 
     There is one question per workstream, kind and pull request, so the same subject in other words is the question
     already shown. A question from another terminal is a different one: it waits for the first, and is logged once."""
     if not ready(db):
         return store.open_ask(db, stream, terminal, text, options, recommendation, now)
     kind = kind if kind in KINDS else "other"
-    if db.execute("SELECT 1 FROM lead_commitments WHERE stream=? AND state='dropped'", (stream,)).fetchone():
+    if holder(db, stream) in ("owner", "dropped"):
         return None
     _write_lock(db)  # Two reviews at once must not both find nothing.
     found = db.execute("""SELECT q.ask,q.status,a.terminal FROM lead_questions q LEFT JOIN manager_asks a ON a.id=q.ask
@@ -434,17 +438,26 @@ def questions(db):
            JOIN manager_asks a ON a.id=q.ask WHERE q.status<>'closed' ORDER BY q.asked, q.ask""")]
 
 
+def older_questions(db):
+    """Open cards from before the ledger, which Lead must not ask again either."""
+    return [dict(id=i, stream=stream, text=text, asked=time) for i, stream, text, time, bot in db.execute(
+        """SELECT a.id,a.stream,a.summary,a.time,b.bot FROM manager_asks a LEFT JOIN manager_ask_bots b USING (id)
+           WHERE a.status='open' AND a.id NOT IN (SELECT ask FROM lead_questions) ORDER BY a.time, a.id""")
+            if store.ask_bot(text, bot) == "manager"]
+
+
 def _close(db, ask_id):
     db.execute("UPDATE lead_questions SET status='closed' WHERE ask=?", (ask_id,))
     db.execute("UPDATE manager_asks SET status='resolved' WHERE id=? AND status='open'", (ask_id,))
 
 
-def answered(db, stream):
-    """The owner spoke in this workstream."""
+def answered(db, stream, now=None):
+    """The owner spoke in this workstream at that time. A Codex prompt can be read late: it answers nothing that was
+    asked after it."""
     if not ready(db):
         return
-    for ask_id, in db.execute(f"SELECT ask FROM lead_questions WHERE stream=? AND {ENDS_WITH_A_PROMPT}",
-                              (stream,)).fetchall():
+    for ask_id, in db.execute(f"SELECT ask FROM lead_questions WHERE stream=? AND asked<=? AND {ENDS_WITH_A_PROMPT}",
+                              (stream, store.clock(now))).fetchall():
         _close(db, ask_id)
 
 

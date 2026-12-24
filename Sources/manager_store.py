@@ -279,7 +279,7 @@ def record_user_prompt_time(db, terminal, prompt, now=None):
                        (now, terminal, now)).rowcount
     if newer:  # Codex's prompts are read from its rollout, which can be read again.
         import lead
-        lead.answered(db, terminal_stream(db, terminal))
+        lead.answered(db, terminal_stream(db, terminal), now)
     return True
 
 

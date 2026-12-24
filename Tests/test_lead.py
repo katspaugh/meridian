@@ -384,6 +384,22 @@ class LeadQuestionTests(Fixture):
             with self.db() as db:
                 lead.answered(db, "w1")
 
+    def test_a_prompt_read_late_does_not_answer_a_newer_question(self):
+        self.ask(terminal="t2", now=NOW + 60)
+        with self.db() as db:
+            store.record_user_prompt_time(db, "t2", "Carry on with the tests.", now=NOW + 5)
+        self.assertEqual(self.statuses(), ["open"])
+        with self.db() as db:
+            store.record_user_prompt_time(db, "t2", "Use the EU host.", now=NOW + 90)
+        self.assertEqual(self.statuses(), [])
+
+    def test_a_workstream_the_owner_took_asks_nothing(self):
+        with self.db() as db:
+            lead.set_holder(db, "w1", "owner", now=NOW)
+        self.assertIsNone(self.ask())
+        self.sweep(dict(summary="Which host?", kind="choose"))
+        self.assertEqual(self.asks(), [])
+
     def test_codex_owner_prompt_closes_too(self):
         # Codex reports prompts through its rollout, not through a hook.
         self.ask(terminal="t2")
@@ -682,6 +698,34 @@ class LeadSweepTests(Fixture):
         self.consult.return_value = dict(reply="All moving.", actions=[])
         manager.chat(self.bridge, "Where are we?")
         self.assertIn("Approve PR 12 on GitHub?", self.consult.call_args.args[2])
+
+    def test_a_card_from_before_the_ledger_is_shown_as_asked(self):
+        with self.db() as db:
+            store.open_ask(db, "w1", "", "Approve PR 12?", [], "", now=self.start - 3 * 86400)
+            store.open_ask(db, "w1", "", "Pick a checkout.", [], "", now=self.start, bot="scout")
+        prompt = self.sweep(1)
+        self.assertRegex(prompt, r"- Question \d+ · w1 · first asked 3 days ago\n  Approve PR 12\?")
+        self.assertNotIn("Pick a checkout.", prompt)
+
+    def test_a_dropped_row_is_listed_while_its_workstream_is_active(self):
+        with self.db() as db:
+            lead.set_holder(db, "w1", "dropped", now=self.start)
+        month = 30 * 86400
+        self.assertIn(("w1", "dropped"), [(c["stream"], c["state"]) for c in self.manager_state(month)["commitments"]])
+        self.rows[0]["state"] = "Done"
+        self.assertNotIn("w1", [c["stream"] for c in self.manager_state(month)["commitments"]])
+
+    def test_what_changed_during_the_consult_is_not_put_down_to_the_message(self):
+        self.rows[0]["tasks"] = [dict(id="w1.1", title="Wire it", status="open")]
+
+        def consult(*args, **kwargs):
+            self.rows[0]["tasks"] = [dict(id="w1.1", title="Wire it", status="closed")]
+            return dict(summary="Looked.", briefing="All moving.", actions=[self.tell()])
+        self.consult.side_effect = consult
+        with self.at(0):
+            manager.sweep(self.bridge)
+        self.consult.side_effect = None
+        self.assertIn("Result: nothing moved", self.sweep(901))
 
     def test_sweep_updates_rows_and_ignores_unknown_streams(self):
         self.rows.append(self.stream("w3", state="Done"))

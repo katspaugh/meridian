@@ -2203,7 +2203,7 @@ def main(action, *args):
     if action == "substream-deliver":
         parent, = args
         if not substreams.deliver(sys.modules[__name__], parent, force=True):
-            raise ValueError("The manager terminal is busy or has no updates. Try again when it is idle.")
+            raise ValueError("The parent terminal is busy or has no updates. Try again when it is idle.")
         return
     if action == "lead-holder":
         if not called_by_app():
