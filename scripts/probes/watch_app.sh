@@ -78,17 +78,16 @@ wait_watch() {
     done
     echo "$pid"
 }
-# Counts the distinct bridge calls the app starts during $1 seconds.
+# Counts the distinct bridge calls the app starts during $1 seconds, from one process listing every 30 ms.
 sample() {
-    local until=$((SECONDS + $1)) seen=
+    local until=$((SECONDS + $1)) script="$T/Meridian.app/Contents/Resources/streams.py"
     while [ $SECONDS -lt $until ]; do
-        for action in list manager-state substream-tick watch; do
-            for pid in $(calls "$action"); do seen="$seen $action:$pid"; done
-        done
-        sleep 0.1
-    done
+        ps -A -o pid=,ppid=,args= | awk -v app="$app" -v script="$script" \
+            '$2 == app { for (i = 3; i < NF; i++) if ($i == script) print $(i + 1) ":" $1 }'
+        sleep 0.03
+    done | sort -u > "$T/seen"
     for action in list manager-state substream-tick watch; do
-        printf '%s=%s ' "$action" "$(echo $seen | tr ' ' '\n' | sort -u | grep -c "^$action:" || true)"
+        printf '%s=%s ' "$action" "$(grep -c "^$action:" "$T/seen" || true)"
     done
     echo
 }
@@ -102,8 +101,8 @@ launch
 watch=$(wait_watch)
 echo "watch pid $watch, parent $(ps -o ppid= -p "$watch" | tr -d ' '): $(ps -o args= -p "$watch" | sed "s|$T|COPY|")"
 sleep 8  # Past the first snapshot.
-counts=$(sample 12)
-echo "over 12 s: $counts"
+counts=$(sample 15)
+echo "over 15 s: $counts"
 expect '[[ $counts == *"list=0 manager-state=0 "* ]]' "no list or manager-state while watch runs"
 expect '[[ ! $counts =~ substream-tick=[01]\  ]]' "the 3-second loop still ticks sub-workstreams from the feed's rows"
 
