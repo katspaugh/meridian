@@ -1,6 +1,7 @@
 """SQLite storage and guards for the workstream manager."""
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from typing import Optional
@@ -15,6 +16,7 @@ MAX_NUDGES = 3
 
 
 def initialize(db):
+    import lead
     import manager_comments
     import manager_reviews
     import retro
@@ -23,6 +25,7 @@ def initialize(db):
     retro.initialize(db)
     manager_comments.initialize(db)
     manager_reviews.initialize(db)
+    lead.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS manager_events (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL,
                stream TEXT, terminal TEXT, trigger TEXT, verdict TEXT, summary TEXT, detail TEXT, seen INTEGER DEFAULT 0)""")
     db.execute("""CREATE TABLE IF NOT EXISTS manager_asks (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL,
@@ -130,6 +133,9 @@ def open_ask(db, stream, terminal, summary, options, recommendation, now=None, *
 
 def resolve_asks(db, terminal=None, ask_id=None):
     query, args = "UPDATE manager_asks SET status='resolved' WHERE status='open'", []
+    if ask_id is None:
+        # Lead's own questions outlive what is on a terminal's screen; lead.py decides when they are answered.
+        query += " AND id NOT IN (SELECT ask FROM lead_questions)"
     if terminal is not None:
         query, args = query + " AND terminal=?", args + [terminal]
     if ask_id is not None:
@@ -138,6 +144,7 @@ def resolve_asks(db, terminal=None, ask_id=None):
         row = db.execute("SELECT terminal FROM manager_asks WHERE id=? AND status='open'", (ask_id,)).fetchone()
         if row and row[0]:
             db.execute("UPDATE manager_terminals SET nudges=0 WHERE terminal=?", (row[0],))
+        db.execute("UPDATE lead_questions SET status='closed' WHERE ask=? AND status='open'", (ask_id,))
     db.execute(query, args)
 
 
@@ -183,6 +190,14 @@ def note_tell(db, terminal, text, now=None):
                (text.strip(), clock(now), terminal))
 
 
+def terminal_stream(db, terminal):
+    try:
+        row = db.execute("SELECT stream FROM workstream_terminals WHERE id=?", (terminal,)).fetchone()
+    except sqlite3.OperationalError:
+        row = None  # A store without the bridge's tables.
+    return row[0] if row else terminal
+
+
 def launch_brief(db, terminal, text):
     try:
         row = db.execute("SELECT prompt FROM substream_briefs WHERE stream=?", (terminal,)).fetchone()
@@ -215,22 +230,45 @@ def _take_peer(db, terminal, text, now):
     return False
 
 
-def record_user_prompt_time(db, terminal, prompt, now=None):
-    now = clock(now)
+NOTICE = re.compile(r"<task-notification>.*?</task-notification>", re.S)
+REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+
+
+def own_words(prompt):
+    """A prompt without the background-task notices that Claude Code submits as prompts, and without the reminders
+    that plugins add to those. Any other prompt is returned as it is."""
+    rest, notices = NOTICE.subn("", prompt or "")
+    return REMINDER.sub("", rest).strip() if notices else prompt
+
+
+def _from_meridian(db, terminal, prompt, now):
+    """Whether Meridian typed or sent this prompt."""
     carried = peer_message.body(prompt)
     if carried is not None and _take_peer(db, terminal, carried, now):
-        return False  # A peer message Meridian sent, however late it arrived.
+        return True  # A peer message Meridian sent, however late it arrived.
     row = db.execute("SELECT tell_text, tell_time, user_prompt_time FROM manager_terminals WHERE terminal=?",
                      (terminal,)).fetchone()
     # A peer message carrying a tell arrives wrapped; only its body is compared, never the sender name.
-    prompt = peer_message.body(prompt) or prompt
-    if row and row[0] is not None and row[1] is not None and (prompt or "").strip() == row[0] \
-            and (now - row[1] < TELL_WINDOW or row[2] is None and launch_brief(db, terminal, row[0])):
-        # A sub-workstream's brief is its parent's, however slowly the agent started.
+    prompt = carried or prompt
+    # A sub-workstream's brief is its parent's, however slowly the agent started.
+    return bool(row and row[0] is not None and row[1] is not None and (prompt or "").strip() == row[0]
+                and (now - row[1] < TELL_WINDOW or row[2] is None and launch_brief(db, terminal, row[0])))
+
+
+def record_user_prompt_time(db, terminal, prompt, now=None):
+    now = clock(now)
+    words = own_words(prompt)
+    if prompt and not words:
+        return False  # Only a notice that a background task ended.
+    # As it came first: what Meridian sends may itself quote a notice.
+    if _from_meridian(db, terminal, prompt, now) or words != prompt and _from_meridian(db, terminal, words, now):
         return False
     terminal_row(db, terminal)
-    db.execute("UPDATE manager_terminals SET user_prompt_time=? WHERE terminal=? AND (user_prompt_time IS NULL OR user_prompt_time<?)",
-               (now, terminal, now))
+    newer = db.execute("UPDATE manager_terminals SET user_prompt_time=? WHERE terminal=? AND (user_prompt_time IS NULL OR user_prompt_time<?)",
+                       (now, terminal, now)).rowcount
+    if newer:  # Codex's prompts are read from its rollout, which can be read again.
+        import lead
+        lead.answered(db, terminal_stream(db, terminal))
     return True
 
 
@@ -303,7 +341,8 @@ def dismiss_ask(db, ask_id):
         db.execute('UPDATE manager_comments SET done=1 WHERE id=(SELECT comment FROM manager_comment_asks WHERE ask=?)',
                    (ask_id,))
         db.execute('DELETE FROM manager_comment_asks WHERE ask=?', (ask_id,))
-        resolve_asks(db, ask_id=ask_id)
+        import lead
+        lead.put_off(db, ask_id)
 
 
 def state(db, limit=200):
@@ -366,7 +405,8 @@ def messages(db, hidden=False):
 
 
 def record_prompt(db, project, terminal, prompt, now=None):
-    if not project or not isinstance(prompt, str) or not prompt.strip():
+    prompt = own_words(prompt) if isinstance(prompt, str) else ""
+    if not project or not prompt.strip():
         return
     db.execute('INSERT INTO manager_prompts (project,terminal,time,text) VALUES (?,?,?,?)',
                (project, terminal, clock(now), prompt[:500]))

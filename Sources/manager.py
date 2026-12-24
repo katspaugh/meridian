@@ -10,6 +10,7 @@ import time
 import unicodedata
 
 import bot_profiles
+import lead
 import manager_brain as brain
 import manager_store as store
 import peer_message
@@ -215,12 +216,15 @@ def review(bridge, key, sid, event):
     with transaction(bridge) as db:
         if store.paused(db):
             return fallback  # Paused while the consult ran.
-        outcome = verdict_outcome(db, key, stream, trigger, verdict, summary, message, reply, tool, tool_input)
+        asked = lead.questions(db)
+        outcome = verdict_outcome(db, key, stream, trigger, verdict, summary, message, reply, tool, tool_input, row)
         if outcome is None:
             return fallback
         if trigger == 'stop':
             accept_messages(db, reply, rows, 'stop', stream)
-        if trigger != "stop" or verdict != "stop" or decisions:
+        # A question the owner has seen already, open or put off, is no news.
+        repeated = verdict == "ask" and lead.questions(db) == asked
+        if trigger != "stop" or not (verdict == "stop" or repeated) or decisions:
             store.record_event(db, stream, key, trigger, verdict, summary, {"message": message, "decisions": decisions})
     return status(fallback if outcome == NOTHING else outcome, subagent)
 
@@ -238,7 +242,13 @@ def status(outcome, subagent):
     return outcome._replace(state=None, detail=None) if subagent else outcome
 
 
-def verdict_outcome(db, key, stream, trigger, verdict, summary, message, reply, tool, tool_input):
+def linked_pull(ask, row):
+    """The pull request a question is about, when the workstream really has it."""
+    pull = ask.get("pull")
+    return pull if any(pull == link.get("url") for link in row.get("links") or []) and pull else ""
+
+
+def verdict_outcome(db, key, stream, trigger, verdict, summary, message, reply, tool, tool_input, row):
     """The Outcome for a verdict, or None when the reply cannot be acted on."""
     if verdict == "ask":
         ask = reply.get("ask") if isinstance(reply.get("ask"), dict) else {}
@@ -248,7 +258,15 @@ def verdict_outcome(db, key, stream, trigger, verdict, summary, message, reply, 
         options = ask.get("options")
         options = [str(o) for o in options if str(o).strip()] if isinstance(options, list) else []
         recommendation = str(ask.get("recommendation") or "")
-        store.open_ask(db, stream, key, text, options, recommendation)
+        if trigger == "stop":
+            shown = lead.ask(db, stream, key, ask.get("kind"), linked_pull(ask, row), text, options, recommendation)
+            if shown is None:
+                return NOTHING  # Put off, or behind another question: the owner has nothing to do here now.
+            text, options, recommendation = db.execute(
+                "SELECT summary,options,recommendation FROM manager_asks WHERE id=?", (shown,)).fetchone()
+            options = store.loads(options, [])
+        else:
+            store.open_ask(db, stream, key, text, options, recommendation)
         if options:
             text += "\n\nOptions:\n" + "\n".join("- " + o for o in options)
         if recommendation:
@@ -454,6 +472,9 @@ def state(bridge):
         if not due and swept:
             # Nothing is waiting now, so the same wait coming back later is new and due again.
             store.set_setting(db, "sweep_signature", "")
+        lead.sync(db, rows)
+        result["commitments"] = lead.recent(db)
+        look = bool(lead.due(db))
     active_ids = {r.get('id') for r in rows if r.get('state') != 'Done'}
     excluded = [m for m in result['messages'] if m['stream'] not in active_ids]
     result['messages'] = [m for m in result['messages'] if m['stream'] in active_ids]
@@ -461,7 +482,7 @@ def state(bridge):
     elapsed = time.time() - _number(sweep_time)
     active = any(r.get('state') != 'Done' for r in rows)
     result["sweepDue"] = bool(not result["paused"] and active and elapsed >= SWEEP_INTERVAL
-                              and (elapsed >= ROUTINE_SWEEP_INTERVAL
+                              and (elapsed >= ROUTINE_SWEEP_INTERVAL or look and elapsed >= lead.SWEEP_GAP
                                    or (due and due != swept and _confirmed(bridge, folded))))
     import soul_bots
     with transaction(bridge) as db:
@@ -676,25 +697,31 @@ def sweep(bridge, exclude=None):
         mark_swept(bridge, due)
     if not isinstance(reply, dict) or not isinstance(reply.get("briefing"), str) or not reply["briefing"].strip():
         return
-    streams = {row.get("id"): {t.get("id") for t in row.get("terminals") or []} for row in rows
-               if row.get("state") != "Done"}
+    streams = {row.get("id"): row for row in rows if row.get("state") != "Done"}
     with transaction(bridge) as db:
         paused = store.paused(db)
         accept_messages(db, reply, rows, "sweep")
         store.set_setting(db, "briefing", reply["briefing"])
         store.set_setting(db, "briefing_time", str(time.time()))
         store.set_setting(db, "briefing_signature", overall)
+        shown = set()
         for ask in reply.get("asks") if isinstance(reply.get("asks"), list) else []:
             if not isinstance(ask, dict) or not isinstance(ask.get("stream"), str) or ask["stream"] not in streams:
                 continue
-            text = str(ask.get("summary") or "").strip()
+            row, text = streams[ask["stream"]], str(ask.get("summary") or "").strip()
             if not text:
                 continue
             terminal = ask.get("terminal") if isinstance(ask.get("terminal"), str) \
-                and ask["terminal"] in streams[ask["stream"]] else ""
+                and ask["terminal"] in {t.get("id") for t in row.get("terminals") or []} else ""
             options = ask.get("options")
             options = [str(o) for o in options if str(o).strip()] if isinstance(options, list) else []
-            store.open_ask(db, ask["stream"], terminal, text, options, str(ask.get("recommendation") or ""))
+            question = lead.ask(db, ask["stream"], terminal, ask.get("kind"), linked_pull(ask, row), text, options,
+                                str(ask.get("recommendation") or ""))
+            if question in shown:
+                # Two in one reply are two questions, not one in other words.
+                lead.waits(db, question, ask["stream"], terminal, text)
+            elif question is not None:
+                shown.add(question)
     missed = _act(bridge, reply, known, "sweep", str(reply.get("summary") or ""), exclude, paused)
     if missed:
         with transaction(bridge) as db:
