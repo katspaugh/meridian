@@ -87,6 +87,20 @@ class ManagerStoreTests(unittest.TestCase):
         store.note_peer(self.db, "t2", review, now=100)
         self.assertTrue(store.note_user_prompt(self.db, "t2", self.wrapped(review), now=100 + store.PEER_WINDOW + 1))
 
+    def test_a_tell_that_waited_behind_a_long_turn_is_not_the_user(self):
+        # Two tells typed at once: the agent takes the first, and Claude Code holds the second until that turn ends.
+        first, second = ("Review %d: changes requested. " % n + "Read the findings, fix the real defects and open the "
+                         "pull request against the epic branch." for n in (1, 2))
+        store.add_nudge(self.db, "t1")
+        store.note_tell(self.db, "t1", first, now=100)
+        store.note_tell(self.db, "t1", second, now=103)
+        self.assertFalse(store.note_user_prompt(self.db, "t1", first, now=104))
+        self.assertFalse(store.note_user_prompt(self.db, "t1", second, now=780))
+        self.assertIsNone(store.user_prompt_age(self.db, "t1", now=781))
+        self.assertEqual(store.nudges(self.db, "t1"), 1)
+        # Each is recognised once: sent again by hand it is the owner's.
+        self.assertTrue(store.note_user_prompt(self.db, "t1", second, now=790))
+
     def test_a_pasted_tell_is_not_the_user(self):
         # Claude Code wraps a long or multi-line message typed into its terminal as a paste.
         tell = "Updates from your sub-workstreams:\n- mx-1: Opened PR #27."
