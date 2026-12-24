@@ -19,7 +19,7 @@ import sqlite3
 
 import workstream_log as trace
 
-LATEST = 1
+LATEST = 2
 PAGES = 1024  # Pages copied per backup step.
 
 
@@ -195,4 +195,10 @@ def version_1(db):
         module.initialize(db)
 
 
-MIGRATIONS = {1: version_1}
+def version_2(db):
+    """Lead's commitments, and which of the manager's questions are Lead's."""
+    import lead
+    lead.initialize(db)
+
+
+MIGRATIONS = {1: version_1, 2: version_2}

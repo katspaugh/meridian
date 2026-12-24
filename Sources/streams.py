@@ -2202,6 +2202,15 @@ def main(action, *args):
         if not substreams.deliver(sys.modules[__name__], parent, force=True):
             raise ValueError("The manager terminal is busy or has no updates. Try again when it is idle.")
         return
+    if action == "lead-holder":
+        if not called_by_app():
+            raise ValueError("Only the owner says who holds a commitment, from the Meridian app.")
+        if len(args) != 2:
+            raise ValueError("Usage: lead-holder STREAM lead|owner|dropped")
+        stream, holder = args
+        with manager.transaction(sys.modules[__name__]) as db:
+            manager.lead.set_holder(db, stream, holder)
+        return
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
         message_id, revision, verb, *index = args
@@ -2434,6 +2443,11 @@ def main(action, *args):
             manager.pull_messages(sys.modules[__name__], found)
         except Exception as exc:
             trace.record(f'PR manager message failed type={type(exc).__name__}')
+        try:
+            with manager.transaction(sys.modules[__name__]) as db:
+                manager.lead.observe_pulls(db, found)
+        except Exception as exc:
+            trace.record(f'PR question check failed type={type(exc).__name__}')
         print(json.dumps(found))
         return
     if action == "workflow-summary":
