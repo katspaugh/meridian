@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 
+from generated_states import ReviewStatus, State
 import beads
 import manager
 import manager_store
@@ -267,11 +268,11 @@ def turn_ended(bridge, key, reply, current=None):
             queue(db, row[0], stream, "stopped", numbered(" ".join(reply.split()))[:600] or "Finished its turn.")
 
 
-VERDICTS = {"Passed": "Review passed. If its pull request is not open yet, tell it to open it. "
+VERDICTS = {ReviewStatus.PASSED: "Review passed. If its pull request is not open yet, tell it to open it. "
                       "Meridian tells you when its CI is green.",
-            "Changes requested": "Reviewers requested changes; the findings go to the sub-workstream. There is no second "
+            ReviewStatus.CHANGES_REQUESTED: "Reviewers requested changes; the findings go to the sub-workstream. There is no second "
                                  "review: check its fixes yourself before you merge.",
-            "Incomplete": "Review could not finish. Look at the sub-workstream's review in Meridian. If neither "
+            ReviewStatus.INCOMPLETE: "Review could not finish. Look at the sub-workstream's review in Meridian. If neither "
                           "reviewer requested changes, it can hand off again."}
 
 
@@ -634,7 +635,7 @@ def hook_outcome(bridge, key, sid, event):
         return None
     if sub:
         if name == "PreToolUse" and tool == "AskUserQuestion":
-            return manager.Outcome(manager.pre_tool("deny", permissionDecisionReason=ASK), "Working",
+            return manager.Outcome(manager.pre_tool("deny", permissionDecisionReason=ASK), State.WORKING,
                                    "Claude is writing its question for the parent.")
         if name == "Stop":
             return manager.NOTHING  # Its parent reviews its stops, not the global manager.
@@ -647,10 +648,10 @@ def hook_outcome(bridge, key, sid, event):
         if rows:
             db.executemany("UPDATE substream_events SET delivered=? WHERE id=?", [(time.time(), i) for i, _, _ in rows])
             return manager.Outcome({"decision": "block", "reason": message(bridge, db, [(s, t) for _, s, t in rows])},
-                                   "Working", "Reading updates from sub-workstreams.")
+                                   State.WORKING, "Reading updates from sub-workstreams.")
         marks = ",".join("?" * len(children_keys))
         working = [t for t, in db.execute(f"""SELECT t.id FROM workstream_terminals t JOIN activity a ON a.id=t.id
-            WHERE t.stream IN ({marks}) AND a.state='Working' AND t.id NOT LIKE 'review-%'
+            WHERE t.stream IN ({marks}) AND a.state='{State.WORKING}' AND t.id NOT LIKE 'review-%'
             AND NOT EXISTS (SELECT 1 FROM closed_terminals c WHERE c.id=t.id)""", children_keys)]
     live = bridge.terminals() if working else set()
     return manager.NOTHING if any(t in live for t in working) else None
@@ -665,11 +666,11 @@ def annotate(db, rows):
             kids.setdefault(row["parentStream"], []).append(row)
     for row in rows:
         row["queuedUpdates"] = counts.get(row["id"], 0)
-        if row["state"] not in ("Review", "Ready"):
+        if row["state"] not in (State.REVIEW, State.READY):
             continue
-        working = sum(1 for k in kids.get(row["id"], []) if k["state"] == "Working")
+        working = sum(1 for k in kids.get(row["id"], []) if k["state"] == State.WORKING)
         if working:
-            row["state"] = "Working"
+            row["state"] = State.WORKING
             row["detail"] = f"Waiting on {working} sub-workstream" + ("" if working == 1 else "s")
         if row["queuedUpdates"]:
             n = row["queuedUpdates"]
@@ -904,14 +905,14 @@ def settled_review(db, stream):
                            ORDER BY id DESC LIMIT 1""", (stream, workstream_review.last_merge(db, stream))).fetchone()
     statuses = [s for s, in db.execute("SELECT status FROM workstream_reviewers WHERE review=?",
                                        (review[0],))] if review else []
-    return review if review and (review[3] == 1 or workstream_review.stage(statuses) == "Passed") else None
+    return review if review and (review[3] == 1 or workstream_review.stage(statuses) == ReviewStatus.PASSED) else None
 
 
 def working(bridge, db, stream):
     """Whether an agent of the stream is in the middle of a turn, such as one fixing the review's findings. An
     agent whose terminal is gone never ends its turn, so it does not count."""
-    rows = db.execute("""SELECT t.id FROM workstream_terminals t JOIN activity a ON a.id=t.id
-        WHERE t.stream=? AND a.state='Working' AND t.id NOT LIKE 'review-%'
+    rows = db.execute(f"""SELECT t.id FROM workstream_terminals t JOIN activity a ON a.id=t.id
+        WHERE t.stream=? AND a.state='{State.WORKING}' AND t.id NOT LIKE 'review-%'
         AND NOT EXISTS (SELECT 1 FROM closed_terminals c WHERE c.id=t.id)""", (stream,)).fetchall()
     return bool(rows) and any(t in bridge.terminals() for t, in rows)
 

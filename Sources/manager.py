@@ -9,7 +9,10 @@ import subprocess
 import time
 import unicodedata
 
+import activity_schema
+import agent_navigation
 import bot_profiles
+from generated_states import PullAttention, Reason, ReviewStatus, State
 import lead
 import manager_brain as brain
 import manager_store as store
@@ -85,7 +88,7 @@ UNREACHABLE = "Meridian could not be reached. Check that Claude Code or Codex is
 NUDGE_CAP = ("Meridian nudged this agent three times and it is waiting again. "
              "Have a look at where it is stuck.")
 # Only an idle agent: a dialog can be on screen while the state still says Working, and Enter would accept it.
-TELLABLE = ("Review", "Ready")
+TELLABLE = (State.REVIEW, State.READY)
 PEER_RETRY = 60  # Seconds between courier runs for a terminal whose last peer message failed.
 SWEEP_INTERVAL = 120
 ROUTINE_SWEEP_INTERVAL = 3600
@@ -137,7 +140,7 @@ def key_access(event):
         return None
     if name != "PreToolUse":
         return NOTHING  # The owner answers the prompt; the manager never approves it.
-    return Outcome(pre_tool("ask", permissionDecisionReason=KEY_HELD), "Needs you",
+    return Outcome(pre_tool("ask", permissionDecisionReason=KEY_HELD), State.NEEDS_YOU,
                    "Approve or reject the agent's command that uses Meridian's Linear key.")
 
 
@@ -200,7 +203,7 @@ def review(bridge, key, sid, event):
     if approved:
         if trigger == "permission":
             after_approval(bridge, key, "prompt-allowed", tool, stream)
-            return status(Outcome(permission({"behavior": "allow"}), "Working", APPROVED), subagent)
+            return status(Outcome(permission({"behavior": "allow"}), State.WORKING, APPROVED), subagent)
         after_approval(bridge, key, "blocked-again", tool, stream)
         return Outcome(RETRY, None, None)
     with transaction(bridge) as db:
@@ -209,18 +212,20 @@ def review(bridge, key, sid, event):
             return NOTHING
         if trigger == "stop" and store.nudges(db, key) >= store.MAX_NUDGES:
             store.open_ask(db, stream, key, STUCK, [], "")
-            return Outcome(None, "Needs you", STUCK)
+            return Outcome(None, State.NEEDS_YOU, STUCK)
         if not store.allow_consult(db, key):
             return NOTHING
         if not subagent:
-            db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?",
-                       ("Working", REVIEWING[trigger].format(tool=tool), key, sid))
+            line = REVIEWING[trigger].format(tool=tool)
+            if db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?",
+                          (State.WORKING, line, key, sid)).rowcount:
+                activity_schema.remember_reason(db, key, line, Reason.REVIEWING)
     # Only the snapshot is taken under the bridge lock; the consult runs without it.
     with bridge.bridge_lock():
         rows = bridge.streams()
     row = next((r for r in rows if r.get("id") == stream), {})
     # The interim line has been written; a denial with no decision must still clear it.
-    fallback = status(Outcome(None, "Working", CONTINUING), subagent) if trigger == "denied" else NOTHING
+    fallback = status(Outcome(None, State.WORKING, CONTINUING), subagent) if trigger == "denied" else NOTHING
     workstream_log.begin("manager-review", key)
     reply = brain.consult(bridge.ROOT, trigger, _context(bridge, key, event, trigger, stream, rows),
                           investigate=trigger == "stop", timeout=270 if trigger == "stop" else 150,
@@ -299,7 +304,7 @@ def verdict_outcome(db, key, stream, trigger, verdict, summary, message, reply, 
             text += "\n\nOptions:\n" + "\n".join("- " + o for o in options)
         if recommendation:
             text += "\n\nRecommended: " + recommendation
-        return Outcome(None, "Needs you", text)
+        return Outcome(None, State.NEEDS_YOU, text)
     output = None
     if (trigger, verdict) == ("permission", "allow"):
         output = permission({"behavior": "allow"})
@@ -332,7 +337,7 @@ def verdict_outcome(db, key, stream, trigger, verdict, summary, message, reply, 
             output = pre_tool("deny", permissionDecisionReason=message)
     if output is None:
         return NOTHING
-    return Outcome(output, "Working", summary)
+    return Outcome(output, State.WORKING, summary)
 
 
 def untrusted(text):
@@ -420,7 +425,7 @@ def overview(bridge, rows):
     now = time.time()
     parts = []
     for row in rows:
-        if row.get("state") == "Done":
+        if row.get("state") == State.DONE:
             continue
         terminals, details = [], []
         for t in row.get("terminals") or []:
@@ -447,12 +452,12 @@ def _pairs(items, first, second):
 
 def _hooks_cannot_see(terminal):
     provider, state = terminal.get("provider"), terminal.get("state")
-    return provider == "codex" and state in ("Review", "Needs you") or state == "Offline" and provider != "shell"
+    return provider == "codex" and state in (State.REVIEW, State.NEEDS_YOU) or state == State.OFFLINE and provider != "shell"
 
 
 def _waiting(row):
     """The terminals of a workstream with open tasks that only a sweep would notice."""
-    if row.get("state") == "Done" or all(task.get("status") == "closed" for task in row.get("tasks") or []):
+    if row.get("state") == State.DONE or all(task.get("status") == "closed" for task in row.get("tasks") or []):
         return []
     return [t for t in row.get("terminals") or [] if _hooks_cannot_see(t)]
 
@@ -462,7 +467,7 @@ def _confirmed(bridge, rows):
     read halfway, without bridge.lock, looks Offline. False while the lock is busy: the next refresh decides."""
     with bridge.try_bridge_lock() as held:
         return held and not any(bridge.answers(bridge.TERMINALS / t["id"])
-                                for row in rows for t in _waiting(row) if t["state"] == "Offline")
+                                for row in rows for t in _waiting(row) if t["state"] == State.OFFLINE)
 
 
 def signature(rows):
@@ -509,15 +514,15 @@ def state(bridge, rows=None):
         if not due and swept:
             # Nothing is waiting now, so the same wait coming back later is new and due again.
             store.set_setting(db, "sweep_signature", "")
-        result["commitments"] = lead.recent(db, active={r.get("id") for r in rows if r.get("state") != "Done"})
+        result["commitments"] = lead.recent(db, active={r.get("id") for r in rows if r.get("state") != State.DONE})
         # A row whose check time passed, or a message whose follow-up is due.
         look = bool(lead.due(db) or lead.actions_due(db))
-    active_ids = {r.get('id') for r in rows if r.get('state') != 'Done'}
+    active_ids = {r.get('id') for r in rows if r.get('state') != State.DONE}
     excluded = [m for m in result['messages'] if m['stream'] not in active_ids]
     result['messages'] = [m for m in result['messages'] if m['stream'] in active_ids]
     result['unread'] -= sum(1 for m in excluded if not m['seen'] and m['kind'] != 'status')
     elapsed = time.time() - _number(sweep_time)
-    active = any(r.get('state') != 'Done' for r in rows)
+    active = any(r.get('state') != State.DONE for r in rows)
     result["sweepDue"] = bool(not result["paused"] and active and elapsed >= SWEEP_INTERVAL
                               and (elapsed >= ROUTINE_SWEEP_INTERVAL or look and elapsed >= lead.SWEEP_GAP
                                    or (due and due != swept and _confirmed(bridge, folded))))
@@ -572,9 +577,9 @@ def _tellable(bridge, terminal, expected_session):
         row = db.execute("""SELECT t.provider, a.state, a.session, a.detail FROM workstream_terminals t JOIN activity a ON a.id=t.id
                             WHERE t.id=?""", (terminal,)).fetchone()
         if (not row or row[0] not in ("claude", "codex", "agy", "opencode")
-                or workstream_review.prompt_state(row[1], row[3]) not in TELLABLE):
+                or workstream_review.prompt_state(row[1], row[3], activity_schema.reason(db, terminal, row[3])) not in TELLABLE):
             return None
-        if expected_session and (row[2] != expected_session or row[1] != "Review"):
+        if expected_session and (row[2] != expected_session or row[1] != State.REVIEW):
             return None
         if row[0] == "agy":
             import agy_session
@@ -618,12 +623,11 @@ def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_pe
             with transaction(bridge) as db:
                 store.set_setting(db, "peer_failed:" + terminal, str(time.time()))
         return outcome == "sent"
-    path = str(bridge.TERMINALS / terminal)
+    command = [agent_navigation.client_host(), "-p", str(bridge.TERMINALS / terminal)]
     try:
-        subprocess.run(["dtach", "-p", path], input=b"\x1b[200~" + text.encode() + b"\x1b[201~", check=True,
-                       timeout=10)
+        subprocess.run(command, input=b"\x1b[200~" + text.encode() + b"\x1b[201~", check=True, timeout=10)
         time.sleep(0.3)
-        subprocess.run(["dtach", "-p", path], input=b"\r", check=True, timeout=10)
+        subprocess.run(command, input=b"\r", check=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return False
     return True
@@ -644,7 +648,7 @@ def _snapshot(bridge):
     import substreams
     with bridge.bridge_lock():
         rows = substreams.managed(bridge.streams())
-    known = {t.get("id"): row.get("id") for row in rows if row.get("state") != "Done"
+    known = {t.get("id"): row.get("id") for row in rows if row.get("state") != State.DONE
              for t in row.get("terminals") or [] if isinstance(t.get("id"), str)}
     folders = list(dict.fromkeys(row["folder"] for row in rows if row.get("folder")))
     return rows, known, folders
@@ -727,7 +731,7 @@ def _act_one(bridge, item, stream, trigger, summary, exclude, row=None):
 
 
 def not_carried_out(missed, rows):
-    titles = {t.get("id"): t.get("title") for row in rows if row.get("state") != "Done"
+    titles = {t.get("id"): t.get("title") for row in rows if row.get("state") != State.DONE
               for t in row.get("terminals") or []}
     return "Not carried out: " + "; ".join(f"{action} {titles.get(terminal) or terminal} ({reason})"
                                            for action, terminal, reason in missed)
@@ -737,7 +741,7 @@ def sweep(bridge, exclude=None):
     rows, known, folders = _snapshot(bridge)
     due, overall = signature(rows), overall_signature(rows)
     mark_swept(bridge, due)  # Before the consult too, so no second sweep starts while this one runs.
-    streams = {row.get("id"): row for row in rows if row.get("state") != "Done"}
+    streams = {row.get("id"): row for row in rows if row.get("state") != State.DONE}
     with transaction(bridge) as db:
         checks = [(a["id"], a["stream"], a["terminal"], _turns(db, a["terminal"])) for a in lead.actions_due(db)]
     # What came of earlier messages. observe() runs git, so no transaction is open here.
@@ -922,7 +926,7 @@ def accept_messages(db, reply, rows, trigger, stream=None, gated=False):
     """`gated` is internal: only pull_messages sets it, after every merge gate passed, to post `ready` cards."""
     if store.paused(db):
         return
-    known = {r['id']: r for r in rows if r.get('state') != 'Done'}
+    known = {r['id']: r for r in rows if r.get('state') != State.DONE}
     items = reply.get('messages')
     for raw in items if isinstance(items, list) else []:
         if not isinstance(raw, dict):
@@ -998,7 +1002,7 @@ def message_action(bridge, message_id, revision, action, index=None, owner=True)
         item = next((m for m in store.messages(db) if m['id'] == message_id and m['revision'] == revision), None)
         if item is None:
             return False
-        row = next((r for r in rows if r['id'] == item['stream'] and r.get('state') != 'Done'), None)
+        row = next((r for r in rows if r['id'] == item['stream'] and r.get('state') != State.DONE), None)
         if row is None:
             return False
         if action == 'seen':
@@ -1058,22 +1062,22 @@ def ready_note(row, pull, current_revision, head_tree):
     # GitHub reports UNKNOWN until it has computed mergeability; only a known MERGEABLE passes.
     if pull.get('mergeable') != 'MERGEABLE':
         return None
-    if {'Merge conflict', 'Changes requested'} & set(pull.get('attention') or []):
+    if {PullAttention.MERGE_CONFLICT, PullAttention.CHANGES_REQUESTED} & set(pull.get('attention') or []):
         return None
     # Fail closed: a row without these fields cannot show that no agent works or that Reviewer passed.
     if not isinstance(row.get('terminals'), list) or not isinstance(row.get('reviewHistory'), list):
         return None
     for terminal in row['terminals']:
-        if terminal.get('state') == 'Working' or any(a.get('state') == 'Working' for a in terminal.get('agents') or []):
+        if terminal.get('state') == State.WORKING or any(a.get('state') == State.WORKING for a in terminal.get('agents') or []):
             return None
     history = row['reviewHistory']
     if not history:
         return 'CI green, no conflicts, no Meridian review.'
     latest = history[0]
-    passed = latest.get('status') == 'Passed'
+    passed = latest.get('status') == ReviewStatus.PASSED
     # A review from before the last merge covers finished work, but one still running or with findings to send blocks.
     earlier = latest.get('merged')
-    settled = passed or latest.get('delivered') or earlier and latest.get('status') in ('Incomplete', 'Previous revision')
+    settled = passed or latest.get('delivered') or earlier and latest.get('status') in (ReviewStatus.INCOMPLETE, ReviewStatus.PREVIOUS_REVISION)
     if not settled or not latest.get('revision'):
         return None
     try:
@@ -1186,7 +1190,7 @@ def pull_messages(bridge, found):
         # even where a parent has also collected the link.
         sub_urls = {link.get('url') for row in rows if row.get('parentStream') for link in row.get('links', [])}
         for row in rows:
-            if row.get('state') == 'Done' or row.get('parentStream'):
+            if row.get('state') == State.DONE or row.get('parentStream'):
                 continue
             for link in row.get('links', []):
                 url = link.get('url')
@@ -1270,12 +1274,12 @@ def planned_reminder(bridge, key, sid):
             return False
         if store.is_question(db, key):
             return False  # A question keeps no task list.
-        if not db.execute("SELECT 1 FROM activity WHERE id=? AND session=? AND state='Working'", (key, sid)).fetchone():
+        if not db.execute(f"SELECT 1 FROM activity WHERE id=? AND session=? AND state='{State.WORKING}'", (key, sid)).fetchone():
             return False
     with bridge.bridge_lock():
         rows = bridge.streams()
     row = next((r for r in rows if r.get('id') == bridge.terminal_owner(key)), None)
-    if row is None or row.get('state') == 'Done' or len([t for t in row.get('tasks', []) if t.get('status') != 'closed']) > 1:
+    if row is None or row.get('state') == State.DONE or len([t for t in row.get('tasks', []) if t.get('status') != 'closed']) > 1:
         return False
     with transaction(bridge) as db:
         db.execute('BEGIN IMMEDIATE')

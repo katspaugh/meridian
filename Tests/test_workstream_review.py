@@ -34,10 +34,12 @@ class ReviewerTests(unittest.TestCase):
         (self.folder / "src").write_text("after\n")
         self.packet = dict(request="Update src.", evidence="Verified the output.")
         self.started = []
+        self.hosts = []
         def start(args, **kwargs):
             key = args[-1]
             self.env.live.add(key)
             self.started.append(key)
+            self.hosts.append(args[:2])
         launcher = patch.object(bridge, "run", side_effect=start)
         launcher.start()
         self.addCleanup(launcher.stop)
@@ -315,6 +317,15 @@ class ReviewerTests(unittest.TestCase):
             review.tick(bridge)  # A failed peer delivery stays pending and shows as awaiting delivery.
             tell.assert_called_once()
         self.assertTrue(self.history()[0]["awaitingDelivery"])
+
+    def test_reviewer_terminals_start_under_meridian_host(self):
+        self.reviewed()
+        self.assertEqual(self.hosts, [["meridian-host", "-n"]] * 2)
+
+    def test_reviewer_terminals_start_under_dtach_with_use_dtach(self):
+        (self.env.root / "use-dtach").touch()
+        self.reviewed()
+        self.assertEqual(self.hosts, [["dtach", "-n"]] * 2)
 
     def reviewed(self, code="CHANGES REQUESTED\nsrc:1 breaks the request."):
         """One finished round, its findings delivered. Returns the text sent to the agent, if any."""

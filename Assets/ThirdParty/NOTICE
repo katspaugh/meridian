@@ -1,4 +1,8 @@
 Meridian includes the following third-party programs in Contents/Helpers.
+meridian-host is Meridian's own (MIT, see LICENSE in the repository); it is built with
+third-party code whose licences are in meridian-host-LICENSES:
+Ghostty's libghostty-vt (MIT) with simdutf, highway, wuffs and uucode, the runtime of
+the Zig compiler (MIT), libghostty-rs (MIT) and the Rust crates it uses.
 
 Beads (bd) 1.3.4
 https://github.com/steveyegge/beads

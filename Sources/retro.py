@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import time
 
+from generated_states import ReviewStatus
 import bot_profiles
 import manager_brain
 import manager_store as store
@@ -34,9 +35,9 @@ MAX_PROMPT = 500  # Characters of the owner prompt; Meridian keeps no more of ea
 EARLY_GAP = 3600  # Threshold-triggered runs, including retries after a failure, are at least an hour apart.
 # A finished Changes-requested round Retro has not assessed yet. Rounds with a reviewer still at
 # work wait, so a verdict that arrives after a run is read by the next one.
-OPEN_ROUNDS = """FROM workstream_reviews r WHERE r.id NOT IN (SELECT review FROM retro_assessed)
-    AND EXISTS (SELECT 1 FROM workstream_reviewers w WHERE w.review=r.id AND w.status='Changes requested')
-    AND NOT EXISTS (SELECT 1 FROM workstream_reviewers w WHERE w.review=r.id AND w.status IN ('Queued','Reviewing'))"""
+OPEN_ROUNDS = f"""FROM workstream_reviews r WHERE r.id NOT IN (SELECT review FROM retro_assessed)
+    AND EXISTS (SELECT 1 FROM workstream_reviewers w WHERE w.review=r.id AND w.status='{ReviewStatus.CHANGES_REQUESTED}')
+    AND NOT EXISTS (SELECT 1 FROM workstream_reviewers w WHERE w.review=r.id AND w.status IN ('{ReviewStatus.QUEUED}','{ReviewStatus.REVIEWING}'))"""
 ROLE = ("You are Retro, Meridian's retrospective bot. Read the review findings, reviewer disagreements and blockers "
         "from recent workstreams. Find issues that repeat in at least two separate workstreams and propose a change "
         "that would prevent them: either a short, specific standing rule for one project (kind project_rule), or a "
@@ -216,11 +217,11 @@ def build_input(bridge, since, now=None):
                                   (review,)).fetchall()
             implementer = dict(provider=provider or owner_provider or "unknown", model=model)
             for reviewer, status, detail in verdicts:
-                if status == "Changes requested":
+                if status == ReviewStatus.CHANGES_REQUESTED:
                     findings.append(dict(review=review, stream=stream, project=project(stream), implementer=implementer,
                                          reviewer=reviewer, detail=wrap(detail[:MAX_FINDING])))
             statuses = {status for _, status, _ in verdicts}
-            if {"Passed", "Changes requested"} <= statuses:
+            if {ReviewStatus.PASSED, ReviewStatus.CHANGES_REQUESTED} <= statuses:
                 disagreements.append(dict(review=review, stream=stream, project=project(stream), verdicts=[
                     dict(reviewer=reviewer, status=status, detail=wrap(detail[:MAX_FINDING]))
                     for reviewer, status, detail in verdicts]))

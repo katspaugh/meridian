@@ -1,6 +1,7 @@
 // OpenCode v2 server plugin. Only the conversation belonging to this tab reports to its bridge.
 import { spawn } from "node:child_process"
 import { readFile } from "node:fs/promises"
+import { State } from "./generated_states.js"
 
 const types = ["session.inbox.enqueued", "session.execution.started", "session.step.started",
   "session.text.ended", "session.execution.succeeded", "session.execution.failed",
@@ -60,16 +61,16 @@ export default {
           if (text) {
             await ctx.session.synthetic({ sessionID: session, text, description: "Project handoff rules" })
             await optional(rules({ delivered: true }))
-            return await report("Working", "Checking the project's handoff rules.")
+            return await report(State.WORKING, "Checking the project's handoff rules.")
           }
         } catch (error) {
           // No review starts without them, and the bridge keeps them for the next handoff.
           console.error("Meridian could not send its handoff rules", error)
-          return await report("Needs you",
+          return await report(State.NEEDS_YOU,
             "Meridian could not send OpenCode the project's handoff rules, so no review started. Ask it to hand off again.")
         }
       }
-      await report("Review", reply || "OpenCode finished its turn.")
+      await report(State.REVIEW, reply || "OpenCode finished its turn.")
     }
     async function observe() {
       let reply = []
@@ -80,11 +81,11 @@ export default {
           switch (type) {
             case "session.inbox.enqueued":
               if (data.item.type === "user" && !pending.size)
-                await report("Working", "OpenCode received a prompt.", { prompt: data.item.payload.text })
+                await report(State.WORKING, "OpenCode received a prompt.", { prompt: data.item.payload.text })
               break
             case "session.execution.started":
               pending.clear()
-              await report("Working", "OpenCode is working.")
+              await report(State.WORKING, "OpenCode is working.")
               // fall through to reset the text of the final model step
             case "session.step.started":
               reply = []
@@ -95,25 +96,25 @@ export default {
             case "permission.asked":
             case "form.created":
               pending.add(data.id ?? data.form.id)
-              await report("Needs you", data.message || data.form?.title || "OpenCode is waiting for approval.")
+              await report(State.NEEDS_YOU, data.message || data.form?.title || "OpenCode is waiting for approval.")
               break
             case "permission.replied":
             case "form.replied":
             case "form.cancelled":
               pending.delete(data.requestID ?? data.id ?? data.form?.id)
-              if (!pending.size) await report("Working", "OpenCode is working.")
+              if (!pending.size) await report(State.WORKING, "OpenCode is working.")
               break
             case "session.execution.succeeded":
               await finish(reply.join("\n\n"))
               break
             case "session.execution.failed":
-              await report("Needs you", data.error.message || "OpenCode could not complete its turn.", { failed: true })
+              await report(State.NEEDS_YOU, data.error.message || "OpenCode could not complete its turn.", { failed: true })
               break
             case "session.compaction.ended":
               await optional(rules({ compacted: session }))
               break
             case "session.execution.interrupted":
-              await report("Ready", "Turn interrupted.")
+              await report(State.READY, "Turn interrupted.")
               break
           }
         } catch (error) {

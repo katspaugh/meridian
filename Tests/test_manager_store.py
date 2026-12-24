@@ -167,6 +167,29 @@ class ManagerStoreTests(unittest.TestCase):
         store.note_peer(self.db, "t2", review, now=100)
         self.assertTrue(store.note_user_prompt(self.db, "t2", self.wrapped(review), now=100 + store.PEER_WINDOW + 1))
 
+    def test_a_pasted_tell_is_not_the_user(self):
+        # Claude Code wraps a long or multi-line message typed into its terminal as a paste.
+        tell = "Updates from your sub-workstreams:\n- mx-1: Opened PR #27."
+        pasted = '\n\n<pasted_content id="0f16">\n{}\n</pasted_content id="0f16">\n'
+        store.add_nudge(self.db, "t1")
+        store.note_tell(self.db, "t1", tell, now=100)
+        self.assertFalse(store.note_user_prompt(self.db, "t1", pasted.format(tell), now=110))
+        self.assertEqual(store.nudges(self.db, "t1"), 1)
+        # What the owner pastes, or types beside a paste, is the owner's.
+        self.assertTrue(store.note_user_prompt(self.db, "t1", "Do this:" + pasted.format(tell), now=111))
+        self.assertTrue(store.note_user_prompt(self.db, "t1", pasted.format("A stack trace"), now=112))
+
+    def test_a_background_commands_notice_is_not_the_user(self):
+        notice = "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>"
+        store.add_nudge(self.db, "t1")
+        ask = store.open_ask(self.db, "s1", "t1", "Merge order?", [], "", now=1)
+        self.assertFalse(store.note_user_prompt(self.db, "t1", notice, now=110))
+        self.assertFalse(store.note_user_prompt(self.db, "t1", notice + "\n" + notice, now=111))
+        self.assertIsNone(store.user_prompt_age(self.db, "t1", now=120))
+        self.assertEqual(store.nudges(self.db, "t1"), 1)
+        self.assertEqual([a["id"] for a in store.state(self.db)["asks"]], [ask])
+        self.assertTrue(store.note_user_prompt(self.db, "t1", notice + "\nWhat is this?", now=112))
+
     def test_bash_fingerprint_ignores_the_description(self):
         store.approve(self.db, "t1", "Bash", {"command": "make dist", "description": "Build it"}, now=0)
         self.assertTrue(store.approved(self.db, "t1", "Bash", {"command": "make dist", "description": "Package"}, now=1))

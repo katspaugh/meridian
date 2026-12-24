@@ -1,0 +1,70 @@
+//! What an agent's event makes of its terminal's rows. No I/O, and no judgement of its own: what a gate, the Manager, a
+//! rule or a review decided comes with the event.
+//!
+//! It follows the Python bridge exactly, oddities included, and `tests/python.rs` compares the two on every kind of
+//! event. A text the event log cut stays cut.
+
+mod agy;
+mod claude;
+mod opencode;
+
+use meridian_proto::{Line, Provider, Reason, Rows, Skipped, State};
+use serde_json::Value;
+
+/// The rows after the event.
+pub fn reduce(before: &Rows, line: &Line) -> Rows {
+    let mut rows = before.clone();
+    if line.skipped != Some(Skipped::Event) {
+        match line.provider {
+            Provider::Claude => claude::follow(&mut rows, line),
+            Provider::Agy => agy::follow(&mut rows, line),
+            Provider::OpenCode => opencode::follow(&mut rows, line),
+            Provider::Codex | Provider::Shell => {} // They send no events yet.
+        }
+    }
+    rows
+}
+
+/// Write the terminal's state and detail, if it has a row. A change of either drops the reason, as the database's
+/// trigger `activity_reasons_follow` does.
+fn show(rows: &mut Rows, state: State, detail: &str) {
+    if let Some(activity) = &mut rows.activity
+        && (activity.state != state || activity.detail.as_deref() != Some(detail))
+    {
+        activity.state = state;
+        activity.detail = Some(detail.to_owned());
+        rows.reason = None;
+    }
+}
+
+fn failed(rows: &mut Rows, detail: &str) {
+    rows.reason = Some((detail.to_owned(), Reason::Error));
+}
+
+/// A text field of the event, also when it is empty.
+fn text<'a>(event: &'a Value, name: &str) -> Option<&'a str> {
+    event.get(name)?.as_str()
+}
+
+/// A text field that says something.
+fn filled<'a>(event: &'a Value, name: &str) -> Option<&'a str> {
+    text(event, name).filter(|text| !text.is_empty())
+}
+
+/// What Python counts as white space.
+fn space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+fn first(text: &str, characters: usize) -> &str {
+    match text.char_indices().nth(characters) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
+/// The running tool's line: one row of at most 100 characters.
+fn phrase(text: &str) -> String {
+    let words: Vec<&str> = text.split(space).filter(|word| !word.is_empty()).collect();
+    first(&words.join(" "), 100).to_owned()
+}

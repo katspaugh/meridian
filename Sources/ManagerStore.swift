@@ -180,7 +180,7 @@ struct ManagerMessageCard: View {
 
     private func disabled(_ button: ManagerButton) -> Bool {
         acting || (button.action == "tell" && !terminals.contains {
-            $0.id == button.terminal && $0.live && ["Review", "Ready"].contains($0.state) && ["claude", "codex", "agy", "opencode"].contains($0.provider)
+            $0.id == button.terminal && $0.live && [.review, .ready].contains($0.state) && ["claude", "codex", "agy", "opencode"].contains($0.provider)
         })
     }
     private func act(_ index: Int) {

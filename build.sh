@@ -15,17 +15,17 @@ scripts/helpers.sh "$ARCH" "$helpers"
 swift build -c release --arch "$ARCH"
 bin=$(swift build -c release --arch "$ARCH" --show-bin-path)
 cp "$bin/Meridian" "$contents/MacOS/"
-cp "$helpers/bd" "$helpers/dtach" "$contents/Helpers/"
-cp "$helpers/beads-LICENSE" "$helpers/dtach-COPYING" Assets/ThirdParty/NOTICE "$contents/Resources/ThirdParty/"
+cp "$helpers/bd" "$helpers/dtach" "$helpers/meridian-host" "$contents/Helpers/"
+cp "$helpers/beads-LICENSE" "$helpers/dtach-COPYING" "$helpers/meridian-host-LICENSES" Assets/ThirdParty/NOTICE "$contents/Resources/ThirdParty/"
 for bundle in "$bin"/GhosttyKit_GhosttyTerminal.bundle "$bin"/Meridian_Meridian.bundle; do
     cp -R "$bundle" "$contents/Resources/"
 done
 # streams.py last, and new modules before their importers: a hook that fires during a rebuild must find every import.
-cp Sources/meridian_paths.py Sources/workstream_links.py Sources/lead.py Sources/activity_schema.py Sources/beads_maintenance.py Sources/workstream_log.py Sources/beads.py Sources/scoped_rules.py Sources/linear_workstreams.py Sources/subagents.py Sources/substreams.py Sources/handoff.py Sources/checkpoints.py Sources/worktree_setup.py Sources/agent_navigation.py Sources/codex_session.py Sources/agy_session.py Sources/opencode_session.py Sources/usage_limits.py Sources/peer_message.py \
+cp Sources/meridian_paths.py Sources/generated_states.py Sources/workstream_links.py Sources/lead.py Sources/activity_schema.py Sources/event_log.py Sources/beads_maintenance.py Sources/workstream_log.py Sources/beads.py Sources/scoped_rules.py Sources/linear_workstreams.py Sources/subagents.py Sources/substreams.py Sources/handoff.py Sources/checkpoints.py Sources/worktree_setup.py Sources/agent_navigation.py Sources/codex_session.py Sources/agy_session.py Sources/opencode_session.py Sources/usage_limits.py Sources/peer_message.py \
     Sources/pipeline.py Sources/pipeline_tracker.py Sources/workstream_review.py Sources/workflow_data.py Sources/workflow_scores.py Sources/retro.py \
     Sources/app_settings.py Sources/bot_profiles.py Sources/soul_bots.py Sources/manager_comments.py Sources/manager_reviews.py Sources/manager.py Sources/manager_store.py Sources/manager_brain.py Sources/watch.py Sources/manager_role.md "$contents/Resources/"
 mkdir -p "$contents/Resources/opencode-plugin"
-cp Sources/opencode-plugin/index.js "$contents/Resources/opencode-plugin/"
+cp Sources/opencode-plugin/generated_states.js Sources/opencode-plugin/index.js "$contents/Resources/opencode-plugin/"
 cp Sources/streams.py "$contents/Resources/"
 plugin="$contents/Resources/agent-view"
 mkdir -p "$plugin/.claude-plugin" "$plugin/hooks"
@@ -49,5 +49,5 @@ PLIST
 # Ad-hoc signatures change on every build, so macOS forgets folder permissions each time.
 # Set MERIDIAN_SIGN_IDENTITY (for example "Apple Development") to keep them across rebuilds.
 # Sign from the inside out: the helpers first, then the app that seals them.
-codesign --force --sign "${MERIDIAN_SIGN_IDENTITY:--}" "$contents/Helpers/bd" "$contents/Helpers/dtach"
+codesign --force --sign "${MERIDIAN_SIGN_IDENTITY:--}" "$contents/Helpers/bd" "$contents/Helpers/dtach" "$contents/Helpers/meridian-host"
 codesign --force --sign "${MERIDIAN_SIGN_IDENTITY:--}" "$app"

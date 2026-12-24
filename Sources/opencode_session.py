@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 import uuid
 
+import event_log
+from generated_states import State
 import scoped_rules
 
 
@@ -56,7 +58,7 @@ def start(bridge, key, guide, prompt):
             bridge.manager_store.set_setting(db, "opencode_brief:" + key, receipt(sid, prompt))
         bridge.manager_store.set_setting(db, "opencode_launch:" + key, launch)
         db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,'Opening OpenCode.',NULL)",
-                   (key, sid, "Working" if send else "Ready"))
+                   (key, sid, State.WORKING if send else State.READY))
         project = bridge.manager_store.setting(db, "project:" + owner, "")
     # The plugin asks the bridge about a tool call only while this file has a scoped rule.
     env["MERIDIAN_OC_RULES"] = str(bridge.manager_store.rules_path(bridge.ROOT, project)) if project else ""
@@ -100,21 +102,23 @@ def event(bridge, key, sid, launch, message):
         return running(bridge, db, key, sid, launch)
 
     state, detail = message["state"], message["detail"]
-    if state not in ("Working", "Needs you", "Ready", "Review") or not isinstance(detail, str):
+    if state not in (State.WORKING, State.NEEDS_YOU, State.READY, State.REVIEW) or not isinstance(detail, str):
         raise ValueError("Invalid OpenCode activity.")
     with bridge.database() as db:
         if not current(db):
+            event_log.noted(skipped="event")
             return
         if message.get("prompt"):
             # Only the matching user inbox event acknowledges delivery. A session ID alone proves nothing.
             db.execute("DELETE FROM manager_settings WHERE key=? AND value=?",
                        ("opencode_brief:" + key, receipt(sid, message["prompt"])))
             bridge.manager_store.note_user_prompt(db, key, message["prompt"])
-        if state == "Review":
+        if state == State.REVIEW:
             state, detail = bridge.capture_handoff(key, sid, detail, current=current)
         if current(db):
-            db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?", (state, detail, key, sid))
-            if message.get("failed"):
+            if bridge.set_state(db, key, state, detail, session=sid) and message.get("failed"):
                 bridge.record_error(db, key, detail)
+        else:
+            event_log.noted(skipped="turn")
     if message.get("prompt"):
         bridge.checkpoints.boundary(bridge, key)

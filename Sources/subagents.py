@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 
+from generated_states import State
+
 
 def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS agent_sessions
@@ -17,13 +19,13 @@ def record(db, key, sid, event):
     if not agent:
         return
     name = event['hook_event_name']
-    states = {'SubagentStart': 'Working', 'SubagentStop': 'Finished', 'PermissionRequest': 'Needs you',
-              'PreToolUse': 'Needs you', 'PostToolUse': 'Working', 'PostToolUseFailure': 'Working'}
+    states = {'SubagentStart': State.WORKING, 'SubagentStop': State.FINISHED, 'PermissionRequest': State.NEEDS_YOU,
+              'PreToolUse': State.NEEDS_YOU, 'PostToolUse': State.WORKING, 'PostToolUseFailure': State.WORKING}
     if name not in states:
         return
-    db.execute("""INSERT INTO agents VALUES (?,?,?,?,?,?,?) ON CONFLICT(stream,session,agent)
+    db.execute(f"""INSERT INTO agents VALUES (?,?,?,?,?,?,?) ON CONFLICT(stream,session,agent)
         DO UPDATE SET role=coalesce(excluded.role,agents.role),
-        state=CASE WHEN agents.state='Finished' AND excluded.state!='Finished' AND ?!='SubagentStart'
+        state=CASE WHEN agents.state='{State.FINISHED}' AND excluded.state!='{State.FINISHED}' AND ?!='SubagentStart'
                    THEN agents.state ELSE excluded.state END,
         path=coalesce(excluded.path,agents.path),result=coalesce(excluded.result,agents.result)""",
         (key,sid,agent,event.get('agent_type'),states[name],event.get('agent_transcript_path'),
@@ -106,15 +108,15 @@ def discover(db, key, sid, transcript, live, index=None):
             item['title'] = meta.get('description')
             item['role'] = meta.get('agentType') or item.get('role')
             if meta.get('finished') is True:
-                item['state'] = 'Finished'
+                item['state'] = State.FINISHED
             elif meta.get('finished') is False:
-                item.setdefault('state','Working')
+                item.setdefault('state',State.WORKING)
     for (session,agent),item in records.items():
         item['id'] = session + '/' + agent
         item['role'] = item.get('role') or 'Subagent'
         item['title'] = item.get('title') or (item['role'] + ' · ' + agent[-6:])
-        state = item.get('state', 'Recorded')
-        item['state'] = 'Offline' if state in ('Needs you','Working') and (session != sid or not live) else state
+        state = item.get('state', State.RECORDED)
+        item['state'] = State.OFFLINE if state in (State.NEEDS_YOU,State.WORKING) and (session != sid or not live) else state
         try:
             item['revision'] = str(os.stat(item['path']).st_mtime_ns)
         except (OSError, TypeError, KeyError):

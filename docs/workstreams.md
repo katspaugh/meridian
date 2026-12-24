@@ -30,7 +30,7 @@ Click **Hide details** or press **⌥⌘I** to toggle the inspector. Its **Tasks
 | Action | What happens |
 | --- | --- |
 | Switch tabs (**Ctrl+Tab** / **Ctrl+Shift+Tab**) or workstreams | The processes keep running. Returning to a tab restores its terminal view. |
-| Quit Meridian with **⌘Q** | Running sessions stay alive through dtach. Reopen Meridian to reattach. Terminal scrollback lasts only for the current app session. |
+| Quit Meridian with **⌘Q** | Running sessions stay alive. Reopen Meridian to reattach. Terminals started from this version on show their content and scrollback again at once. Older terminals still run under dtach and keep their scrollback only for the current app session. |
 | Return after a reboot | Select the terminal tab and click **Start terminal** to resume the saved agent conversation or start a fresh shell. |
 | Press **Ctrl+D** to exit an agent | The tab returns to a shell in the same folder. **Ctrl+D** at an empty shell prompt closes that tab. |
 | Choose **Close Terminal** from a tab’s context menu or press **⌘W** | The selected terminal session ends. Closing the last tab leaves the stream and tasks available. Use **+** to add another terminal. |

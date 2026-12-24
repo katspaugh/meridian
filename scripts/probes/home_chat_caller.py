@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Who may save Lead's standing instructions, proved with real dtach sessions in a scratch MERIDIAN_HOME.
+"""Who may save Lead's standing instructions, proved with real terminal sessions in a scratch MERIDIAN_HOME.
 
 Usage: home_chat_caller.py [--claude | --codex]
 The bridge itself opens Home Chat and a workstream, as the app's buttons do, with a stand-in for the claude CLI that
@@ -9,7 +9,7 @@ that the CLI receives from a real sweep, and in the state the app reads.
 --claude or --codex runs that signed-in CLI in Home Chat instead, once, and tells it a lasting preference in plain
 words: only the guide says what to do with it. --claude then runs one real sweep too. This uses the owner's
 subscription and settings: Codex's bare sandbox blocks ps, so there the command needs those settings to let it out.
-Needs dtach and bd: PATH, or else the installed app's Helpers. The owner's data is never opened.
+Needs meridian-host, dtach and bd: PATH, or else the installed app's Helpers. The owner's data is never opened.
 """
 import json
 import os
@@ -122,7 +122,7 @@ def main(real):
 
     try:
         opened = bridge("bot-terminal", "manager")
-        check("the bridge opened Home Chat under dtach", opened.returncode == 0, (opened.stdout + opened.stderr).strip())
+        check("the bridge opened Home Chat in a terminal", opened.returncode == 0, (opened.stdout + opened.stderr).strip())
         check("Home Chat's agent finished", wait(out / "home-done", 180))
         if real:
             print("--- the boss said:\n" + SAY + f"\n--- {real} replied:\n" + read("reply") + "\n--- notes.md:\n" + notes())

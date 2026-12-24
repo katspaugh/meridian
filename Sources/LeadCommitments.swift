@@ -166,7 +166,7 @@ enum ManagerQuestions {
         case let .list(groups): groups.ownerActs
         case let .cards(asks): Set(asks.map(\.stream))
         }
-        return streams.filter { $0.state != "Done" && !covered.contains($0.id) }.flatMap { stream in
+        return streams.filter { $0.state != .done && !covered.contains($0.id) }.flatMap { stream in
             stream.tasks.filter { $0.needsOwner }.map { (stream: stream, task: $0) }
         }
     }

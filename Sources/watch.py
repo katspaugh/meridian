@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 
+from generated_states import State
 import beads
 import workstream_log as trace
 
@@ -37,7 +38,7 @@ POLL = 0.5
 REBUILD = 10
 # Less than BLOCKERS_FRESH_SECONDS in streams.py, so the reminders stay fresh between builds.
 IDLE_REBUILD = 30
-BUSY = ("Working", "Needs you")
+BUSY = (State.WORKING, State.NEEDS_YOU)
 ALIVE = 10
 # A build that has run this long is stuck: alive lines stop, so the app restarts this process.
 STALLED = 60

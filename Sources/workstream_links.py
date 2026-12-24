@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from generated_states import PullAttention
+
 PR = re.compile(r'https?://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)\b', re.I)
 LINEAR = re.compile(r'https?://linear\.app/(?:(?P<team>[\w-]+)/)?issue/(?P<id>[a-z][a-z0-9]*-\d+)\b', re.I)
 ISSUE = re.compile(r'\b[A-Z][A-Z0-9]{0,15}-[1-9]\d*\b')
@@ -114,9 +116,9 @@ def summarize(pull):
             summary['approved'] = True
         attention = []
         if pull.get('reviewDecision') == 'CHANGES_REQUESTED':
-            attention.append('Changes requested')
+            attention.append(PullAttention.CHANGES_REQUESTED)
         if pull.get('mergeable') == 'CONFLICTING':
-            attention.append('Merge conflict')
+            attention.append(PullAttention.MERGE_CONFLICT)
         if attention:
             summary['attention'] = attention
     return summary

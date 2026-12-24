@@ -1,0 +1,11 @@
+[package]
+name = "meridian-state"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Turns an agent's event and its terminal's rows into the new rows. No I/O."
+default-run = "replay"
+
+[dependencies]
+meridian-proto = { path = "../proto" }
+serde_json = "1"

@@ -372,7 +372,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             path = streams.manager_terminal()
             args, options = run.call_args.args[0], run.call_args.kwargs
             self.assertEqual(path, self.root / "sockets" / "meridian-bot-manager")
-            self.assertEqual(args[:6], ["dtach", "-n", str(path), "-r", "winch", "claude"])
+            self.assertEqual(args[:6], ["meridian-host", "-n", str(path), "-r", "winch", "claude"])
             self.assertEqual(args[args.index("--session-id") + 1], sid)
             self.assertNotIn("--resume", args)
             self.assertIn("manager-tell", self.guide_of(args))
@@ -408,7 +408,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             args = run.call_args.args[0]
             guide = self.guide_of(args)
             self.assertIn("bot-context scout", guide)
-            self.assertEqual(args, ["dtach", "-n", str(path), "-r", "winch", "codex",
+            self.assertEqual(args, ["meridian-host", "-n", str(path), "-r", "winch", "codex",
                                     "-c", "developer_instructions=" + json.dumps(guide, ensure_ascii=False)])
             self.assertEqual(run.call_args.kwargs["cwd"], folder)
             has.assert_called_with(folder)
@@ -461,7 +461,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
 
     def test_no_bot_agent_installed_raises_plain_error(self):
-        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool if tool == "dtach" else None), \
+        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool if tool in streams.HOSTS else None), \
              patch.object(streams.manager.brain.shutil, "which", return_value=None), patch.object(streams, "run") as run:
             with self.assertRaisesRegex(ValueError, "^Install Claude Code or Codex to open a Meridian bot chat.$"):
                 streams.manager_terminal()
@@ -675,6 +675,81 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         with patch.object(streams.subprocess, "run", side_effect=ps):
             self.assertTrue(streams.inherited_no_color(([7], {})))
             self.assertFalse(streams.inherited_no_color(([8], {})))
+
+    def test_new_terminals_start_under_the_session_host(self):
+        self.assertEqual(streams.HOSTS, ("meridian-host", "dtach"))
+        for host in streams.HOSTS:
+            if host == "dtach":
+                (self.root / "use-dtach").touch()
+            self.assertEqual(streams.session_host(), host)
+            for provider in (*streams.PROVIDERS, "shell"):
+                with self.subTest(host=host, provider=provider):
+                    key = self.register(key="host-" + provider, provider=provider)
+                    with patch.object(streams.shutil, "which", side_effect=lambda name: "/bin/" + name), \
+                         patch.object(streams.shutil, "copyfile"), \
+                         patch.object(streams, "run", return_value="opencode v2.5.1") as run:
+                        streams.launch(key)
+                    args = run.call_args.args[0]
+                    self.assertEqual(args[:5], [host, "-n", str(streams.TERMINALS / key), "-r", "winch"])
+            with self.subTest(host=host, bot="manager"), \
+                 patch.object(streams.shutil, "which", side_effect=lambda name: "/bin/" + name), \
+                 patch.object(streams, "run") as run:
+                streams.manager_terminal()
+                self.assertEqual(run.call_args.args[0][:2], [host, "-n"])
+
+    def test_a_missing_session_host_stops_only_the_launch_that_needs_it(self):
+        key = self.register(key="host-missing", provider="codex")
+        found = lambda name: None if name == "meridian-host" else "/bin/" + name
+        with patch.object(streams.shutil, "which", side_effect=found), patch.object(streams, "run") as run:
+            with self.assertRaisesRegex(ValueError, "Reinstall Meridian"):
+                streams.launch(key)
+            with self.assertRaisesRegex(ValueError, "Reinstall Meridian"):
+                streams.manager_terminal()
+            run.assert_not_called()
+            (self.root / "use-dtach").touch()
+            streams.launch(key)
+            self.assertEqual(run.call_args.args[0][0], "dtach")
+
+    def test_host_pids_are_the_listeners_of_either_host(self):
+        path = self.root / "sockets" / "term"
+        result = subprocess.CompletedProcess([], 0, "41\n52\n", "")
+        with patch.object(streams.subprocess, "run", return_value=result) as lookup:
+            self.assertEqual(streams.host_pids(path), [41, 52])
+        self.assertEqual(lookup.call_args.args[0], ["/usr/sbin/lsof", "-t", "-a", "-U", "-c", "meridian-host",
+                                                    "-c", "dtach", str(path)])
+        with patch.object(streams.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
+            self.assertEqual(streams.host_pids(path), [])
+
+    def test_session_processes_are_found_on_either_host(self):
+        path = self.root / "sockets" / "term"
+        def run(command, **options):
+            if command[0] == "/usr/sbin/lsof":
+                self.assertEqual(command, ["/usr/sbin/lsof", "-t", "-a", "-U", "-c", "meridian-host",
+                                           "-c", "dtach", str(path)])
+                return subprocess.CompletedProcess(command, 0, "41\n", "")
+            return subprocess.CompletedProcess(command, 0, "41 1\n42 41\n43 42\n99 1\n", "")
+        with patch.object(streams.subprocess, "run", side_effect=run):
+            self.assertEqual(streams.session_processes(path), ([41], {41: 0, 42: 1, 43: 2}))
+
+    def test_refresh_restarts_under_the_session_host_it_has(self):
+        key = self.claude_terminal()
+        found = lambda name: None if name == "meridian-host" else "/bin/" + name
+        processes = ([4001], {4001: 0})
+        with patch.object(streams.Path, "is_socket", lambda path: path.name == key), \
+             patch.object(streams, "session_processes", return_value=processes), \
+             patch.object(streams, "inherited_no_color", return_value=True), \
+             patch.object(streams.os, "kill") as kill, patch.object(streams, "process_alive", return_value=False), \
+             patch.object(streams.shutil, "which", side_effect=found), \
+             patch.object(streams.shutil, "copyfile"), patch.object(streams, "run") as run:
+            # A terminal under meridian-host is left alone when meridian-host is missing.
+            with patch.object(streams, "answers_hello", return_value=True):
+                self.assertFalse(streams.refresh_terminal(key))
+            kill.assert_not_called()
+            # A dtach terminal restarts on dtach, though new terminals start under meridian-host.
+            with patch.object(streams, "answers_hello", return_value=False):
+                self.assertTrue(streams.refresh_terminal(key))
+        self.assertFalse((self.root / "use-dtach").exists())
+        self.assertEqual(run.call_args.args[0][:2], ["dtach", "-n"])
 
     def test_only_a_finished_quiet_transcript_counts_as_idle(self):
         self.assertTrue(streams.transcript_idle(self.finished_transcript()))
@@ -907,6 +982,147 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                       message="Claude needs your permission to use Bash")
         self.assertEqual(self.activity(key), ("Needs you", "Claude needs your permission to use Bash"))
 
+    def reason(self, key, why, detail=None):
+        """Record a reason as this version does, for the row's detail or for another one."""
+        with streams.database() as db:
+            shown = db.execute("SELECT detail FROM activity WHERE id=?", (key,)).fetchone()[0]
+            streams.activity_schema.remember_reason(db, key, shown if detail is None else detail, why)
+
+    def terminal(self, key):
+        return next(t for t in streams.streams()[0]["terminals"] if t["id"] == key)
+
+    def test_failed_comes_from_the_reason(self):
+        Reason = streams.Reason
+        key = self.register(provider="claude", state="Needs you", detail="Quota gone for today.", sid="sid")
+        self.live.add(key)
+        self.assertEqual((self.terminal(key)["failed"], self.terminal(key).get("reason")), (False, None))
+        self.reason(key, Reason.ERROR)
+        self.assertEqual((self.terminal(key)["failed"], self.terminal(key)["reason"]), (True, "error"))
+        # A reason says more than the text: this question only reads like an error.
+        self.register(key, provider="claude", state="Needs you", detail="Claude stopped with an error.", sid="sid")
+        self.reason(key, Reason.QUESTION)
+        self.assertFalse(self.terminal(key)["failed"])
+
+    def test_a_row_without_a_reason_is_judged_by_its_text(self):
+        # As the previous version writes it: activity and agent_errors, no reason.
+        key = self.register(provider="claude", state="Needs you", detail="Claude stopped with an error.", sid="sid")
+        self.live.add(key)
+        self.assertTrue(self.terminal(key)["failed"])
+        self.register(key, provider="claude", state="Needs you", detail="Out of credit.", sid="sid")
+        self.assertFalse(self.terminal(key)["failed"])
+        with streams.database() as db:
+            db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, "Out of credit."))
+        self.assertTrue(self.terminal(key)["failed"])
+
+    def test_a_stale_reason_is_ignored(self):
+        key = self.register(provider="claude", state="Needs you", detail="Which file?", sid="sid")
+        self.live.add(key)
+        # An error recorded for an earlier detail of the same terminal, as when the previous version wrote since.
+        self.reason(key, streams.Reason.ERROR, detail="Claude stopped with an error.")
+        terminal = self.terminal(key)
+        self.assertEqual((terminal["failed"], terminal.get("reason")), (False, None))
+        with streams.database() as db:
+            self.assertIsNone(streams.reason(db, key, "Which file?"))
+            self.assertEqual(streams.reason(db, key, "Claude stopped with an error."), "error")
+
+    def test_hooks_write_the_reason_with_the_state(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+        reason = lambda: self.reason_of(key)
+        self.run_hook(key, "sid", hook_event_name="StopFailure", error_details="Usage limit reached")
+        self.assertEqual(reason(), "error")
+        self.run_hook(key, "sid", hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertEqual(reason(), "permission")
+        self.run_hook(key, "sid", hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input={})
+        self.assertEqual(reason(), "question")
+        self.run_hook(key, "sid", hook_event_name="UserPromptSubmit", prompt="Go on")
+        self.assertIsNone(reason())
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
+
+    def reason_of(self, key):
+        with streams.database() as db:
+            shown = db.execute("SELECT detail FROM activity WHERE id=?", (key,)).fetchone()[0]
+            return streams.reason(db, key, shown)
+
+    def test_a_reviewing_reason_holds_the_notification(self):
+        notify = dict(hook_event_name="Notification", notification_type="permission_prompt",
+                      message="Claude needs your permission to use Bash")
+        # A line that does not start as Meridian's used to, with the reason this version writes.
+        key = self.register(provider="claude", state="Working", detail="Checking the request.", sid="sid")
+        self.reason(key, streams.Reason.REVIEWING)
+        self.run_hook(key, "sid", **notify)
+        self.assertEqual(self.activity(key), ("Working", "Checking the request."))
+        # Without a reason, as the previous version wrote it: the text decides, as before.
+        self.register(key, provider="claude", state="Working", detail="Meridian is reviewing a permission request for Bash.",
+                      sid="sid")
+        with streams.database() as db:
+            db.execute("DELETE FROM activity_reasons")
+        self.run_hook(key, "sid", **notify)
+        self.assertEqual(self.activity(key)[1], "Meridian is reviewing a permission request for Bash.")
+        # A reviewing reason left from an earlier line of the terminal does not hold it.
+        self.register(key, provider="claude", state="Working", detail="Claude is continuing.", sid="sid")
+        self.reason(key, streams.Reason.REVIEWING, detail="Checking the request.")
+        self.run_hook(key, "sid", **notify)
+        self.assertEqual(self.activity(key), ("Needs you", "Claude needs your permission to use Bash"))
+        self.assertEqual(self.reason_of(key), "permission")
+
+    def test_prompt_state_comes_from_the_reason(self):
+        prompt_state, Reason, State = streams.workstream_review.prompt_state, streams.Reason, streams.State
+        capture = streams.workstream_review.CAPTURE_ERROR + "boom"
+        # Without a reason, as an older agent process publishes a capture error: by its text.
+        self.assertEqual(prompt_state(State.NEEDS_YOU, capture), State.REVIEW)
+        self.assertEqual(prompt_state(State.NEEDS_YOU, "Which file?"), State.NEEDS_YOU)
+        # With one: Meridian's reviewer holds it, whatever the text; any other reason needs the owner.
+        self.assertEqual(prompt_state(State.NEEDS_YOU, "Reviewer stopped.", Reason.REVIEWING), State.REVIEW)
+        self.assertEqual(prompt_state(State.NEEDS_YOU, capture, Reason.QUESTION), State.NEEDS_YOU)
+        self.assertEqual(prompt_state(State.REVIEW, capture, Reason.QUESTION), State.REVIEW)
+        # In the list, a stale reason is ignored and the text decides.
+        key = self.register(provider="claude", state="Needs you", detail=capture, sid="sid")
+        self.live.add(key)
+        self.reason(key, Reason.QUESTION, detail="An earlier question.")
+        self.assertEqual(self.terminal(key)["state"], "Review")
+        self.reason(key, Reason.QUESTION)
+        self.assertEqual(self.terminal(key)["state"], "Needs you")
+
+    def test_set_state_writes_the_reason_only_with_its_row(self):
+        key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid="ses")
+        with streams.database() as db:
+            self.assertTrue(streams.set_state(db, key, streams.State.NEEDS_YOU, "Allow ls?", streams.Reason.PERMISSION,
+                                              session="ses"))
+            # A write for another session changes neither the row nor its reason.
+            self.assertFalse(streams.set_state(db, key, streams.State.READY, "Ready", session="old"))
+            self.assertEqual(streams.reason(db, key, "Allow ls?"), "permission")
+            self.assertTrue(streams.set_state(db, key, streams.State.WORKING, "OpenCode is working."))
+            self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
+        self.assertEqual(self.activity(key), ("Working", "OpenCode is working."))
+
+    def test_a_stale_failure_leaves_the_current_session_alone(self):
+        key = self.register(provider="claude", state="Working", sid="new")
+        self.run_hook(key, "new", hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertEqual(self.reason_of(key), "permission")
+        # The previous session's process fails late: its row is gone, so neither its error nor a reason is written.
+        self.run_hook(key, "old", hook_event_name="StopFailure", error_details="Usage limit reached")
+        self.assertEqual(self.reason_of(key), "permission")
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM agent_errors WHERE id=?", (key,)).fetchone()[0], 0)
+
+    def test_set_state_for_a_session_matches_a_row_without_one(self):
+        key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid=None)
+        with streams.database() as db:
+            self.assertTrue(streams.set_state(db, key, streams.State.READY, "Ready", session=None))
+        self.assertEqual(self.activity(key), ("Ready", "Ready"))
+
+    def test_reasons_wait_for_the_upgrade(self):
+        # An upgrade that waits for the lock leaves the database at version 1, without the table: the text decides.
+        key = self.register(provider="claude", state="Needs you", detail="Claude stopped with an error.", sid="sid")
+        self.live.add(key)
+        with streams.database() as db:
+            db.execute("DROP TABLE activity_reasons")
+            streams.record_error(db, key, "Claude stopped with an error.")
+            self.assertIsNone(streams.reason(db, key, "Claude stopped with an error."))
+            self.assertEqual(streams.activity_schema.reasons(db), {})
+        self.assertTrue(self.terminal(key)["failed"])
+
     def test_prompt_is_reviewed_and_still_receives_agent_context(self):
         key = self.register(provider="claude", state="Ready", sid="sid")
         out = json.loads(self.run_hook(key, "sid", hook_event_name="UserPromptSubmit", prompt="Go"))
@@ -1115,6 +1331,17 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         kill.assert_called_once_with(12345, streams.signal.SIGTERM)
         self.assertFalse(streams.use_shell(key))
 
+    def test_close_finds_the_terminal_on_either_host(self):
+        # use-dtach changes only where new terminals start: a running meridian-host session is still found.
+        (self.root / "use-dtach").touch()
+        key = self.register()
+        self.live.add(key)
+        result = subprocess.CompletedProcess([], 0, '12345\n', '')
+        with patch.object(streams.subprocess, 'run', return_value=result) as lookup, patch.object(streams.os, 'kill'):
+            streams.close_terminal(key)
+        self.assertEqual(lookup.call_args.args[0], ['/usr/sbin/lsof', '-t', '-a', '-U', '-c', 'meridian-host',
+                                                    '-c', 'dtach', str(streams.TERMINALS / key)])
+
     def test_legacy_exit_falls_back_only_after_agent_has_stopped(self):
         key = self.register()
         self.live.add(key)
@@ -1296,7 +1523,7 @@ class WorktreeCreationTests(unittest.TestCase):
         run = streams.run
 
         def launch(args, **kwargs):
-            if args[0] != "dtach":
+            if args[0] not in streams.HOSTS:
                 return run(args, **kwargs)
             key = args[args.index("codex-run") + 1]
             with streams.database() as db:
@@ -1594,7 +1821,7 @@ class RefreshLockTests(unittest.TestCase):
         path, run = self.dead_socket("mx-1"), streams.run
 
         def dtach(args, **kwargs):
-            if args[0] != "dtach":
+            if args[0] not in streams.HOSTS:
                 return run(args, **kwargs)
             # The real one exits with "Address already in use".
             self.assertFalse(path.exists(), "dtach -n cannot start over a dead socket")
@@ -1849,6 +2076,111 @@ class RefreshLockTests(unittest.TestCase):
             self.assertTrue(held)
             self.assertFalse(pool.submit(attempt).result())
         self.assertTrue(attempt())
+
+
+class SessionHostProbeTests(unittest.TestCase):
+    """The hello that tells meridian-host from dtach, and what attach does with it, on a fake socket."""
+    HELLO = bytes([16]) + bytes(9)
+
+    def setUp(self):
+        # Short, because macOS limits socket paths.
+        temp = tempfile.TemporaryDirectory(dir="/tmp", prefix="mxh-")
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "s"
+        self.received = []
+
+    def serve(self, *parts, pause=0.0):
+        """A host that answers one connection's first packet with these parts; none, like dtach, keeps quiet."""
+        import threading
+        listener = streams.socket.socket(streams.socket.AF_UNIX, streams.socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(self.path))
+        listener.listen()
+        done = threading.Event()
+
+        def answer():
+            connection, _ = listener.accept()
+            with connection:
+                packet = b""
+                while len(packet) < 10:
+                    data = connection.recv(10 - len(packet))
+                    if not data:
+                        break
+                    packet += data
+                self.received.append(packet)
+                for part in parts:
+                    connection.sendall(part)
+                    time.sleep(pause)
+                done.wait(2)
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        # Cleanups run last first: release the connection, then wait for the thread.
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(done.set)
+
+    def test_a_host_that_answers_the_hello(self):
+        self.serve(b"meridian-host 1\n")
+        self.assertTrue(streams.answers_hello(self.path))
+        self.assertEqual(self.received, [self.HELLO])
+
+    def test_an_answer_split_across_reads(self):
+        # A busy machine can take longer than the usual 0.1 s between the parts, and this is not about the limit.
+        self.serve(b"meridian-", b"host 1\n", pause=0.02)
+        self.assertTrue(streams.answers_hello(self.path, timeout=5))
+
+    def test_another_answer_is_not_the_host(self):
+        for answer in (b"meridian-host 2\n", b"meridian-host 1", b"\n"):
+            with self.subTest(answer=answer):
+                self.path.unlink(missing_ok=True)
+                self.serve(answer)
+                self.assertFalse(streams.answers_hello(self.path))
+
+    def test_dtach_says_nothing_and_is_not_waited_for(self):
+        self.serve()
+        started = time.monotonic()
+        self.assertFalse(streams.answers_hello(self.path))
+        self.assertLess(time.monotonic() - started, 0.3)
+        self.assertEqual(self.received, [self.HELLO])
+
+    def test_no_listener_is_not_the_host(self):
+        self.assertFalse(streams.answers_hello(self.path))
+        with streams.socket.socket(streams.socket.AF_UNIX) as killed:
+            killed.bind(str(self.path))
+        self.assertFalse(streams.answers_hello(self.path))
+
+    def attach(self, hello, client="/bin/meridian-host"):
+        found = lambda name: client if name == "meridian-host" else "/bin/" + name
+        with patch.object(streams, "answers_hello", return_value=hello) as probe, \
+             patch.object(streams.os, "fork", return_value=1) as fork, \
+             patch.object(streams.os, "execvp") as execute, \
+             patch.object(streams.shutil, "which", side_effect=found):
+            streams.attach_terminal(self.path)
+        probe.assert_called_once_with(self.path)
+        return fork, execute
+
+    def test_attach_skips_the_width_change_for_a_host_that_answers(self):
+        fork, execute = self.attach(hello=True)
+        fork.assert_not_called()
+        execute.assert_called_once_with("meridian-host", ["meridian-host", "-a", str(self.path), "-E", "-z", "-r", "winch"])
+
+    def test_attach_to_dtach_keeps_the_width_change(self):
+        fork, execute = self.attach(hello=False)
+        fork.assert_called_once_with()
+        execute.assert_called_once_with("meridian-host", ["meridian-host", "-a", str(self.path), "-E", "-z", "-r", "winch"])
+
+    def test_attach_without_meridian_host_uses_dtach(self):
+        (fork, execute) = self.attach(hello=False, client=None)
+        fork.assert_called_once_with()
+        execute.assert_called_once_with("dtach", ["dtach", "-a", str(self.path), "-E", "-z", "-r", "winch"])
+
+    def test_typing_and_attach_ignore_use_dtach(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(streams, "ROOT", Path(root)):
+            (Path(root) / "use-dtach").touch()
+            self.assertEqual(streams.session_host(), "dtach")
+            with patch.object(streams.shutil, "which", side_effect=lambda name: "/bin/" + name):
+                self.assertEqual(streams.agent_navigation.client_host(), "meridian-host")
+            fork, execute = self.attach(hello=True)
+            self.assertEqual(execute.call_args.args[0], "meridian-host")
 
 
 if __name__ == '__main__':

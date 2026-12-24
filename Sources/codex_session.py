@@ -10,6 +10,8 @@ import struct
 import subprocess
 import time
 
+import activity_schema
+from generated_states import Reason, State
 import manager_store
 import pipeline_tracker as tracker
 import workstream_log as trace
@@ -99,19 +101,19 @@ def failed(thread, turn):
 def status(thread, turn):
     state = thread["status"]
     if "waitingOnApproval" in state.get("activeFlags", []):
-        return "Needs you", "Codex is waiting for approval."
+        return State.NEEDS_YOU, "Codex is waiting for approval."
     if "waitingOnUserInput" in state.get("activeFlags", []):
-        return "Needs you", "Codex has a question."
+        return State.NEEDS_YOU, "Codex has a question."
     if failed(thread, turn):
-        return "Needs you", ((turn or {}).get("error") or {}).get("message") or "Codex encountered an error."
+        return State.NEEDS_YOU, ((turn or {}).get("error") or {}).get("message") or "Codex encountered an error."
     if state["type"] == "active":
-        return "Working", "Codex is working on your request."
+        return State.WORKING, "Codex is working on your request."
     if not turn:
-        return "Ready", "Codex is ready for a prompt."
+        return State.READY, "Codex is ready for a prompt."
     if turn["status"] == "interrupted":
-        return "Ready", "Turn interrupted."
+        return State.READY, "Turn interrupted."
     reply = next((i["text"] for i in reversed(turn["items"]) if i["type"] == "agentMessage"), "")
-    return "Review", reply or "Codex finished its turn."
+    return State.REVIEW, reply or "Codex finished its turn."
 
 
 def observe_prompts(db, key, path, cache):
@@ -187,7 +189,7 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
                     raise
                 # A brand new, empty thread cannot be resumed after exit.
                 if not parent:
-                    db.execute("UPDATE activity SET state='Ready',detail='Codex is ready for a prompt.' WHERE id=?", (key,))
+                    db.execute(f"UPDATE activity SET state='{State.READY}',detail='Codex is ready for a prompt.' WHERE id=?", (key,))
                     db.commit()
                 seen.add(identity)
                 continue
@@ -200,7 +202,7 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
                 new_turn = True
             latest = cache[identity][1]
         state, detail = status(thread, latest)
-        if not parent and state == "Review" and capture_handoff and latest:
+        if not parent and state == State.REVIEW and capture_handoff and latest:
             receipt = cache.get(("handoff", identity))
             if new_turn and identity in seen:
                 # The provider thread ID also identifies the implementation session in the handoff.
@@ -213,12 +215,13 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
         if parent:
             title = thread.get("agentNickname") or thread.get("name") or thread.get("preview") or "Codex subagent"
             db.execute("INSERT OR REPLACE INTO codex_children VALUES (?,?,?,?,?)",
-                       (key,identity,title,thread.get("agentRole") or "Subagent","Finished" if state=="Review" else state))
+                       (key,identity,title,thread.get("agentRole") or "Subagent",State.FINISHED if state==State.REVIEW else state))
         else:
             previous = identity
             db.execute("UPDATE activity SET session=?,state=?,detail=? WHERE id=?", (identity,state,detail,key))
-            if state == "Needs you" and not thread["status"].get("activeFlags") and failed(thread, latest):
+            if state == State.NEEDS_YOU and not thread["status"].get("activeFlags") and failed(thread, latest):
                 db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
+                activity_schema.remember_reason(db, key, detail, Reason.ERROR)
         if new_turn and latest:
             for item in latest["items"]:
                 if item["type"] == "agentMessage":
@@ -232,9 +235,9 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
                                         item.get("aggregatedOutput") or "", time.time())
         db.commit()
         seen.add(identity)
-    for child, in db.execute("SELECT id FROM codex_children WHERE stream=? AND state IN ('Working','Needs you')", (key,)).fetchall():
+    for child, in db.execute(f"SELECT id FROM codex_children WHERE stream=? AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')", (key,)).fetchall():
         if child not in ids:
-            db.execute("UPDATE codex_children SET state='Offline' WHERE stream=? AND id=?", (key,child))
+            db.execute(f"UPDATE codex_children SET state='{State.OFFLINE}' WHERE stream=? AND id=?", (key,child))
     db.commit()
     return previous
 
@@ -300,7 +303,7 @@ def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=Fal
                             previous = observe(client,db,key,previous,cache,capture_handoff,turn_started)
                             time.sleep(1)
                 except (OSError, ValueError, EOFError, struct.error) as error:
-                    db.execute("UPDATE activity SET detail=? WHERE id=? AND state='Ready'",
+                    db.execute(f"UPDATE activity SET detail=? WHERE id=? AND state='{State.READY}'",
                                ("Waiting for Codex session: "+str(error),key))
                     db.commit()
                     time.sleep(.5)

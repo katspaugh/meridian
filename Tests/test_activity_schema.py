@@ -22,12 +22,13 @@ with tempfile.TemporaryDirectory() as home:
 import activity_schema as schema
 
 VERSION_0 = (Path(__file__).with_name("activity_schema_v0.sql")).read_text()
-# The tables that migrations after version 1 added.
-LATER = ["lead_actions", "lead_commitments", "lead_questions"]
+# What each version after 1 adds.
+LATER = {number: Path(__file__).with_name(f"activity_schema_v{number}.sql").read_text() for number in (2, 3)}
+LEAD = ["lead_actions", "lead_commitments", "lead_questions"]
 # Columns that earlier releases added to existing tables, newest first within each table.
 ADDED = {"agy_terminals": ["parked", "started", "folder"], "retro_proposals": ["triggers"],
          "workstream_reviews": ["implementer_model", "implementer_provider"]}
-STEPS = ["locked", "backup progress", "backup copied", "backup saved", "migration 1", "migration 2",
+STEPS = ["locked", "backup progress", "backup copied", "backup saved", "migration 1", "migration 2", "migration 3",
          "versioned", "committed", "wal"]
 # A process that opens the database like a bridge call, and stops itself where the first argument says.
 # It prints "backup saved" when it saved the backup.
@@ -189,17 +190,19 @@ class Home(unittest.TestCase):
         db = self.open()
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], schema.LATEST)
         self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-        self.assertEqual(dump(db, columns), {**rows, **{table: [] for table in LATER}})
-        self.assertEqual(layout(db), self.fresh_layout())
+        # Version 2 starts its reasons from the errors agent_errors held, and Lead's tables start empty.
+        reasons = [(key, detail, "error") for key, detail in rows["agent_errors"]]
+        self.assertEqual(dump(db, columns), {**{table: [] for table in LEAD}, "activity_reasons": reasons, **rows})
+        self.assertEqual(layout(db), self.layout_at(schema.LATEST))
         self.assertEqual(self.backups(), [f"activity-v{version}.sqlite"])
         with closing(sqlite3.connect(self.root / f"backups/activity-v{version}.sqlite")) as backup:
             self.assertEqual(dump(backup), rows)
 
-    def fresh_layout(self, version=schema.LATEST):
+    def layout_at(self, version):
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript(VERSION_0)
             for number in range(2, version + 1):
-                schema.MIGRATIONS[number](db)
+                db.executescript(LATER[number])
             return layout(db)
 
 
@@ -207,7 +210,7 @@ class NewDatabaseTests(Home):
     def test_new_database(self):
         db = self.open()
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], schema.LATEST)
-        self.assertEqual(layout(db), self.fresh_layout())
+        self.assertEqual(layout(db), self.layout_at(schema.LATEST))
         self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
         self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
@@ -237,8 +240,52 @@ class NewDatabaseTests(Home):
         # A new table or column is a new migration: databases at version 1 never run version 1 again.
         with closing(sqlite3.connect(":memory:")) as db:
             schema.MIGRATIONS[1](db)
-            self.assertEqual(layout(db), self.fresh_layout(1),
+            self.assertEqual(layout(db), self.layout_at(1),
                              "Version 1 changed. Add the change to activity_schema.MIGRATIONS as a new version instead.")
+
+    def test_version_2_adds_only_the_reasons(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            schema.MIGRATIONS[1](db)
+            db.execute("INSERT INTO agent_errors VALUES ('t-1', 'Claude stopped with an error.')")
+            schema.MIGRATIONS[2](db)
+            self.assertEqual(layout(db), self.layout_at(2))
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall(),
+                             [("activity_reasons_follow",)])
+            self.assertEqual(db.execute("SELECT * FROM activity_reasons").fetchall(),
+                             [("t-1", "Claude stopped with an error.", "error")])
+            # The previous version still writes and reads agent_errors.
+            self.assertEqual(db.execute("SELECT * FROM agent_errors").fetchall(), [("t-1", "Claude stopped with an error.")])
+
+    def test_a_write_by_the_previous_version_forgets_the_reason(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            schema.MIGRATIONS[1](db)
+            schema.MIGRATIONS[2](db)
+            db.execute("INSERT INTO activity VALUES ('t-1', 's', 'Needs you', 'Allow ls?', NULL)")
+            schema.remember_reason(db, "t-1", "Allow ls?", "permission")
+            # A write that changes neither state nor detail keeps it, as does one to another column.
+            db.execute("UPDATE activity SET state='Needs you', detail='Allow ls?', transcript='x' WHERE id='t-1'")
+            self.assertEqual(schema.reason(db, "t-1", "Allow ls?"), "permission")
+            # The previous version, which knows no reasons: another state, then the same detail again.
+            db.execute("UPDATE activity SET state='Working', detail='Claude is continuing.' WHERE id='t-1'")
+            db.execute("UPDATE activity SET state='Needs you', detail='Allow ls?' WHERE id='t-1'")
+            self.assertIsNone(schema.reason(db, "t-1", "Allow ls?"))
+            # This version writes the row first and the reason after, so its own reason stays.
+            db.execute("UPDATE activity SET state='Needs you', detail='Which file?' WHERE id='t-1'")
+            schema.remember_reason(db, "t-1", "Which file?", "question")
+            self.assertEqual(schema.reason(db, "t-1", "Which file?"), "question")
+
+    def test_versions_1_and_2_upgrade_and_keep_every_row(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                self.setUp()
+                version_0(self.path)
+                with closing(sqlite3.connect(self.path)) as db:
+                    for number in range(1, version + 1):
+                        schema.MIGRATIONS[number](db)
+                    db.execute(f"PRAGMA user_version={version}")
+                    db.commit()
+                    rows = dump(db)
+                self.assert_upgraded(rows, None, version=version)
 
 
 class UpgradeTests(Home):
@@ -252,16 +299,13 @@ class UpgradeTests(Home):
                     db = self.open()
                     self.assertEqual(db.execute("SELECT DISTINCT triggers FROM retro_proposals").fetchall(), [(None,)])
 
-    def test_version_1_gains_leads_tables(self):
-        rows, columns = version_0(self.path)
-        with closing(self.look()) as db:
-            db.execute("PRAGMA user_version=1")
-        self.assert_upgraded(rows, columns, version=1)
+    def test_a_second_open_writes_nothing(self):
+        version_0(self.path)
+        self.open().close()
         with closing(self.look()) as reader:
             version = reader.execute("PRAGMA data_version").fetchone()
             self.open().close()
-            self.assertEqual(reader.execute("PRAGMA data_version").fetchone(), version)  # A second open wrote nothing.
-        self.assertEqual(self.backups(), ["activity-v1.sqlite"])
+            self.assertEqual(reader.execute("PRAGMA data_version").fetchone(), version)
 
     def test_half_finished_migration_rolls_back_and_runs_again(self):
         rows, columns = version_0(self.path, older=True)

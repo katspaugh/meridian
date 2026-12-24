@@ -39,7 +39,7 @@ struct WorkstreamInspector: View {
     @State private var confirmingCompletion = false
     @State private var showingAllChanges = false
     private var unfinishedTasks: [BeadsTask] { stream.tasks.filter { $0.status != "closed" } }
-    private var openChildren: [Stream] { children.filter { $0.state != "Done" } }
+    private var openChildren: [Stream] { children.filter { $0.state != .done } }
     /// Most recently linked first, so the newest work stays above "Show more".
     private var changes: [WorkstreamLink] { stream.links.filter { $0.kind == "pr" }.reversed() }
 
@@ -74,7 +74,7 @@ struct WorkstreamInspector: View {
                     VStack(alignment: .leading, spacing: 22) {
                         if !changes.isEmpty {
                             WorkstreamChanges(links: changes, pulls: pulls, streamID: stream.id,
-                                              terminal: stream.state != "Done" && viewingParent ? terminal : nil,
+                                              terminal: stream.state != .done && viewingParent ? terminal : nil,
                                               showingAll: $showingAllChanges)
                             if stream.primary != nil {
                                 Button("Share for review…") { sharing = true }
@@ -163,8 +163,8 @@ struct WorkstreamInspector: View {
                     if !diffError.isEmpty { Text(diffError).font(.caption).foregroundStyle(.secondary) }
                 }
                 if stream.primary == nil && !stream.reference.isEmpty { Text(stream.reference).font(.callout).textSelection(.enabled) }
-                if let buildThis, stream.state != "Done" {
-                    let answered = stream.terminals.contains { $0.id == stream.id && $0.state == "Review" }
+                if let buildThis, stream.state != .done {
+                    let answered = stream.terminals.contains { $0.id == stream.id && $0.state == .review }
                     Button { buildThis() } label: {
                         Label("Build this", systemImage: "hammer").frame(maxWidth: .infinity)
                     }
@@ -238,13 +238,13 @@ struct WorkstreamInspector: View {
             .accessibilityHint("All tasks are done.")
         } else {
             Button {
-                if stream.state != "Done" && (!unfinishedTasks.isEmpty || !openChildren.isEmpty) {
+                if stream.state != .done && (!unfinishedTasks.isEmpty || !openChildren.isEmpty) {
                     confirmingCompletion = true
                 } else {
                     toggleCompletion(false)
                 }
             } label: {
-                Text(stream.state == "Done" ? "Reopen" : "Mark complete").frame(maxWidth: .infinity)
+                Text(stream.state == .done ? "Reopen" : "Mark complete").frame(maxWidth: .infinity)
             }
         }
     }
@@ -395,7 +395,7 @@ struct WorkstreamInspector: View {
                 }
                 .id("closed")
             }
-            if let terminal, terminal.state != "Review", !terminal.detail.isEmpty,
+            if let terminal, terminal.state != .review, !terminal.detail.isEmpty,
                terminal.detail != "Claude is continuing.", terminal.detail != "Claude is working on your request." {
                 Divider()
                 DisclosureGroup(isExpanded: $detailExpanded) {
@@ -414,7 +414,7 @@ struct WorkstreamInspector: View {
     }
 
     private func nowLine(_ date: Date) -> String {
-        guard let terminal, terminal.state == "Working", let text = terminal.nowText, !text.isEmpty,
+        guard let terminal, terminal.state == .working, let text = terminal.nowText, !text.isEmpty,
               let started = terminal.nowStarted else { return status.label }
         let seconds = max(0, Int(date.timeIntervalSince1970 - started))
         return "\(status.label) · \(text) · " + (seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m")
@@ -510,7 +510,7 @@ struct Checkpoint: Decodable, Identifiable {
 
     /// Changes when a turn starts or ends. A working agent's detail changes with every tool call.
     static func reloadKey(_ stream: Stream) -> String {
-        stream.terminals.map { $0.id + $0.state + ($0.state == "Working" ? "" : $0.detail) }.joined(separator: "\n")
+        stream.terminals.map { $0.id + $0.state.word + ($0.state == .working ? "" : $0.detail) }.joined(separator: "\n")
     }
 }
 
@@ -565,7 +565,7 @@ private struct CheckpointSection: View {
                 Spacer(minLength: 4)
                 Button("Rewind…") { rewinding = checkpoint }
                     .buttonStyle(.borderless)
-                    .disabled(busy || stream.state == "Done")
+                    .disabled(busy || stream.state == .done)
                     .help("Put this workstream's files back to this checkpoint")
                     .accessibilityLabel("Rewind to " + checkpoint.summary)
                 Menu("Fork…") {

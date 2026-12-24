@@ -6,6 +6,7 @@ observe() runs git, so it is called outside any transaction."""
 import json
 import subprocess
 
+from generated_states import State
 import manager_store as store
 from workstream_links import REVIEW_REQUESTED
 
@@ -20,7 +21,7 @@ SETTLE = 3600  # A due row the model said nothing about is looked at again after
 FOLLOW_UP_MINUTES = 15
 ACTIONS_SHOWN = 48 * 3600
 MOVED, NOTHING_MOVED = "moved", "nothing moved"
-BUSY = ("Working", "Needs you")
+BUSY = (State.WORKING, State.NEEDS_YOU)
 IDLE = "lead_idle:"  # A setting per workstream: its agents went idle with work left, and Lead was told once.
 RECENT = 7 * 24 * 3600  # How long the app still lists a closed commitment.
 TEXT_LIMIT = 500
@@ -79,7 +80,7 @@ def sync(db, rows, now=None):
     ledger = _ledger(db)
     asking = {stream for stream, in db.execute("SELECT stream FROM lead_questions WHERE status<>'closed'")}
     for row in rows:
-        stream, done = row["id"], row.get("state") == "Done"
+        stream, done = row["id"], row.get("state") == State.DONE
         if done and stream in asking:
             _over(db, stream)
         # A question has nothing to finish, and a sub-workstream is covered by its parent's row.
@@ -364,8 +365,8 @@ def finish_action(db, action, after, now=None):
     before, after = json.loads(before), json.loads(json.dumps(after))
     moved = any(before.get(name) != after.get(name) for name in ("turns", "tasks")) \
         or before.get("head") and after.get("head") and before["head"] != after["head"] \
-        or after.get("state") in BUSY or kind == "restart" and before.get("state") == "Offline" \
-        and after.get("state") not in ("", "Offline")
+        or after.get("state") in BUSY or kind == "restart" and before.get("state") == State.OFFLINE \
+        and after.get("state") not in ("", State.OFFLINE)
     found = MOVED if moved else NOTHING_MOVED
     db.execute("UPDATE lead_actions SET after=?,found=? WHERE id=? AND found=''", (json.dumps(after), found, action))
     return found

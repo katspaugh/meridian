@@ -17,6 +17,8 @@ import tempfile
 import time
 import uuid
 
+import event_log
+from generated_states import State
 import scoped_rules
 import workstream_log as trace
 
@@ -146,15 +148,16 @@ def may_type(db, key):
     return trusted(folder)
 
 
-READY = ("Ready", "Antigravity is ready for a prompt.")
+READY = (State.READY, "Antigravity is ready for a prompt.")
 
 
 def show(db, key, state, detail, session=None):
     """Show a hook's state, or, while agy's trust question is open, keep the question showing and remember the
     state for when it is answered. `session`, when given, limits the change to that conversation."""
     if not may_type(db, key):
+        event_log.noted(untrusted=True)
         db.execute("UPDATE agy_terminals SET parked=? WHERE id=?", (json.dumps([state, str(detail)]), key))
-        db.execute("UPDATE activity SET state='Needs you',detail=? WHERE id=?", (TRUST, key))
+        db.execute(f"UPDATE activity SET state='{State.NEEDS_YOU}',detail=? WHERE id=?", (TRUST, key))
     elif session is None:
         db.execute("UPDATE activity SET state=?,detail=? WHERE id=?", (state, str(detail), key))
     else:
@@ -323,11 +326,11 @@ def outcome(event, reply):
     """The state and detail an agy Stop leaves the terminal in."""
     reason = str(event.get("terminationReason") or "")
     if reason == "USER_CANCELED":
-        return "Ready", "Turn interrupted."
+        return State.READY, "Turn interrupted."
     if reason in ("ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"):
         error = str(event.get("error") or "").strip()
-        return "Needs you", error or f"Antigravity stopped: {reason.replace('_', ' ').lower()}."
-    return "Review", reply or "Antigravity finished its turn."
+        return State.NEEDS_YOU, error or f"Antigravity stopped: {reason.replace('_', ' ').lower()}."
+    return State.REVIEW, reply or "Antigravity finished its turn."
 
 
 CANCELED = "Cancelling in-progress response for conversation "
@@ -420,15 +423,15 @@ def watch(db, key, launch, log, offset, seen):
                        "JOIN agy_terminals l ON l.id=a.id WHERE a.id=? AND l.launch=?", (key, launch)).fetchone()
     if not state:
         return offset, seen
-    if state[:4:3] == ("Needs you", TRUST):
+    if state[:4:3] == (State.NEEDS_YOU, TRUST):
         # A resumed conversation runs no SessionStart hook, so the answer is read from agy's settings.
         if may_type(db, key):
             # What the hooks reported behind the question: a first turn still working, or one that finished.
-            db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND state='Needs you' AND detail=?",
+            db.execute(f"UPDATE activity SET state=?,detail=? WHERE id=? AND state='{State.NEEDS_YOU}' AND detail=?",
                        (*unpark(db, key), key, TRUST))
         db.commit()
         return offset, seen
-    if state[0] in ("Ready", "Review") and not may_type(db, key):
+    if state[0] in (State.READY, State.REVIEW) and not may_type(db, key):
         # The owner removed the folder from agy's trusted list, or no hook has run since agy started.
         show(db, key, state[0], state[3])
         db.commit()
@@ -438,7 +441,7 @@ def watch(db, key, launch, log, offset, seen):
     except OSError:
         stamp = None
     # A held command waits as Needs you; canceling its prompt cancels the turn too.
-    if state[0] not in ("Working", "Needs you"):
+    if state[0] not in (State.WORKING, State.NEEDS_YOU):
         return offset, stamp
     if log:
         # agy logs every cancel, with its time: only one after the current turn started counts, so a cancel read
@@ -450,8 +453,8 @@ def watch(db, key, launch, log, offset, seen):
         interrupt = stamp is not None and stamp != seen and canceled_in_turn(state[1], turn_marker(launch, state[4]))
     if interrupt:
         # Only while the same process is still on the same turn.
-        marked = db.execute("UPDATE activity SET state='Ready',detail='Turn interrupted.' WHERE id=? "
-                            "AND state IN ('Working','Needs you') AND EXISTS "
+        marked = db.execute(f"UPDATE activity SET state='{State.READY}',detail='Turn interrupted.' WHERE id=? "
+                            f"AND state IN ('{State.WORKING}','{State.NEEDS_YOU}') AND EXISTS "
                             "(SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?)", (key, key, launch, state[4]))
         if marked.rowcount:
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))

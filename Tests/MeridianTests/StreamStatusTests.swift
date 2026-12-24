@@ -12,7 +12,7 @@ private func task(_ status: String, action: String? = nil, waitingOn: String? = 
 }
 
 private func terminal(_ state: String, failed: Bool? = nil, live: Bool = true) -> WorkstreamTerminal {
-    WorkstreamTerminal(id: state, title: "Claude", provider: "claude", state: state, detail: "",
+    WorkstreamTerminal(id: state, title: "Claude", provider: "claude", state: stateWord(state), detail: "",
                        session: nil, terminalSocket: nil, live: live, nativeView: false, agents: [], failed: failed)
 }
 
@@ -22,7 +22,7 @@ private func stream(_ state: String, terminals: [WorkstreamTerminal] = [], tasks
     return Meridian.Stream(terminals: terminals, agents: [], tasks: tasks, links: links, reviewHistory: reviews, pipeline: nil, documents: [],
                            provider: "claude", session: nil, terminalSocket: nil, sourceFolder: nil, worktreeBranch: nil,
                            primary: nil, linearQuestions: nil, live: true, nativeView: false, id: "s", title: "s",
-                           folder: "/tmp", reference: "", state: state, detail: "", created: "", kind: kind)
+                           folder: "/tmp", reference: "", state: stateWord(state), detail: "", created: "", kind: kind)
 }
 
 private func url(_ number: Int) -> URL { URL(string: "https://github.com/example/project/pull/\(number)")! }
@@ -43,7 +43,7 @@ private let inReview = #"{"state":"OPEN","checks":2,"finished":1,"failed":0,"vie
 
 @Test func findingsWaitingForDeliveryAreNotWork() {
     func review(_ status: String) -> WorkstreamReview {
-        WorkstreamReview(id: 1, revision: "", rules: "", status: status, request: "", evidence: "", diff: "",
+        WorkstreamReview(id: 1, revision: "", rules: "", status: reviewWord(status), request: "", evidence: "", diff: "",
                          images: [], localEvidence: nil, reviewers: [])
     }
     #expect(stream("Working", terminals: [terminal("Review")], reviews: [review("Changes requested")]).status(pulls: [:]).label == "Idle")
@@ -117,9 +117,9 @@ func liveStreamStatuses() throws {
     let folder = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["MERIDIAN_STATUS_SNAPSHOT"]))
     let rows = try JSONDecoder().decode([Meridian.Stream].self, from: Data(contentsOf: folder.appending(path: "rows.json")))
     let pulls = try JSONDecoder().decode([String: PullRequest].self, from: Data(contentsOf: folder.appending(path: "pulls.json")))
-    for row in rows where row.state != "Done" {
+    for row in rows where row.state != .done {
         let status = row.status(pulls: pulls, in: rows)
         print("STATUS", status.label.padding(toLength: 18, withPad: " ", startingAt: 0), row.id.padding(toLength: 8, withPad: " ", startingAt: 0),
-              "raw=" + row.state, status.needsOwner ? "[orange]" : "", "|", status.help.prefix(150))
+              "raw=" + row.state.word, status.needsOwner ? "[orange]" : "", "|", status.help.prefix(150))
     }
 }

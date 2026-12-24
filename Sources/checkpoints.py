@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 
+from generated_states import State
 import manager_store
 import workstream_review
 
@@ -233,8 +234,8 @@ def working(bridge, stream):
     with bridge.bridge_lock():
         live = bridge.terminals()
     with bridge.database() as db:
-        rows = db.execute("""SELECT t.id,t.provider,a.transcript FROM workstream_terminals t JOIN activity a ON a.id=t.id
-                             WHERE t.stream=? AND a.state='Working' AND t.id NOT LIKE 'review-%'""", (stream,)).fetchall()
+        rows = db.execute(f"""SELECT t.id,t.provider,a.transcript FROM workstream_terminals t JOIN activity a ON a.id=t.id
+                             WHERE t.stream=? AND a.state='{State.WORKING}' AND t.id NOT LIKE 'review-%'""", (stream,)).fetchall()
     return any(key in live and not (provider == "claude" and interrupted(transcript)) for key, provider, transcript in rows)
 
 
