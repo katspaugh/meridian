@@ -51,7 +51,8 @@ An unlisted writer shows itself: a line's `before` differs from the same termina
 | --- | --- | --- |
 | **A. Reducer** | 1, 2 | nothing |
 | **B. Hook client** | 3 | nothing; types from Task 1's interface below |
-| **C. Core in shadow** | 4, 5 | A |
+| **C1. Recorded changes** (Python) | 4, first three steps | A |
+| **C2. Core in shadow** (Rust, app) | 4, the rest; 5 | A; the line format above |
 | **D. Take over** | 6, 7 | B, C and the shadow days |
 
 `Sources/event_log.py` (merged) records real events as soon as the version with steps 1 and 2 is installed, so the days until C is ready are not lost.
@@ -112,6 +113,8 @@ pub fn reduce(before: &Rows, line: &Line) -> Rows;
 **Interfaces — produces** `meridian serve [--shadow]`; `Store::open(path)`, `Store::apply(&mut self, line: &Line) -> Result<Vec<Changed>>` (event, rows and changes in one transaction); messages `{"snapshot":{…}}` once, then `{"changed":[…]}`; `event_log.change(bridge, source, key)`, a context manager that records a write which is not a hook, with `before` and `after`.
 
 - [ ] Wrap every remaining writer in `event_log.change`. A test lists the statements that write the moving tables (as `test_generated_states.py` does for state words) and fails when one is outside a recorded change.
+- [ ] A recorded change is a line of the same log: `provider` is `"meridian"`, `source` names the writer (`"open-terminal"`, `"codex"`, …), `event` is `{}`, and `before` and `after` are the terminal's rows as in every other line. It is written only when the rows differ, only after the write was committed, and not inside an `Entry` for the same terminal, whose own `after` holds it. The reducer does not judge such a line: the shadow compares `before` with its own rows, which finds a writer that is not recorded, and then takes `after`.
+- [ ] The rows of a line are those of `activity`, `activity_reasons`, `manager_tools` and `agents`; for these four the test demands a recorded change. It lists the writers of the other six moving tables by name, so that a new one is noticed; they move in Task 6.
 - [ ] `serve --shadow` follows the event log files from its saved position, applies each line to `shadow.sqlite` from its **own** rows, not from the line's `before`, and compares with `after`. So a mistake carries on until it is explained. New terminals start from their first `before`.
 - [ ] An event of `meridian hook` is applied once. Its message and its spool file carry the same `id` (`<time>-<pid>`), and a hook that got no answer within 2 s spools an event the core may already have. So `apply` stores the id in the same transaction and ignores one it has. When Python answers instead of a silent core, the event it sends must carry that id too (Task 6).
 - [ ] Differences go to `$MERIDIAN_HOME/shadow.log` as time, terminal id, event name, field names. `meridian shadow-status` prints the days compared, events, differences, and the start of the current run without an unexplained one.
