@@ -43,6 +43,15 @@ class LeadLedgerProbeTests(unittest.TestCase):
         self.assertEqual(probe.repeated(self.db),
                          [(("s", "approve", PULL), [(1000, "Approve it?"), (2000, "Please approve.")])])
 
+    def test_a_message_is_listed_with_what_came_of_it(self):
+        before = dict(state="Review", head="a", tasks=[], turns=1)
+        for now, after in ((1000, dict(before, turns=2)), (2000, before), (3000, None)):
+            action = lead.record_action(self.db, "s", "t", "tell", "Go on.", "", "", before, now=now)
+            if after:
+                lead.finish_action(self.db, action, after)
+        self.assertEqual(probe.actions(self.db, 1500), [(2000, "s", "tell", "nothing moved"),
+                                                        (3000, "s", "tell", "not checked yet")])
+
     def test_sweeps_are_counted_once_each_from_the_time_given(self):
         with tempfile.TemporaryDirectory() as logs:
             Path(logs, "workstream-2026-12-24.log").write_text(

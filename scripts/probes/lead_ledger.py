@@ -3,7 +3,8 @@
 
 Usage: lead_ledger.py [HOME] [--hours N] [--bridge STREAMS_PY]
 HOME is the data folder, by default the installed app's. Prints the active workstreams without a commitment or a check
-time, the questions shown more than once, and the sweeps started in the last N hours (48 by default).
+time, the questions shown more than once, and, for the last N hours (48 by default), the sweeps started and what came
+of Lead's messages and restarts.
 Exits 1 when an active workstream has no commitment or no check time.
 
 The workstreams come from the bridge that belongs to HOME, by default the installed one: a newer bridge would upgrade
@@ -67,6 +68,12 @@ def sweeps(logs, since):
     return hours
 
 
+def actions(db, since):
+    """Lead's messages and restarts since a time, as [(time, stream, kind, result)]."""
+    return [(time, stream, kind, found or "not checked yet") for time, stream, kind, found in db.execute(
+        "SELECT time,stream,kind,found FROM lead_actions WHERE time>=? ORDER BY time, id", (since,))]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("home", nargs="?", type=Path, default=HOME)
@@ -75,7 +82,7 @@ def main():
     options = parser.parse_args()
     rows = workstreams(options.home, options.bridge)
     db = sqlite3.connect(f"{(options.home / 'activity.sqlite').resolve().as_uri()}?mode=ro", uri=True)
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_commitments'").fetchone():
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_actions'").fetchone():
         sys.exit("This database has no ledger yet. Open it with a Meridian that has Lead's ledger first.")
 
     lost = unowned(db, rows)
@@ -88,10 +95,15 @@ def main():
         print(f"  {stream} {kind} {pull}".rstrip())
         for time, text in times:
             print(f"    {when(time)}  {text}")
-    started = sweeps(LOGS, datetime.now(timezone.utc) - timedelta(hours=options.hours))
+    since = datetime.now(timezone.utc) - timedelta(hours=options.hours)
+    started = sweeps(LOGS, since)
     print(f"Sweeps in the last {options.hours:g} hours:", sum(started.values()))
     for hour, count in started.items():
         print(f"  {hour}  {count}")
+    done = actions(db, since.timestamp())
+    print(f"Lead's messages and restarts in the last {options.hours:g} hours:", len(done))
+    for time, stream, kind, result in done:
+        print(f"  {when(time)}  {stream} {kind}: {result}")
     return bool(lost)
 
 
