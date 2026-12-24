@@ -12,6 +12,7 @@ Definitions follow docs/superpowers/specs/2026-12-08-workflow-view-design.md, se
 from pathlib import Path
 import time
 
+from generated_states import ReviewStatus
 import beads
 import manager_reviews
 import manager_store
@@ -19,14 +20,14 @@ import pipeline_tracker as tracker
 import workflow_data
 
 PERIODS = {"7d": 7 * 86400, "30d": 30 * 86400, "all": None}
-ACTIVE = ("Queued", "Reviewing")
+ACTIVE = (ReviewStatus.QUEUED, ReviewStatus.REVIEWING)
 INTAKE = ("manual", "scout", "review_buddy", "question")
 
 
 def round_result(statuses):
-    if "Changes requested" in statuses:
+    if ReviewStatus.CHANGES_REQUESTED in statuses:
         return "changes"
-    if statuses and all(s == "Passed" for s in statuses):
+    if statuses and all(s == ReviewStatus.PASSED for s in statuses):
         return "passed"
     return "incomplete"
 
@@ -99,7 +100,7 @@ def summary(bridge, period, project, now=None):
             review["rounds"] += 1
             review["changes_requested"] += result == "changes"
             review["incomplete"] += result == "incomplete" and not pending
-            review["disagreements"] += result == "changes" and "Passed" in found
+            review["disagreements"] += result == "changes" and ReviewStatus.PASSED in found
         if pending or result == "incomplete":
             continue
         episode = episodes.get((stream, owner))

@@ -20,6 +20,7 @@ import signal
 import threading
 import time
 
+from generated_states import State
 import manager_store as store
 import workstream_log as trace
 
@@ -406,7 +407,7 @@ def claude_stop(bridge, key, sid, event):
     except Exception as error:
         trace.record(f"handoff rules failed type={type(error).__name__}")
         return None
-    return bridge.manager.Outcome({"decision": "block", "reason": text}, "Working",
+    return bridge.manager.Outcome({"decision": "block", "reason": text}, State.WORKING,
                                   "Checking the project's handoff rules.") if text else None
 
 

@@ -12,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
+from generated_states import State
 import beads
 import manager_store
 import worktree_setup
@@ -229,8 +230,8 @@ def poll_reply(db, api, stream, ask):
         manager_store.record_event(db, stream, terminal, "linear", "reply", summary, {"message": reply})
         # The reply is available to the agent and inspector, including after a restart.
         manager_store.resolve_asks(db, ask_id=int(ask))
-        db.execute("""UPDATE activity SET state='Review',detail='Linear reply received.'
-                      WHERE id=? AND state='Needs you' AND EXISTS (
+        db.execute(f"""UPDATE activity SET state='{State.REVIEW}',detail='Linear reply received.'
+                      WHERE id=? AND state='{State.NEEDS_YOU}' AND EXISTS (
                       SELECT 1 FROM linear_stopped_questions WHERE ask=?
                       AND session=activity.session AND detail=activity.detail)""", (terminal, ask))
         session = db.execute("SELECT session FROM activity WHERE id=?", (terminal,)).fetchone()

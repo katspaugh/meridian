@@ -15,6 +15,7 @@ import textwrap
 import time
 import uuid
 
+from generated_states import ReviewStatus, State
 import bot_profiles
 import manager
 import manager_store
@@ -53,7 +54,7 @@ MARKER = "<!-- meridian-review"
 LABELS = {"request": "request", "evidence": "evidence", "files": "files",
           "attachments": "attachments", "localevidence": "localEvidence"}
 LISTS = {"files", "attachments", "localEvidence"}
-ACTIVE = ("Queued", "Reviewing")
+ACTIVE = (ReviewStatus.QUEUED, ReviewStatus.REVIEWING)
 LIMIT = 2_000_000
 DIFF_TOO_LARGE = "The review diff exceeds 2 MB. Split the change before handing it back."
 CAPTURE_ERROR = "Reviewer could not capture this change: "
@@ -61,8 +62,8 @@ CAPTURE_ERROR = "Reviewer could not capture this change: "
 
 def prompt_state(state, detail):
     # Older running agent processes can keep publishing their cached stop result.
-    if state == "Needs you" and (detail or "").startswith(CAPTURE_ERROR):
-        return "Review"
+    if state == State.NEEDS_YOU and (detail or "").startswith(CAPTURE_ERROR):
+        return State.REVIEW
     return state
 
 
@@ -119,7 +120,7 @@ def round_used(db, stream):
     for review, in db.execute("""SELECT id FROM workstream_reviews WHERE stream=? AND created>=? AND delivered<>2
                                  ORDER BY id DESC""", (stream, last_merge(db, stream))).fetchall():
         statuses = [s for s, in db.execute("SELECT status FROM workstream_reviewers WHERE review=?", (review,))]
-        if "Changes requested" in statuses or stage(statuses) != "Incomplete":
+        if ReviewStatus.CHANGES_REQUESTED in statuses or stage(statuses) != ReviewStatus.INCOMPLETE:
             return review
     return None
 
@@ -346,17 +347,17 @@ def parse_handoff(content):
 def capture(bridge, owner, session, reply, current=None):
     found = split_handoff(reply)
     if not found:
-        return "Review", reply
+        return State.REVIEW, reply
     body, content = found
     with bridge.database() as db:
         if manager_store.is_deleted(db, "reviewer"):
-            return "Review", body.strip() or "Implementation ready."
+            return State.REVIEW, body.strip() or "Implementation ready."
     try:
         handoff(bridge, owner, parse_handoff(content), expected_session=session, current=current)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         # Capture runs after the agent has stopped. Its prompt can still accept feedback.
-        return "Review", CAPTURE_ERROR + str(error)
-    return "Review", body.strip() or "Implementation ready for review."
+        return State.REVIEW, CAPTURE_ERROR + str(error)
+    return State.REVIEW, body.strip() or "Implementation ready for review."
 
 
 def handoff(bridge, owner, payload, expected_session=None, current=None):
@@ -440,7 +441,7 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
             last = db.execute("SELECT id,packet,session FROM workstream_reviews WHERE stream=? AND owner=? ORDER BY id DESC LIMIT 1",
                               (stream, owner)).fetchone()
             if (last and last[2] == session and (Path(last[1]) / "identity").read_text() == identity
-                    and not db.execute("SELECT 1 FROM workstream_reviewers WHERE review=? AND status='Failed'", (last[0],)).fetchone()):
+                    and not db.execute(f"SELECT 1 FROM workstream_reviewers WHERE review=? AND status='{ReviewStatus.FAILED}'", (last[0],)).fetchone()):
                 return last[0]
             (packet / "identity").write_text(identity)
             review = db.execute("""INSERT INTO workstream_reviews(stream,owner,session,revision,packet,rules,created,
@@ -450,7 +451,7 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
             # The reviewers the owner left on, among those installed; if none of those is installed, the installed ones.
             for provider in [p for p in reviewers_enabled(db) if p in reviewers] or reviewers:
                 key = "review-" + uuid.uuid4().hex[:16]
-                db.execute("INSERT INTO workstream_reviewers(terminal,review,provider,model,status) VALUES (?,?,?,?,'Queued')",
+                db.execute(f"INSERT INTO workstream_reviewers(terminal,review,provider,model,status) VALUES (?,?,?,?,'{ReviewStatus.QUEUED}')",
                            (key, review, provider, "fable" if provider == "claude" else "Latest Codex"))
         keep = True
         return review
@@ -592,11 +593,11 @@ def worker(bridge, key):
             db.execute("UPDATE workstream_reviewers SET model=? WHERE terminal=?", (model,key))
         print(f"Reviewing the captured change with {model}…", flush=True)
         detail, model = run_model(provider, model, Path(packet), rules)
-        status = {"PASS": "Passed", "CHANGES REQUESTED": "Changes requested"}.get(verdict(detail))
+        status = {"PASS": ReviewStatus.PASSED, "CHANGES REQUESTED": ReviewStatus.CHANGES_REQUESTED}.get(verdict(detail))
         if not status:
             raise ValueError("Reviewer returned an unrecognized verdict.\n" + detail)
     except Exception as error:
-        status, detail = "Failed", str(error)
+        status, detail = ReviewStatus.FAILED, str(error)
     print(manager.clean(detail), flush=True)
     with bridge.database() as db:
         db.execute("UPDATE workstream_reviewers SET model=? WHERE terminal=?", (model,key))
@@ -605,12 +606,12 @@ def worker(bridge, key):
 
 def stage(statuses):
     if any(s in ACTIVE for s in statuses):
-        return "Reviewing" if "Reviewing" in statuses else "Queued"
-    if "Failed" in statuses:
-        return "Incomplete"
-    if "Changes requested" in statuses:
-        return "Changes requested"
-    return "Passed"
+        return ReviewStatus.REVIEWING if ReviewStatus.REVIEWING in statuses else ReviewStatus.QUEUED
+    if ReviewStatus.FAILED in statuses:
+        return ReviewStatus.INCOMPLETE
+    if ReviewStatus.CHANGES_REQUESTED in statuses:
+        return ReviewStatus.CHANGES_REQUESTED
+    return ReviewStatus.PASSED
 
 
 # A review's handoff.json, by path, with the file's mtime and size when it was read: it is written once, and every
@@ -662,9 +663,9 @@ def histories(db, streams):
             path = Path(packet)
             handoff = _handoff(path)
             statuses = [r["status"] for r in rows]
-            awaiting = (owner not in owners and not delivered and "Changes requested" in statuses
+            awaiting = (owner not in owners and not delivered and ReviewStatus.CHANGES_REQUESTED in statuses
                         and not any(s in ACTIVE for s in statuses)
-                        and db.execute("""SELECT 1 FROM activity a WHERE a.id=? AND a.session=? AND a.state='Review'
+                        and db.execute(f"""SELECT 1 FROM activity a WHERE a.id=? AND a.session=? AND a.state='{State.REVIEW}'
                                        AND NOT EXISTS (SELECT 1 FROM closed_terminals WHERE id=a.id)""",
                                        (owner, session)).fetchone() is not None)
             owners.add(owner)
@@ -683,9 +684,9 @@ def tick(bridge):
     with bridge.database() as db:
         if manager_store.paused(db, "reviewer", bridge.ROOT):
             return
-        pending = db.execute("""SELECT w.terminal,w.provider,w.attempts,r.stream FROM
+        pending = db.execute(f"""SELECT w.terminal,w.provider,w.attempts,r.stream FROM
             workstream_reviewers w JOIN workstream_reviews r ON r.id=w.review
-            WHERE w.status IN ('Queued','Reviewing') ORDER BY r.id""").fetchall()
+            WHERE w.status IN ('{ReviewStatus.QUEUED}','{ReviewStatus.REVIEWING}') ORDER BY r.id""").fetchall()
     for key, provider, attempts, stream in pending:
         with bridge.bridge_lock(), bridge.database() as db:
             if key in bridge.terminals():
@@ -695,22 +696,22 @@ def tick(bridge):
                 continue
             closed = db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone()
             if closed or attempts >= 2:
-                finish(db, key, "Failed", "Reviewer terminal was closed or interrupted.")
+                finish(db, key, ReviewStatus.FAILED, "Reviewer terminal was closed or interrupted.")
                 continue
             issue, _ = bridge.terminal_issue(stream, allow_closed=True)
             if issue["status"] == "closed":
-                finish(db, key, "Failed", "Workstream was completed before review finished.")
+                finish(db, key, ReviewStatus.FAILED, "Workstream was completed before review finished.")
                 continue
             db.execute("INSERT OR IGNORE INTO workstream_terminals VALUES (?,?,?,?)", (key, stream, provider, NAMES[provider]))
-            db.execute("INSERT OR REPLACE INTO activity VALUES (?,NULL,'Working',?,NULL)", (key, NAMES[provider] + " is reviewing."))
-            db.execute("UPDATE workstream_reviewers SET status='Reviewing',attempts=attempts+1 WHERE terminal=?", (key,))
+            db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.WORKING}',?,NULL)", (key, NAMES[provider] + " is reviewing."))
+            db.execute(f"UPDATE workstream_reviewers SET status='{ReviewStatus.REVIEWING}',attempts=attempts+1 WHERE terminal=?", (key,))
             db.commit()
             try:
                 bridge.run(["dtach", "-n", str(bridge.TERMINALS / key), "-r", "winch", sys.executable,
                             str(Path(bridge.__file__).resolve()), "review-worker", key],
                            cwd=issue["metadata"]["folder"], env=bridge.terminal_environment(), stdin=subprocess.DEVNULL)
             except (ValueError, OSError) as exc:
-                finish(db, key, "Failed", str(exc))
+                finish(db, key, ReviewStatus.FAILED, str(exc))
     deliver(bridge)
 
 
@@ -867,17 +868,17 @@ def head_tree(bridge, stream, head):
 
 def deliver(bridge):
     with bridge.database() as db:
-        rows = db.execute("""SELECT r.id,r.owner,r.packet,r.stream,r.revision,r.session FROM workstream_reviews r
-            JOIN activity a ON a.id=r.owner AND a.session=r.session AND a.state='Review'
+        rows = db.execute(f"""SELECT r.id,r.owner,r.packet,r.stream,r.revision,r.session FROM workstream_reviews r
+            JOIN activity a ON a.id=r.owner AND a.session=r.session AND a.state='{State.REVIEW}'
             WHERE r.delivered=0 AND r.id=(SELECT MAX(id) FROM workstream_reviews WHERE stream=r.stream AND owner=r.owner)
-            AND NOT EXISTS (SELECT 1 FROM workstream_reviewers WHERE review=r.id AND status IN ('Queued','Reviewing'))
-            AND EXISTS (SELECT 1 FROM workstream_reviewers WHERE review=r.id AND status='Changes requested')""").fetchall()
+            AND NOT EXISTS (SELECT 1 FROM workstream_reviewers WHERE review=r.id AND status IN ('{ReviewStatus.QUEUED}','{ReviewStatus.REVIEWING}'))
+            AND EXISTS (SELECT 1 FROM workstream_reviewers WHERE review=r.id AND status='{ReviewStatus.CHANGES_REQUESTED}')""").fetchall()
     for review, owner, packet, stream, revision, session in rows:
         issue, _ = bridge.terminal_issue(owner, allow_closed=True)
         if issue["status"] == "closed":
             continue
         with bridge.database() as db:
-            details = db.execute("SELECT provider,detail FROM workstream_reviewers WHERE review=? AND status='Changes requested'",
+            details = db.execute(f"SELECT provider,detail FROM workstream_reviewers WHERE review=? AND status='{ReviewStatus.CHANGES_REQUESTED}'",
                                  (review,)).fetchall()
         # This is the change's only review, so its findings are sent even when the files have moved on.
         try:

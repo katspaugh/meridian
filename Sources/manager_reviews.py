@@ -6,13 +6,14 @@ import json
 import re
 from urllib.parse import urlencode
 
+from generated_states import State
 import bot_profiles
 import manager_brain as brain
 import manager_comments as comments
 import manager_store as store
 
 PULL = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)', re.I)
-BUSY = ('Working', 'Needs you')
+BUSY = (State.WORKING, State.NEEDS_YOU)
 # Only these authors' branches start an agent unattended; others could plant instructions or agent hooks.
 TRUSTED = ('OWNER', 'MEMBER', 'COLLABORATOR')
 RULES = ('Submit exactly one GitHub review with the COMMENT event: attach an inline comment to the changed line for '
@@ -251,7 +252,7 @@ def _finish(bridge, rows, transaction, me, now):
         # Skip requests started this poll: the snapshot predates a reopen of their workstream.
         if state is None or state in BUSY or requested == now:
             continue
-        if state == 'Done':
+        if state == State.DONE:
             # The user closed it. A new request reopens it.
             with transaction(bridge) as db:
                 db.execute('UPDATE review_requests SET closed=1 WHERE url=?', (url,))
