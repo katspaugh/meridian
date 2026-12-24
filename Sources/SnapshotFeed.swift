@@ -136,10 +136,9 @@ import Foundation
     /// The loop's Manager refresh: `manager-state` only while watch is down. Returns whether a state came that the
     /// loop has not acted on yet.
     func refreshManager() async -> Bool {
-        if isLive { return manager.takeNewState() }
-        let refreshed = await manager.refresh()
-        _ = manager.takeNewState()
-        return refreshed
+        if !isLive { await manager.refresh() }
+        // A snapshot that came during the refresh counts as well, even when it kept the refresh's answer out.
+        return manager.takeNewState()
     }
 
     func receive(_ data: Data, from source: Int) {
@@ -182,9 +181,12 @@ import Foundation
         case "snapshot":
             guard line.version == Self.version, let rows = line.streams, let built = line.built else { return }
             store.apply(rows, built: built)
-            if let state = line.manager { manager.apply(state, built: built) }
+            if let state = line.manager { manager.apply(state, built: built, fromFeed: true) } else { manager.feedStateMissing() }
             isLive = true
             delay = 1
+        case "alive":
+            // After a build that found nothing new, watch says when it was built.
+            if isLive, let built = line.built { manager.confirm(built: built) }
         case "error":
             if line.source == "manager" {
                 manager.showError(line.message ?? "")
@@ -192,7 +194,7 @@ import Foundation
                 store.showError(line.message ?? "")
             }
         default:
-            break  // "alive", or a line from a newer watch.
+            break  // A line from a newer watch.
         }
     }
 

@@ -5,10 +5,13 @@ the terminal socket folder. When one changed, or REBUILD seconds passed, it buil
 Manager state from the same rows. It writes one JSON object per line to stdout:
 
     {"type": "snapshot", "version": 1, "built": T, "streams": [...], "manager": {...}}   when the content changed
+    {"type": "alive", "built": T}                                    after a build that found the content unchanged
     {"type": "alive"}                                                                    at least every ALIVE seconds
     {"type": "error", "source": "streams" | "manager", "message": "..."}                 and it keeps going
 
-`built` is the time before the build read anything, so everything in the snapshot is at least that new.
+`built` is the time before the build read anything, so everything in the snapshot is at least that new. An alive line
+with `built` says the last snapshot is still current at that time: the app starts a bot that is still due after its
+last run only in a state built after the run ended, so it needs to hear that nothing changed.
 
 The signals are taken before each build. A change that lands during a build shows on the next look, so it leads to
 exactly one more build however many changes came meanwhile.
@@ -87,6 +90,8 @@ class Watch:
         if content != self.sent:
             self.sent = content
             self.emit(dict(type="snapshot", version=VERSION, built=built, streams=rows, manager=manager))
+        else:
+            self.emit(dict(type="alive", built=built))
 
     def renew(self, started):
         """Keep blocked-task reminders fresh while nothing changes. Written through the connection that reads

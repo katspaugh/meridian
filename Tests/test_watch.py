@@ -201,6 +201,18 @@ class WatchTests(Fixture):
         self.assertEqual(len(builds), 2)
         self.assertEqual(self.snapshots(out)[-1]["streams"][0]["detail"], "Step 4")
 
+    def test_unchanged_build_says_when_it_was_built(self):
+        """The app starts a bot that stays due, a failed one say, only in a state built after its last run ended."""
+        watcher, out = self.watcher()
+        watcher.loop(iterations=4)
+        first, = self.snapshots(out)
+        watcher.loop(iterations=int(2 * watch.REBUILD / watch.POLL) + 1)
+        self.assertEqual(len(self.snapshots(out)), 1)
+        confirmed = [line["built"] for line in self.lines(out) if line["type"] == "alive" and "built" in line]
+        self.assertGreaterEqual(len(confirmed), 2)
+        self.assertGreater(confirmed[-1], confirmed[0])
+        self.assertGreater(confirmed[0], first["built"])
+
     def test_alive_line_when_idle(self):
         watcher, out = self.watcher()
         watcher.loop(iterations=1)
@@ -226,7 +238,7 @@ class WatchTests(Fixture):
             watcher.loop(iterations=1)
         watcher.sleep(watch.REBUILD)
         watcher.loop(iterations=1)
-        lines = self.lines(out)
+        lines = [line for line in self.lines(out) if line["type"] != "alive"]
         self.assertEqual([(line["type"], line.get("source"), line.get("message")) for line in lines],
                          [("snapshot", None, None), ("error", "streams", "Dolt is busy"), ("snapshot", None, None),
                           ("error", "manager", "bad bot"), ("snapshot", None, None), ("snapshot", None, None)])

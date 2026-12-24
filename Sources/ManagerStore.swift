@@ -25,6 +25,8 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
     private var takenBuilt = -Double.infinity
     /// When each bot's last run here ended. A state built before then may still call it due.
     private var finished = [String: Double]()
+    /// The shown state is watch's latest, so watch's word that a later build found it unchanged makes it that new.
+    private var shownFromFeed = false
     private let run: ([String]) async throws -> Data
     private let clock: () -> Double
     /// Set while watch pushes states, so a scheduled run need not ask for one.
@@ -41,7 +43,7 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
         let built = clock()
         do {
             let data = try await run(["manager-state"])
-            return apply(try JSONDecoder().decode(ManagerState.self, from: data), built: built)
+            return apply(try JSONDecoder().decode(ManagerState.self, from: data), built: built, fromFeed: false)
         } catch {
             if built >= stateBuilt { loadError = error.localizedDescription }
             return false
@@ -49,14 +51,25 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
     }
 
     /// Shows a state built at `built`, unless a newer one is shown. Returns whether it was shown.
-    @discardableResult func apply(_ loaded: ManagerState, built: Double) -> Bool {
+    @discardableResult func apply(_ loaded: ManagerState, built: Double, fromFeed: Bool) -> Bool {
         // A time in the future is from before the clock was set back.
         guard built >= stateBuilt || stateBuilt > clock() else { return false }
         stateBuilt = built
+        shownFromFeed = fromFeed
         loadError = nil
         state = loaded
         return true
     }
+
+    /// watch built the state again at `built` and found it unchanged. The shown state is then as new as that build,
+    /// so a bot that is still due after its last run, say a failed one, is started again, as when every loop asked.
+    func confirm(built: Double) {
+        guard shownFromFeed, built > stateBuilt || stateBuilt > clock() else { return }
+        stateBuilt = built
+    }
+
+    /// watch sent a snapshot without a Manager state: the shown one is no longer its latest.
+    func feedStateMissing() { shownFromFeed = false }
 
     /// An error from watch, shown like a failed manager-state call until a state comes again.
     func showError(_ message: String) { loadError = message }
