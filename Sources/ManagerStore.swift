@@ -11,7 +11,10 @@ struct SoulBot: Decodable, Identifiable {
     let errors, streams: [String]
 }
 
-struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale, sweepDue: Bool; let briefing: String; let briefingTime: Double?; let asks: [ManagerAsk]; let events: [ManagerEvent]; let chat: [ManagerChatMessage]; let unseen: Int; let messages: [ManagerMessage]; let unread: Int; let commentErrors: [String]? }
+struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale, sweepDue: Bool; let briefing: String; let briefingTime: Double?; let asks: [ManagerAsk]; let events: [ManagerEvent]; let chat: [ManagerChatMessage]; let unseen: Int; let messages: [ManagerMessage]; let unread: Int; let commentErrors: [String]?
+    /// Lead's ledger. Nil from a bridge that has none yet; the panel then shows question cards.
+    var commitments: [LeadCommitment]? = nil
+}
 
 @MainActor final class ManagerStore: ObservableObject {
     @Published var state: ManagerState?
@@ -20,13 +23,18 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
     @Published private(set) var failures: [String: String] = [:]
     @Published private(set) var pendingEnabled: [String: Bool] = [:]
     private var refreshID = 0
+    private let bridge: ([String]) async throws -> Data
+
+    init(bridge: @escaping ([String]) async throws -> Data = { try await Bridge.run($0) }) {
+        self.bridge = bridge
+    }
 
     /// Returns whether a fresh state was loaded; on failure the previous state stays.
     @discardableResult func refresh() async -> Bool {
         refreshID += 1
         let id = refreshID
         do {
-            let data = try await Bridge.run(["manager-state"])
+            let data = try await bridge(["manager-state"])
             let loaded = try JSONDecoder().decode(ManagerState.self, from: data)
             guard id == refreshID else { return false }
             loadError = nil
@@ -43,7 +51,7 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
         failures[bot] = nil
         defer { running.remove(bot) }
         do {
-            _ = try await Bridge.run(["bot-run", bot, manual ? "manual" : "scheduled"] + (terminal.map { [$0] } ?? []))
+            _ = try await bridge(["bot-run", bot, manual ? "manual" : "scheduled"] + (terminal.map { [$0] } ?? []))
         } catch { failures[bot] = error.localizedDescription }
         await refresh()
     }
@@ -53,11 +61,21 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
         pendingEnabled[bot] = enabled
         defer { pendingEnabled[bot] = nil }
         do {
-            _ = try await Bridge.run(["bot-pause", bot, enabled ? "0" : "1"])
+            _ = try await bridge(["bot-pause", bot, enabled ? "0" : "1"])
             failures[bot] = nil
         } catch { failures[bot] = error.localizedDescription }
         await refresh()
     }
+
+    /// Takes a commitment from Lead, gives it back or drops it.
+    func setHolder(_ holder: LeadHolder, for stream: String) async {
+        do {
+            _ = try await bridge(["lead-holder", stream, holder.rawValue])
+            failures["manager"] = nil
+        } catch { failures["manager"] = error.localizedDescription }
+        await refresh()
+    }
+
     func markSeen(_ bot: String, events: [ManagerEvent]) async {
         let ids = events.filter { $0.bot == bot && !$0.seen }.map { String($0.id) }
         if !ids.isEmpty { await run(["manager-seen"] + ids) }
@@ -67,7 +85,7 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
 
     func act(_ message: ManagerMessage, _ action: String, index: Int? = nil) async -> Bool {
         let args = ["manager-message", String(message.id), String(message.revision), action] + (index.map { [String($0)] } ?? [])
-        let data = try? await Bridge.run(args)
+        let data = try? await bridge(args)
         await refresh()
         return data.flatMap { try? JSONDecoder().decode(ManagerActionResult.self, from: $0) }?.ok == true
     }
@@ -75,7 +93,7 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
     func readAsk(_ ask: ManagerAsk) async { await run(["manager-ask-seen", String(ask.id)]) }
 
     private func run(_ args: [String]) async {
-        _ = try? await Bridge.run(args)
+        _ = try? await bridge(args)
         await refresh()
     }
 }
