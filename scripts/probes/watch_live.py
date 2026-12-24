@@ -73,12 +73,30 @@ def terminal_row(message):
     return None, None
 
 
-def report(name, started, finished, arrived, wall, message):
+class Committed:
+    """Notes when a write becomes visible to a reader other than the writer, by looking every 5 ms."""
+    def __init__(self, check):
+        self.at = None
+        self.done = threading.Event()
+        threading.Thread(target=self.poll, args=(check,), daemon=True).start()
+
+    def poll(self, check):
+        while not self.done.is_set():
+            if check():
+                self.at = time.monotonic()
+                return
+            time.sleep(0.005)
+
+
+def report(name, started, finished, committed, arrived, wall, message):
+    committed.done.set()
     read = wall - message["built"]
-    print(f"{name}: command {finished - started:.2f} s; in a snapshot {arrived - finished:.2f} s after it exited "
-          f"({arrived - started:.2f} s after it started); that snapshot's build took {read:.2f} s; "
-          f"limit 1 s + one build = {1 + read:.2f} s: {'PASS' if arrived - finished <= 1 + read else 'FAIL'}")
-    return arrived - finished <= 1 + read
+    latency = arrived - committed.at
+    ok = latency <= 1 + read
+    print(f"{name}: command ran {finished - started:.2f} s, its write was visible {committed.at - started:.2f} s "
+          f"after it started; in a snapshot {latency:.2f} s after the write; that snapshot's build took {read:.2f} s; "
+          f"limit 1 s + one build = {1 + read:.2f} s: {'PASS' if ok else 'FAIL'}")
+    return ok
 
 
 def alive(pid):
@@ -155,21 +173,29 @@ def main(home):
         print(f"workstream {stream['id']}: terminal {TERMINAL} registered")
 
         event = json.dumps(dict(hook_event_name="UserPromptSubmit", session_id=SESSION, prompt="Probe prompt", cwd=stream["folder"]))
+        reader = sqlite3.connect(home / "activity.sqlite", timeout=10, check_same_thread=False)
+        committed = Committed(lambda: reader.execute("SELECT state FROM activity WHERE id=?", (TERMINAL,)).fetchone()
+                              == ("Working",))
         started = time.monotonic()
         subprocess.run([sys.executable, str(STREAMS), "hook", TERMINAL, SESSION], input=event, text=True, env=env,
                        capture_output=True, check=True)
         finished = time.monotonic()
         found = watch.until(lambda m: (terminal_row(m)[1] or {}).get("state") == "Working")
-        ok &= report("hook write (UserPromptSubmit -> Working)", started, finished, *found)
+        ok &= report("hook write (UserPromptSubmit -> Working)", started, finished, committed, *found)
 
         title = f"Watch probe {int(time.time())}"
         beads = dict(env, HOME=str(home), BEADS_DIR=str(home / ".beads"))
         time.sleep(2)
+        sys.path.insert(0, str(STREAMS.parent))
+        import beads as beads_store
+        before = beads_store.signature(home / ".beads")
+        # bd's commit rewrites Dolt's manifest, which changes the store's signature.
+        committed = Committed(lambda: beads_store.signature(home / ".beads") != before)
         started = time.monotonic()
         subprocess.run(["bd", "update", stream["id"], "--title", title], env=beads, cwd=home, capture_output=True, check=True)
         finished = time.monotonic()
         found = watch.until(lambda m: any(row["id"] == stream["id"] and row["title"] == title for row in m.get("streams") or []))
-        ok &= report("bd write (bd update --title)", started, finished, *found)
+        ok &= report("bd write (bd update --title)", started, finished, committed, *found)
         print("watch exit status after stdin closed:", watch.stop())
         with db:
             db.execute("DELETE FROM workstream_terminals WHERE id=?", (TERMINAL,))
