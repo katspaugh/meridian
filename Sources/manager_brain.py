@@ -69,9 +69,14 @@ def notes(root):
         return ""
 
 
+def note_line(text):
+    """A note as one line without its bullet, which the file adds."""
+    return re.sub(r"^[-*] ", "", " ".join(str(text).split()))
+
+
 def remember(root, items):
     """Add each item to the notes as one line, unless it is there already. Returns the lines added."""
-    lines = [" ".join(str(item).split()) for item in items]
+    lines = [note_line(item) for item in items]
     if not any(lines):
         return []
     _manager(root).mkdir(parents=True, exist_ok=True)
@@ -81,7 +86,7 @@ def remember(root, items):
         f.seek(0)
         current = f.read()
         # The owner may edit the file by hand, with other bullets or without a final newline.
-        known = {re.sub(r"^[-*] ", "", " ".join(line.split())) for line in current.splitlines()}
+        known = {note_line(line) for line in current.splitlines()}
         added = [line for line in dict.fromkeys(lines) if line and line not in known]
         if added:
             f.write(("\n" if current and not current.endswith("\n") else "") + "".join(f"- {line}\n" for line in added))

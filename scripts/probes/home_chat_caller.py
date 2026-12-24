@@ -4,15 +4,16 @@
 Usage: home_chat_caller.py [--claude]
 The bridge itself opens Home Chat and a workstream, as the app's buttons do, with a stand-in for the claude CLI that
 runs the bridge as an agent's shell would. Home Chat must be accepted. The workstream, which Home Chat itself starts,
-and a plain shell must be refused, with MERIDIAN_TERMINAL unset or forged.
+and a plain shell must be refused, with MERIDIAN_TERMINAL unset or forged. The saved line must then be in the prompt
+that the CLI receives from a real sweep, and in the state the app reads.
 --claude runs the signed-in Claude Code CLI in Home Chat instead, once, and tells it a lasting preference in plain
 words: only the guide says what to do with it. This uses the owner's subscription.
 Needs dtach and bd: PATH, or else the installed app's Helpers. The owner's data is never opened.
 """
+import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,11 @@ RULE = "Never post empty reviews."
 SAY = "From now on, never post a review that has nothing to say. That goes for every project."
 
 AGENT = """#!/bin/sh
+if [ "$1" = -p ]; then
+    cat >"$OUT/sweep-prompt"
+    echo '{"result": "{\\"summary\\": \\"\\", \\"briefing\\": \\"All quiet.\\", \\"actions\\": []}"}'
+    exit
+fi
 # Only a workstream's terminal has this set before the script clears it.
 if [ -n "$MERIDIAN_TERMINAL" ]; then
     sh -c 'env -u MERIDIAN_TERMINAL -u MERIDIAN_ISSUE "$PY" "$BRIDGE" lead-remember "From an agent."; :' >"$OUT/unset" 2>&1
@@ -37,6 +43,8 @@ elif [ -n "$REAL_CLAUDE" ]; then
 else
     sh -c '"$PY" "$BRIDGE" lead-remember "$RULE"; :' >"$OUT/home" 2>&1
     sh -c '"$PY" "$BRIDGE" lead-remember "$RULE"; :' >"$OUT/again" 2>&1
+    sh -c '"$PY" "$BRIDGE" lead-remember "$LONG"; :' >"$OUT/500" 2>&1
+    sh -c '"$PY" "$BRIDGE" lead-remember "${LONG}x"; :' >"$OUT/501" 2>&1
     pid=$$; while [ "$pid" -gt 1 ]; do ps -o pid=,ppid=,comm= -p "$pid"; pid=$(ps -o ppid= -p "$pid" | tr -d ' '); done >"$OUT/home-chain"
     id=$("$PY" "$BRIDGE" create "Agent" "$WORK" "" claude 2>"$OUT/create") && "$PY" "$BRIDGE" open "$id" >"$OUT/open" 2>&1
     echo "$id" >"$OUT/stream"
@@ -76,7 +84,7 @@ def main(real):
     (tools / "claude").chmod(0o755)
     for name in [n for n in os.environ if n.startswith("MERIDIAN_")]:
         del os.environ[name]  # This shell may belong to a workstream whose variables name the owner's data.
-    os.environ.update(MERIDIAN_HOME=str(home), BEADS_DIR=str(home / ".beads"), OUT=str(out), WORK=str(work), RULE=RULE,
+    os.environ.update(MERIDIAN_HOME=str(home), BEADS_DIR=str(home / ".beads"), OUT=str(out), WORK=str(work), RULE=RULE, LONG="x" * 500,
                       SAY=SAY, PY=sys.executable, BRIDGE=str(sources / "streams.py"), REAL_CLAUDE=claude if real else "",
                       PATH=os.pathsep.join([str(tools), os.environ["PATH"], HELPERS]))
     if not real:
@@ -85,6 +93,8 @@ def main(real):
     import streams
     if streams.ROOT != home:
         sys.exit(f"The bridge would use {streams.ROOT}, not the scratch folder. Nothing was started.")
+    if streams.TERMINALS.exists():  # Its name comes from ROOT, so a new scratch folder has none. The cleanup empties it.
+        sys.exit(f"{streams.TERMINALS} is already in use. Nothing was started.")
     os.environ["COMMAND"] = streams.bridge_command()
 
     def bridge(*args):
@@ -115,13 +125,19 @@ def main(real):
             plain = bridge("lead-remember", "From a shell.")
             check("a shell outside any terminal is refused", plain.returncode == 1 and plain.stderr.strip() == REFUSED,
                   plain.stderr.strip())
-            check("notes.md holds the one line", notes() == f"- {RULE}\n", repr(notes()))
+            check("a line of 500 characters is saved", read("500") == "Saved: " + "x" * 500, f"{len(read('500'))} characters")
+            check("a line of 501 characters is refused", read("501") == "Save one line of at most 500 characters.", read("501"))
+            check("notes.md holds each line once", notes() == f"- {RULE}\n- {'x' * 500}\n", repr(notes()[:40]))
+            sweep = bridge("manager-sweep")
+            check("the CLI got the line once in a sweep's prompt", read("sweep-prompt").count(RULE) == 1, sweep.stderr.strip())
+            print("--- from that prompt\n" + "\n".join(line[:80] for line in read("sweep-prompt").splitlines()
+                                                       if line.startswith(("# Your notes", "- " + RULE, "- xxx"))))
             print("--- Home Chat's processes, up to launchd\n" + read("home-chain"))
             print("--- the workstream's processes, up to launchd\n" + read("agent-chain"))
-        db = sqlite3.connect(home / "activity.sqlite")
-        events = db.execute("SELECT trigger,verdict,summary FROM manager_events").fetchall()
-        db.close()
-        check("activity shows it once", [e[:2] for e in events] == [("lead", "remembered")], repr(events))
+        state = json.loads(bridge("manager-state").stdout)
+        saved = [e["summary"] for e in state["events"] if (e["bot"], e["trigger"], e["verdict"]) == ("manager", "lead", "remembered")]
+        check("the app's state shows each saved line once under Lead's activity",
+              sorted(saved) == sorted("Remembered: " + line[2:] for line in notes().splitlines()), repr([e[:90] for e in saved]))
     finally:
         # Only sessions in the scratch folder's own socket directory.
         for path in list(streams.TERMINALS.glob("*")):

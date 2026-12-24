@@ -1,5 +1,6 @@
 """Standing instructions that Home Chat saves for Lead, and who may save them; never start a real agent."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -102,6 +104,39 @@ class LeadNotesTests(unittest.TestCase):
         self.remember()
         event, = self.events()
         self.assertEqual((event["bot"], event["verdict"], event["summary"]), ("manager", "remembered", "Remembered: " + RULE))
+
+    def test_a_failed_activity_or_file_write_can_be_retried(self):
+        store = streams.manager_store
+        for owner, name in ((store, "record_event"), (brain, "remember")):
+            with self.subTest(name):
+                line = "Retry after " + name
+                with patch.object(owner, name, side_effect=OSError("disk full")), self.assertRaises(OSError):
+                    self.remember(line)
+                self.assertNotIn(line, brain.notes(self.root))
+                self.assertEqual(self.remember(line), "Saved: " + line)
+                self.assertEqual(self.remember(line), "Already saved: " + line)
+                self.assertEqual(brain.notes(self.root).count(line), 1)
+                self.assertEqual([e["summary"] for e in self.events()].count("Remembered: " + line), 1)
+
+    def test_a_save_waits_for_another_and_sees_its_line(self):
+        self.notes.parent.mkdir()
+        added = []
+        save = threading.Thread(target=lambda: added.append(brain.remember(self.root, [RULE])))
+        with self.notes.open("a", encoding="utf-8") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            save.start()
+            save.join(0.3)
+            self.assertTrue(save.is_alive())
+            other.write(f"- {RULE}\n")
+        save.join(10)
+        self.assertEqual(added, [[]])
+        self.assertEqual(self.notes.read_text(encoding="utf-8"), f"- {RULE}\n")
+
+    def test_a_line_given_as_a_bullet_is_the_same_line(self):
+        self.remember()
+        self.assertEqual(self.remember("- " + RULE), "Already saved: " + RULE)
+        self.assertEqual(self.remember("* Keep it short."), "Saved: Keep it short.")
+        self.assertEqual(self.notes.read_text(encoding="utf-8"), f"- {RULE}\n- Keep it short.\n")
 
     def test_only_one_line_of_500_characters_is_saved(self):
         for text in ("", "  \n", "x" * 501, "One.\nTwo.", "One.\rTwo."):

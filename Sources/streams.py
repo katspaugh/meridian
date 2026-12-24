@@ -2022,13 +2022,15 @@ def lead_remember(text):
     """Keep one standing instruction from the owner in the notes that every assessment reads."""
     if not (called_by_app() or called_by_home_chat()):
         raise ValueError(HOME_CHAT_ONLY)
-    line = " ".join(text.split())
+    line = manager.brain.note_line(text)
     if not line or len(text.strip().splitlines()) > 1 or len(line) > 500:
         raise ValueError("Save one line of at most 500 characters.")
-    if not manager.brain.remember(ROOT, [line]):
-        return "Already saved: " + line
     with database() as db:
+        # The event goes first: if either write fails, neither is kept and the same line can be saved again.
         manager_store.record_event(db, "", "", "lead", "remembered", "Remembered: " + line)
+        if not manager.brain.remember(ROOT, [line]):
+            db.rollback()
+            return "Already saved: " + line
     return "Saved: " + line
 
 
