@@ -228,6 +228,61 @@ fn a_view_attaches_while_a_paste_waits_for_a_program_that_does_not_read() {
     second.until("30 100", 10);
 }
 
+/// The host's CPU time in seconds, as ps reports it.
+fn cpu_seconds(pid: i32) -> f64 {
+    let out = Command::new("/bin/ps")
+        .args(["-o", "time=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().split(':').fold(0.0, |total, part| {
+        total * 60.0 + part.parse::<f64>().unwrap_or(0.0)
+    })
+}
+
+#[test]
+fn a_paste_from_a_client_that_ended_waits_without_spinning() {
+    let dir = Dir::new();
+    start(
+        &dir,
+        "stty raw -echo; touch ready; while [ ! -e go ]; do sleep 0.05; done; head -c 70000 > pasted; echo PASTED; exec cat",
+    );
+    let host = dir.pid("host.pid");
+    wait_for(|| dir.file("ready").exists(), 5, "raw mode");
+    // More than the program's input holds, so some waits with the client, which then ends.
+    let mut paste = Command::new(HOST)
+        .arg("-p")
+        .arg(dir.socket())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    paste
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&vec![b'y'; 70000])
+        .unwrap();
+    assert!(paste.wait().unwrap().success());
+    std::thread::sleep(Duration::from_millis(300));
+    let before = cpu_seconds(host);
+    std::thread::sleep(Duration::from_secs(1));
+    let used = cpu_seconds(host) - before;
+    assert!(
+        used < 0.2,
+        "the host used {used:.2} s of CPU in a second while the paste waited"
+    );
+    fs::write(dir.file("go"), b"").unwrap();
+    wait_for(
+        || {
+            fs::metadata(dir.file("pasted"))
+                .map(|m| m.len() == 70000)
+                .unwrap_or(false)
+        },
+        10,
+        "the whole paste",
+    );
+}
+
 #[test]
 fn a_large_paste_arrives_whole() {
     paste_to(HOST, &Dir::new(), HOST, true);

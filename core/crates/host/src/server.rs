@@ -249,7 +249,8 @@ impl Server {
             let reading: Vec<bool> = self
                 .views
                 .iter()
-                .map(|v| v.waiting.len() < VIEW_BACKLOG)
+                // A closed view is at its end: reading it again would wake the loop at once, every time.
+                .map(|v| !v.closed && v.waiting.len() < VIEW_BACKLOG)
                 .collect();
             for (v, &read) in self.views.iter().zip(&reading) {
                 let wants_out = !v.output.is_empty() || v.state == State::Behind;
@@ -429,6 +430,7 @@ impl Server {
     fn handle_packets(&mut self) {
         for i in 0..self.views.len() {
             let mut at = 0;
+            let mut failed = false;
             while self.replace_request.is_none() && self.views[i].input.len() - at >= packet::SIZE {
                 let p: [u8; packet::SIZE] = self.views[i].input[at..at + packet::SIZE]
                     .try_into()
@@ -458,6 +460,7 @@ impl Server {
                         });
                         if shown.is_err() {
                             self.views[i].close();
+                            failed = true;
                             break;
                         }
                     }
@@ -479,7 +482,7 @@ impl Server {
                 }
             }
             let v = &mut self.views[i];
-            if v.closed {
+            if failed {
                 v.input.clear();
             } else {
                 v.input.drain(..at);
@@ -525,7 +528,7 @@ impl Server {
                     && p.revents & libc::POLLOUT != 0
                     && self.send_screen(i, true).is_err()
                 {
-                    self.views[i].closed = true;
+                    self.views[i].close();
                 }
             }
             let v = &mut self.views[i];
