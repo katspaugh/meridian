@@ -80,11 +80,13 @@ pub struct View {
     pub output: Queue,
     /// The view has closed its side; it is dropped once its packets are handled.
     pub closed: bool,
+    /// The path of a replacement binary as it arrives.
+    pub replace_path: Vec<u8>,
 }
 
 impl View {
     pub fn new(io: UnixStream, state: State) -> View {
-        View { io, state, input: Vec::new(), output: Queue::default(), closed: false }
+        View { io, state, input: Vec::new(), output: Queue::default(), closed: false, replace_path: Vec::new() }
     }
 }
 
@@ -98,6 +100,8 @@ pub struct Server {
     pub inode: (u64, u64),
     pub views: Vec<View>,
     pub to_program: Queue,
+    /// The view that asked for a replacement, and the binary.
+    pub replace_request: Option<(usize, PathBuf)>,
     last_output: Instant,
     compressed: bool,
 }
@@ -127,7 +131,7 @@ pub fn catch_signals() -> io::Result<OwnedFd> {
         for s in [libc::SIGHUP, libc::SIGPIPE, libc::SIGTTIN, libc::SIGTTOU, libc::SIGXFSZ] {
             libc::signal(s, libc::SIG_IGN);
         }
-        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGCHLD, libc::SIGUSR1] {
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGCHLD] {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = on_signal as *const () as usize;
             action.sa_flags = libc::SA_RESTART;
@@ -148,15 +152,19 @@ pub enum End {
     Program,
     /// SIGTERM or SIGINT.
     Terminated,
-    /// SIGUSR1 or a replace request: hand everything to a newer binary.
+    /// A view asked for a replacement: hand everything to that binary.
     Replace,
 }
 
 impl Server {
     pub fn new(screen: Screen, master: OwnedFd, pid: i32, listener: UnixListener, path: PathBuf) -> Server {
+        let inode = inode(&path);
+        Server::with_inode(screen, master, pid, listener, path, inode)
+    }
+
+    pub fn with_inode(screen: Screen, master: OwnedFd, pid: i32, listener: UnixListener, path: PathBuf, inode: (u64, u64)) -> Server {
         pty::set_nonblocking(master.as_raw_fd());
         let _ = listener.set_nonblocking(true);
-        let inode = inode(&path);
         Server {
             screen,
             master,
@@ -166,6 +174,7 @@ impl Server {
             inode,
             views: Vec::new(),
             to_program: Queue::default(),
+            replace_request: None,
             last_output: Instant::now(),
             compressed: false,
         }
@@ -211,11 +220,6 @@ impl Server {
                 for &s in &got[..n.max(0) as usize] {
                     match s as i32 {
                         libc::SIGTERM | libc::SIGINT => return Ok(self.terminate()),
-                        libc::SIGUSR1 => {
-                            if self.can_replace() {
-                                return Ok(End::Replace);
-                            }
-                        }
                         _ => {}
                     }
                 }
@@ -236,6 +240,10 @@ impl Server {
                 }
             }
             self.handle_packets()?;
+            if self.replace_request.is_some() {
+                // The views keep their place in the list: the request names one of them.
+                return Ok(End::Replace);
+            }
             self.views.retain(|v| !v.closed);
             self.write_views();
             self.write_program();
@@ -325,7 +333,7 @@ impl Server {
     fn handle_packets(&mut self) -> Result<()> {
         for i in 0..self.views.len() {
             let mut at = 0;
-            while self.views[i].input.len() - at >= packet::SIZE {
+            while self.replace_request.is_none() && self.views[i].input.len() - at >= packet::SIZE {
                 let p: [u8; packet::SIZE] = self.views[i].input[at..at + packet::SIZE].try_into().unwrap();
                 at += packet::SIZE;
                 match packet::parse(&p) {
@@ -345,6 +353,12 @@ impl Server {
                         if self.views[i].state == State::Idle {
                             self.views[i].output.push(packet::HELLO_ANSWER);
                         }
+                    }
+                    Packet::ReplacePath(bytes) => self.views[i].replace_path.extend_from_slice(bytes),
+                    Packet::ReplaceNow => {
+                        use std::os::unix::ffi::OsStrExt;
+                        let path = std::mem::take(&mut self.views[i].replace_path);
+                        self.replace_request = Some((i, PathBuf::from(std::ffi::OsStr::from_bytes(&path))));
                     }
                     Packet::Other => {}
                 }
@@ -416,11 +430,6 @@ impl Server {
                 break;
             }
         }
-    }
-
-    /// A replacement must not cut a packet or lose input: it waits until nothing is half done.
-    fn can_replace(&self) -> bool {
-        self.to_program.is_empty() && self.views.iter().all(|v| v.input.is_empty() && v.state != State::Waiting)
     }
 
     /// The program ended: pass on what it printed last, close the views, remove the socket.
@@ -540,11 +549,9 @@ pub fn serve(server: &mut Server, signals: &OwnedFd) {
     loop {
         match server.run(signals) {
             Ok(End::Replace) => {
-                if let Err(e) = crate::replace::hand_over(server) {
-                    // The replacement failed: this host goes on.
-                    let _ = e;
-                    continue;
-                }
+                // Returns only when the binary could not be started: this host goes on.
+                crate::replace::hand_over(server);
+                server.views.retain(|v| !v.closed);
             }
             Ok(End::Program) | Ok(End::Terminated) => break,
             Err(_) => {

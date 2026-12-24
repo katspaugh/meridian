@@ -11,6 +11,10 @@ pub const WINCH: u8 = 3;
 pub const REDRAW: u8 = 4;
 /// Not dtach's: a connection that is not attached asks whether this is a meridian-host. dtach ignores it.
 pub const HELLO: u8 = 16;
+/// Not dtach's: up to eight bytes of the path of a binary to replace this host with.
+pub const REPLACE_PATH: u8 = 17;
+/// Not dtach's: replace this host with the binary whose path came before.
+pub const REPLACE_NOW: u8 = 18;
 
 /// dtach's redraw methods, sent as the length of a redraw packet.
 pub const REDRAW_WINCH: u8 = 3;
@@ -31,6 +35,8 @@ pub enum Packet<'a> {
     Winch(Size),
     Redraw(Size),
     Hello,
+    ReplacePath(&'a [u8]),
+    ReplaceNow,
     Other,
 }
 
@@ -45,6 +51,8 @@ pub fn parse(p: &[u8]) -> Packet<'_> {
         WINCH => Packet::Winch(size()),
         REDRAW => Packet::Redraw(size()),
         HELLO => Packet::Hello,
+        REPLACE_PATH => Packet::ReplacePath(&p[2..2 + (p[1] as usize).min(8)]),
+        REPLACE_NOW => Packet::ReplaceNow,
         _ => Packet::Other,
     }
 }
