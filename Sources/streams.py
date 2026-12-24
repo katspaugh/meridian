@@ -1198,6 +1198,7 @@ def agy_event(event, result=...):
         result = agy_gate(event)
     held = result is not None
     if not key or not launch or not isinstance(conversation, str) or not conversation:
+        event_log.noted(skipped="event")
         return result
     # A subagent's events belong to its own conversation; the terminal follows the one the owner talks to.
     if (event.get("rootConversationId") or conversation) != conversation:
@@ -1208,6 +1209,7 @@ def agy_event(event, result=...):
         # Another process, a terminal that has since become a shell, or an agy run nested inside this one, which
         # inherits the launch token: agy runs its hooks as direct children, so only the started process counts.
         if not row or row[1] is not None and row[1] != os.getppid():
+            event_log.noted(skipped="event")
             return result
         turns = row[0]
         # The conversation the process runs now, also after the owner starts a new one in it.
@@ -1269,7 +1271,9 @@ def agy_event(event, result=...):
             with database() as db:
                 rules = scoped_rules.handoff_rules(ROOT, db, key, conversation, detail) if current(db) else ""
                 if rules:
-                    agy_session.show(db, key, State.WORKING, "Checking the project's handoff rules.")
+                    checking = State.WORKING, "Checking the project's handoff rules."
+                    agy_session.show(db, key, *checking)
+                    event_log.decided(*checking)  # Not the rules: they are a file's text, and no state depends on them.
                     return {"decision": "continue", "reason": rules}
         except Exception as error:
             trace.record(f"handoff rules failed type={type(error).__name__}")  # The handoff itself still counts.
@@ -1279,6 +1283,7 @@ def agy_event(event, result=...):
     with database() as db:
         # The terminal may have been relaunched, or have started its next turn, while the handoff was captured.
         if not current(db):
+            event_log.noted(skipped="turn")
             return {}
         db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
         agy_session.show(db, key, state, detail, conversation)

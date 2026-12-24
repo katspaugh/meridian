@@ -322,12 +322,15 @@ fn message(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64(),
+        seconds: None,
         provider: Provider::Claude,
         terminal: key.to_owned(),
         session: Some(session.to_owned()),
         event: Value::Object(event),
         decision,
         handoff: None,
+        skipped: None,
+        untrusted: false,
         before: None,
         after: None,
         failed: None,

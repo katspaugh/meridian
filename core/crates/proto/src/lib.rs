@@ -5,7 +5,7 @@
 pub mod event;
 pub mod state;
 
-pub use event::{Activity, Agent, Decision, Line, Provider, Rows};
+pub use event::{Activity, Agent, Decision, Line, Provider, Rows, Skipped};
 pub use state::{FAMILIES, PullAttention, Reason, ReviewStatus, State};
 
 /// One family of words, as the generator sees it.
