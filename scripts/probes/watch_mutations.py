@@ -56,6 +56,8 @@ M = [(W, '                self.seen, self.rebuilt = current, self.monotonic()\n 
      (S, " and saved.get('question:' + issue['id']) != '1'", '', Q + 'test_second_refresh_writes_nothing'),
      (R, 'WHERE blocker_history.action IS NOT excluded.action', 'WHERE 1 OR blocker_history.action IS NOT excluded.action',
       Q + 'test_second_refresh_writes_nothing'),
+     (G, '    folded = substreams.managed(rows)', '    folded = rows[:] = substreams.managed(rows)',
+      T + 'test_rows_reach_the_app_as_streams_built_them'),
      (G, '    if rows is None:\n        rows = bridge.streams()', '    rows = bridge.streams()',
       T + 'test_manager_state_uses_the_rows_and_still_confirms_a_sweep_under_the_lock')]
 

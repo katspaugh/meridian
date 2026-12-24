@@ -195,6 +195,21 @@ class WatchTests(Fixture):
         self.assertLessEqual(len(builds), 6 + 1, "only the periodic builds ran")
         self.assertEqual(len(self.snapshots(out)), 1)
 
+    def test_rows_reach_the_app_as_streams_built_them(self):
+        """watch derives the Manager state from the same rows before it sends them; that must not change them."""
+        self.issues.append(dict(id="mx-3", title="Sub", status="open", external_ref="https://github.com/o/r/pull/8",
+                                metadata=dict(folder=str(self.root / "work"), provider="claude", parentStream="mx-1")))
+        with streams.database() as db:
+            db.execute("INSERT INTO workstream_terminals VALUES ('mx-3','mx-3','claude','Claude')")
+            db.execute("INSERT INTO activity VALUES ('mx-3','s','Working','Editing',NULL)")
+        watcher, out = self.watcher()
+        watcher.loop(iterations=4)
+        sent = self.snapshots(out)[-1]["streams"]
+        self.assertEqual(sent, json.loads(json.dumps(streams.streams())))
+        sub, = (row for row in sent if row["id"] == "mx-3")
+        self.assertEqual(sub["parentStream"], "mx-1")
+        self.assertNotIn("subStreams", next(row for row in sent if row["id"] == "mx-1"))
+
     def test_snapshot_only_when_changed(self):
         watcher, out = self.watcher()
         watcher.loop(iterations=int(3 * watch.REBUILD / watch.POLL))
