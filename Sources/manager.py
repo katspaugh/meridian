@@ -11,6 +11,7 @@ import unicodedata
 
 import activity_schema
 import agent_navigation
+import event_log
 from generated_states import PullAttention, Reason, ReviewStatus, State
 import manager_brain as brain
 import manager_store as store
@@ -187,7 +188,7 @@ def review(bridge, key, sid, event):
             return status(Outcome(permission({"behavior": "allow"}), State.WORKING, APPROVED), subagent)
         after_approval(bridge, key, "blocked-again", tool, stream)
         return Outcome(RETRY, None, None)
-    with transaction(bridge) as db:
+    with transaction(bridge) as db, event_log.change(bridge, "manager", key, db=db):
         # The boss chose to have the manager review permission prompts only in auto mode.
         if trigger == "permission" and event.get("permission_mode") != "auto":
             return NOTHING

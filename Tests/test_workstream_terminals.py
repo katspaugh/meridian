@@ -1910,12 +1910,12 @@ class RefreshLockTests(unittest.TestCase):
             with self.subTest(name):
                 self.activity("term-1")
                 update("transcript=?", str(transcript))
-                real = streams.mark_vanished
+                real = streams.event_log.change
 
-                def late(*args):
-                    change()
-                    return real(*args)
-                with patch.object(streams, "mark_vanished", late):
+                def late(*args, **options):
+                    change()  # After the rows were read, and before the transaction that marks them.
+                    return real(*args, **options)
+                with patch.object(streams.event_log, "change", late):
                     streams.streams()
                 self.assertEqual(self.state("term-1"), "Working")
                 transcript.unlink(missing_ok=True)

@@ -171,7 +171,7 @@ class TrackerTests(unittest.TestCase):
         threads = {'root': [None, 'idle', 't1', '']}
         cache = {}
         with streams.database() as db:
-            previous = codex_session.observe(self.codex(threads), db, 'term-extra', None, cache)
+            previous = codex_session.observe(self.codex(threads), db, 'term-extra', None, cache, bridge=None)
         self.parent['status'] = 'closed'
         self.assertTrue(streams.streams()[0]['pipeline']['frozen'])
         before = self.run_state()
@@ -187,7 +187,7 @@ class TrackerTests(unittest.TestCase):
                   'https://github.com/o/r/pull/13')
         threads['root'][2:] = ['t2', 'https://github.com/o/r/pull/7']
         with streams.database() as db:
-            previous = codex_session.observe(self.codex(threads), db, 'term-extra', previous, cache)
+            previous = codex_session.observe(self.codex(threads), db, 'term-extra', previous, cache, bridge=None)
             self.assertEqual(db.execute('SELECT count(*) FROM pipeline_docs').fetchone()[0], 0)
         self.assertEqual(self.run_state(), before)
         self.parent['status'] = 'open'
@@ -415,10 +415,10 @@ class TrackerTests(unittest.TestCase):
         self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
         cache = {}
         with streams.database() as db:
-            previous = codex_session.observe(self.codex(threads), db, 'term-extra', None, cache)
+            previous = codex_session.observe(self.codex(threads), db, 'term-extra', None, cache, bridge=None)
             threads['root'][1:] = ['idle', 't1', 'https://github.com/o/r/pull/7']
             threads['child'][1:] = ['idle', 'c1', 'https://github.com/o/r/pull/8']
-            codex_session.observe(self.codex(threads), db, 'term-extra', previous, cache)
+            codex_session.observe(self.codex(threads), db, 'term-extra', previous, cache, bridge=None)
         self.assertEqual(self.run_state()['pr'], 7)
 
     def test_codex_replays_nothing_after_a_restart(self):
@@ -427,12 +427,12 @@ class TrackerTests(unittest.TestCase):
         self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
         cache = {}
         with streams.database() as db:
-            previous = codex_session.observe(self.codex(threads), db, 'term-extra', None, cache)
+            previous = codex_session.observe(self.codex(threads), db, 'term-extra', None, cache, bridge=None)
             self.assertNotIn('pr', self.run_state())
-            previous = codex_session.observe(self.codex(threads), db, 'term-extra', previous, cache)
+            previous = codex_session.observe(self.codex(threads), db, 'term-extra', previous, cache, bridge=None)
             self.assertNotIn('pr', self.run_state())
             threads['root'][2] = 't2'
-            codex_session.observe(self.codex(threads), db, 'term-extra', previous, cache)
+            codex_session.observe(self.codex(threads), db, 'term-extra', previous, cache, bridge=None)
         self.assertEqual(self.run_state()['pr'], 7)
 
 

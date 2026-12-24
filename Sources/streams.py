@@ -797,7 +797,7 @@ def add_terminal(parent, provider, prompt=None):
     except Exception:
         # Keep a successfully started process discoverable even if launch reporting failed.
         if key not in terminals():
-            with database() as db:
+            with event_log.change(sys.modules[__name__], "add-terminal", key) as db:
                 db.execute("DELETE FROM workstream_terminals WHERE id=?", (key,))
                 db.execute("DELETE FROM activity WHERE id=?", (key,))
                 handoff.forget(db, key)
@@ -813,7 +813,7 @@ def mark_terminal_closed(key, restarting=False):
 
 
 def use_shell(key):
-    with database() as db:
+    with event_log.change(sys.modules[__name__], "exit-terminal", key) as db:
         if db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone():
             return False
         db.execute("UPDATE workstream_terminals SET provider='shell',title='Terminal' WHERE id=?", (key,))
@@ -1572,8 +1572,8 @@ def streams(*, created=None, own=None):
                 scanned.rollback()  # watch keeps `own` open: never leave it holding the write lock.
                 raise
         if vanished:
-            mark_vanished(db, vanished)
-            db.commit()
+            with event_log.change(sys.modules[__name__], "vanished", *(row[0] for row in vanished), db=db):
+                mark_vanished(db, vanished)
         for issue in parents.values():
             links.collect(db, issue['id'], issue.get('external_ref') or '')
         db.commit()
@@ -2031,7 +2031,7 @@ def launch(key, *, created=None, host=None):
             env.pop(name, None)
         if provider == "shell":
             shell = os.environ.get("SHELL") or "/bin/zsh"
-            with database() as db:
+            with event_log.change(sys.modules[__name__], "open-terminal", key) as db:
                 db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.READY}','Shell is ready.',NULL)", (key,))
             run([host, "-n", str(TERMINALS/key), "-r", "winch", sys.executable, str(Path(__file__).resolve()), "terminal-run", key, shell, "-l"],
                 cwd=folder, env=env, stdin=subprocess.DEVNULL)
@@ -2039,7 +2039,7 @@ def launch(key, *, created=None, host=None):
         if provider == "codex":
             if not shutil.which("codex") or not folder.is_dir():
                 raise ValueError("Install Codex CLI and check the workstream folder.")
-            with database() as db:
+            with event_log.change(sys.modules[__name__], "open-terminal", key) as db:
                 db.execute(f"INSERT OR IGNORE INTO activity VALUES (?,NULL,'{State.READY}','Opening Codex.',NULL)", (key,))
             # A brand-new build has no tasks yet. Hand off just its metadata to the first
             # Codex process. Questions and Build this read their private prompt from Beads.
@@ -2067,7 +2067,7 @@ def launch(key, *, created=None, host=None):
             # Before the process starts, so a broken hooks file is reported here rather than in the terminal.
             if provider == "agy":
                 agy_session.install_hooks()
-            with database() as db:
+            with event_log.change(sys.modules[__name__], "open-terminal", key) as db:
                 db.execute(f"INSERT OR IGNORE INTO activity VALUES (?,NULL,'{State.READY}',?,NULL)",
                            (key, f"Opening {PROVIDERS[provider]}."))
             run([host, "-n", str(TERMINALS / key), "-r", "winch", sys.executable, str(Path(__file__).resolve()),
@@ -2077,7 +2077,7 @@ def launch(key, *, created=None, host=None):
         claude = shutil.which("claude")
         if not folder.is_dir() or not claude:
             raise ValueError("Check the workstream folder and Claude Code installation.")
-        with database() as db:
+        with event_log.change(sys.modules[__name__], "open-terminal", key) as db:
             old = db.execute("SELECT session,transcript FROM activity WHERE id=?", (key,)).fetchone()
             resume = old and old[1] and Path(old[1]).is_file()
             sid = old[0] if resume else str(uuid.uuid4())
@@ -2438,7 +2438,8 @@ def main(action, *args):
         with database() as db:
             codex_session.run(key, db, terminal_directory(), ROOT/".beads", guide, capture_handoff,
                               read_only=read_only, prompt=prompt,
-                              turn_started=lambda key: checkpoints.boundary(sys.modules[__name__], key))
+                              turn_started=lambda key: checkpoints.boundary(sys.modules[__name__], key),
+                              bridge=sys.modules[__name__])
         return
     if action == "opencode-run":
         key, = args
@@ -2468,7 +2469,7 @@ def main(action, *args):
             if key == issue["id"]:
                 prompt = linear.initial_prompt(db, key) or substreams.initial_prompt(db, key) or first_prompt(issue)
             sys.exit(agy_session.run(key, db, sys.executable, str(Path(__file__).resolve()), prompt,
-                                     logs=ROOT / "agy-logs"))
+                                     logs=ROOT / "agy-logs", bridge=sys.modules[__name__]))
     if action == "codex-child":
         key, child = args
         with database() as db:
