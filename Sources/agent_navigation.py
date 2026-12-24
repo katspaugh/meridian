@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 import uuid
@@ -12,6 +13,13 @@ import workstream_log as trace
 CHORD = "ctrl+x ctrl+y"
 COMMAND = "command:meridian-view"
 LEGACY_COMMAND = "command:muxteroid-view"
+
+
+def client_host():
+    """The program that types into or attaches to a running terminal, whichever host holds it.
+
+    meridian-host speaks to dtach's sockets too; dtach serves when it is missing."""
+    return "meridian-host" if shutil.which("meridian-host") else "dtach"
 
 
 def existing_view_alias():
@@ -103,7 +111,7 @@ def switch(db, root, socket_path, key, identity):
             # Claude hot-reloads keybindings asynchronously.
             time.sleep(1)
         trace.record("sending Claude switch shortcut")
-        subprocess.run(["dtach", "-p", str(socket_path)], input=b"\x18\x19", check=True)
+        subprocess.run([client_host(), "-p", str(socket_path)], input=b"\x18\x19", check=True)
         trace.record("waiting for Claude switch reply")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:

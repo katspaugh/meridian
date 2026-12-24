@@ -55,7 +55,7 @@ enum SetupError: LocalizedError, Equatable {
 
 enum SetupCheck {
     static let agentNames = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode"]
-    static let helperNames = ["bd", "dtach"]
+    static let helperNames = ["bd", "dtach", "meridian-host"]
 
     /// The last known Command Line Tools result. The bridge runs `/usr/bin/python3`, which is a stub
     /// that opens a system install dialog until the tools exist, so nothing spawns it before this is true.

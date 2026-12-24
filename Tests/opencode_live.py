@@ -69,7 +69,7 @@ class Model(BaseHTTPRequestHandler):
 def interrupt_terminal(tab):
     # A sudden supervisor and daemon exit leaves only persisted state, just as on power loss.
     path = tab["terminalSocket"]
-    daemon = int(subprocess.check_output(["/usr/sbin/lsof", "-t", "-a", "-U", "-c", "dtach", path]))
+    daemon = int(subprocess.check_output(["/usr/sbin/lsof", "-t", "-a", "-U", "-c", "meridian-host", "-c", "dtach", path]))
     supervisor = int(subprocess.check_output(["/usr/bin/pgrep", "-P", str(daemon)]))
     command = subprocess.check_output(["ps", "-o", "command=", "-p", str(supervisor)], text=True)
     assert "terminal-run " + tab["id"] in command, command

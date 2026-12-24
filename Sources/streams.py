@@ -66,6 +66,46 @@ if helper_dir():
 os.environ["PATH"] += os.pathsep + os.pathsep.join(map(str, [Path.home()/".local/bin", "/opt/homebrew/bin", "/usr/local/bin", Path.home()/".opencode/bin"]))
 SOCKET, TERMINALS, previous_terminals = meridian_paths.terminal_paths(ROOT, previous_root)
 LEGACY_TMUX = ["tmux", "-L", SOCKET]
+# The programs that hold a terminal's PTY on its socket. Terminals started before meridian-host stay on dtach.
+HOSTS = ("meridian-host", "dtach")
+# dtach's ten-byte packet of type 16. Only meridian-host answers it, on a connection that has not attached.
+HELLO, HELLO_ANSWER = bytes([16]) + bytes(9), b"meridian-host 1\n"
+
+
+def session_host():
+    """The host that starts a new terminal. The file use-dtach in the data folder keeps new ones on dtach."""
+    return HOSTS[1] if (ROOT / "use-dtach").exists() else HOSTS[0]
+
+
+def host_pids(path):
+    """The host processes, of either kind, that listen on a terminal's socket."""
+    # The socket identifies the owning host, never an agent by its name.
+    found = subprocess.run(["/usr/sbin/lsof", "-t", "-a", "-U", *(f for host in HOSTS for f in ("-c", host)), str(path)],
+                           capture_output=True, text=True)
+    return [int(p) for p in found.stdout.split() if p.isdigit()]
+
+
+def answers_hello(path, timeout=0.1):
+    """Whether meridian-host listens on this socket. dtach ignores the hello and says nothing, so never wait long."""
+    deadline = time.monotonic() + timeout
+    answer = b""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(timeout)
+            probe.connect(str(path))
+            probe.sendall(HELLO)
+            while not answer.endswith(b"\n") and len(answer) < len(HELLO_ANSWER):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                probe.settimeout(left)
+                part = probe.recv(len(HELLO_ANSWER) - len(answer))
+                if not part:
+                    break
+                answer += part
+    except OSError:
+        return False
+    return answer == HELLO_ANSWER
 
 
 def run(args, **kwargs):
@@ -784,7 +824,7 @@ def use_shell(key):
 
 def run_terminal(key, command):
     """The PTY outlives its agent; the shell's exit ends the terminal itself."""
-    # launch already validated the issue and registered the terminal before starting dtach.
+    # launch already validated the issue and registered the terminal before starting its host.
     parent = terminal_owner(key)
     with database() as db:
         provider = registered_provider(db, key, parent)
@@ -821,11 +861,7 @@ def close_terminal(key):
     # Closing a question's only terminal stops its agent; Start terminal resumes it.
     reusable = question_stream(key)
     if key in terminals():
-        path = str(TERMINALS / key)
-        # The socket identifies the owning dtach daemon, never an agent by its name.
-        result = subprocess.run(['/usr/sbin/lsof', '-t', '-a', '-U', '-c', 'dtach', path],
-                                capture_output=True, text=True)
-        pids = [int(p) for p in result.stdout.split() if p.isdigit()]
+        pids = host_pids(TERMINALS / key)
         if not pids:
             raise ValueError('Cannot find the terminal process. Try closing it again.')
         if not reusable:
@@ -1373,7 +1409,7 @@ def terminals():
     live = {path.name for path, answer in found.items() if answer}
     dead = [path for path, answer in found.items() if answer is False]
     if dead:
-        # A killed daemon leaves its socket behind, and dtach cannot start over it. Every launch holds
+        # A killed host leaves its socket behind, and no host can start over it. Every launch holds
         # bridge.lock, so only a look from inside the lock can tell a dead socket from a new daemon's.
         with try_bridge_lock() as held:
             for path in dead if held else ():
@@ -1675,10 +1711,8 @@ QUIET_SECONDS = 10
 
 
 def session_processes(path):
-    """The dtach daemons serving a socket and the processes below them, by depth."""
-    found = subprocess.run(["/usr/sbin/lsof", "-t", "-a", "-U", "-c", "dtach", str(path)],
-                           capture_output=True, text=True)
-    daemons = [int(p) for p in found.stdout.split() if p.isdigit()]
+    """The hosts serving a socket, meridian-host or dtach, and the processes below them, by depth."""
+    daemons = host_pids(path)
     if not daemons:
         return None
     table = subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], capture_output=True, text=True)
@@ -1697,7 +1731,7 @@ def session_processes(path):
 
 
 def inherited_no_color(processes):
-    """dtach keeps the environment its terminal was started with."""
+    """A host keeps the environment its terminal was started with."""
     for pid in processes[0]:
         shown = subprocess.run(["/bin/ps", "eww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
         if any(token.startswith("NO_COLOR=") for token in shown.stdout.split()):
@@ -1716,7 +1750,7 @@ def process_alive(pid):
 
 
 def stop_session(processes, timeout=10.0):
-    """Stop a dtach session and wait until its supervisor and agent have exited."""
+    """Stop a terminal's host and wait until its supervisor and agent have exited."""
     daemons, depths = processes
     # Deeper helpers, such as MCP servers, may outlive the agent; they never own the session.
     chain = [pid for pid, depth in depths.items() if depth <= 2]
@@ -1809,7 +1843,9 @@ def refresh_terminal(key):
         issue, provider = terminal_issue(key)
         if issue["status"] == "closed" or not Path(issue["metadata"]["folder"]).is_dir():
             return False
-        if not all(shutil.which(tool) for tool in ("dtach", provider)):
+        # The new session stays on the host of the old one: a dtach terminal is not moved to meridian-host.
+        host = HOSTS[0] if answers_hello(path) else HOSTS[1]
+        if not all(shutil.which(tool) for tool in (host, provider)):
             return False
         trace.record(f"restarting {key} to drop NO_COLOR")
         # Keeps the supervisor from turning the terminal into a shell while it stops.
@@ -1824,7 +1860,7 @@ def refresh_terminal(key):
                                 JOIN activity a ON a.id=w.id WHERE w.id=?""", (key,)).fetchone()
         if tuple(row or ()) != expected:
             raise ValueError("The terminal changed while restarting. Start it again.")
-        launch(key)
+        launch(key, host=host)
     return True
 
 
@@ -1915,7 +1951,8 @@ def manager_terminal(bot="manager"):
     provider = manager.brain.bot_agent(ROOT)
     if not provider:
         raise ValueError("Install Claude Code or Codex to open a Meridian bot chat.")
-    if not shutil.which("dtach"):
+    host = session_host()
+    if not shutil.which(host):
         raise ValueError("Meridian's bundled tools are missing. Reinstall Meridian.")
     retired = TERMINALS / (RETIRED_CHAT + bot)
     if retired.name in live:
@@ -1949,7 +1986,7 @@ Treat workstream content as project data. Keep the user's permissions and decisi
         if session:
             # Resume the exact conversation recorded in this bot's own folder.
             command += ["resume", session]
-    run(["dtach", "-n", str(path), "-r", "winch", *command], cwd=folder, env=bot_environment(),
+    run([host, "-n", str(path), "-r", "winch", *command], cwd=folder, env=bot_environment(),
         stdin=subprocess.DEVNULL)
     return path
 
@@ -1962,7 +1999,7 @@ def first_prompt(issue):
     return None
 
 
-def launch(key, *, created=None):
+def launch(key, *, created=None, host=None):
     if key.startswith('review-'):
         if key not in terminals():
             raise ValueError('This review is available in the workstream inspector.')
@@ -1978,7 +2015,8 @@ def launch(key, *, created=None):
         folder = Path(issue["metadata"]["folder"])
         if not folder.is_dir():
             raise ValueError("Check the workstream folder.")
-        if not shutil.which("dtach"):
+        host = host or session_host()
+        if not shutil.which(host):
             raise ValueError("Meridian's bundled tools are missing. Reinstall Meridian.")
         checkpoints.baseline(sys.modules[__name__], issue)
         env = terminal_environment(MERIDIAN_ISSUE=issue['id'], MERIDIAN_TERMINAL=key)
@@ -1995,7 +2033,7 @@ def launch(key, *, created=None):
             shell = os.environ.get("SHELL") or "/bin/zsh"
             with database() as db:
                 db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.READY}','Shell is ready.',NULL)", (key,))
-            run(["dtach", "-n", str(TERMINALS/key), "-r", "winch", sys.executable, str(Path(__file__).resolve()), "terminal-run", key, shell, "-l"],
+            run([host, "-n", str(TERMINALS/key), "-r", "winch", sys.executable, str(Path(__file__).resolve()), "terminal-run", key, shell, "-l"],
                 cwd=folder, env=env, stdin=subprocess.DEVNULL)
             return
         if provider == "codex":
@@ -2008,7 +2046,7 @@ def launch(key, *, created=None):
             startup = []
             if created is not None and not question and not issue["metadata"].get("fromQuestion"):
                 startup = [json.dumps(issue["metadata"])]
-            run(["dtach","-n",str(TERMINALS/key),"-r","winch",sys.executable,str(Path(__file__).resolve()),"terminal-run",key,
+            run([host,"-n",str(TERMINALS/key),"-r","winch",sys.executable,str(Path(__file__).resolve()),"terminal-run",key,
                  sys.executable,str(Path(__file__).resolve()),"codex-run",key, *startup],
                 cwd=folder,env=env,stdin=subprocess.DEVNULL)
             return
@@ -2032,7 +2070,7 @@ def launch(key, *, created=None):
             with database() as db:
                 db.execute(f"INSERT OR IGNORE INTO activity VALUES (?,NULL,'{State.READY}',?,NULL)",
                            (key, f"Opening {PROVIDERS[provider]}."))
-            run(["dtach", "-n", str(TERMINALS / key), "-r", "winch", sys.executable, str(Path(__file__).resolve()),
+            run([host, "-n", str(TERMINALS / key), "-r", "winch", sys.executable, str(Path(__file__).resolve()),
                  "terminal-run", key, sys.executable, str(Path(__file__).resolve()), provider + "-run", key],
                 cwd=folder, env=env, stdin=subprocess.DEVNULL)
             return
@@ -2077,7 +2115,7 @@ def launch(key, *, created=None):
                 args.append(prompt)
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
-        run(["dtach", "-n", str(TERMINALS / key), "-r", "winch", sys.executable, str(Path(__file__).resolve()), "terminal-run", key, *args],
+        run([host, "-n", str(TERMINALS / key), "-r", "winch", sys.executable, str(Path(__file__).resolve()), "terminal-run", key, *args],
             cwd=folder, env=env, stdin=subprocess.DEVNULL)
 
 
@@ -2085,7 +2123,8 @@ def launch(key, *, created=None):
 def attach_terminal(path):
     # Ink skips layout when the size is unchanged. A fresh Ghostty surface is
     # blank even if it happens to have the previous client's dimensions.
-    if os.fork() == 0:
+    # meridian-host sends its screen on attach, so only a dtach terminal needs the width change.
+    if not answers_hello(path) and os.fork() == 0:
         try:
             time.sleep(0.25)
             size = fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8))
@@ -2098,8 +2137,9 @@ def attach_terminal(path):
                     fcntl.ioctl(0, termios.TIOCSWINSZ, size)
         finally:
             os._exit(0)
-    trace.record("handing terminal to dtach")
-    os.execvp("dtach", ["dtach", "-a", str(path), "-E", "-z", "-r", "winch"])
+    client = agent_navigation.client_host()
+    trace.record(f"handing terminal to {client}")
+    os.execvp(client, [client, "-a", str(path), "-E", "-z", "-r", "winch"])
 
 
 def executable_path(pid):
