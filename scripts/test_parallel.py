@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT = 1200
 # unittest -v prints "name (module.Class) ... skipped 'reason'", or the docstring's first line in place of the name on
 # a line of its own after it.
-SKIP = re.compile(r"^(.*?) \.\.\. skipped '(.*)'$")
+SKIP = re.compile(r"""^(.*?) \.\.\. skipped (?:'(.*)'|"(.*)")$""")
 NAME = re.compile(r"^\w+ \([\w.]+\)")
 
 
@@ -28,7 +28,7 @@ def skips(output):
         found = SKIP.match(line)
         if found:
             name = found[1] if NAME.match(found[1]) or index == 0 else lines[index - 1]
-            yield NAME.match(name)[0] if NAME.match(name) else name, found[2]
+            yield NAME.match(name)[0] if NAME.match(name) else name, found[2] if found[2] is not None else found[3]
 
 
 def run(module):

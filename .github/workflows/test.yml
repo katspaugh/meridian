@@ -28,6 +28,13 @@ jobs:
         run: |
           scripts/helpers.sh arm64 "$RUNNER_TEMP/helpers"
           echo "$RUNNER_TEMP/helpers" >> "$GITHUB_PATH"
+      - name: Fetch dolt, which a Beads test uses to change the store behind bd's back
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/dolt.tar.gz" \
+            https://github.com/dolthub/dolt/releases/download/v2.7.2/dolt-darwin-arm64.tar.gz
+          echo "a0da85bfca2f029e891aa9f417ca39f6b65e58f3b8d030fc45315f96c0eee99e  $RUNNER_TEMP/dolt.tar.gz" | shasum -a 256 -c
+          tar -xzf "$RUNNER_TEMP/dolt.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/dolt-darwin-arm64/bin" >> "$GITHUB_PATH"
       - name: Python tests
         env:
           MERIDIAN_PTY_TESTS: "1"
@@ -36,6 +43,9 @@ jobs:
   swift:
     runs-on: macos-26
     timeout-minutes: 15
+    env:
+      # The Command Line Tools have no actool, so SwiftPM would copy the asset catalog instead of compiling it.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache SwiftPM
