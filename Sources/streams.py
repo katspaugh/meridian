@@ -42,6 +42,7 @@ import manager_reviews
 import bot_profiles
 import soul_bots
 import workstream_review
+import code_graph
 import workflow_data
 import worktree_setup
 import retro
@@ -204,6 +205,8 @@ READ_ONLY_COMMANDS = {
     "git": frozenset({"log", "show", "diff", "status", "grep", "blame", "ls-files", "ls-tree", "rev-parse",
                       "cat-file", "describe", "shortlog", "rev-list", "merge-base", "name-rev", "show-ref"}),
     "bd": frozenset({"show", "list", "children"}),
+    "meridian-graph": frozenset({"status", "map", "outline", "search", "symbol", "callers", "callees",
+                                 "imports", "importers", "impact"}),
     **dict.fromkeys(("rg", "grep", "egrep", "fgrep", "cat", "ls", "find", "head", "tail", "wc", "pwd", "echo",
                      "cd", "sed", "sort", "cut", "tr", "diff", "cmp", "comm", "nl", "jq", "stat", "du", "basename",
                      "dirname", "realpath", "readlink", "which")),
@@ -211,7 +214,8 @@ READ_ONLY_COMMANDS = {
 GIT_OPTIONS = ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects")
 DENIED_ARGUMENTS = {"find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"),
                     "rg": ("--pre", "--hostname-bin"), "sort": ("--output", "--compress-program", "-o"),
-                    "git": ("--output", "--open-files-in-pager", "-O")}
+                    "git": ("--output", "--open-files-in-pager", "-O"),
+                    "meridian-graph": ("--output", "-o")}
 # An address never ends in a backslash: sed reads \/ as part of it, and what follows as a command.
 SED_READ = re.compile(r"(?:(?:\d+|\$|/(?:[^/]*[^/\\])?/)(?:,(?:\d+|\$|/(?:[^/]*[^/\\])?/))?)?[pq]")
 OPERATORS = set("();<>|&")
@@ -224,6 +228,11 @@ GATE_FAILED = "Meridian could not check this tool call against its read-only and
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
                   "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
+CODE_GRAPH_GUIDE = (
+    "Prefer meridian-graph for structural code navigation before broad grep loops or full-file reads:\n"
+    "  meridian-graph map [PATH] | search QUERY | outline FILE | symbol NAME [--snippet] | "
+    "callers NAME | callees NAME | imports FILE | importers FILE | impact"
+)
 
 
 def workstream_folder(folder, start_commit=None, clones=None):
@@ -904,6 +913,8 @@ def terminal_exited(key):
 def researcher_context(db, key, provider=None):
     """A question session gets the Researcher instructions and the project rules, never handoff or Beads guidance."""
     guide = researcher_settings()["researcher_prompt"] + "\n" + READ_ONLY_NOTE
+    if shutil.which("meridian-graph") or code_graph.find_helper():
+        guide += "\n" + CODE_GRAPH_GUIDE
     rules = scoped_rules.session_rules(ROOT, manager_store.setting(db, 'project:' + key, ''), provider)
     if rules:
         guide += '\nProject standing rules saved by the owner:\n' + rules
@@ -959,6 +970,8 @@ In these examples, replace bd with the command prefix above."""
         current = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"]
         guide += "\nOpen child tasks at session start:\n" + ("\n".join(current[:40]) or "(none)")
         guide += worktree_setup.guide(metadata)
+        if shutil.which("meridian-graph") or code_graph.find_helper():
+            guide += "\n" + CODE_GRAPH_GUIDE
         blockers = blocked_children(children, children)
     with database() as db:
         if db.execute("SELECT 1 FROM linear_primary WHERE stream=?", (key,)).fetchone():
@@ -1676,7 +1689,7 @@ def streams(*, created=None, own=None):
                          builtAs=issue["metadata"].get("builtAs"),
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),
                          parentStream=meta.get("parentStream"), epicBranch=meta.get("epicBranch"),
-                         queuedUpdates=0))
+                         queuedUpdates=0, codeGraph=code_graph.cached_status(ROOT, meta)))
     substreams.annotate(db, rows)
     return rows
 
@@ -2019,6 +2032,11 @@ def launch(key, *, created=None, host=None):
         if not shutil.which(host):
             raise ValueError("Meridian's bundled tools are missing. Reinstall Meridian.")
         checkpoints.baseline(sys.modules[__name__], issue)
+        if helper_dir():
+            try:
+                code_graph.ensure_warm(ROOT, issue["metadata"], Path(__file__).resolve())
+            except Exception as exc:
+                trace.record(f"code graph warm-up skipped type={type(exc).__name__}")
         env = terminal_environment(MERIDIAN_ISSUE=issue['id'], MERIDIAN_TERMINAL=key)
         question = issue["metadata"].get("kind") == "question"
         if question:
@@ -2210,6 +2228,15 @@ def main(action, *args):
         return
     if action == "workstream-diff":
         print(json.dumps(workstream_review.current_changes(sys.modules[__name__], *args)))
+        return
+    if action == "graph-warm":
+        folder, *rest = args
+        code_graph.run_warm(ROOT, folder, rest[0] if rest else None)
+        return
+    if action == "graph-rebuild":
+        stream_id, = args
+        issue, _ = terminal_issue(stream_id, allow_closed=True)
+        print(json.dumps(code_graph.rebuild(ROOT, issue["metadata"])))
         return
     if action in checkpoints.ACTIONS:
         print(json.dumps(checkpoints.command(sys.modules[__name__], action, args)))

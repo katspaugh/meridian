@@ -189,6 +189,12 @@ class QuestionStreamTests(unittest.TestCase):
         # The list refresh records which streams are questions, as launch and creation do.
         streams.streams()
 
+    def test_a_question_is_told_about_the_code_graph_only_where_it_exists(self):
+        for helper, told in (('/usr/bin/true', True), (None, False)):
+            with self.subTest(helper), patch.object(streams.shutil, 'which', return_value=None), \
+                    patch.object(streams.code_graph, 'find_helper', return_value=helper):
+                self.assertEqual(streams.CODE_GRAPH_GUIDE in streams.agent_context(self.owner, 'SessionStart'), told)
+
     def test_agent_context_question_uses_researcher_guide(self):
         project = streams.manager_store.project_key(self.env.parent['metadata'])
         streams.manager_store.save_rule(self.env.root, project, 'Cite the file for every claim.')
@@ -376,8 +382,16 @@ DENIED = ['sed -i x f', 'echo a > f', 'make', 'npm test', 'swift build', 'git co
           'sort {a\\},-o,out} in', 'find . {a,b\\}-delete}', 'find . -{x..y}', 'rg foo *', 'find * -name x', 'sort -n *', 'git log -- *',
           # zsh expands these too: $=_ splits the last argument into words. sed reads \/ as part of the address.
           "echo '. -delete'; find $=_", 'find $~_', 'find "$^_"', 'echo $+x', 'echo "$[1]"',
-          "sed -n '/a\\/,/w sub/p' f", "sed -n '/a\\/p' f"]
+          "sed -n '/a\\/,/w sub/p' f", "sed -n '/a\\/p' f",
+          'meridian-graph rebuild', 'meridian-graph delete', 'meridian-graph map > out.txt',
+          'meridian-graph search $(whoami)', 'meridian-graph map --output=out.txt', 'meridian-graph',
+          'MERIDIAN_TS_BIN=./x meridian-graph map', 'env MERIDIAN_TS_BIN=./x meridian-graph map', 'meridian-graph --warm .']
 ALLOWED = ["git log 'HEAD@{1}..HEAD'", 'ls\t-la', 'git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
+           'meridian-graph status --json', 'meridian-graph map', 'meridian-graph search foo',
+           'meridian-graph outline Sources/streams.py', 'meridian-graph symbol agent_context --snippet',
+           'meridian-graph callers handoff --depth 2', 'meridian-graph callees handoff',
+           'meridian-graph imports Sources/streams.py', 'meridian-graph importers Sources/code_graph.py',
+           'meridian-graph impact',
            'ls 2>/dev/null', 'git log --oneline | head -5', 'grep -n foo a.py | wc -l', "sed -n '1,20p' f",
            "sed -n '/start/,/end/p' f", 'git -C repo status', "find . -name '*.py'", 'cd Sources && rg -n hook',
            'git diff HEAD~1 -- Sources', 'git show HEAD:README.md', 'bd list --parent mx-1 --json', 'pwd',
@@ -413,6 +427,10 @@ class ToolDecisionTests(unittest.TestCase):
             self.assertIn(program, streams.READ_ONLY_COMMANDS)
         self.assertTrue({'log', 'show', 'diff', 'status', 'grep'} <= streams.READ_ONLY_COMMANDS['git'])
         self.assertEqual(streams.READ_ONLY_COMMANDS['bd'], {'show', 'list', 'children'})
+        self.assertEqual(
+            streams.READ_ONLY_COMMANDS['meridian-graph'],
+            {'status', 'map', 'outline', 'search', 'symbol', 'callers', 'callees', 'imports', 'importers', 'impact'},
+        )
 
 
 class QuestionHookTests(unittest.TestCase):

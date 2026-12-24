@@ -35,6 +35,9 @@ struct WorkstreamInspector: View {
     @State private var issueRefreshing = false
     @State private var diffLoading = false
     @State private var diffError = ""
+    @State private var graphRebuilding: Set<String> = []
+    @State private var rebuiltGraphs: [String: CodeGraphStatus] = [:]
+    @State private var graphErrors: [String: String] = [:]
 
     @State private var confirmingCompletion = false
     @State private var showingAllChanges = false
@@ -131,6 +134,30 @@ struct WorkstreamInspector: View {
                             Text("Worktree").foregroundStyle(.secondary)
                             Text(branch).font(.system(size: 11.5, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                                 .textSelection(.enabled)
+                        }
+                    }
+                    if let graph = CodeGraphStatus.latest(rebuiltGraphs[stream.id], stream.codeGraph),
+                       graph.state == "indexing" || (graph.files ?? 0) > 0 {
+                        GridRow {
+                            Text("Code graph").foregroundStyle(.secondary)
+                            HStack(spacing: 5) {
+                                Text(graphRebuilding.contains(stream.id) ? "Indexing…" : graph.summary)
+                                    .lineLimit(1)
+                                Button { Task { await rebuildGraph(stream.id) } } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                                .disabled(graphRebuilding.contains(stream.id))
+                                .accessibilityLabel("Rebuild code graph")
+                            }
+                            .help(graph.tooltip)
+                        }
+                        if let error = graphErrors[stream.id] {
+                            GridRow {
+                                Text("")
+                                Text("Could not rebuild the code graph. " + error).font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                     if stream.isQuestion {
@@ -253,6 +280,17 @@ struct WorkstreamInspector: View {
         diffLoading = true
         defer { diffLoading = false }
         diffError = await CurrentDiff.show(stream.id) ?? ""
+    }
+
+    /// The Inspector may show another workstream by the time the answer comes, so everything is kept by workstream.
+    private func rebuildGraph(_ id: String) async {
+        guard !graphRebuilding.contains(id) else { return }
+        graphRebuilding.insert(id)
+        defer { graphRebuilding.remove(id) }
+        do {
+            rebuiltGraphs[id] = try JSONDecoder().decode(CodeGraphStatus.self, from: await Bridge.run(["graph-rebuild", id]))
+            graphErrors[id] = nil
+        } catch { graphErrors[id] = error.localizedDescription }
     }
 
     private func refreshIssue() async {

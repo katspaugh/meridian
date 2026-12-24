@@ -190,6 +190,18 @@ const GIT_COMMANDS: &[&str] = &[
     "show-ref",
 ];
 const BD_COMMANDS: &[&str] = &["show", "list", "children"];
+const GRAPH_COMMANDS: &[&str] = &[
+    "status",
+    "map",
+    "outline",
+    "search",
+    "symbol",
+    "callers",
+    "callees",
+    "imports",
+    "importers",
+    "impact",
+];
 const GIT_OPTIONS: &[&str] = &[
     "--no-pager",
     "-P",
@@ -202,7 +214,7 @@ const GLOB_SAFE: &[&str] = &[
     "cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgrep", "diff", "cmp", "comm", "nl",
     "stat", "du", "cut", "tr", "echo", "basename", "dirname", "realpath", "readlink", "cd",
 ];
-/// The other programs a question may run, beside `git` and `bd`.
+/// The other programs a question may run, beside `git`, `bd` and `meridian-graph`.
 const OTHER_PROGRAMS: &[&str] = &["rg", "find", "pwd", "sed", "sort", "jq", "which"];
 
 fn denied_arguments(program: &str) -> &'static [&'static str] {
@@ -214,6 +226,7 @@ fn denied_arguments(program: &str) -> &'static [&'static str] {
         "rg" => &["--pre", "--hostname-bin"],
         "sort" => &["--output", "--compress-program", "-o"],
         "git" => &["--output", "--open-files-in-pager", "-O"],
+        "meridian-graph" => &["--output", "-o"],
         _ => &[],
     }
 }
@@ -258,6 +271,7 @@ fn read_only_program(words: &[String]) -> bool {
     let subcommands = match program {
         "git" => Some(GIT_COMMANDS),
         "bd" => Some(BD_COMMANDS),
+        "meridian-graph" => Some(GRAPH_COMMANDS),
         _ if GLOB_SAFE.contains(&program) || OTHER_PROGRAMS.contains(&program) => None,
         _ => return false,
     };

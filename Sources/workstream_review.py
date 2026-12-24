@@ -1,5 +1,6 @@
 """Automatic, revision-bound reviews. Each reviewer is a one-shot process in its own terminal tab."""
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -17,9 +18,11 @@ import uuid
 
 from generated_states import Reason, ReviewStatus, State
 import bot_profiles
+import code_graph
 import event_log
 import manager
 import manager_store
+import workstream_log as trace
 import worktree_setup
 
 NAMES = {"claude": "Fable reviewer", "codex": "Codex reviewer"}
@@ -425,6 +428,14 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
                                        for n in payload.get("attachments", [])]
         (packet / "handoff.json").write_text(json.dumps(material))
         (packet / "change.diff").write_text(diff)
+        try:  # The review goes on without it.
+            blast = code_graph.review_impact(bridge.ROOT, meta, packet / "change.diff")
+            if blast:
+                (packet / "impact.txt").write_text(blast, encoding="utf-8")
+        except Exception as exc:
+            trace.record(f"review blast radius failed type={type(exc).__name__}")
+            with contextlib.suppress(OSError):
+                (packet / "impact.txt").unlink()
         fingerprint = hashlib.sha256(json.dumps([revision, material, rules]).encode())
         for name in images + local_names:
             with (packet / name).open("rb") as source:
@@ -527,8 +538,11 @@ def latest_codex():
 
 def run_model(provider, model, packet, rules):
     data = json.loads((packet / "handoff.json").read_text())
-    text = json.dumps(dict(request=data["request"], verification=data["evidence"],
-                           diff=(packet / "change.diff").read_text()), ensure_ascii=False)
+    payload = dict(request=data["request"], verification=data["evidence"],
+                   diff=(packet / "change.diff").read_text())
+    with contextlib.suppress(OSError, UnicodeDecodeError):  # Most reviews have none, and none depends on it.
+        payload["blastRadius"] = (packet / "impact.txt").read_text(encoding="utf-8")
+    text = json.dumps(payload, ensure_ascii=False)
     images = [packet / name for name in data["images"]]
     with tempfile.TemporaryDirectory() as cwd:
         if provider == "claude":
