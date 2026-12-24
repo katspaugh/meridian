@@ -9,6 +9,7 @@ import subprocess
 import time
 import unicodedata
 
+import agent_navigation
 import manager_brain as brain
 import manager_store as store
 import peer_message
@@ -563,12 +564,11 @@ def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_pe
             with transaction(bridge) as db:
                 store.set_setting(db, "peer_failed:" + terminal, str(time.time()))
         return outcome == "sent"
-    path = str(bridge.TERMINALS / terminal)
+    command = [agent_navigation.client_host(), "-p", str(bridge.TERMINALS / terminal)]
     try:
-        subprocess.run(["dtach", "-p", path], input=b"\x1b[200~" + text.encode() + b"\x1b[201~", check=True,
-                       timeout=10)
+        subprocess.run(command, input=b"\x1b[200~" + text.encode() + b"\x1b[201~", check=True, timeout=10)
         time.sleep(0.3)
-        subprocess.run(["dtach", "-p", path], input=b"\r", check=True, timeout=10)
+        subprocess.run(command, input=b"\r", check=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return False
     return True

@@ -145,14 +145,23 @@ class Fixture(unittest.TestCase):
 class TellTests(Fixture):
     def test_tell_pastes_then_presses_enter_only_into_an_idle_agent(self):
         self.set_activity("t1", "Review")
-        self.assertTrue(manager.tell(self.bridge, "t1", "Go with \x1b[31mSQLite\x07.\nThen run the tests."))
+        with patch.object(manager.agent_navigation.shutil, "which", return_value="/bin/meridian-host"):
+            self.assertTrue(manager.tell(self.bridge, "t1", "Go with \x1b[31mSQLite\x07.\nThen run the tests."))
         first, second = [c.kwargs["input"] for c in self.run.call_args_list]
         self.assertEqual(first, b"\x1b[200~Go with [31mSQLite.\nThen run the tests.\x1b[201~")
         self.assertEqual(second, b"\r")
         for c in self.run.call_args_list:
-            self.assertEqual(c.args[0], ["dtach", "-p", str(self.root / "sockets" / "t1")])
+            # meridian-host -p reaches a dtach socket too, so one client serves terminals on either host.
+            self.assertEqual(c.args[0], ["meridian-host", "-p", str(self.root / "sockets" / "t1")])
             self.assertTrue(c.kwargs["check"])
         self.sleep.assert_called_once_with(0.3)
+
+    def test_tell_types_through_dtach_without_meridian_host(self):
+        self.set_activity("t1", "Review")
+        with patch.object(manager.agent_navigation.shutil, "which", return_value=None):
+            self.assertTrue(manager.tell(self.bridge, "t1", "Go on."))
+        self.assertEqual([c.args[0] for c in self.run.call_args_list],
+                         [["dtach", "-p", str(self.root / "sockets" / "t1")]] * 2)
         self.set_activity("t1", "Needs you")
         self.assertFalse(manager.tell(self.bridge, "t1", "hello"))
 

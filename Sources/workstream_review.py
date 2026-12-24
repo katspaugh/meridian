@@ -1,4 +1,4 @@
-"""Automatic, revision-bound reviews. Each reviewer is a one-shot process in its own dtach tab."""
+"""Automatic, revision-bound reviews. Each reviewer is a one-shot process in its own terminal tab."""
 import base64
 import hashlib
 import json
@@ -679,7 +679,7 @@ def histories(db, streams):
 
 
 def tick(bridge):
-    # The scheduler holds the reviewer worker lock. Only the small dtach dispatch holds bridge.lock.
+    # The scheduler holds the reviewer worker lock. Only the small terminal dispatch holds bridge.lock.
     with bridge.database() as db:
         if manager_store.paused(db, "reviewer", bridge.ROOT):
             return
@@ -706,7 +706,7 @@ def tick(bridge):
             db.execute("UPDATE workstream_reviewers SET status='Reviewing',attempts=attempts+1 WHERE terminal=?", (key,))
             db.commit()
             try:
-                bridge.run(["dtach", "-n", str(bridge.TERMINALS / key), "-r", "winch", sys.executable,
+                bridge.run([bridge.session_host(), "-n", str(bridge.TERMINALS / key), "-r", "winch", sys.executable,
                             str(Path(bridge.__file__).resolve()), "review-worker", key],
                            cwd=issue["metadata"]["folder"], env=bridge.terminal_environment(), stdin=subprocess.DEVNULL)
             except (ValueError, OSError) as exc:

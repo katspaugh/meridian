@@ -683,6 +683,10 @@ class BridgeProcessTests(unittest.TestCase):
                     if not k.startswith(("MERIDIAN_", "CLAUDE", "CODEX", "OPENCODE")) and k != "BEADS_DIR"}
         self.env.update(HOME=str(self.root / "user"), MERIDIAN_HOME=str(self.root / "home"), SHELL="/bin/sh",
                         PATH=str(self.root / "bin") + os.pathsep + HELPERS)
+        # These tests are about handoffs, and the colour restart wraps dtach: keep new terminals on it.
+        # test_terminal_lifecycle runs each session host.
+        (self.root / "home").mkdir(mode=0o700)
+        (self.root / "home" / "use-dtach").touch()
         project = self.root / "project"
         (project / "note.txt").write_text("one\n")
         for command in (["init", "-qb", "main"], ["add", "."],

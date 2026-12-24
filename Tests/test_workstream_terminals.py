@@ -372,7 +372,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             path = streams.manager_terminal()
             args, options = run.call_args.args[0], run.call_args.kwargs
             self.assertEqual(path, self.root / "sockets" / "meridian-bot-manager")
-            self.assertEqual(args[:6], ["dtach", "-n", str(path), "-r", "winch", "claude"])
+            self.assertEqual(args[:6], ["meridian-host", "-n", str(path), "-r", "winch", "claude"])
             self.assertEqual(args[args.index("--session-id") + 1], sid)
             self.assertNotIn("--resume", args)
             self.assertIn("manager-tell", self.guide_of(args))
@@ -408,7 +408,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             args = run.call_args.args[0]
             guide = self.guide_of(args)
             self.assertIn("bot-context scout", guide)
-            self.assertEqual(args, ["dtach", "-n", str(path), "-r", "winch", "codex",
+            self.assertEqual(args, ["meridian-host", "-n", str(path), "-r", "winch", "codex",
                                     "-c", "developer_instructions=" + json.dumps(guide, ensure_ascii=False)])
             self.assertEqual(run.call_args.kwargs["cwd"], folder)
             has.assert_called_with(folder)
@@ -461,7 +461,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
 
     def test_no_bot_agent_installed_raises_plain_error(self):
-        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool if tool == "dtach" else None), \
+        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool if tool in streams.HOSTS else None), \
              patch.object(streams.manager.brain.shutil, "which", return_value=None), patch.object(streams, "run") as run:
             with self.assertRaisesRegex(ValueError, "^Install Claude Code or Codex to open a Meridian bot chat.$"):
                 streams.manager_terminal()
@@ -675,6 +675,78 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         with patch.object(streams.subprocess, "run", side_effect=ps):
             self.assertTrue(streams.inherited_no_color(([7], {})))
             self.assertFalse(streams.inherited_no_color(([8], {})))
+
+    def test_new_terminals_start_under_the_session_host(self):
+        self.assertEqual(streams.HOSTS, ("meridian-host", "dtach"))
+        for host in streams.HOSTS:
+            if host == "dtach":
+                (self.root / "use-dtach").touch()
+            self.assertEqual(streams.session_host(), host)
+            for provider in (*streams.PROVIDERS, "shell"):
+                with self.subTest(host=host, provider=provider):
+                    key = self.register(key="host-" + provider, provider=provider)
+                    with patch.object(streams.shutil, "which", side_effect=lambda name: "/bin/" + name), \
+                         patch.object(streams.shutil, "copyfile"), \
+                         patch.object(streams, "run", return_value="opencode v2.5.1") as run:
+                        streams.launch(key)
+                    args = run.call_args.args[0]
+                    self.assertEqual(args[:5], [host, "-n", str(streams.TERMINALS / key), "-r", "winch"])
+            with self.subTest(host=host, bot="manager"), \
+                 patch.object(streams.shutil, "which", side_effect=lambda name: "/bin/" + name), \
+                 patch.object(streams, "run") as run:
+                streams.manager_terminal()
+                self.assertEqual(run.call_args.args[0][:2], [host, "-n"])
+
+    def test_a_missing_session_host_stops_only_the_launch_that_needs_it(self):
+        key = self.register(key="host-missing", provider="codex")
+        found = lambda name: None if name == "meridian-host" else "/bin/" + name
+        with patch.object(streams.shutil, "which", side_effect=found), patch.object(streams, "run") as run:
+            with self.assertRaisesRegex(ValueError, "Reinstall Meridian"):
+                streams.launch(key)
+            with self.assertRaisesRegex(ValueError, "Reinstall Meridian"):
+                streams.manager_terminal()
+            run.assert_not_called()
+            (self.root / "use-dtach").touch()
+            streams.launch(key)
+            self.assertEqual(run.call_args.args[0][0], "dtach")
+
+    def test_host_pids_are_the_listeners_of_either_host(self):
+        path = self.root / "sockets" / "term"
+        result = subprocess.CompletedProcess([], 0, "41\n52\n", "")
+        with patch.object(streams.subprocess, "run", return_value=result) as lookup:
+            self.assertEqual(streams.host_pids(path), [41, 52])
+        self.assertEqual(lookup.call_args.args[0], ["/usr/sbin/lsof", "-t", "-a", "-U", "-c", "meridian-host",
+                                                    "-c", "dtach", str(path)])
+        with patch.object(streams.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
+            self.assertEqual(streams.host_pids(path), [])
+
+    def test_session_processes_are_found_on_either_host(self):
+        path = self.root / "sockets" / "term"
+        def run(command, **options):
+            if command[0] == "/usr/sbin/lsof":
+                self.assertEqual(command, ["/usr/sbin/lsof", "-t", "-a", "-U", "-c", "meridian-host",
+                                           "-c", "dtach", str(path)])
+                return subprocess.CompletedProcess(command, 0, "41\n", "")
+            return subprocess.CompletedProcess(command, 0, "41 1\n42 41\n43 42\n99 1\n", "")
+        with patch.object(streams.subprocess, "run", side_effect=run):
+            self.assertEqual(streams.session_processes(path), ([41], {41: 0, 42: 1, 43: 2}))
+
+    def test_refresh_restarts_under_the_session_host_it_has(self):
+        key = self.claude_terminal()
+        found = lambda name: None if name == "meridian-host" else "/bin/" + name
+        processes = ([4001], {4001: 0})
+        with patch.object(streams.Path, "is_socket", lambda path: path.name == key), \
+             patch.object(streams, "session_processes", return_value=processes), \
+             patch.object(streams, "inherited_no_color", return_value=True), \
+             patch.object(streams.os, "kill") as kill, patch.object(streams, "process_alive", return_value=False), \
+             patch.object(streams.shutil, "which", side_effect=found), \
+             patch.object(streams.shutil, "copyfile"), patch.object(streams, "run") as run:
+            # Without the host a new terminal needs, the running one is left alone.
+            self.assertFalse(streams.refresh_terminal(key))
+            kill.assert_not_called()
+            (self.root / "use-dtach").touch()
+            self.assertTrue(streams.refresh_terminal(key))
+        self.assertEqual(run.call_args.args[0][:2], ["dtach", "-n"])
 
     def test_only_a_finished_quiet_transcript_counts_as_idle(self):
         self.assertTrue(streams.transcript_idle(self.finished_transcript()))
@@ -1115,6 +1187,17 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         kill.assert_called_once_with(12345, streams.signal.SIGTERM)
         self.assertFalse(streams.use_shell(key))
 
+    def test_close_finds_the_terminal_on_either_host(self):
+        # use-dtach changes only where new terminals start: a running meridian-host session is still found.
+        (self.root / "use-dtach").touch()
+        key = self.register()
+        self.live.add(key)
+        result = subprocess.CompletedProcess([], 0, '12345\n', '')
+        with patch.object(streams.subprocess, 'run', return_value=result) as lookup, patch.object(streams.os, 'kill'):
+            streams.close_terminal(key)
+        self.assertEqual(lookup.call_args.args[0], ['/usr/sbin/lsof', '-t', '-a', '-U', '-c', 'meridian-host',
+                                                    '-c', 'dtach', str(streams.TERMINALS / key)])
+
     def test_legacy_exit_falls_back_only_after_agent_has_stopped(self):
         key = self.register()
         self.live.add(key)
@@ -1296,7 +1379,7 @@ class WorktreeCreationTests(unittest.TestCase):
         run = streams.run
 
         def launch(args, **kwargs):
-            if args[0] != "dtach":
+            if args[0] not in streams.HOSTS:
                 return run(args, **kwargs)
             key = args[args.index("codex-run") + 1]
             with streams.database() as db:
@@ -1594,7 +1677,7 @@ class RefreshLockTests(unittest.TestCase):
         path, run = self.dead_socket("mx-1"), streams.run
 
         def dtach(args, **kwargs):
-            if args[0] != "dtach":
+            if args[0] not in streams.HOSTS:
                 return run(args, **kwargs)
             # The real one exits with "Address already in use".
             self.assertFalse(path.exists(), "dtach -n cannot start over a dead socket")
@@ -1849,6 +1932,110 @@ class RefreshLockTests(unittest.TestCase):
             self.assertTrue(held)
             self.assertFalse(pool.submit(attempt).result())
         self.assertTrue(attempt())
+
+
+class SessionHostProbeTests(unittest.TestCase):
+    """The hello that tells meridian-host from dtach, and what attach does with it, on a fake socket."""
+    HELLO = bytes([16]) + bytes(9)
+
+    def setUp(self):
+        # Short, because macOS limits socket paths.
+        temp = tempfile.TemporaryDirectory(dir="/tmp", prefix="mxh-")
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "s"
+        self.received = []
+
+    def serve(self, *parts, pause=0.0):
+        """A host that answers one connection's first packet with these parts; none, like dtach, keeps quiet."""
+        import threading
+        listener = streams.socket.socket(streams.socket.AF_UNIX, streams.socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(self.path))
+        listener.listen()
+        done = threading.Event()
+
+        def answer():
+            connection, _ = listener.accept()
+            with connection:
+                packet = b""
+                while len(packet) < 10:
+                    data = connection.recv(10 - len(packet))
+                    if not data:
+                        break
+                    packet += data
+                self.received.append(packet)
+                for part in parts:
+                    connection.sendall(part)
+                    time.sleep(pause)
+                done.wait(2)
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        # Cleanups run last first: release the connection, then wait for the thread.
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(done.set)
+
+    def test_a_host_that_answers_the_hello(self):
+        self.serve(b"meridian-host 1\n")
+        self.assertTrue(streams.answers_hello(self.path))
+        self.assertEqual(self.received, [self.HELLO])
+
+    def test_an_answer_split_across_reads(self):
+        self.serve(b"meridian-", b"host 1\n", pause=0.02)
+        self.assertTrue(streams.answers_hello(self.path))
+
+    def test_another_answer_is_not_the_host(self):
+        for answer in (b"meridian-host 2\n", b"meridian-host 1", b"\n"):
+            with self.subTest(answer=answer):
+                self.path.unlink(missing_ok=True)
+                self.serve(answer)
+                self.assertFalse(streams.answers_hello(self.path))
+
+    def test_dtach_says_nothing_and_is_not_waited_for(self):
+        self.serve()
+        started = time.monotonic()
+        self.assertFalse(streams.answers_hello(self.path))
+        self.assertLess(time.monotonic() - started, 0.3)
+        self.assertEqual(self.received, [self.HELLO])
+
+    def test_no_listener_is_not_the_host(self):
+        self.assertFalse(streams.answers_hello(self.path))
+        with streams.socket.socket(streams.socket.AF_UNIX) as killed:
+            killed.bind(str(self.path))
+        self.assertFalse(streams.answers_hello(self.path))
+
+    def attach(self, hello, client="/bin/meridian-host"):
+        found = lambda name: client if name == "meridian-host" else "/bin/" + name
+        with patch.object(streams, "answers_hello", return_value=hello) as probe, \
+             patch.object(streams.os, "fork", return_value=1) as fork, \
+             patch.object(streams.os, "execvp") as execute, \
+             patch.object(streams.shutil, "which", side_effect=found):
+            streams.attach_terminal(self.path)
+        probe.assert_called_once_with(self.path)
+        return fork, execute
+
+    def test_attach_skips_the_width_change_for_a_host_that_answers(self):
+        fork, execute = self.attach(hello=True)
+        fork.assert_not_called()
+        execute.assert_called_once_with("meridian-host", ["meridian-host", "-a", str(self.path), "-E", "-z", "-r", "winch"])
+
+    def test_attach_to_dtach_keeps_the_width_change(self):
+        fork, execute = self.attach(hello=False)
+        fork.assert_called_once_with()
+        execute.assert_called_once_with("meridian-host", ["meridian-host", "-a", str(self.path), "-E", "-z", "-r", "winch"])
+
+    def test_attach_without_meridian_host_uses_dtach(self):
+        (fork, execute) = self.attach(hello=False, client=None)
+        fork.assert_called_once_with()
+        execute.assert_called_once_with("dtach", ["dtach", "-a", str(self.path), "-E", "-z", "-r", "winch"])
+
+    def test_typing_and_attach_ignore_use_dtach(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(streams, "ROOT", Path(root)):
+            (Path(root) / "use-dtach").touch()
+            self.assertEqual(streams.session_host(), "dtach")
+            with patch.object(streams.shutil, "which", side_effect=lambda name: "/bin/" + name):
+                self.assertEqual(streams.agent_navigation.client_host(), "meridian-host")
+            fork, execute = self.attach(hello=True)
+            self.assertEqual(execute.call_args.args[0], "meridian-host")
 
 
 if __name__ == '__main__':
