@@ -1,6 +1,6 @@
 # A Rust core for Meridian: design
 
-Date: 2026-12-24. Status: **draft for the owner's approval**. The owner chose the direction: the full rebuild, with the core in Rust, in steps. No product code for it exists yet. Stage 1 is `2026-12-23-live-state-design.md`.
+Date: 2026-12-24. Status: approved by the owner on 2026-12-24. Stage 1 is `2026-12-23-live-state-design.md`.
 
 ## Why
 
@@ -16,7 +16,8 @@ Stage 1 removes the cost of polling. It does not change who may write state. Tod
 - Rebuild fully, in steps, with the core in Rust. Install Rust on this Mac (done: 1.100.1, no change to the shell profile).
 - Keep Beads. Its backend stays Dolt, because `bd` 1.3.4 has no SQLite backend.
 - Borrow from Stencil's Tern (MIT) where it helps.
-- See this spec before the work starts.
+- The five steps below, in this order.
+- Old records may be deleted, as described under "Old data".
 
 ## Goals
 
@@ -145,10 +146,9 @@ Not shown: Antigravity and OpenCode, a working agent in a long session, colours 
 - **macOS privacy prompts.** Programs may ask under a different name when their parent changes. Step 1 checks folder, network and notification prompts before and after. A process that replaces its own binary keeps the identity it started with, and for that reason Tern starts a successor process on macOS instead. Which of the two the host uses is open until step 1 has compared them.
 - **It stops halfway.** After each step the app is complete and simpler than before, so stopping is allowed.
 
-## For the owner to decide
+## Old data
 
-1. **The order and the steps above.** Recommended as written.
-2. **Old data.** 804 terminals are Offline, 1,000 are closed, and 2,818 subagent rows are kept for ever. Proposed for step 5: 90 days after a workstream is completed, its terminal, subagent and review rows and its review packet go, after a backup. Workstreams, tasks, checkpoints and worktrees are never deleted by this. Until the owner agrees, nothing is deleted.
+804 terminals are Offline, 1,000 are closed, and 2,818 subagent rows are kept for ever. In step 5, 90 days after a workstream is completed, its terminal, subagent and review rows and its review packets are deleted, after a backup. The owner agreed to this on 2026-12-24. Workstreams, tasks, checkpoints and worktrees are never deleted by it.
 
 ## Builder's calls
 
