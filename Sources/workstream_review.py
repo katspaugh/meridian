@@ -37,9 +37,10 @@ Request: The original acceptance criteria
 Evidence: Checks you ran, observed results and remaining gaps
 -->
 Indent any further Request or Evidence lines. Before the closing line, you may add optional labels, each followed by
-one worktree-relative path per line written as "- path": Attachments for PNG/JPEG screenshots, Local evidence for a
-recording or test log for the owner to open in Meridian, and Files for the changed paths of a folder outside a managed
-worktree. Local evidence is excluded from the reviewers’ diff and inputs.
+one worktree-relative path per line written as "- path": Attachments for up to four PNG/JPEG screenshots, Local evidence for
+up to four recordings or text logs (.txt or .log) for the owner to open in Meridian, and Files for the changed paths of a
+folder outside a managed worktree. More than four of either stops the review from starting, so join the logs first. Local
+evidence is excluded from the reviewers’ diff and inputs.
 Omit the comment for questions, plans, blockers, and review-only work. The app captures the files at turn end and dispatches both reviewers.
 This is the only Meridian review: fix its actionable findings, verify, and go on to the pull request without another
 handoff. Once the pull request is open, follow-up work comes only from reviewers on GitHub.
