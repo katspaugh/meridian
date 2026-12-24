@@ -17,7 +17,8 @@ with tempfile.TemporaryDirectory() as home:
 
 HELPERS = Path("/Applications/Meridian.app/Contents/Helpers")
 SOURCES = Path(__file__).resolve().parents[1] / "Sources"
-BD = str(HELPERS / "bd") if (HELPERS / "bd").exists() else None
+# Without the installed app, as in CI, the bd that scripts/helpers.sh put on PATH: the same pinned version.
+BD = str(HELPERS / "bd") if (HELPERS / "bd").exists() else shutil.which("bd")
 
 
 def without_helpers(path):
@@ -25,7 +26,7 @@ def without_helpers(path):
     return os.pathsep.join(p for p in path.split(os.pathsep) if not p.rstrip("/").endswith("Contents/Helpers"))
 
 
-@unittest.skipUnless(BD, "Meridian's bundled bd is not installed; these checks need the bd agents use")
+@unittest.skipUnless(BD, "no bd: install Meridian.app or put the bd of scripts/helpers.sh on PATH")
 class BlockedCommandTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
