@@ -19,6 +19,9 @@ use std::{
 pub const VIEW_BUFFER: usize = 8 << 20;
 /// Input waiting for the program beyond this stops reading from views, so a paste waits in their sockets.
 const INPUT_BUFFER: usize = 64 << 10;
+/// Packets a view sent that wait for room in the program's input. Past this, that view is not read until it shrinks;
+/// the other views are read, so a view can attach while a paste waits for a program that stopped reading.
+const VIEW_BACKLOG: usize = 16 << 10;
 /// Scrollback is compressed after this long without output.
 const IDLE: Duration = Duration::from_secs(10);
 /// At most this much of the program's output per turn, so views and input are served in between.
@@ -87,6 +90,13 @@ pub struct View {
 impl View {
     pub fn new(io: UnixStream, state: State) -> View {
         View { io, state, input: Vec::new(), output: Queue::default(), closed: false, replace_path: Vec::new() }
+    }
+
+    /// Its side is gone. Packets it sent before still go to the program.
+    fn close(&mut self) {
+        self.closed = true;
+        self.state = State::Idle;
+        self.output.clear();
     }
 }
 
@@ -197,12 +207,21 @@ impl Server {
                 poll(self.master.as_raw_fd(), libc::POLLIN | if self.to_program.is_empty() { 0 } else { libc::POLLOUT }),
                 poll(self.listener.as_raw_fd(), libc::POLLIN),
             ];
-            let reading = self.to_program.len() < INPUT_BUFFER;
-            for v in &self.views {
+            let reading: Vec<bool> = self.views.iter().map(|v| v.input.len() < VIEW_BACKLOG).collect();
+            for (v, &read) in self.views.iter().zip(&reading) {
                 let wants_out = !v.output.is_empty() || v.state == State::Behind;
-                polls.push(poll(v.io.as_raw_fd(), if reading { libc::POLLIN } else { 0 } | if wants_out { libc::POLLOUT } else { 0 }));
+                let mut p = poll(v.io.as_raw_fd(), if read { libc::POLLIN } else { 0 } | if wants_out { libc::POLLOUT } else { 0 });
+                if !read && !wants_out {
+                    // poll reports a hang-up even when nothing is asked; such a view waits without waking the loop.
+                    p.fd = -1;
+                }
+                polls.push(p);
             }
-            let timeout = if self.compressed {
+            // Input waiting in a view goes on as soon as the program's queue has room.
+            let waiting = self.to_program.len() < INPUT_BUFFER && self.views.iter().any(|v| v.input.len() >= packet::SIZE);
+            let timeout = if waiting {
+                0
+            } else if self.compressed {
                 -1
             } else {
                 IDLE.saturating_sub(self.last_output.elapsed()).as_millis().min(i32::MAX as u128) as i32
@@ -235,7 +254,7 @@ impl Server {
             }
             let polled: Vec<i16> = polls[3..].iter().map(|p| p.revents).collect();
             for (i, revents) in polled.into_iter().enumerate() {
-                if reading && revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                if reading[i] && revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                     self.read_view(i);
                 }
             }
@@ -244,7 +263,8 @@ impl Server {
                 // The views keep their place in the list: the request names one of them.
                 return Ok(End::Replace);
             }
-            self.views.retain(|v| !v.closed);
+            // A view that closed after a paste stays until the program has taken it.
+            self.views.retain(|v| !v.closed || v.input.len() >= packet::SIZE);
             self.write_views();
             self.write_program();
             if !self.compressed && self.last_output.elapsed() >= IDLE {
@@ -323,10 +343,10 @@ impl Server {
         let mut chunk = [0u8; 16384];
         // Read a little at a time, so a paste waits in the socket when the program reads slowly.
         match v.io.read(&mut chunk) {
-            Ok(0) => v.closed = true,
+            Ok(0) => v.close(),
             Ok(n) => v.input.extend_from_slice(&chunk[..n]),
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
-            Err(_) => v.closed = true,
+            Err(_) => v.close(),
         }
     }
 
@@ -337,6 +357,11 @@ impl Server {
                 let p: [u8; packet::SIZE] = self.views[i].input[at..at + packet::SIZE].try_into().unwrap();
                 at += packet::SIZE;
                 match packet::parse(&p) {
+                    Packet::Input(_) if self.to_program.len() >= INPUT_BUFFER => {
+                        // The program is behind: this view's packets wait, in order, until it reads.
+                        at -= packet::SIZE;
+                        break;
+                    }
                     Packet::Input(bytes) => self.to_program.push(bytes),
                     Packet::Attach => self.views[i].state = State::Waiting,
                     Packet::Detach => {
@@ -411,13 +436,13 @@ impl Server {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => {
-                        v.closed = true;
+                        v.close();
                         break;
                     }
                 }
             }
         }
-        self.views.retain(|v| !v.closed);
+        self.views.retain(|v| !v.closed || v.input.len() >= packet::SIZE);
     }
 
     fn write_program(&mut self) {

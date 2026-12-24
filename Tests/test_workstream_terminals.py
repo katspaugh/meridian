@@ -741,11 +741,14 @@ class WorkstreamTerminalsTests(unittest.TestCase):
              patch.object(streams.os, "kill") as kill, patch.object(streams, "process_alive", return_value=False), \
              patch.object(streams.shutil, "which", side_effect=found), \
              patch.object(streams.shutil, "copyfile"), patch.object(streams, "run") as run:
-            # Without the host a new terminal needs, the running one is left alone.
-            self.assertFalse(streams.refresh_terminal(key))
+            # A terminal under meridian-host is left alone when meridian-host is missing.
+            with patch.object(streams, "answers_hello", return_value=True):
+                self.assertFalse(streams.refresh_terminal(key))
             kill.assert_not_called()
-            (self.root / "use-dtach").touch()
-            self.assertTrue(streams.refresh_terminal(key))
+            # A dtach terminal restarts on dtach, though new terminals start under meridian-host.
+            with patch.object(streams, "answers_hello", return_value=False):
+                self.assertTrue(streams.refresh_terminal(key))
+        self.assertFalse((self.root / "use-dtach").exists())
         self.assertEqual(run.call_args.args[0][:2], ["dtach", "-n"])
 
     def test_only_a_finished_quiet_transcript_counts_as_idle(self):

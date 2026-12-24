@@ -153,6 +153,19 @@ import Testing
         #expect(await waitUntil { output.text == "m" })
     }
 
+    @Test func aLastKeyBeforeDtachClosesIsShown() async throws {
+        let dtach = try FakeSessionServer(onAttach: { $0.write("m"); $0.hangUp() })
+        defer { dtach.close() }
+        let output = OutputBox()
+        let ended = OutputBox()
+        let connection = SessionConnection(path: dtach.path, streamID: "test-last-key",
+                                           onDisconnect: { ended.append(Data("ended".utf8)) })
+        connection.connect(restoreCodexMouseReporting: false, output: output.append)
+        connection.resize(Self.size)
+        #expect(await waitUntil { ended.text == "ended" })
+        #expect(output.text == "m")
+    }
+
     @Test func inputIsPassedOnWhileWaitingForTheAnswer() async throws {
         let dtach = try FakeSessionServer()
         defer { dtach.close() }
@@ -259,6 +272,8 @@ private final class FakeSessionServer: @unchecked Sendable {
             let bytes = Array(text.utf8)
             _ = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
         }
+        /// End the stream, as a session server does when its program ends.
+        func hangUp() { Darwin.shutdown(fd, SHUT_WR) }
     }
 
     let path: String

@@ -567,7 +567,7 @@ class HandoffTests(unittest.TestCase):
              patch.object(streams.shutil, "which", return_value="/bin/codex"), patch.object(streams, "launch") as launch, \
              patch.object(streams, "stop_session", side_effect=lambda _: streams.mark_terminal_closed(key)):  # What its supervisor does.
             self.assertTrue(streams.refresh_terminal(key))
-        launch.assert_called_once_with(key)
+        launch.assert_called_once_with(key, host="dtach")  # Nothing answers the hello on this socket.
         with streams.database() as db:
             self.assertIn("Continue this work", streams.substreams.initial_prompt(db, key))
 
@@ -624,7 +624,10 @@ class HandoffTests(unittest.TestCase):
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-HELPERS = os.pathsep.join([os.environ.get("PATH", ""), "/Applications/Meridian.app/Contents/Helpers"])
+REPO = Path(__file__).resolve().parent.parent
+# A meridian-host built in this checkout, then the installed app's helpers.
+HELPERS = os.pathsep.join([os.environ.get("PATH", ""), str(REPO / "core/target/release"), str(REPO / "core/target/debug"),
+                           "/Applications/Meridian.app/Contents/Helpers"])
 # Records its arguments, and keeps its terminal open like an agent waiting for a prompt.
 STAND_IN = """#!/usr/bin/python3
 import json, os, socket, sys, time
@@ -683,10 +686,11 @@ class BridgeProcessTests(unittest.TestCase):
                     if not k.startswith(("MERIDIAN_", "CLAUDE", "CODEX", "OPENCODE")) and k != "BEADS_DIR"}
         self.env.update(HOME=str(self.root / "user"), MERIDIAN_HOME=str(self.root / "home"), SHELL="/bin/sh",
                         PATH=str(self.root / "bin") + os.pathsep + HELPERS)
-        # These tests are about handoffs, and the colour restart wraps dtach: keep new terminals on it.
-        # test_terminal_lifecycle runs each session host.
+        # New terminals run under meridian-host when one is built here, as in the app; otherwise on dtach.
         (self.root / "home").mkdir(mode=0o700)
-        (self.root / "home" / "use-dtach").touch()
+        self.use_dtach = self.root / "home" / "use-dtach"
+        if not shutil.which("meridian-host", path=HELPERS):
+            self.use_dtach.touch()
         project = self.root / "project"
         (project / "note.txt").write_text("one\n")
         for command in (["init", "-qb", "main"], ["add", "."],
@@ -812,16 +816,21 @@ class BridgeProcessTests(unittest.TestCase):
                 self.assertEqual(saved(key), 0)
 
     def test_a_real_colour_restart_keeps_the_prompt(self):
-        """The app's refresh-terminal stops the real session, whose supervisor marks its own end, and starts it again."""
+        """The app's refresh-terminal stops the real session, whose supervisor marks its own end, and starts it again.
+        The session was started under dtach, as earlier versions of the app did, and stays on dtach."""
         flag, wrapper = self.root / "no-color", self.root / "bin" / "dtach"
         # Starts one session with NO_COLOR, as earlier versions of the app did.
         wrapper.write_text(f"#!/bin/sh\n[ -e '{flag}' ] && rm '{flag}' && export NO_COLOR=1\n"
                            f"exec '{shutil.which('dtach', path=HELPERS)}' \"$@\"\n")
         wrapper.chmod(0o755)
         flag.touch()
+        default_host = not self.use_dtach.exists()
+        self.use_dtach.touch()
         key = self.bridge("terminal-handoff", self.stream, "claude")
         self.received(key)
         self.assertFalse(flag.exists())
+        if default_host:
+            self.use_dtach.unlink()  # New terminals now start under meridian-host; this one must not move.
         transcript = self.root / "idle.jsonl"
         transcript.write_text(json.dumps(dict(type="assistant", message=dict(
             role="assistant", stop_reason="end_turn", content=[dict(type="text", text="Done.")]))) + "\n")
@@ -834,6 +843,9 @@ class BridgeProcessTests(unittest.TestCase):
         self.bridge("refresh-terminal", key)
         self.until(seen.exists)  # It started a second time.
         self.assertEqual([t["live"] for t in self.row()["terminals"] if t["id"] == key], [True])
+        path, = [t["terminalSocket"] for t in self.row()["terminals"] if t["id"] == key]
+        hosts = subprocess.run(["/usr/sbin/lsof", "-a", "-U", "-Fc", path], capture_output=True, text=True).stdout
+        self.assertEqual({line[1:] for line in hosts.splitlines() if line.startswith("c")}, {"dtach"})
         self.assertEqual(db.execute("SELECT count(*) FROM substream_briefs WHERE stream=?", (key,)).fetchone(), (1,))
 
     def test_the_real_bridge_refuses_a_shell_and_adds_no_tab(self):

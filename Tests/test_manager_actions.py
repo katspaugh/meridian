@@ -155,6 +155,8 @@ class TellTests(Fixture):
             self.assertEqual(c.args[0], ["meridian-host", "-p", str(self.root / "sockets" / "t1")])
             self.assertTrue(c.kwargs["check"])
         self.sleep.assert_called_once_with(0.3)
+        self.set_activity("t1", "Needs you")
+        self.assertFalse(manager.tell(self.bridge, "t1", "hello"))
 
     def test_tell_types_through_dtach_without_meridian_host(self):
         self.set_activity("t1", "Review")
@@ -162,8 +164,6 @@ class TellTests(Fixture):
             self.assertTrue(manager.tell(self.bridge, "t1", "Go on."))
         self.assertEqual([c.args[0] for c in self.run.call_args_list],
                          [["dtach", "-p", str(self.root / "sockets" / "t1")]] * 2)
-        self.set_activity("t1", "Needs you")
-        self.assertFalse(manager.tell(self.bridge, "t1", "hello"))
 
     def peer(self, *outcomes, effect=None, reachable=True):
         found = patch.object(manager.peer_message, "reachable", return_value=reachable)

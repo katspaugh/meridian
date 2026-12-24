@@ -152,6 +152,36 @@ fn paste_to(host_binary: &str, dir: &Dir, client: &str, ticking: bool) {
 }
 
 #[test]
+fn a_view_attaches_while_a_paste_waits_for_a_program_that_does_not_read() {
+    let dir = Dir::new();
+    // The program reads nothing until the file go exists, then takes 512 KB.
+    start(
+        &dir,
+        "stty raw -echo; echo READY; while [ ! -e go ]; do sleep 0.05; done; head -c 524288 > pasted; echo PASTED; exec cat",
+    );
+    let mut first = View::attach(&dir, 80, 24);
+    first.until("READY", 5);
+    let mut paste = Command::new(HOST).arg("-p").arg(dir.socket()).stdin(Stdio::piped()).spawn().unwrap();
+    let mut input = paste.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || input.write_all(&vec![b'x'; 524288]));
+    // The paste fills the program's input; the client is still writing.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!writer.is_finished(), "the paste did not wait for the program");
+    // A reopened app attaches and gets the screen meanwhile.
+    let mut second = View::connect(&dir);
+    second.send(&packet(16, 0, &[]));
+    second.send(&packet(1, 0, &[]));
+    second.send(&size_packet(3, 80, 24));
+    let took = second.until("READY", 5);
+    assert!(took < Duration::from_secs(1), "the screen took {took:?}");
+    fs::write(dir.file("go"), b"").unwrap();
+    writer.join().unwrap().unwrap();
+    assert!(paste.wait().unwrap().success());
+    second.until("PASTED", 30);
+    assert_eq!(fs::read(dir.file("pasted")).unwrap().len(), 524288);
+}
+
+#[test]
 fn a_large_paste_arrives_whole() {
     paste_to(HOST, &Dir::new(), HOST, true);
 }

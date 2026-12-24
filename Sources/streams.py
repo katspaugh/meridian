@@ -1767,7 +1767,9 @@ def refresh_terminal(key):
         issue, provider = terminal_issue(key)
         if issue["status"] == "closed" or not Path(issue["metadata"]["folder"]).is_dir():
             return False
-        if not all(shutil.which(tool) for tool in (session_host(), provider)):
+        # The new session stays on the host of the old one: a dtach terminal is not moved to meridian-host.
+        host = HOSTS[0] if answers_hello(path) else HOSTS[1]
+        if not all(shutil.which(tool) for tool in (host, provider)):
             return False
         trace.record(f"restarting {key} to drop NO_COLOR")
         # Keeps the supervisor from turning the terminal into a shell while it stops.
@@ -1782,7 +1784,7 @@ def refresh_terminal(key):
                                 JOIN activity a ON a.id=w.id WHERE w.id=?""", (key,)).fetchone()
         if tuple(row or ()) != expected:
             raise ValueError("The terminal changed while restarting. Start it again.")
-        launch(key)
+        launch(key, host=host)
     return True
 
 
@@ -1921,7 +1923,7 @@ def first_prompt(issue):
     return None
 
 
-def launch(key, *, created=None):
+def launch(key, *, created=None, host=None):
     if key.startswith('review-'):
         if key not in terminals():
             raise ValueError('This review is available in the workstream inspector.')
@@ -1937,7 +1939,7 @@ def launch(key, *, created=None):
         folder = Path(issue["metadata"]["folder"])
         if not folder.is_dir():
             raise ValueError("Check the workstream folder.")
-        host = session_host()
+        host = host or session_host()
         if not shutil.which(host):
             raise ValueError("Meridian's bundled tools are missing. Reinstall Meridian.")
         checkpoints.baseline(sys.modules[__name__], issue)

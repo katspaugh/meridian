@@ -171,6 +171,12 @@ final class SessionConnection: @unchecked Sendable {
         }
     }
 
+    /// The stream ended: output held while looking for the answer is the program's last.
+    private func releaseAll() {
+        held.append(answer.release())
+        flushHeld()
+    }
+
     private func redraw() {
         guard let size = viewport else { return }
         guard size.columns > 1 else { sendSize(size, redraw: true); return }
@@ -217,8 +223,10 @@ final class SessionConnection: @unchecked Sendable {
         socket.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self] data, _, end, error in
             guard let self, !self.finished else { return }
             if let data { self.received(data) }
-            if end || error != nil { self.finish(code: error == nil ? 0 : 1) }
-            else { self.receive() }
+            if end || error != nil {
+                self.releaseAll()
+                self.finish(code: error == nil ? 0 : 1)
+            } else { self.receive() }
         }
     }
 

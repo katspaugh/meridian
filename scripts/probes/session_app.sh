@@ -106,6 +106,14 @@ fi
 clang -fobjc-arc -dynamiclib -framework Cocoa -framework CoreImage -framework IOSurface -framework UserNotifications "$here/SessionAppProbe.m" -o "$T/probe.dylib"
 unset BEADS_DIR MERIDIAN_TERMINAL MERIDIAN_ISSUE MERIDIAN_VIEW_DIR CODEX_HOME CLAUDECODE CLAUDE_CODE_ENTRYPOINT PYTHONPATH
 export HOME="$T/user" MERIDIAN_HOME="$T/data" SHELL=/bin/zsh PATH="$T/bin:/usr/bin:/bin" TERM=xterm-256color
+# The copy's socket folder, from its own data folder. Cleanup touches it only once it is known to be new and the
+# probe's: never the installed app's folder, and never one that existed before.
+folder=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import streams; print(streams.TERMINALS)' "$T/Meridian.app/Contents/Resources")
+installed=$(python3 -c 'import hashlib, os, sys; print(f"/tmp/meridian-{hashlib.sha256(sys.argv[1].encode()).hexdigest()[:12]}-{os.getuid()}")' "$real/Library/Application Support/Meridian")
+case "$folder" in /tmp/meridian-*) ;; *) echo "unexpected socket folder $folder"; exit 1;; esac
+[ "$folder" != "$installed" ] || { echo "the copy would use the installed app's socket folder"; exit 1; }
+[ ! -e "$folder" ] && [ ! -L "$folder" ] || { echo "the socket folder $folder exists already"; exit 1; }
+sockets=$folder
 git init -qb main "$T/project"
 echo one > "$T/project/note.txt"
 git -C "$T/project" add .
@@ -119,9 +127,7 @@ for provider in codex agy opencode shell; do
     bridge open "$key"
     keys="$keys,$key"
 done
-sockets=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import streams; print(streams.TERMINALS)' "$T/Meridian.app/Contents/Resources")
-case "$sockets" in /tmp/meridian-*) ;; *) echo "unexpected socket folder $sockets"; exit 1;; esac
-[ "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$sockets")" != "/private$sockets" ] && { echo "the socket folder is a link"; exit 1; }
+[ -d "$sockets" ] && [ ! -L "$sockets" ] && [ "$(stat -f %u "$sockets")" = "$(id -u)" ] || { echo "the socket folder is not the probe's"; exit 1; }
 echo "terminals $keys (Claude, Codex, Antigravity, OpenCode, shell) in $sockets"
 for key in ${keys//,/ }; do
     host=$(/usr/sbin/lsof -t -a -c meridian-host "$sockets/$key" 2>/dev/null | head -1)
