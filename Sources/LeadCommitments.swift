@@ -61,7 +61,8 @@ struct LeadRow: Identifiable {
     let asks: [ManagerAsk]
 
     var stream: String { commitment?.stream ?? asks.first?.stream ?? "" }
-    var id: String { commitment?.id ?? "ask-\(asks.first?.id ?? 0)" }
+    /// The prefixes keep a workstream called "ask-1" apart from question 1.
+    var id: String { commitment.map { "commitment-" + $0.id } ?? "ask-\(asks.first?.id ?? 0)" }
 
     /// "PR 2771" when the commitment is about a pull request.
     var pullRequest: String? {
@@ -111,7 +112,8 @@ struct LeadGroups {
 
     init(commitments: [LeadCommitment], asks: [ManagerAsk], now: Date) {
         let asks = asks.filter { $0.bot == "manager" }.sorted { ($0.time, $0.id) < ($1.time, $1.id) }
-        let shown = commitments.filter { $0.state != "dropped" && $0.holder != "dropped" }
+        // Without its workstream a row can be neither opened nor handed over.
+        let shown = commitments.filter { !$0.stream.isEmpty && $0.state != "dropped" && $0.holder != "dropped" }
         let rows = shown.map { commitment in
             LeadRow(commitment: commitment, asks: asks.filter { $0.stream == commitment.stream })
         }
@@ -134,10 +136,8 @@ struct LeadGroups {
             .sorted { ($0.commitment?.updated ?? 0) > ($1.commitment?.updated ?? 0) }
     }
 
-    /// The workstreams the list shows.
-    var streams: Set<String> {
-        Set((needsYou + onIt + waiting + done).map(\.stream)).subtracting([""])
-    }
+    /// The workstreams under **Needs you**. The other parts say nothing about a task that waits for the owner.
+    var needsYouStreams: Set<String> { Set(needsYou.map(\.stream)) }
 }
 
 /// Lead's commitments beside Home Chat. A row with a question unfolds to its card; other rows open their workstream.
@@ -239,7 +239,7 @@ struct LeadCommitmentsList<Card: View>: View {
     @ViewBuilder private func menu(_ row: LeadRow, stream: Stream?) -> some View {
         if let stream { Button("Open workstream") { openStream(stream) } }
         if let choices = row.commitment?.holderChoices, !choices.isEmpty {
-            Divider()
+            if stream != nil { Divider() }
             ForEach(choices, id: \.self) { choice in Button(choice.label) { setHolder(choice, row.stream) } }
         }
     }

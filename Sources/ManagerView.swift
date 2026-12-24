@@ -205,9 +205,9 @@ struct ManagerView: View {
         .card()
     }
 
-    /// Blocked tasks in workstreams the list or cards above don't cover, that wait for you to act.
+    /// Blocked tasks that wait for you to act, in workstreams without a card or a **Needs you** row above.
     @ViewBuilder private var otherBlockers: some View {
-        let covered = lead?.streams ?? Set(asks.map(\.stream))
+        let covered = lead?.needsYouStreams ?? Set(asks.map(\.stream))
         let blocked = streams.filter { $0.state != "Done" && !covered.contains($0.id) }.flatMap { stream in
             stream.tasks.filter { $0.needsOwner }.map { (stream: stream, task: $0) }
         }
