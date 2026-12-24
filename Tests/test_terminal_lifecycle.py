@@ -80,7 +80,16 @@ class HostLifecycle:
                         os.kill(int(value), signal.SIGTERM)
                     except ProcessLookupError:
                         pass
-        self.temp.cleanup()
+        # A program that loses its host still reports its exit into this folder for a moment.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self.temp.cleanup()
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(.1)
 
     def wait_for(self, predicate):
         deadline = time.monotonic() + 5
