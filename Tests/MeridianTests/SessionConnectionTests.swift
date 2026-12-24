@@ -162,7 +162,9 @@ import Testing
                                            onDisconnect: { ended.append(Data("ended".utf8)) })
         connection.connect(restoreCodexMouseReporting: false, output: output.append)
         connection.resize(Self.size)
-        #expect(await waitUntil { ended.text == "ended" })
+        // The end reaches onDisconnect through the main queue, which other suites' tests can hold for seconds
+        // in a full run on a busy Mac: 7.7 s once at a load of 38, while the stream itself ended after 0.1 s.
+        #expect(await waitUntil(seconds: 30) { ended.text == "ended" })
         #expect(output.text == "m")
     }
 
@@ -261,8 +263,8 @@ import Testing
         #expect(!output.text.contains("meridian-host"))
     }
 
-    private func waitUntil(_ condition: () -> Bool) async -> Bool {
-        for _ in 0..<200 {
+    private func waitUntil(seconds: Int = 5, _ condition: () -> Bool) async -> Bool {
+        for _ in 0..<(seconds * 40) {
             if condition() { return true }
             try? await Task.sleep(for: .milliseconds(25))
         }
