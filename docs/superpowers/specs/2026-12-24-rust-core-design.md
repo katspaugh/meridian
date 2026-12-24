@@ -148,7 +148,7 @@ Not shown: Antigravity and OpenCode, a working agent in a long session, colours 
   **Step 1 compared them** (`scripts/probes/session-host/replace-ways/run.sh`, 2026-12-24). The host uses `exec` in place:
   - With `exec`, the host keeps its pid and stays the parent of the program started before. A program started after is its child as well. Only the code signature of the host changes, to the new binary's.
   - With a successor, the program started before becomes a child of launchd (parent 1). Then the host can no longer wait for it, and the bridge no longer finds it below the host. That breaks closing, refreshing and the NO_COLOR check.
-  - The responsible process, which folder prompts and Local Network settings name, could not be seen from an agent's shell: there every process is responsible for itself, under both ways. Neither way changes the parent of a process started before, so neither should change what its prompts name. That is unverified until the app copy of step 1 shows it (Task 7) and the owner sees a prompt after the installation (Task 8).
+  - The responsible process, which folder prompts and Local Network settings name, could not be seen from an agent's shell: there every process is responsible for itself, under both ways. With `exec`, the parent of a program started before stays the same process, so what its prompts name should not change. That is unverified until the app copy of step 1 shows it (Task 7) and the owner sees a prompt after the installation (Task 8).
 - **It stops halfway.** After each step the app is complete and simpler than before, so stopping is allowed.
 
 ## Old data

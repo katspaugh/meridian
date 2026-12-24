@@ -206,17 +206,24 @@ static void run(void) {
     // first holds text; which terminal a view belongs to is learned below, when each is shown. Reading the text
     // selects all of it, so this is left out where pictures are due, which should show nothing selected.
     NSMapTable *firstText = [NSMapTable strongToStrongObjectsMapTable], *lastEmpty = [NSMapTable strongToStrongObjectsMapTable];
+    // PROBE_COMPLETE: text that only the end of one terminal's content holds; the time it appears is noted too.
+    NSMapTable *complete = [NSMapTable strongToStrongObjectsMapTable];
+    NSString *mark = env[@"PROBE_COMPLETE"];
     BOOL timing = !go && !picturesNow && ![env[@"PROBE_TIMING"] isEqual:@"no"];
     if (timing) {
         NSDate *start = NSDate.date;
-        while (firstText.count < keys.count && -start.timeIntervalSinceNow < 60) {
+        while ((firstText.count < keys.count || (mark.length && !complete.count)) && -start.timeIntervalSinceNow < 60) {
             for (NSView *view in terminals(window, NO)) {
-                if ([firstText objectForKey:view]) continue;
+                if ([firstText objectForKey:view] && (!mark.length || complete.count)) continue;
                 NSDate *asked = NSDate.date;
-                if ([text(view) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
-                    [firstText setObject:asked forKey:view];
-                else
-                    [lastEmpty setObject:NSDate.date forKey:view];
+                NSString *now = text(view);
+                if (![firstText objectForKey:view]) {
+                    if ([now stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
+                        [firstText setObject:asked forKey:view];
+                    else
+                        [lastEmpty setObject:NSDate.date forKey:view];
+                }
+                if (mark.length && [now containsString:mark]) [complete setObject:asked forKey:view];
             }
             pump(0.001);
         }
@@ -249,6 +256,13 @@ static void run(void) {
                  key, [appeared timeIntervalSinceDate:at] * 1000, how, empty ? [empty timeIntervalSinceDate:at] * 1000 : -1.0,
                  sizeLine(env[@"PROBE_LOG"], key)]);
         } else if (timing) fail([@"no text seen in time for " stringByAppendingString:key]);
+        NSDate *done = [complete objectForKey:view];
+        if (done) {
+            NSString *how = nil;
+            NSDate *at = attached(env[@"PROBE_LOG"], key, &how);
+            say([NSString stringWithFormat:@"COMPLETE %@ %.1f ms from the attach to the end of its content", key,
+                 [done timeIntervalSinceDate:at] * 1000]);
+        }
         if (pictureNow) {
             pump(1.5);
             NSString *path = [out stringByAppendingFormat:@"/%@-%@.png", round, key];

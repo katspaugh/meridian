@@ -228,6 +228,39 @@ import Testing
         #expect(text.contains("quiet line two"))
     }
 
+    /// A real meridian-host whose answer comes after the app chose the dtach way: the app keeps that way and its
+    /// narrow redraw, and shows the screen without the answer.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MERIDIAN_HOST_BINARY"] != nil,
+                   "set MERIDIAN_HOST_BINARY to a built meridian-host to run it"))
+    func aLateAnswerFromARealHostShowsTheScreen() async throws {
+        let binary = try #require(ProcessInfo.processInfo.environment["MERIDIAN_HOST_BINARY"])
+        let folder = "/tmp/mhost-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false)
+        let socket = folder + "/s"
+        let pids = folder + "/pids"
+        defer {
+            let text = (try? String(contentsOfFile: pids, encoding: .utf8)) ?? ""
+            for pid in text.split(whereSeparator: \.isWhitespace).compactMap({ Int32($0) }) where pid > 1 {
+                kill(pid, SIGTERM)
+            }
+            try? FileManager.default.removeItem(atPath: folder)
+        }
+        let start = Process()
+        start.executableURL = URL(fileURLWithPath: binary)
+        start.arguments = ["-n", socket, "/bin/sh", "-c", "echo $PPID $$ > \(pids); echo late line; exec sleep 600"]
+        try start.run()
+        start.waitUntilExit()
+        try await Task.sleep(for: .milliseconds(300))
+        let output = OutputBox()
+        let connection = SessionConnection(path: socket, streamID: "test-late-real", helloTimeout: .milliseconds(0),
+                                           onDisconnect: {})
+        connection.connect(restoreCodexMouseReporting: false, output: output.append)
+        connection.resize(Self.size)
+        #expect(await waitUntil { output.text.contains("late line") })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!output.text.contains("meridian-host"))
+    }
+
     private func waitUntil(_ condition: () -> Bool) async -> Bool {
         for _ in 0..<200 {
             if condition() { return true }
