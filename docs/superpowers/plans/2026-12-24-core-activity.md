@@ -110,6 +110,7 @@ pub fn reduce(before: &Rows, line: &Line) -> Rows;
 
 - [ ] Wrap every remaining writer in `event_log.change`. A test lists the statements that write the moving tables (as `test_generated_states.py` does for state words) and fails when one is outside a recorded change.
 - [ ] `serve --shadow` follows the event log files from its saved position, applies each line to `shadow.sqlite` from its **own** rows, not from the line's `before`, and compares with `after`. So a mistake carries on until it is explained. New terminals start from their first `before`.
+- [ ] An event of `meridian hook` is applied once. Its message and its spool file carry the same `id` (`<time>-<pid>`), and a hook that got no answer within 2 s spools an event the core may already have. So `apply` stores the id in the same transaction and ignores one it has. When Python answers instead of a silent core, the event it sends must carry that id too (Task 6).
 - [ ] Differences go to `$MERIDIAN_HOME/shadow.log` as time, terminal id, event name, field names. `meridian shadow-status` prints the days compared, events, differences, and the start of the current run without an unexplained one.
 - [ ] Kill it at each step of `apply`, 100 times: after a restart no event is missing or applied twice.
 - [ ] Idle: under 0.5 % of one CPU core over one minute, with a real-sized home. Commit.

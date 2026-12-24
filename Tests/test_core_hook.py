@@ -38,11 +38,11 @@ KEY_COMMANDS = test_manager.LinearWritesTests.KEY_COMMANDS
 GATED = ("PreToolUse", "PermissionRequest", "PermissionDenied")
 GENERATED = int(os.environ.get("MERIDIAN_GENERATED") or 20_000)
 HELLO = b'{"hello":1}\n'
-PROGRAM = GATES = None
+PROGRAM = GATES = HOME = None
 
 
 def setUpModule():
-    global PROGRAM, GATES
+    global PROGRAM, GATES, HOME
     cargo = shutil.which("cargo") or shutil.which("cargo", path=str(Path.home() / ".cargo/bin"))
     if not cargo:
         if os.environ.get("CI"):
@@ -53,7 +53,7 @@ def setUpModule():
     if built.returncode:
         raise RuntimeError(built.stdout)
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "core/target") / "debug"
-    PROGRAM, GATES = target / "meridian", target / "examples/gates"
+    PROGRAM, GATES, HOME = target / "meridian", target / "examples/gates", target / "examples/home"
 
 
 def call(tool, tool_input, name="PreToolUse", **fields):
@@ -211,6 +211,87 @@ class GateTests(unittest.TestCase):
         done = subprocess.run([str(GATES)], input=json.dumps(dict(event=event, marked=True, question=None)) + "\n",
                               capture_output=True, text=True)
         self.assertEqual(done.stdout.split(), ["refuse"])
+
+
+SUPPORT = "{home}/Library/Application Support"
+
+
+class HomeTests(unittest.TestCase):
+    """The folder decides which database the question gate reads: home::find against meridian_paths.data_root."""
+
+    # What is in Application Support: Meridian and Muxteroid as a folder, a file or a link to the other or to itself.
+    FOLDERS = {"none": {}, "current": {"Meridian": "folder"}, "old": {"Muxteroid": "folder"},
+               "separate": {"Meridian": "folder", "Muxteroid": "folder"},
+               "moved": {"Meridian": "folder", "Muxteroid": "Meridian"},
+               "current links to old": {"Muxteroid": "folder", "Meridian": "Muxteroid"},
+               "a move that was stopped": {"Muxteroid": "folder", "Meridian": "Meridian"},
+               "old is a file": {"Meridian": "folder", "Muxteroid": "file"}}
+    VALUES = [None, "", "chosen", "./chosen", "../work/chosen", "missing", "~", "~/chosen", "~nobody/x", "{work}/chosen",
+              "{work}/chosen/", "{work}/link", "{work}/file", "{work}/missing", " ",
+              *(f"{SUPPORT}/{name}{end}" for name in ("Meridian", "Muxteroid") for end in ("", "/", "/.", "/../Meridian")),
+              f"{SUPPORT}//Meridian", "../home/Library/Application Support/Meridian",
+              "../home/Library/Application Support/Muxteroid"]
+
+    def compare(self, folders, current, old, home="{home}"):
+        """One environment in fresh folders: Rust first, because Python creates and moves them. Returns Rust's answer."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            support, work = root / "home/Library/Application Support", root / "work"
+            for folder in (support, work / "chosen", root / "home/chosen", work / "~/chosen"):  # The last has ~ as its name.
+                folder.mkdir(parents=True)
+            (work / "link").symlink_to("chosen")
+            (work / "file").touch()
+            for name, kind in self.FOLDERS[folders].items():
+                if kind == "folder":
+                    (support / name).mkdir()
+                elif kind == "file":
+                    (support / name).touch()
+                else:
+                    (support / name).symlink_to(kind)
+            values = dict(HOME=home, MERIDIAN_HOME=current, MUXTEROID_HOME=old)
+            values = {name: value.format(home=root / "home", work=work) for name, value in values.items() if value is not None}
+            found = subprocess.run([str(HOME)], env=values, cwd=work, capture_output=True, check=True).stdout.decode()
+            kept, here = dict(os.environ), os.getcwd()
+            try:
+                os.chdir(work)
+                for name in ("MERIDIAN_HOME", "MUXTEROID_HOME"):
+                    os.environ.pop(name, None)
+                os.environ.update(values)
+                expected = streams.meridian_paths.data_root()[0].absolute()
+            except (ValueError, OSError, RuntimeError):
+                expected = None  # The bridge ends with an error, so Rust must leave the event to it.
+            finally:
+                os.chdir(here)
+                os.environ.clear()
+                os.environ.update(kept)
+            if found:
+                self.assertIsNotNone(expected, found)
+                self.assertTrue(os.path.samefile(found, expected), (found, str(expected)))
+            return bool(found)
+
+    def test_every_folder_is_pythons_or_left_to_python(self):
+        found = collections.Counter()
+        for folders in self.FOLDERS:
+            pairs = [(value, None) for value in self.VALUES] + [("", value) for value in self.VALUES]
+            pairs += [(None, value) for value in self.VALUES]
+            pairs += [("{work}/chosen", "{work}/link"), ("missing", "{work}/chosen"), (f"{SUPPORT}/Meridian", "chosen"),
+                      (f"{SUPPORT}/Muxteroid", "chosen"), ("~", "chosen")]
+            for current, old in pairs:
+                with self.subTest(folders=folders, MERIDIAN_HOME=current, MUXTEROID_HOME=old):
+                    found[folders, self.compare(folders, current, old)] += 1
+        # Always leaving it to Python would pass as well, so the ordinary cases must be answered here.
+        for folders in self.FOLDERS:
+            self.assertGreater(found[folders, True], 10, folders)
+        for folders, current in (("current", None), ("current", ""), ("moved", None), ("current", f"{SUPPORT}/Meridian"),
+                                 ("moved", f"{SUPPORT}/Muxteroid"), ("separate", f"{SUPPORT}/Muxteroid"),
+                                 ("current", "chosen")):
+            with self.subTest(folders=folders, MERIDIAN_HOME=current):
+                self.assertTrue(self.compare(folders, current, None))
+
+    def test_a_home_that_is_empty_or_relative_is_left_to_python(self):
+        for home in ("", "relative"):
+            with self.subTest(HOME=home):
+                self.assertFalse(self.compare("current", None, None, home=home))
 
 
 class Commands:
@@ -463,6 +544,7 @@ class ProgramTests(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.permission(self.run_program(bash("make"), "t-q")), "deny")
             self.assertEqual(self.permission(self.run_program(bash("make"), "t-1")), None)
+            self.assertEqual([file.exists() for file in files], [True, True])  # Read-only readers need them.
         with contextlib.closing(sqlite3.connect((self.home / "activity.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM activity").fetchone(), (3,))
 

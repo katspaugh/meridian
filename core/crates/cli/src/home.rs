@@ -14,6 +14,10 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// The folder `meridian_paths.data_root` finds. None when it must first be created, or moved from the app's previous
 /// name: Python does that.
 pub fn find() -> Option<PathBuf> {
+    // An empty HOME means the working folder to Python, and the account's folder to env::home_dir.
+    if env::var_os("HOME").is_some_and(|home| home.is_empty()) {
+        return None;
+    }
     let support = env::home_dir()
         .filter(|home| home.is_absolute())?
         .join("Library/Application Support");

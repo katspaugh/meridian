@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 GATES = ["GateTests.test_every_call_of_the_python_tests", "GateTests.test_every_allowed_name_and_option",
          "GateTests.test_generated_commands"]
 CHARACTERS = ["GateTests.test_every_character_python_treats_specially"]
+HOME = ["HomeTests.test_every_folder_is_pythons_or_left_to_python"]
 # file, old text, new text, tests that must fail
 MUTATIONS = [
     ("gates.rs", 'arg.starts_with(option)\n', 'arg == *option\n', GATES),
@@ -70,6 +71,12 @@ MUTATIONS = [
     ("gates.rs", 'other => other,', '_ => None,', GATES),
     ("gates.rs", 'Err(Unknown::Failed) if call => Verdict::Hold(unjudged()),', 'Err(Unknown::Failed) if call => Verdict::Open,', GATES),
     ("gates.rs", 'Ok(true) if !call || question_allows(event)', 'Ok(true) if question_allows(event)', GATES),
+    ("home.rs", 'if separate || path != current && path != old {', 'if path != current && path != old {', HOME),
+    ("home.rs", 'if separate || path != current && path != old {', 'if true {', HOME),
+    ("home.rs", '&& (old.is_symlink() || !old.is_dir())', '', HOME),
+    ("home.rs", "if chosen.to_string_lossy().starts_with('~') {", 'if false {', HOME),
+    ("home.rs", '.filter(|value| !value.is_empty())', '', HOME),
+    ("home.rs", 'is_some_and(|home| home.is_empty())', 'is_some_and(|_| false)', ["HomeTests.test_a_home_that_is_empty_or_relative_is_left_to_python"]),
     ("home.rs", 'SELECT stream FROM workstream_terminals WHERE id=?1', 'SELECT NULL', ["ProgramTests.test_a_question_is_found_without_the_wal_files_and_leaves_them"]),
     ("hook.rs", 'told_input(input)', 'input.clone()', ["ProgramTests.test_no_command_or_content_leaves_the_hook"]),
     ("hook.rs", 'Some(Component::Normal(name)) => name.to_string_lossy().into_owned(),', 'Some(Component::Normal(_)) => path.into(),', ["ProgramTests.test_no_command_or_content_leaves_the_hook"]),
