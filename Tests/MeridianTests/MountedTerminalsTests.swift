@@ -413,7 +413,7 @@ private struct MountedDeckView: View {
                 MountedWorkstreamTerminal(
                     streamID: $0.streamID,
                     terminal: WorkstreamTerminal(
-                        id: $0.terminalID, title: $0.terminalID, provider: "claude", state: "Ready", detail: "",
+                        id: $0.terminalID, title: $0.terminalID, provider: "claude", state: .ready, detail: "",
                         session: nil, terminalSocket: $0.socket, live: $0.live, nativeView: false, agents: []
                     )
                 )

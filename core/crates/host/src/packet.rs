@@ -43,7 +43,12 @@ pub enum Packet<'a> {
 pub fn parse(p: &[u8]) -> Packet<'_> {
     let n = |i: usize| u16::from_ne_bytes([p[i], p[i + 1]]);
     // struct winsize { ws_row, ws_col, ws_xpixel, ws_ypixel }
-    let size = || Size { rows: n(2), cols: n(4), xpixel: n(6), ypixel: n(8) };
+    let size = || Size {
+        rows: n(2),
+        cols: n(4),
+        xpixel: n(6),
+        ypixel: n(8),
+    };
     match p[0] {
         INPUT => Packet::Input(&p[2..2 + (p[1] as usize).min(8)]),
         ATTACH => Packet::Attach,
@@ -90,7 +95,12 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let s = Size { cols: 120, rows: 40, xpixel: 960, ypixel: 640 };
+        let s = Size {
+            cols: 120,
+            rows: 40,
+            xpixel: 960,
+            ypixel: 640,
+        };
         assert_eq!(parse(&size(WINCH, 0, s)), Packet::Winch(s));
         assert_eq!(parse(&size(REDRAW, REDRAW_WINCH, s)), Packet::Redraw(s));
         let typed = input(b"0123456789");

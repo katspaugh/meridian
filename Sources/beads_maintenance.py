@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import time
 
+from generated_states import State
+
 QUIET_SIZE = 100_000_000  # From here it runs when no terminal is Working.
 ANY_SIZE = 250_000_000  # From here it runs regardless: with many agents a quiet moment may never come.
 KEEP = 2
@@ -131,7 +133,7 @@ def working(bridge):
     """Whether an agent is in the middle of a turn. A row left by a vanished terminal does not count."""
     with contextlib.closing(bridge.database()) as db:
         keys = [key for key, in db.execute(
-            "SELECT id FROM activity WHERE state='Working' AND id NOT IN (SELECT id FROM closed_terminals)")]
+            f"SELECT id FROM activity WHERE state='{State.WORKING}' AND id NOT IN (SELECT id FROM closed_terminals)")]
     legacy = bridge.legacy_sessions() if keys else ()
     return any(key in legacy or (bridge.TERMINALS / key).is_socket() for key in keys)
 

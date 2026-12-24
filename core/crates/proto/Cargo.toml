@@ -1,0 +1,12 @@
+[package]
+name = "meridian-proto"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Meridian's shared words: states, reasons and review results, and the generator of their Swift, Python and JavaScript."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

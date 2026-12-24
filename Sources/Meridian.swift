@@ -3,12 +3,16 @@ import AppKit
 import GhosttyTerminal
 
 struct Subagent: Decodable, Identifiable {
-    let id, title, role, state, revision: String
+    let id, title, role: String
+    let state: AgentState
+    let revision: String
     let terminalID: String
 }
 
 struct WorkstreamTerminal: Decodable, Identifiable {
-    let id, title, provider, state, detail: String
+    let id, title, provider: String
+    let state: AgentState
+    let detail: String
     var nowText: String? = nil
     var nowStarted: Double? = nil
     let session, terminalSocket: String?
@@ -63,7 +67,9 @@ struct Stream: Decodable, Identifiable {
     let primary: LinearIssue?
     let linearQuestions: [LinearQuestion]?
     let live, nativeView: Bool
-    let id, title, folder, reference, state, detail, created: String
+    let id, title, folder, reference: String
+    let state: AgentState
+    let detail, created: String
     var lastUserMessage: Double? = nil
     /// "question" for a read-only Researcher stream; the linked streams for Build this.
     var kind: String? = nil
@@ -115,7 +121,7 @@ extension Stream {
         title = try container.decode(String.self, forKey: .title)
         folder = try container.decode(String.self, forKey: .folder)
         reference = try container.decode(String.self, forKey: .reference)
-        state = try container.decode(String.self, forKey: .state)
+        state = try container.decode(AgentState.self, forKey: .state)
         detail = try container.decode(String.self, forKey: .detail)
         created = try container.decode(String.self, forKey: .created)
         lastUserMessage = try container.decodeIfPresent(Double.self, forKey: .lastUserMessage)
@@ -128,13 +134,13 @@ extension Stream {
     }
 }
 
-func stateColor(_ state: String) -> Color {
+func stateColor(_ state: AgentState) -> Color {
     switch state {
-    case "Needs you": return .orange
-    case "Review": return .purple
-    case "Working": return .blue
-    case "Finished", "Done": return .green
-    default: return .secondary
+    case .needsYou: return .orange
+    case .review: return .purple
+    case .working: return .blue
+    case .finished, .done: return .green
+    case .ready, .offline, .queued, .answered, .recorded, .unknown: return .secondary
     }
 }
 
@@ -144,8 +150,8 @@ enum Inbox: String, CaseIterable {
     case active = "Workstreams", done = "Completed"
     func includes(_ stream: Stream) -> Bool {
         switch self {
-        case .active: return stream.state != "Done"
-        case .done: return stream.state == "Done"
+        case .active: return stream.state != .done
+        case .done: return stream.state == .done
         }
     }
 }
@@ -541,11 +547,11 @@ struct MainWindowView: View {
         Set(store.rows.flatMap(\.terminals).filter(\.live).map(\.id))
     }
     private var selectedStreamLiveTerminalIDs: [String] {
-        guard pane == .workstream, let stream = selected, stream.state != "Done" else { return [] }
+        guard pane == .workstream, let stream = selected, stream.state != .done else { return [] }
         return stream.terminals.filter(\.live).map(\.id)
     }
     private var activeWorkstreamTerminalID: String? {
-        guard pane == .workstream, let stream = selected, stream.state != "Done",
+        guard pane == .workstream, let stream = selected, stream.state != .done,
               let terminal = selectedTerminal(stream), terminal.live else { return nil }
         return terminal.id
     }
@@ -697,7 +703,7 @@ struct MainWindowView: View {
                         }.contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).disabled(switching)
-                    .help(agent.title + " · " + agent.state)
+                    .help(agent.title + " · " + agent.state.word)
                     .listRowBackground(selectionFill(pane == .workstream && selection == stream.id && agentSelection == agent.id))
                 }
             } label: { sidebarRow(stream) }
@@ -740,12 +746,12 @@ struct MainWindowView: View {
             archivedAgent = agent?.id
             return
         }
-        if let agent, !terminal.nativeView || !terminal.live || stream.state == "Done" || !agent.id.hasPrefix((terminal.session ?? "") + "/") {
+        if let agent, !terminal.nativeView || !terminal.live || stream.state == .done || !agent.id.hasPrefix((terminal.session ?? "") + "/") {
             archivedAgent = agent.id
             agentSelection = agent.id
             return
         }
-        if agent == nil && (!terminal.live || !terminal.nativeView || terminal.agents.isEmpty || stream.state == "Done") {
+        if agent == nil && (!terminal.live || !terminal.nativeView || terminal.agents.isEmpty || stream.state == .done) {
             agentSelection = nil
             return
         }
@@ -784,7 +790,7 @@ struct MainWindowView: View {
 
     private func terminalBar(_ stream: Stream) -> some View {
         WorkstreamTerminalBar(terminals: stream.terminals, selectedID: selectedTerminal(stream)?.id ?? "",
-                              switching: switching, canAdd: !store.busy && !switching && stream.state != "Done",
+                              switching: switching, canAdd: !store.busy && !switching && stream.state != .done,
                               allowsAdd: !stream.isQuestion,
                               select: { terminal in
             selectWorkstreamTerminal(terminal, in: stream)
@@ -917,7 +923,7 @@ struct MainWindowView: View {
                     WorkflowSidebarRow(store: workflow, selected: pane == .workflow) { openWorkflow(nil) }
                         .disabled(switching)
                 }
-                BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.state == "Working" }.map(\.id)),
+                BotSidebar(store: manager, workingStreamIDs: Set(store.rows.filter { $0.state == .working }.map(\.id)),
                            selectedBot: pane == .meridian ? botID : nil, query: workstreamQuery, openChat: openBot,
                            addBot: { addingBot = true })
                     .disabled(switching)
@@ -1028,7 +1034,7 @@ struct MainWindowView: View {
 
     var body: some View {
         let streams = store.rows.filter {
-            $0.state != "Done" || (pane == .workstream && $0.id == selection)
+            $0.state != .done || (pane == .workstream && $0.id == selection)
         }
         let urls = Set(streams.flatMap(\.pullRequestURLs))
             .sorted { $0.absoluteString < $1.absoluteString }
@@ -1063,7 +1069,7 @@ struct MainWindowView: View {
                                             WorkstreamTerminalDeck(
                                                 entries: workstreamEntries,
                                                 appearance: appearance,
-                                                activeStreamID: selected?.state != "Done" ? selected?.id : nil,
+                                                activeStreamID: selected?.state != .done ? selected?.id : nil,
                                                 activeTerminalID: archivedAgent == nil ? currentTerminal?.id : nil,
                                                 showingWorkstream: showingWorkstream,
                                                 focusRequest: terminalFocus,
@@ -1085,9 +1091,9 @@ struct MainWindowView: View {
                                                                        archive: archivedAgent,
                                                                        codexChild: terminal.provider == "codex")
                                                             .id(archivedAgent)
-                                                    } else if terminal.live && stream.state != "Done" {
+                                                    } else if terminal.live && stream.state != .done {
                                                         if appearance == nil { ProgressView() }
-                                                    } else if stream.state == "Done" {
+                                                    } else if stream.state == .done {
                                                         Label("Completed", systemImage: "checkmark.circle")
                                                     } else {
                                                         Button("Start terminal") { Task { _ = await store.perform(["open", terminal.id]) } }
@@ -1270,7 +1276,7 @@ struct MainWindowView: View {
             selectNotification()
             if !ids.contains(selection ?? "") {
                 selection = store.rows.first(where: Inbox.active.includes)?.id ?? ids.first
-                if selected?.state == "Done" { expanded.insert(.done) }
+                if selected?.state == .done { expanded.insert(.done) }
             }
         }
         .onChange(of: manager.state?.bots.map(\.id), initial: true) { _, ids in
@@ -1331,7 +1337,7 @@ struct MainWindowView: View {
 
     private func revealProject(of stream: Stream) {
         collapsedProjects.remove(stream.projectPath)
-        expanded.insert(stream.state == "Done" ? .done : .active)
+        expanded.insert(stream.state == .done ? .done : .active)
     }
 
     private var selectedBot: SoulBot? { manager.state?.bots.first { $0.id == botID } }
@@ -1415,7 +1421,7 @@ struct MainWindowView: View {
                             deliverUpdates: { Task { _ = await store.perform(["substream-deliver", stream.id]) } },
                             rewind: { _ = await store.perform(["checkpoint-rewind", stream.id, String($0.seq)]) },
                             fork: { await fork(stream, from: $0, provider: $1) }) { keepTasksOpen in
-            let reopening = stream.state == "Done"
+            let reopening = stream.state == .done
             let args = [reopening ? "reopen" : "close", stream.id] + (keepTasksOpen && !reopening ? ["--force"] : [])
             Task {
                 if await store.perform(args) != nil, reopening {
@@ -1721,7 +1727,7 @@ struct NewStream: View {
                 created(id, row?.sourceFolder ?? folder, id)
                 return
             }
-            if row?.state == "Done" {
+            if row?.state == .done {
                 created(id, row?.sourceFolder ?? folder, nil)
                 return
             }

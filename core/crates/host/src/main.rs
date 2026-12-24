@@ -12,12 +12,20 @@ fn main() -> ExitCode {
     };
     let result = match command {
         cli::Command::Version => {
-            println!("meridian-host {} protocol {}", env!("CARGO_PKG_VERSION"), meridian_host::packet::PROTOCOL);
+            println!(
+                "meridian-host {} protocol {}",
+                env!("CARGO_PKG_VERSION"),
+                meridian_host::packet::PROTOCOL
+            );
             Ok(())
         }
         cli::Command::Start { socket, command } => server::start(&socket, &command),
         cli::Command::Push { socket } => client::push(&socket),
-        cli::Command::Attach { socket, detach_key, suspend } => client::attach(&socket, detach_key, suspend),
+        cli::Command::Attach {
+            socket,
+            detach_key,
+            suspend,
+        } => client::attach(&socket, detach_key, suspend),
         cli::Command::Replace { socket, binary } => replace::request(&socket, binary.as_deref()),
         cli::Command::Resume { state } => replace::resume(&state),
     };

@@ -5,7 +5,7 @@ import Testing
 @testable import Meridian
 
 private func terminal(_ id: String, provider: String = "claude") -> WorkstreamTerminal {
-    WorkstreamTerminal(id: id, title: id, provider: provider, state: "Working", detail: "",
+    WorkstreamTerminal(id: id, title: id, provider: provider, state: .working, detail: "",
                        session: nil, terminalSocket: nil, live: true, nativeView: false, agents: [])
 }
 

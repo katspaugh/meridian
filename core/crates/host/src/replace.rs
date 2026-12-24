@@ -5,9 +5,7 @@
 //! to `SOCKET.state`, a private file the new binary reads and removes. The screen goes as libghostty's snapshot and,
 //! for a binary that cannot read it (another library version, or a damaged file), also as a redraw.
 use crate::{
-    Result,
-    packet,
-    pty,
+    Result, packet, pty,
     screen::Screen,
     server::{self, Queue, Server, State, View},
 };
@@ -49,8 +47,21 @@ fn check(binary: &Path) -> Result<()> {
     let mut said = String::new();
     child.stdout.take().map(|mut o| o.read_to_string(&mut said));
     let expected = format!("protocol {}", packet::PROTOCOL);
-    if !status.success() || !said.starts_with("meridian-host ") || !said.split_whitespace().collect::<Vec<_>>().join(" ").ends_with(&expected) {
-        return Err(format!("{} is not a meridian-host of protocol {}: {}", binary.display(), packet::PROTOCOL, said.trim()).into());
+    if !status.success()
+        || !said.starts_with("meridian-host ")
+        || !said
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .ends_with(&expected)
+    {
+        return Err(format!(
+            "{} is not a meridian-host of protocol {}: {}",
+            binary.display(),
+            packet::PROTOCOL,
+            said.trim()
+        )
+        .into());
     }
     Ok(())
 }
@@ -66,7 +77,13 @@ fn read_line(io: &mut UnixStream, within: Duration) -> Result<String> {
         match io.read(&mut byte) {
             Ok(0) => return Err("the host closed the connection".into()),
             Ok(_) => line.push(byte[0]),
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -83,9 +100,15 @@ pub fn request(socket: &Path, binary: Option<&Path>) -> Result<()> {
     check(&binary)?;
     let mut io = UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     io.write_all(&packet::simple(packet::HELLO))?;
-    let hello = read_line(&mut io, Duration::from_secs(2)).map_err(|e| format!("{}: not a meridian-host ({e})", socket.display()))?;
+    let hello = read_line(&mut io, Duration::from_secs(2))
+        .map_err(|e| format!("{}: not a meridian-host ({e})", socket.display()))?;
     if hello.as_bytes() != packet::HELLO_ANSWER {
-        return Err(format!("{}: not a meridian-host: {}", socket.display(), hello.trim()).into());
+        return Err(format!(
+            "{}: not a meridian-host: {}",
+            socket.display(),
+            hello.trim()
+        )
+        .into());
     }
     let mut ask = Vec::new();
     for chunk in binary.as_os_str().as_bytes().chunks(8) {
@@ -102,7 +125,11 @@ pub fn request(socket: &Path, binary: Option<&Path>) -> Result<()> {
     if answer.as_bytes() == packet::HELLO_ANSWER {
         Ok(())
     } else {
-        Err(answer.trim().trim_start_matches("meridian-host: ").to_owned().into())
+        Err(answer
+            .trim()
+            .trim_start_matches("meridian-host: ")
+            .to_owned()
+            .into())
     }
 }
 
@@ -152,7 +179,9 @@ impl<'a> Reader<'a> {
 
 /// FNV-1a: the new binary checks the snapshot with it before it trusts it.
 fn checksum(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    })
 }
 
 fn state_of(server: &Server) -> Result<Vec<u8>> {
@@ -201,13 +230,23 @@ fn block_signals(block: bool) {
         for s in [libc::SIGTERM, libc::SIGINT, libc::SIGCHLD] {
             libc::sigaddset(&mut set, s);
         }
-        libc::sigprocmask(if block { libc::SIG_BLOCK } else { libc::SIG_UNBLOCK }, &set, std::ptr::null_mut());
+        libc::sigprocmask(
+            if block {
+                libc::SIG_BLOCK
+            } else {
+                libc::SIG_UNBLOCK
+            },
+            &set,
+            std::ptr::null_mut(),
+        );
     }
 }
 
 /// Execute the requested binary in this process. Returns only when that failed; the requester is told why.
 pub fn hand_over(server: &mut Server) {
-    let Some((asker, binary)) = server.replace_request.take() else { return };
+    let Some((asker, binary)) = server.replace_request.take() else {
+        return;
+    };
     let state = state_path(server);
     let failed = match exec(server, &binary, &state) {
         Ok(()) => return,
@@ -215,19 +254,28 @@ pub fn hand_over(server: &mut Server) {
     };
     let _ = fs::remove_file(&state);
     if let Some(v) = server.views.get_mut(asker) {
-        v.output.push(format!("meridian-host: replace failed: {failed}\n").as_bytes());
+        v.output
+            .push(format!("meridian-host: replace failed: {failed}\n").as_bytes());
     }
 }
 
 fn exec(server: &Server, binary: &Path, state: &Path) -> Result<()> {
     let bytes = state_of(server)?;
     let _ = fs::remove_file(state);
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(state)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(state)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
     let program = CString::new(binary.as_os_str().as_bytes())?;
-    let args = [program.clone(), CString::new("--resume")?, CString::new(state.as_os_str().as_bytes())?];
+    let args = [
+        program.clone(),
+        CString::new("--resume")?,
+        CString::new(state.as_os_str().as_bytes())?,
+    ];
     let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
     argv.push(std::ptr::null());
     // A signal between here and the new binary's handlers waits instead of ending the host.
@@ -254,7 +302,11 @@ pub fn resume(state: &Path) -> Result<()> {
         && previous != std::env::current_exe()?
     {
         let program = CString::new(previous.as_os_str().as_bytes())?;
-        let args = [program.clone(), CString::new("--resume")?, CString::new(state.as_os_str().as_bytes())?];
+        let args = [
+            program.clone(),
+            CString::new("--resume")?,
+            CString::new(state.as_os_str().as_bytes())?,
+        ];
         let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
         unsafe { libc::execv(program.as_ptr(), argv.as_ptr()) };
@@ -290,7 +342,13 @@ fn take_over(bytes: &[u8], state: &Path) -> Result<()> {
             2 => State::Attached,
             _ => State::Behind,
         };
-        views.push((fd, state, r.bytes()?.to_vec(), r.bytes()?.to_vec(), r.bytes()?.to_vec()));
+        views.push((
+            fd,
+            state,
+            r.bytes()?.to_vec(),
+            r.bytes()?.to_vec(),
+            r.bytes()?.to_vec(),
+        ));
     }
     let redraw = r.bytes()?;
     let screen = match (r.u64(), r.bytes()) {
@@ -310,10 +368,18 @@ fn take_over(bytes: &[u8], state: &Path) -> Result<()> {
     let signals = server::catch_signals()?;
     block_signals(false);
     let _ = fs::remove_file(state);
-    for fd in [master, listener].into_iter().chain(views.iter().map(|v| v.0)) {
+    for fd in [master, listener]
+        .into_iter()
+        .chain(views.iter().map(|v| v.0))
+    {
         pty::set_cloexec(fd, true);
     }
-    let (master, listener) = unsafe { (std::os::fd::OwnedFd::from_raw_fd(master), UnixListener::from_raw_fd(listener)) };
+    let (master, listener) = unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(master),
+            UnixListener::from_raw_fd(listener),
+        )
+    };
     let mut server = Server::with_inode(screen, master, pid, listener, path, inode);
     server.to_program.push(&to_program);
     for (fd, state, input, output, replace_path) in views {

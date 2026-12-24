@@ -51,14 +51,20 @@ fn restores_the_primary_screen_below_a_full_screen_program() {
 #[test]
 fn wrapped_lines_stay_whole_after_a_resize() {
     let mut a = screen(120, 40);
-    let line: String = (0..300).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    let line: String = (0..300)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
     a.write(format!("{line}\r\nnext\r\n").as_bytes());
     let mut b = view_of(&a);
     assert_same(&a, &b);
     for cols in [60, 140] {
         a.resize(cols, 40).unwrap();
         b.resize(cols, 40).unwrap();
-        assert_eq!(a.text().unwrap(), b.text().unwrap(), "after a resize to {cols}");
+        assert_eq!(
+            a.text().unwrap(),
+            b.text().unwrap(),
+            "after a resize to {cols}"
+        );
     }
     assert!(b.text().unwrap().contains(&line[..140]));
 }
@@ -106,7 +112,10 @@ fn a_snapshot_that_cannot_be_read_is_an_error() {
 fn answers_queries() {
     let mut a = screen(80, 24);
     a.write(b"\x1b[c");
-    assert!(!a.take_answers().is_empty(), "no answer to primary device attributes");
+    assert!(
+        !a.take_answers().is_empty(),
+        "no answer to primary device attributes"
+    );
     a.write(b"\x1b[5;7H\x1b[6n");
     assert_eq!(a.take_answers(), b"\x1b[5;7R");
     assert!(a.take_answers().is_empty());
@@ -142,7 +151,10 @@ fn compressing_keeps_the_text() {
         assert!(steps < 100_000, "compression never finishes");
     }
     let after = a.memory().unwrap();
-    assert!(after < before / 2, "compression saved too little: {before} to {after} bytes");
+    assert!(
+        after < before / 2,
+        "compression saved too little: {before} to {after} bytes"
+    );
     // Reading compressed history restores it.
     assert_eq!(a.text().unwrap(), text);
 }

@@ -2,6 +2,7 @@
 import json
 import time
 
+from generated_states import State
 import workstream_review
 
 import bot_profiles
@@ -70,7 +71,7 @@ def last_activity(root, db, bot, last_run, state):
 
 
 def statuses(bridge, db, rows, state):
-    active = [r for r in rows if r.get("state") != "Done"]
+    active = [r for r in rows if r.get("state") != State.DONE]
     owned = {s for s, in db.execute(reviews.STREAMS)}
     review_ids = owned.union(s for s, in db.execute("SELECT stream FROM review_requests WHERE closed=0 AND active=1"))
     linked = [r for r in active if r["id"] not in owned and

@@ -18,12 +18,23 @@ fn main() -> meridian_host::Result<ExitCode> {
     let text = program.text()? == view.text()?;
     let all = program.fingerprint()? == view.fingerprint()?;
     let lines = program.text()?.lines().count();
-    println!("text equal {text}, styles, modes and cursor equal {all}; {lines} lines with scrollback");
+    println!(
+        "text equal {text}, styles, modes and cursor equal {all}; {lines} lines with scrollback"
+    );
     if !text {
         let (p, v) = (program.text()?, view.text()?);
-        if let Some((n, (x, y))) = p.lines().zip(v.lines()).enumerate().find(|(_, (x, y))| x != y) {
+        if let Some((n, (x, y))) = p
+            .lines()
+            .zip(v.lines())
+            .enumerate()
+            .find(|(_, (x, y))| x != y)
+        {
             println!("first difference at line {n}:\n  program {x:?}\n  view    {y:?}");
         }
     }
-    Ok(if text && all { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(if text && all {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }

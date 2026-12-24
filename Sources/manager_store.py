@@ -1,6 +1,7 @@
 """SQLite storage and guards for the workstream manager."""
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from typing import Optional
@@ -215,7 +216,19 @@ def _take_peer(db, terminal, text, now):
     return False
 
 
+# Claude Code submits these itself when a background command ends; nobody typed them.
+NOTICES = re.compile(r"(?:<task-notification>(?:(?!</task-notification>).)*</task-notification>\s*)+", re.S)
+# How Claude Code hands over a long or multi-line message typed into its terminal, a tell included.
+PASTED = re.compile(r'<pasted_content id="([^"]*)">\n(.*)\n</pasted_content id="\1">', re.S)
+
+
 def record_user_prompt_time(db, terminal, prompt, now=None):
+    """Note when the owner last prompted this terminal. Returns False for a prompt that is not the owner's."""
+    prompt = (prompt or "").strip()
+    if NOTICES.fullmatch(prompt):
+        return False
+    pasted = PASTED.fullmatch(prompt)
+    prompt = pasted.group(2) if pasted else prompt
     now = clock(now)
     carried = peer_message.body(prompt)
     if carried is not None and _take_peer(db, terminal, carried, now):

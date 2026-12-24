@@ -40,7 +40,12 @@ extern "C" fn on_winch(_: libc::c_int) {
 fn window_size() -> Size {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut ws) };
-    Size { cols: ws.ws_col, rows: ws.ws_row, xpixel: ws.ws_xpixel, ypixel: ws.ws_ypixel }
+    Size {
+        cols: ws.ws_col,
+        rows: ws.ws_row,
+        xpixel: ws.ws_xpixel,
+        ypixel: ws.ws_ypixel,
+    }
 }
 
 struct Raw(libc::termios);
@@ -80,7 +85,9 @@ impl Drop for Raw {
 pub fn attach(socket: &Path, detach_key: Option<u8>, suspend: bool) -> Result<()> {
     let mut io = connect(socket)?;
     let raw = Raw::new()?;
-    let suspend_key = suspend.then_some(raw.0.c_cc[libc::VSUSP]).filter(|&k| k != 0xff && k != 0);
+    let suspend_key = suspend
+        .then_some(raw.0.c_cc[libc::VSUSP])
+        .filter(|&k| k != 0xff && k != 0);
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = on_winch as *const () as usize;
@@ -89,7 +96,11 @@ pub fn attach(socket: &Path, detach_key: Option<u8>, suspend: bool) -> Result<()
     }
     let hello = |io: &mut UnixStream| -> io::Result<()> {
         io.write_all(&packet::simple(packet::ATTACH))?;
-        io.write_all(&packet::size(packet::REDRAW, packet::REDRAW_WINCH, window_size()))
+        io.write_all(&packet::size(
+            packet::REDRAW,
+            packet::REDRAW_WINCH,
+            window_size(),
+        ))
     };
     hello(&mut io)?;
     let mut out = io::stdout().lock();
@@ -99,8 +110,16 @@ pub fn attach(socket: &Path, detach_key: Option<u8>, suspend: bool) -> Result<()
             io.write_all(&packet::size(packet::WINCH, 0, window_size()))?;
         }
         let mut polls = [
-            libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: io.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: io.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         if unsafe { libc::poll(polls.as_mut_ptr(), 2, -1) } < 0 {
             continue;

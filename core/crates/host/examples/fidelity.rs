@@ -38,7 +38,10 @@ fn file(path: &str, cols: u16, rows: u16, parts: Parts) -> R<[usize; 3]> {
         if view(&client)? == view(&host)? {
             same[0] += 1
         } else if notes.len() < 2 {
-            notes.push(format!("cut at byte {cut}: text equal {}", client.text()? == host.text()?));
+            notes.push(format!(
+                "cut at byte {cut}: text equal {}",
+                client.text()? == host.text()?
+            ));
         }
         // Soft-wrapped lines must still be known as such after both change their width.
         let (mut x, mut y) = (Screen::load(&host.save()?)?, Screen::load(&client.save()?)?);
@@ -91,5 +94,9 @@ fn main() -> R<ExitCode> {
         all &= file(path, cols, rows, parts)?.iter().all(|&n| n == 40);
     }
     println!("{}", if all { "all equal" } else { "some differ" });
-    Ok(if all { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(if all {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }

@@ -193,7 +193,7 @@ struct ManagerView: View {
     /// Blocked tasks in workstreams the cards above don't cover, that wait for you to act.
     @ViewBuilder private var otherBlockers: some View {
         let covered = Set(asks.map(\.stream))
-        let blocked = streams.filter { $0.state != "Done" && !covered.contains($0.id) }.flatMap { stream in
+        let blocked = streams.filter { $0.state != .done && !covered.contains($0.id) }.flatMap { stream in
             stream.tasks.filter { $0.needsOwner }.map { (stream: stream, task: $0) }
         }
         if !blocked.isEmpty {

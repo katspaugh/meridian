@@ -23,6 +23,7 @@ from urllib.parse import unquote, urlsplit
 
 # The bridge runs inside the signed app bundle.
 sys.dont_write_bytecode = True
+from generated_states import Reason, ReviewStatus, State
 import workstream_log as trace
 import activity_schema
 import beads
@@ -422,7 +423,7 @@ def build_from_question(key):
         raise ValueError("Build this starts a workstream from a question.")
     with database() as db:
         row = db.execute("SELECT state,detail FROM activity WHERE id=?", (issue["id"],)).fetchone()
-    if not row or row[0] != "Review" or not (row[1] or "").strip():
+    if not row or row[0] != State.REVIEW or not (row[1] or "").strip():
         raise ValueError("Wait for the Researcher to finish its answer.")
     brief = (f"Build this, based on the Researcher's answer to: {issue['title']}\n\n{row[1].strip()}\n\n"
              f"From Meridian question {issue['id']}.")
@@ -443,7 +444,7 @@ def linked_stream(url):
                if any((links.github_item(value) or '').casefold() == url.casefold()
                       for value in [row['reference']] + [link['url'] for link in row['links']])]
     if matches:
-        return min(matches, key=lambda row: row['state'] == 'Done')['id']
+        return min(matches, key=lambda row: row['state'] == State.DONE)['id']
 
 
 def open_github_stream(url, folder, provider, brief=None, new_only=False, *, on_create=None, origin="manual",
@@ -738,7 +739,7 @@ def question_gate(key, event, marked):
         decision = "deny"
     if decision == "allow":
         return manager.NOTHING
-    return manager.Outcome(manager.pre_tool("deny", permissionDecisionReason=READ_ONLY_DENIED), "Working",
+    return manager.Outcome(manager.pre_tool("deny", permissionDecisionReason=READ_ONLY_DENIED), State.WORKING,
                            f"Meridian denied {event.get('tool_name') or 'a tool'} in this read-only question.")
 
 
@@ -814,7 +815,7 @@ def use_shell(key):
             return False
         db.execute("UPDATE workstream_terminals SET provider='shell',title='Terminal' WHERE id=?", (key,))
         # Invalidates late agent hooks without deleting saved transcripts or links.
-        db.execute("UPDATE activity SET session=NULL,state='Ready',detail='Shell is ready.' WHERE id=?", (key,))
+        db.execute(f"UPDATE activity SET session=NULL,state='{State.READY}',detail='Shell is ready.' WHERE id=?", (key,))
     return True
 
 
@@ -1016,12 +1017,51 @@ def blocked_reminder(blockers):
 
 
 def record_error(db, key, detail):
-    """Mark a "Needs you" written with this detail as an error the agent stopped on, not a question."""
+    """Mark a "Needs you" written with this detail as an error the agent stopped on, not a question. agent_errors is
+    for the previous version, which reads only that."""
     db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
+    activity_schema.remember_reason(db, key, detail, Reason.ERROR)
+
+
+def set_state(db, key, state, detail, reason=None, *, session=...):
+    """Write the terminal's state and detail with the reason it is in that state, or forget an earlier reason, in the
+    caller's transaction. With session, only while the row is still that session's. Returns whether it wrote."""
+    guard, values = ("", ()) if session is ... else (" AND session IS ?", (session,))
+    if not db.execute("UPDATE activity SET state=?,detail=? WHERE id=?" + guard, (state, str(detail), key, *values)).rowcount:
+        return False
+    activity_schema.remember_reason(db, key, detail, reason)
+    return True
+
+
+def reason(db, key, detail):
+    """The reason recorded with the terminal's detail, or None for a row to judge by its text."""
+    return activity_schema.reason(db, key, detail)
 
 
 # What providers show for an error without a message, also in rows written before errors were recorded.
 ERROR_DETAILS = ("Claude stopped with an error.", "Codex encountered an error.")
+# How Meridian's own lines began while it reviewed a request, in rows written without a reason.
+REVIEWING_PREFIXES = ("Meridian is ", "The manager is ")
+# The reason a Claude hook's own "Needs you" has. A manager's outcome has none, and is judged by its text as before.
+HOOK_REASONS = {"PermissionRequest": Reason.PERMISSION, "PreToolUse": Reason.QUESTION, "StopFailure": Reason.ERROR}
+NOTIFICATION_REASONS = {"permission_prompt": Reason.PERMISSION, "elicitation_dialog": Reason.QUESTION}
+
+
+def failed(state, detail, why, recorded_error):
+    """Whether a terminal stopped on an error rather than to ask: by its reason, or for a row without one, by its text
+    and by the error agent_errors holds for it."""
+    if state != State.NEEDS_YOU:
+        return False
+    if why is not None:
+        return why == Reason.ERROR
+    return detail in ERROR_DETAILS or recorded_error == detail
+
+
+def reviewing(detail, why):
+    """Whether Meridian, not the owner, is handling the terminal's request."""
+    if why is not None:
+        return why == Reason.REVIEWING
+    return str(detail or "").startswith(REVIEWING_PREFIXES)
 
 
 def capture_handoff(key, session, detail, current=None):
@@ -1030,7 +1070,7 @@ def capture_handoff(key, session, detail, current=None):
     if question_stream(key):
         # Questions are never reviewed, even when the agent adds a review comment: it is only stripped.
         found = workstream_review.split_handoff(str(detail))
-        return "Review", (found[0].strip() or "Answer ready.") if found else detail
+        return State.REVIEW, (found[0].strip() or "Answer ready.") if found else detail
     checkpoints.boundary(sys.modules[__name__], key, detail)
     result = workstream_review.capture(sys.modules[__name__], key, session, detail, current)
     try:
@@ -1099,33 +1139,40 @@ def hook(key, sid, mode=""):
                 subagents.record(db, key, sid, event)
     elif outcome.state or waits:
         state, detail = (outcome.state, outcome.detail or "") if outcome.state else {
-            "SessionStart": ("Ready", "Claude is ready for a prompt."),
-            "UserPromptSubmit": ("Working", "Claude is working on your request."),
-            "PermissionRequest": ("Needs you", f"Permission requested for {tool}."),
-            "PermissionDenied": ("Working", manager.CONTINUING),
-            "PreToolUse": ("Needs you", f"Claude is waiting for {tool}."),
-            "Notification": ("Needs you", event.get("message", "Permission requested.")),
-            "PostToolUse": ("Working", "Claude is continuing."),
-            "PostToolUseFailure": ("Working", "Claude is continuing after a tool error."),
-            "Stop": ("Review", event.get("last_assistant_message") or "Claude finished its turn."),
-            "StopFailure": ("Needs you", event.get("error_details") or "Claude stopped with an error."),
+            "SessionStart": (State.READY, "Claude is ready for a prompt."),
+            "UserPromptSubmit": (State.WORKING, "Claude is working on your request."),
+            "PermissionRequest": (State.NEEDS_YOU, f"Permission requested for {tool}."),
+            "PermissionDenied": (State.WORKING, manager.CONTINUING),
+            "PreToolUse": (State.NEEDS_YOU, f"Claude is waiting for {tool}."),
+            "Notification": (State.NEEDS_YOU, event.get("message", "Permission requested.")),
+            "PostToolUse": (State.WORKING, "Claude is continuing."),
+            "PostToolUseFailure": (State.WORKING, "Claude is continuing after a tool error."),
+            "Stop": (State.REVIEW, event.get("last_assistant_message") or "Claude finished its turn."),
+            "StopFailure": (State.NEEDS_YOU, event.get("error_details") or "Claude stopped with an error."),
         }[name]
-        if name == "Stop" and valid and state == "Review":
+        if name == "Stop" and valid and state == State.REVIEW:
             state, detail = capture_handoff(key, sid, str(detail))
         elif valid and name in ("UserPromptSubmit", "Stop", "StopFailure"):
             checkpoints.boundary(sys.modules[__name__], key, *([] if name == "UserPromptSubmit" else [str(detail)]))
         with database() as db:
             # A permission prompt's notification follows it within seconds, while the manager may still settle it.
-            reviewing = name == "Notification" and str((db.execute(
-                "SELECT detail FROM activity WHERE id=? AND session=?", (key, sid)).fetchone() or [""])[0] or ""
-            ).startswith(("Meridian is ", "The manager is "))
-            if not reviewing:
-                db.execute("UPDATE activity SET state=?,detail=?,transcript=COALESCE(?,transcript) WHERE id=? AND session=?",
-                           (state, str(detail) if name == "Stop" else str(detail)[:2000], event.get("transcript_path"),
-                            key, sid))
-                if name == "StopFailure":
-                    record_error(db, key, str(detail)[:2000])
-                if name == "Stop" and outcome.state == "Needs you":
+            on_hold = False
+            if name == "Notification":
+                shown = str((db.execute("SELECT detail FROM activity WHERE id=? AND session=?", (key, sid)).fetchone()
+                             or [""])[0] or "")
+                on_hold = reviewing(shown, reason(db, key, shown))
+            if not on_hold:
+                written = str(detail) if name == "Stop" else str(detail)[:2000]
+                if db.execute("UPDATE activity SET state=?,detail=?,transcript=COALESCE(?,transcript) WHERE id=? AND session=?",
+                              (state, written, event.get("transcript_path"), key, sid)).rowcount:
+                    why = None
+                    if state == State.NEEDS_YOU and not outcome.state:
+                        why = (NOTIFICATION_REASONS.get(event.get("notification_type")) if name == "Notification"
+                               else HOOK_REASONS.get(name))
+                    activity_schema.remember_reason(db, key, written, why)
+                    if name == "StopFailure":
+                        record_error(db, key, str(detail)[:2000])
+                if name == "Stop" and outcome.state == State.NEEDS_YOU:
                     linear.remember_stopped_question(db, key, sid, str(detail))
         if name in ("SessionStart", "UserPromptSubmit"):
             print(json.dumps({"hookSpecificOutput": {
@@ -1196,28 +1243,28 @@ def agy_event(event, result=...):
             db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)",
                        (key, conversation, agy_session.tool_phrase(event), time.time()))
             if held:
-                show("Needs you", "Approve or reject the agent's command that uses Meridian's Linear key."
+                show(State.NEEDS_YOU, "Approve or reject the agent's command that uses Meridian's Linear key."
                      if result.get("reason") == manager.KEY_HELD else
                      "Approve or reject the agent's command; Meridian could not check it.")
                 return result
-            show("Working", "Antigravity: " + agy_session.tool_phrase(event))
+            show(State.WORKING, "Antigravity: " + agy_session.tool_phrase(event))
             agy_session.queue_rules(ROOT, db, key, event)
             return {}
         if name == "PostToolUse":
-            show("Working", "Antigravity is continuing.")
+            show(State.WORKING, "Antigravity is continuing.")
             agy_session.queue_rules(ROOT, db, key, event)
             return {}
         if name == "PreInvocation":
             if event.get("invocationNum") != 0:
                 # The model runs again, so a held command was answered.
-                if db.execute("SELECT 1 FROM activity WHERE id=? AND state='Needs you' AND detail<>?",
+                if db.execute(f"SELECT 1 FROM activity WHERE id=? AND state='{State.NEEDS_YOU}' AND detail<>?",
                               (key, agy_session.TRUST)).fetchone():
-                    show("Working", "Antigravity is continuing.")
+                    show(State.WORKING, "Antigravity is continuing.")
                 rules = scoped_rules.queued_rules(db, key, conversation)
                 return agy_session.inject(rules) if rules else {}
             # The start of a turn: the owner's prompt, or a message Meridian typed for them.
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
-            show("Working", "Antigravity is working on your request.")
+            show(State.WORKING, "Antigravity is working on your request.")
             manager_store.note_user_prompt(db, key, str(event.get("lastUserInput") or ""))
             db.execute("UPDATE agy_terminals SET turns=turns+1,started=? WHERE id=?", (time.time(), key))
             first = turns == 0
@@ -1237,12 +1284,12 @@ def agy_event(event, result=...):
         return db.execute("SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?",
                           (key, launch, turns)).fetchone() is not None
     state, detail = agy_session.outcome(event, agy_session.last_reply(event.get("transcriptPath")))
-    if state == "Review":
+    if state == State.REVIEW:
         try:
             with database() as db:
                 rules = scoped_rules.handoff_rules(ROOT, db, key, conversation, detail) if current(db) else ""
                 if rules:
-                    agy_session.show(db, key, "Working", "Checking the project's handoff rules.")
+                    agy_session.show(db, key, State.WORKING, "Checking the project's handoff rules.")
                     return {"decision": "continue", "reason": rules}
         except Exception as error:
             trace.record(f"handoff rules failed type={type(error).__name__}")  # The handoff itself still counts.
@@ -1255,7 +1302,7 @@ def agy_event(event, result=...):
             return {}
         db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
         agy_session.show(db, key, state, detail, conversation)
-        if state == "Needs you":
+        if state == State.NEEDS_YOU:
             record_error(db, key, str(detail))
     return {}
 
@@ -1361,8 +1408,8 @@ def mark_vanished(db, vanished):
             return
         for key, session, transcript in vanished:
             if not (answers(TERMINALS / key) or transcript and Path(transcript).is_file()):
-                db.execute("""UPDATE activity SET state='Offline',detail='Terminal is no longer registered.'
-                    WHERE id=? AND session IS ? AND transcript IS ? AND state='Working'
+                db.execute(f"""UPDATE activity SET state='{State.OFFLINE}',detail='Terminal is no longer registered.'
+                    WHERE id=? AND session IS ? AND transcript IS ? AND state='{State.WORKING}'
                       AND (id NOT IN (SELECT id FROM workstream_terminals)
                            OR id IN (SELECT id FROM closed_terminals))""", (key, session, transcript))
 
@@ -1460,6 +1507,8 @@ def streams(*, created=None, own=None):
             if meta.get('kind') == 'question' and saved.get('question:' + issue['id']) != '1':
                 manager_store.mark_question(db, issue['id'])
         activity = db.execute("SELECT id,session,state,detail,transcript FROM activity").fetchall()
+        # Each reason with the detail it was written for: it counts only while the row still shows that detail.
+        reasons = activity_schema.reasons(db)
         # Several refreshes and hooks run at once. Reading sockets, transcripts and reviews can take seconds, so
         # each group of writes is committed before the next slow read, and nobody waits out SQLite's timeout.
         db.commit()
@@ -1471,12 +1520,13 @@ def streams(*, created=None, own=None):
         for key, sid, state, detail, transcript in activity:
             if key not in folders or key in closed:
                 # Only a complete inventory can establish that a recorded worker disappeared.
-                if (created is None and state == 'Working' and key not in live
+                if (created is None and state == State.WORKING and key not in live
                         and (key not in providers or key in closed) and not (transcript and Path(transcript).is_file())):
                     vanished.append((key, sid, transcript))
                 continue
             sessions[key] = sid
-            runtime[key] = workstream_review.prompt_state(state, detail), detail
+            why = reasons.get(key, (None, None))
+            runtime[key] = workstream_review.prompt_state(state, detail, why[1] if why[0] == detail else None), detail
             if providers.get(key) == "shell":
                 continue
             if providers.get(key) in ("agy", "opencode"):
@@ -1484,7 +1534,7 @@ def streams(*, created=None, own=None):
                 agents[key] = []
                 continue
             if providers.get(key) == "codex":
-                agents[key] = [dict(id=i,title=t,role=r,state=("Offline" if key not in live and st in ("Working","Needs you") else st),revision="")
+                agents[key] = [dict(id=i,title=t,role=r,state=(State.OFFLINE if key not in live and st in (State.WORKING,State.NEEDS_YOU) else st),revision="")
                                for i,t,r,st in db.execute("SELECT id,title,role,state FROM codex_children WHERE stream=?", (key,))]
                 continue
             agents[key] = subagents.discover(db, key, sid, transcript, key in live, found)
@@ -1556,41 +1606,43 @@ def streams(*, created=None, own=None):
         for tid, parent, provider, title in registry:
             if parent != key or tid in closed:
                 continue
-            state, detail = runtime.get(tid, ("Queued", "Open the terminal to start."))
-            if tid in runtime and tid not in live and (state != "Review" or provider == "shell"):
-                state, detail = "Offline", "Start this terminal to continue."
+            state, detail = runtime.get(tid, (State.QUEUED, "Open the terminal to start."))
+            if tid in runtime and tid not in live and (state != State.REVIEW or provider == "shell"):
+                state, detail = State.OFFLINE, "Start this terminal to continue."
             sid = sessions.get(tid)
+            why = reasons.get(tid, (None, None))
+            why = why[1] if why[0] == detail else None
             entries.append(dict(id=tid, title=title, provider=provider, state=state, detail=detail,
-                                failed=state == "Needs you" and (detail in ERROR_DETAILS or errors.get(tid) == detail),
+                                failed=failed(state, detail, why, errors.get(tid)), **({"reason": why} if why else {}),
                                 live=tid in live, terminalSocket=str(TERMINALS / tid) if tid in attached else None,
-                                session=sid, nowText=tools.get(tid, (None, '', None))[1] if state == 'Working' and tools.get(tid, (None,))[0] == sid else '',
-                                nowStarted=tools.get(tid, (None, '', None))[2] if state == 'Working' and tools.get(tid, (None,))[0] == sid else None,
+                                session=sid, nowText=tools.get(tid, (None, '', None))[1] if state == State.WORKING and tools.get(tid, (None,))[0] == sid else '',
+                                nowStarted=tools.get(tid, (None, '', None))[2] if state == State.WORKING and tools.get(tid, (None,))[0] == sid else None,
                                 nativeView=bool(sid and (ROOT/"views"/sid).is_dir()),
                                 agents=[dict(a, terminalID=tid) for a in agents.get(tid, [])
-                                        if a['state'] in ('Working', 'Needs you')]))
+                                        if a['state'] in (State.WORKING, State.NEEDS_YOU)]))
         # An idle shell does not mask finished agent work. A working agent does.
-        priority = {"Needs you": 0, "Working": 1, "Review": 2, "Ready": 3, "Queued": 4, "Offline": 5}
-        representative = min(entries, key=lambda t: priority.get(t['state'], 6)) if entries else dict(state='Ready', detail='Add a terminal to continue this workstream.')
+        priority = {State.NEEDS_YOU: 0, State.WORKING: 1, State.REVIEW: 2, State.READY: 3, State.QUEUED: 4, State.OFFLINE: 5}
+        representative = min(entries, key=lambda t: priority.get(t['state'], 6)) if entries else dict(state=State.READY, detail='Add a terminal to continue this workstream.')
         state, detail = representative['state'], representative['detail']
         meta = issue["metadata"]
         stream_agents = [a for t in entries for a in t['agents']]
         pipeline_view, documents = tracker.guarded(
             db, (None, []), tracker.snapshot, db, key, meta.get("worktreeRoot") or meta["folder"],
             created=tracker.timestamp(issue.get("created_at") or ""), own_worktree=bool(meta.get("worktreeRoot")),
-            closed=issue["status"] == "closed", waiting=state in ("Needs you", "Review"),
-            active_agents=sum(1 for a in stream_agents if a.get("state") in ("Working", "Needs you")), now=time.time())
+            closed=issue["status"] == "closed", waiting=state in (State.NEEDS_YOU, State.REVIEW),
+            active_agents=sum(1 for a in stream_agents if a.get("state") in (State.WORKING, State.NEEDS_YOU)), now=time.time())
         # Delivered findings are the agent's work now, and no later review will replace this one.
-        if reviews[key] and not reviews[key][0]["delivered"] and state not in ("Needs you", "Working"):
+        if reviews[key] and not reviews[key][0]["delivered"] and state not in (State.NEEDS_YOU, State.WORKING):
             latest = reviews[key][0]["status"]
-            if latest in ("Reviewing", "Queued"):
-                state, detail = "Working", "Reviewer · " + ("queued while Reviewer is paused" if latest == "Queued" and bots_paused else latest)
-            elif latest == "Changes requested":
-                state = "Working" if reviews[key][0]["awaitingDelivery"] and any(t["live"] for t in entries) and not bots_paused else "Needs you"
+            if latest in (ReviewStatus.REVIEWING, ReviewStatus.QUEUED):
+                state, detail = State.WORKING, "Reviewer · " + ("queued while Reviewer is paused" if latest == ReviewStatus.QUEUED and bots_paused else latest)
+            elif latest == ReviewStatus.CHANGES_REQUESTED:
+                state = State.WORKING if reviews[key][0]["awaitingDelivery"] and any(t["live"] for t in entries) and not bots_paused else State.NEEDS_YOU
                 detail = "Reviewer requested changes. See the findings in the inspector."
-            elif latest == "Incomplete":
-                state, detail = "Needs you", "Reviewer could not finish. See the review in the inspector."
+            elif latest == ReviewStatus.INCOMPLETE:
+                state, detail = State.NEEDS_YOU, "Reviewer could not finish. See the review in the inspector."
         if issue["status"] == "closed":
-            state = "Done"
+            state = State.DONE
         rows.append(dict(id=key, terminalSocket=str(TERMINALS / key) if key in attached else None, provider=providers[key], title=issue["title"], created=issue.get("created_at", ""), folder=(issue.get("metadata") or {}).get("folder", ""),
                          repository=issue["metadata"].get("repository"), sourceFolder=issue["metadata"].get("sourceFolder"), worktreeBranch=issue["metadata"].get("worktreeBranch"),
                          primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
@@ -1731,14 +1783,14 @@ def restartable_session(key):
         if not row:
             return None
         provider, sid, state, transcript = row
-        if provider == "shell" or provider not in PROVIDERS or not sid or state not in ("Ready", "Review"):
+        if provider == "shell" or provider not in PROVIDERS or not sid or state not in (State.READY, State.REVIEW):
             return None
         if db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone():
             return None
-        if db.execute("SELECT 1 FROM agents WHERE stream=? AND session=? AND state IN ('Working','Needs you')",
+        if db.execute(f"SELECT 1 FROM agents WHERE stream=? AND session=? AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')",
                       (key, sid)).fetchone():
             return None
-        if db.execute("SELECT 1 FROM codex_children WHERE stream=? AND state IN ('Working','Needs you')",
+        if db.execute(f"SELECT 1 FROM codex_children WHERE stream=? AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')",
                       (key,)).fetchone():
             return None
     if provider == "claude" and not (transcript and transcript_idle(transcript)):
@@ -1956,7 +2008,7 @@ def launch(key, *, created=None, host=None):
         if provider == "shell":
             shell = os.environ.get("SHELL") or "/bin/zsh"
             with database() as db:
-                db.execute("INSERT OR REPLACE INTO activity VALUES (?,NULL,'Ready','Shell is ready.',NULL)", (key,))
+                db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.READY}','Shell is ready.',NULL)", (key,))
             run([host, "-n", str(TERMINALS/key), "-r", "winch", sys.executable, str(Path(__file__).resolve()), "terminal-run", key, shell, "-l"],
                 cwd=folder, env=env, stdin=subprocess.DEVNULL)
             return
@@ -1964,7 +2016,7 @@ def launch(key, *, created=None, host=None):
             if not shutil.which("codex") or not folder.is_dir():
                 raise ValueError("Install Codex CLI and check the workstream folder.")
             with database() as db:
-                db.execute("INSERT OR IGNORE INTO activity VALUES (?,NULL,'Ready','Opening Codex.',NULL)", (key,))
+                db.execute(f"INSERT OR IGNORE INTO activity VALUES (?,NULL,'{State.READY}','Opening Codex.',NULL)", (key,))
             # A brand-new build has no tasks yet. Hand off just its metadata to the first
             # Codex process. Questions and Build this read their private prompt from Beads.
             startup = []
@@ -1992,7 +2044,7 @@ def launch(key, *, created=None, host=None):
             if provider == "agy":
                 agy_session.install_hooks()
             with database() as db:
-                db.execute("INSERT OR IGNORE INTO activity VALUES (?,NULL,'Ready',?,NULL)",
+                db.execute(f"INSERT OR IGNORE INTO activity VALUES (?,NULL,'{State.READY}',?,NULL)",
                            (key, f"Opening {PROVIDERS[provider]}."))
             run([host, "-n", str(TERMINALS / key), "-r", "winch", sys.executable, str(Path(__file__).resolve()),
                  "terminal-run", key, sys.executable, str(Path(__file__).resolve()), provider + "-run", key],
@@ -2006,7 +2058,7 @@ def launch(key, *, created=None, host=None):
             resume = old and old[1] and Path(old[1]).is_file()
             sid = old[0] if resume else str(uuid.uuid4())
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,?)",
-                       (key, sid, "Ready", "Opening Claude Code.", old[1] if resume else None))
+                       (key, sid, State.READY, "Opening Claude Code.", old[1] if resume else None))
         args = [claude, "--resume" if resume else "--session-id", sid, "--settings", settings(key, sid, question)]
         if question:
             # Plan mode first; the hook denies whatever plan mode would still let through.

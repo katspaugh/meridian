@@ -89,7 +89,14 @@ pub struct View {
 
 impl View {
     pub fn new(io: UnixStream, state: State) -> View {
-        View { io, state, input: Vec::new(), output: Queue::default(), closed: false, replace_path: Vec::new() }
+        View {
+            io,
+            state,
+            input: Vec::new(),
+            output: Queue::default(),
+            closed: false,
+            replace_path: Vec::new(),
+        }
     }
 
     /// Its side is gone. Packets it sent before still go to the program.
@@ -138,7 +145,13 @@ pub fn catch_signals() -> io::Result<OwnedFd> {
     }
     SIGNALS.store(fds[1], Ordering::Relaxed);
     unsafe {
-        for s in [libc::SIGHUP, libc::SIGPIPE, libc::SIGTTIN, libc::SIGTTOU, libc::SIGXFSZ] {
+        for s in [
+            libc::SIGHUP,
+            libc::SIGPIPE,
+            libc::SIGTTIN,
+            libc::SIGTTOU,
+            libc::SIGXFSZ,
+        ] {
             libc::signal(s, libc::SIG_IGN);
         }
         for s in [libc::SIGTERM, libc::SIGINT, libc::SIGCHLD] {
@@ -152,7 +165,9 @@ pub fn catch_signals() -> io::Result<OwnedFd> {
 }
 
 pub fn inode(path: &PathBuf) -> (u64, u64) {
-    std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino())).unwrap_or((0, 0))
+    std::fs::symlink_metadata(path)
+        .map(|m| (m.dev(), m.ino()))
+        .unwrap_or((0, 0))
 }
 
 /// Why the loop stopped.
@@ -167,12 +182,25 @@ pub enum End {
 }
 
 impl Server {
-    pub fn new(screen: Screen, master: OwnedFd, pid: i32, listener: UnixListener, path: PathBuf) -> Server {
+    pub fn new(
+        screen: Screen,
+        master: OwnedFd,
+        pid: i32,
+        listener: UnixListener,
+        path: PathBuf,
+    ) -> Server {
         let inode = inode(&path);
         Server::with_inode(screen, master, pid, listener, path, inode)
     }
 
-    pub fn with_inode(screen: Screen, master: OwnedFd, pid: i32, listener: UnixListener, path: PathBuf, inode: (u64, u64)) -> Server {
+    pub fn with_inode(
+        screen: Screen,
+        master: OwnedFd,
+        pid: i32,
+        listener: UnixListener,
+        path: PathBuf,
+        inode: (u64, u64),
+    ) -> Server {
         pty::set_nonblocking(master.as_raw_fd());
         let _ = listener.set_nonblocking(true);
         Server {
@@ -204,13 +232,28 @@ impl Server {
         loop {
             let mut polls = vec![
                 poll(signals.as_raw_fd(), libc::POLLIN),
-                poll(self.master.as_raw_fd(), libc::POLLIN | if self.to_program.is_empty() { 0 } else { libc::POLLOUT }),
+                poll(
+                    self.master.as_raw_fd(),
+                    libc::POLLIN
+                        | if self.to_program.is_empty() {
+                            0
+                        } else {
+                            libc::POLLOUT
+                        },
+                ),
                 poll(self.listener.as_raw_fd(), libc::POLLIN),
             ];
-            let reading: Vec<bool> = self.views.iter().map(|v| v.input.len() < VIEW_BACKLOG).collect();
+            let reading: Vec<bool> = self
+                .views
+                .iter()
+                .map(|v| v.input.len() < VIEW_BACKLOG)
+                .collect();
             for (v, &read) in self.views.iter().zip(&reading) {
                 let wants_out = !v.output.is_empty() || v.state == State::Behind;
-                let mut p = poll(v.io.as_raw_fd(), if read { libc::POLLIN } else { 0 } | if wants_out { libc::POLLOUT } else { 0 });
+                let mut p = poll(
+                    v.io.as_raw_fd(),
+                    if read { libc::POLLIN } else { 0 } | if wants_out { libc::POLLOUT } else { 0 },
+                );
                 if !read && !wants_out {
                     // poll reports a hang-up even when nothing is asked; such a view waits without waking the loop.
                     p.fd = -1;
@@ -218,13 +261,16 @@ impl Server {
                 polls.push(p);
             }
             // Input waiting in a view goes on as soon as the program's queue has room.
-            let waiting = self.to_program.len() < INPUT_BUFFER && self.views.iter().any(|v| v.input.len() >= packet::SIZE);
+            let waiting = self.to_program.len() < INPUT_BUFFER
+                && self.views.iter().any(|v| v.input.len() >= packet::SIZE);
             let timeout = if waiting {
                 0
             } else if self.compressed {
                 -1
             } else {
-                IDLE.saturating_sub(self.last_output.elapsed()).as_millis().min(i32::MAX as u128) as i32
+                IDLE.saturating_sub(self.last_output.elapsed())
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32
             };
             if unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, timeout) } < 0 {
                 let e = io::Error::last_os_error();
@@ -235,7 +281,8 @@ impl Server {
             }
             if polls[0].revents != 0 {
                 let mut got = [0u8; 64];
-                let n = unsafe { libc::read(signals.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
+                let n =
+                    unsafe { libc::read(signals.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
                 for &s in &got[..n.max(0) as usize] {
                     match s as i32 {
                         libc::SIGTERM | libc::SIGINT => return Ok(self.terminate()),
@@ -246,7 +293,9 @@ impl Server {
                     return Ok(self.finish());
                 }
             }
-            if polls[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 && self.read_program(&mut buffer) {
+            if polls[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                && self.read_program(&mut buffer)
+            {
                 return Ok(self.finish());
             }
             if polls[2].revents & libc::POLLIN != 0 {
@@ -264,7 +313,8 @@ impl Server {
                 return Ok(End::Replace);
             }
             // A view that closed after a paste stays until the program has taken it.
-            self.views.retain(|v| !v.closed || v.input.len() >= packet::SIZE);
+            self.views
+                .retain(|v| !v.closed || v.input.len() >= packet::SIZE);
             self.write_views();
             self.write_program();
             if !self.compressed && self.last_output.elapsed() >= IDLE {
@@ -292,7 +342,13 @@ impl Server {
     fn read_program(&mut self, buffer: &mut [u8]) -> bool {
         let mut total = 0;
         while total < READ_PER_TURN {
-            let n = unsafe { libc::read(self.master.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+            let n = unsafe {
+                libc::read(
+                    self.master.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
             if n > 0 {
                 total += n as usize;
                 self.output(&buffer[..n as usize]);
@@ -345,7 +401,11 @@ impl Server {
         match v.io.read(&mut chunk) {
             Ok(0) => v.close(),
             Ok(n) => v.input.extend_from_slice(&chunk[..n]),
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
             Err(_) => v.close(),
         }
     }
@@ -354,7 +414,9 @@ impl Server {
         for i in 0..self.views.len() {
             let mut at = 0;
             while self.replace_request.is_none() && self.views[i].input.len() - at >= packet::SIZE {
-                let p: [u8; packet::SIZE] = self.views[i].input[at..at + packet::SIZE].try_into().unwrap();
+                let p: [u8; packet::SIZE] = self.views[i].input[at..at + packet::SIZE]
+                    .try_into()
+                    .unwrap();
                 at += packet::SIZE;
                 match packet::parse(&p) {
                     Packet::Input(_) if self.to_program.len() >= INPUT_BUFFER => {
@@ -379,11 +441,14 @@ impl Server {
                             self.views[i].output.push(packet::HELLO_ANSWER);
                         }
                     }
-                    Packet::ReplacePath(bytes) => self.views[i].replace_path.extend_from_slice(bytes),
+                    Packet::ReplacePath(bytes) => {
+                        self.views[i].replace_path.extend_from_slice(bytes)
+                    }
                     Packet::ReplaceNow => {
                         use std::os::unix::ffi::OsStrExt;
                         let path = std::mem::take(&mut self.views[i].replace_path);
-                        self.replace_request = Some((i, PathBuf::from(std::ffi::OsStr::from_bytes(&path))));
+                        self.replace_request =
+                            Some((i, PathBuf::from(std::ffi::OsStr::from_bytes(&path))));
                     }
                     Packet::Other => {}
                 }
@@ -394,7 +459,10 @@ impl Server {
     }
 
     fn resize(&mut self, size: packet::Size) -> Result<()> {
-        if size.cols == 0 || size.rows == 0 || (size.cols, size.rows) == (self.screen.cols(), self.screen.rows()) {
+        if size.cols == 0
+            || size.rows == 0
+            || (size.cols, size.rows) == (self.screen.cols(), self.screen.rows())
+        {
             return Ok(());
         }
         self.screen.resize(size.cols, size.rows)?;
@@ -424,7 +492,10 @@ impl Server {
             if self.views[i].state == State::Behind {
                 // It is reading again when its socket has room.
                 let mut p = poll(self.views[i].io.as_raw_fd(), libc::POLLOUT);
-                if unsafe { libc::poll(&mut p, 1, 0) } > 0 && p.revents & libc::POLLOUT != 0 && self.send_screen(i, true).is_err() {
+                if unsafe { libc::poll(&mut p, 1, 0) } > 0
+                    && p.revents & libc::POLLOUT != 0
+                    && self.send_screen(i, true).is_err()
+                {
                     self.views[i].closed = true;
                 }
             }
@@ -442,13 +513,15 @@ impl Server {
                 }
             }
         }
-        self.views.retain(|v| !v.closed || v.input.len() >= packet::SIZE);
+        self.views
+            .retain(|v| !v.closed || v.input.len() >= packet::SIZE);
     }
 
     fn write_program(&mut self) {
         while !self.to_program.is_empty() {
             let bytes = self.to_program.bytes();
-            let n = unsafe { libc::write(self.master.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+            let n =
+                unsafe { libc::write(self.master.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
             if n > 0 {
                 self.to_program.take(n as usize);
             } else {
@@ -463,9 +536,19 @@ impl Server {
         // Another process may still hold the program's side of the terminal: read only what is there.
         let _ = self.read_program(&mut buffer);
         let end = Instant::now() + LAST_FLUSH;
-        while Instant::now() < end && self.views.iter().any(|v| !v.output.is_empty() && v.state == State::Attached) {
+        while Instant::now() < end
+            && self
+                .views
+                .iter()
+                .any(|v| !v.output.is_empty() && v.state == State::Attached)
+        {
             self.write_views();
-            let mut polls: Vec<_> = self.views.iter().filter(|v| !v.output.is_empty()).map(|v| poll(v.io.as_raw_fd(), libc::POLLOUT)).collect();
+            let mut polls: Vec<_> = self
+                .views
+                .iter()
+                .filter(|v| !v.output.is_empty())
+                .map(|v| poll(v.io.as_raw_fd(), libc::POLLOUT))
+                .collect();
             unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 50) };
         }
         self.remove_socket();
@@ -499,7 +582,11 @@ fn dev_null() -> OwnedFd {
 }
 
 fn poll(fd: RawFd, events: i16) -> libc::pollfd {
-    libc::pollfd { fd, events, revents: 0 }
+    libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }
 }
 
 /// `-n`: make the socket, start the command under a new host in the background, and return once both are there.
@@ -530,7 +617,8 @@ pub fn start(path: &std::path::Path, command: &[std::ffi::OsString]) -> Result<(
         }
         0 => {
             unsafe { libc::close(status[0]) };
-            let mut report = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(status[1]) };
+            let mut report =
+                unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(status[1]) };
             let code = match host(listener, path.clone(), command, &mut report) {
                 Ok(()) => 0,
                 Err(e) => {
@@ -543,22 +631,44 @@ pub fn start(path: &std::path::Path, command: &[std::ffi::OsString]) -> Result<(
         }
         _ => {
             unsafe { libc::close(status[1]) };
-            let mut report = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(status[0]) };
+            let mut report =
+                unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(status[0]) };
             let mut said = String::new();
             let _ = report.read_to_string(&mut said);
-            if said == "ok" { Ok(()) } else { Err(if said.is_empty() { "the host did not start".into() } else { said.into() }) }
+            if said == "ok" {
+                Ok(())
+            } else {
+                Err(if said.is_empty() {
+                    "the host did not start".into()
+                } else {
+                    said.into()
+                })
+            }
         }
     }
 }
 
-fn host(listener: UnixListener, path: PathBuf, command: &[std::ffi::OsString], report: &mut std::fs::File) -> Result<()> {
+fn host(
+    listener: UnixListener,
+    path: PathBuf,
+    command: &[std::ffi::OsString],
+    report: &mut std::fs::File,
+) -> Result<()> {
     unsafe { libc::setsid() };
     let signals = catch_signals()?;
-    let size = packet::Size { cols: 80, rows: 24, xpixel: 0, ypixel: 0 };
+    let size = packet::Size {
+        cols: 80,
+        rows: 24,
+        xpixel: 0,
+        ypixel: 0,
+    };
     let (master, pid) = pty::spawn(command, size)?;
     let screen = Screen::new(size.cols, size.rows)?;
     // Nobody waits for the host's own output: a caller that reads it must not wait for the host's whole life.
-    let null = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null")?;
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
     for fd in 0..3 {
         unsafe { libc::dup2(null.as_raw_fd(), fd) };
     }

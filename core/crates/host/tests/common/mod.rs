@@ -51,7 +51,11 @@ impl Dir {
 
     /// The pid a program wrote with `echo $$ > NAME`.
     pub fn pid(&self, name: &str) -> i32 {
-        wait_for(|| self.read(name).trim().parse::<i32>().is_ok(), 10, &format!("{name} written"));
+        wait_for(
+            || self.read(name).trim().parse::<i32>().is_ok(),
+            10,
+            &format!("{name} written"),
+        );
         self.read(name).trim().parse().unwrap()
     }
 }
@@ -69,7 +73,10 @@ impl Drop for Dir {
 
 pub fn alive(pid: i32) -> bool {
     // A zombie is gone for our purpose: the host reaps its program, and tests do not reap the host.
-    let out = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+    let out = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
     let stat = String::from_utf8_lossy(&out.stdout);
     !stat.trim().is_empty() && !stat.contains('Z')
 }
@@ -87,12 +94,19 @@ pub fn wait_for(mut done: impl FnMut() -> bool, seconds: u64, what: &str) {
 pub fn start_with(host: &str, dir: &Dir, script: &str, env: &[(&str, &str)]) -> Output {
     let full = format!("echo $PPID > host.pid; echo $$ > program.pid; {script}");
     let mut command = Command::new(host);
-    command.current_dir(&dir.path).arg("-n").arg(dir.socket()).args(["-r", "winch", "/bin/sh", "-c", &full]);
+    command
+        .current_dir(&dir.path)
+        .arg("-n")
+        .arg(dir.socket())
+        .args(["-r", "winch", "/bin/sh", "-c", &full]);
     command.env("PS1", "$ ").env("TERM", "xterm-256color");
     for (k, v) in env {
         command.env(k, v);
     }
-    let out = command.stdin(Stdio::null()).output().expect("start the host");
+    let out = command
+        .stdin(Stdio::null())
+        .output()
+        .expect("start the host");
     if out.status.success() {
         dir.pid("program.pid");
     }
@@ -101,7 +115,11 @@ pub fn start_with(host: &str, dir: &Dir, script: &str, env: &[(&str, &str)]) -> 
 
 pub fn start(dir: &Dir, script: &str) {
     let out = start_with(HOST, dir, script, &[]);
-    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 pub fn packet(kind: u8, length: u8, payload: &[u8]) -> [u8; 10] {
@@ -128,8 +146,12 @@ pub struct View {
 impl View {
     pub fn connect(dir: &Dir) -> View {
         let io = UnixStream::connect(dir.socket()).expect("connect");
-        io.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-        View { io, seen: Vec::new() }
+        io.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        View {
+            io,
+            seen: Vec::new(),
+        }
     }
 
     /// Attach and say the size, as DtachConnection does with a meridian-host.
@@ -175,9 +197,16 @@ impl View {
     pub fn until(&mut self, text: &str, seconds: u64) -> Duration {
         let started = Instant::now();
         while !self.has(text) {
-            assert!(started.elapsed() < Duration::from_secs(seconds), "timed out waiting for {text:?}; got {:?}", tail(&self.seen));
+            assert!(
+                started.elapsed() < Duration::from_secs(seconds),
+                "timed out waiting for {text:?}; got {:?}",
+                tail(&self.seen)
+            );
             if !self.pump(10) && !self.has(text) {
-                panic!("the stream ended before {text:?}; got {:?}", tail(&self.seen));
+                panic!(
+                    "the stream ended before {text:?}; got {:?}",
+                    tail(&self.seen)
+                );
             }
         }
         started.elapsed()
@@ -202,8 +231,15 @@ pub fn tail(bytes: &[u8]) -> String {
 
 /// Resident memory of a process in megabytes.
 pub fn rss_mb(pid: i32) -> f64 {
-    let out = Command::new("/bin/ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().unwrap_or(0.0) / 1024.0
+    let out = Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        / 1024.0
 }
 
 pub fn mode(path: &Path) -> u32 {

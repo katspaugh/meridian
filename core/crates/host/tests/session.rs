@@ -13,7 +13,10 @@ use std::{
 #[test]
 fn a_late_view_sees_the_screen() {
     let dir = Dir::new();
-    start(&dir, "i=0; while [ $i -lt 500 ]; do i=$((i+1)); echo row$i; done; echo END$((1+1)); exec cat");
+    start(
+        &dir,
+        "i=0; while [ $i -lt 500 ]; do i=$((i+1)); echo row$i; done; echo END$((1+1)); exec cat",
+    );
     wait_for(|| View::connect(&dir).io.peer_addr().is_ok(), 5, "socket");
     std::thread::sleep(Duration::from_millis(300));
     let mut view = View::attach(&dir, 100, 30);
@@ -22,7 +25,10 @@ fn a_late_view_sees_the_screen() {
     let mut screen = Screen::new(100, 30).unwrap();
     screen.write(&view.seen);
     let text = screen.text().unwrap();
-    assert!(text.contains("row1\n") && text.contains("row500\n"), "scrollback missing");
+    assert!(
+        text.contains("row1\n") && text.contains("row500\n"),
+        "scrollback missing"
+    );
     assert!(took < Duration::from_secs(1), "the screen took {took:?}");
 }
 
@@ -33,7 +39,11 @@ fn the_screen_waits_for_the_views_size() {
     let mut view = View::connect(&dir);
     view.send(&packet(1, 0, &[]));
     view.pump(300);
-    assert!(view.seen.is_empty(), "sent before the size: {:?}", tail(&view.seen));
+    assert!(
+        view.seen.is_empty(),
+        "sent before the size: {:?}",
+        tail(&view.seen)
+    );
     view.send(&size_packet(3, 50, 10));
     view.until("before", 5);
     view.type_text(b"stty size\r");
@@ -50,9 +60,16 @@ fn hello_is_answered_and_input_without_attach_works() {
     assert_eq!(hello.seen, b"meridian-host 1\n");
     let mut pusher = View::connect(&dir);
     pusher.type_text(b"typed without a view\r");
-    wait_for(|| dir.read("typed").contains("typed without a view"), 5, "input");
+    wait_for(
+        || dir.read("typed").contains("typed without a view"),
+        5,
+        "input",
+    );
     pusher.pump(100);
-    assert!(pusher.seen.is_empty(), "an unattached connection got output");
+    assert!(
+        pusher.seen.is_empty(),
+        "an unattached connection got output"
+    );
     // Once attached, a hello is no longer answered: the stream is the terminal's.
     let mut view = View::attach(&dir, 80, 24);
     view.pump(200);
@@ -105,12 +122,18 @@ fn a_view_that_stops_reading_does_not_stop_the_program() {
     let started = Instant::now();
     let mut most: f64 = 0.0;
     while dir.read("done").is_empty() {
-        assert!(started.elapsed() < Duration::from_secs(120), "the program stalled");
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the program stalled"
+        );
         most = most.max(rss_mb(host));
         std::thread::sleep(Duration::from_millis(50));
     }
     most = most.max(rss_mb(host));
-    eprintln!("100 MB in {:?}; host memory at most {most:.1} MB", started.elapsed());
+    eprintln!(
+        "100 MB in {:?}; host memory at most {most:.1} MB",
+        started.elapsed()
+    );
     assert!(most < 40.0, "host memory {most:.1} MB");
     view.seen.clear();
     view.until("FINISHED2", 10);
@@ -120,7 +143,9 @@ fn a_view_that_stops_reading_does_not_stop_the_program() {
 /// dtach writes input with blocking writes, so with dtach the program must not print while it reads.
 fn paste_to(host_binary: &str, dir: &Dir, client: &str, ticking: bool) {
     let tick = if ticking { "printf 'tick%d ' $n;" } else { "" };
-    let script = format!("stty raw -echo; n=0; while [ $(wc -c < pasted) -lt 1048576 ] && [ $n -lt 6000 ]; do dd bs=8192 count=1 >> pasted 2>/dev/null; n=$((n+1)); {tick} sleep 0.01; done; echo PASTED; exec cat");
+    let script = format!(
+        "stty raw -echo; n=0; while [ $(wc -c < pasted) -lt 1048576 ] && [ $n -lt 6000 ]; do dd bs=8192 count=1 >> pasted 2>/dev/null; n=$((n+1)); {tick} sleep 0.01; done; echo PASTED; exec cat"
+    );
     let script = script.as_str();
     fs::write(dir.file("pasted"), b"").unwrap();
     let out = start_with(host_binary, dir, script, &[]);
@@ -133,7 +158,12 @@ fn paste_to(host_binary: &str, dir: &Dir, client: &str, ticking: bool) {
         x = x.wrapping_mul(1103515245).wrapping_add(12345);
         *b = (x >> 16) as u8;
     }
-    let mut paste = Command::new(client).arg("-p").arg(dir.socket()).stdin(Stdio::piped()).spawn().unwrap();
+    let mut paste = Command::new(client)
+        .arg("-p")
+        .arg(dir.socket())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut input = paste.stdin.take().unwrap();
     let writer = std::thread::spawn(move || input.write_all(&data).map(|_| data));
     if ticking {
@@ -148,7 +178,11 @@ fn paste_to(host_binary: &str, dir: &Dir, client: &str, ticking: bool) {
     view.until("PASTED", 120);
     let got = fs::read(dir.file("pasted")).unwrap();
     assert_eq!(got.len(), data.len());
-    assert_eq!(Sha256::digest(&got), Sha256::digest(&data), "the paste arrived changed");
+    assert_eq!(
+        Sha256::digest(&got),
+        Sha256::digest(&data),
+        "the paste arrived changed"
+    );
 }
 
 #[test]
@@ -161,12 +195,20 @@ fn a_view_attaches_while_a_paste_waits_for_a_program_that_does_not_read() {
     );
     let mut first = View::attach(&dir, 80, 24);
     first.until("READY", 5);
-    let mut paste = Command::new(HOST).arg("-p").arg(dir.socket()).stdin(Stdio::piped()).spawn().unwrap();
+    let mut paste = Command::new(HOST)
+        .arg("-p")
+        .arg(dir.socket())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut input = paste.stdin.take().unwrap();
     let writer = std::thread::spawn(move || input.write_all(&vec![b'x'; 524288]));
     // The paste fills the program's input; the client is still writing.
     std::thread::sleep(Duration::from_millis(500));
-    assert!(!writer.is_finished(), "the paste did not wait for the program");
+    assert!(
+        !writer.is_finished(),
+        "the paste did not wait for the program"
+    );
     // A reopened app attaches and gets the screen meanwhile.
     let mut second = View::connect(&dir);
     second.send(&packet(16, 0, &[]));
@@ -208,19 +250,37 @@ fn two_views_of_different_sizes() {
 fn answers_queries_only_without_a_view() {
     // Without a view the host answers where the cursor is.
     let alone = Dir::new();
-    start(&alone, "stty raw -echo; printf 'abc\\033[6n'; head -c 6 > reply; exec cat");
-    wait_for(|| alone.read("reply") == "\x1b[1;4R", 5, "the host's answer");
+    start(
+        &alone,
+        "stty raw -echo; printf 'abc\\033[6n'; head -c 6 > reply; exec cat",
+    );
+    wait_for(
+        || alone.read("reply") == "\x1b[1;4R",
+        5,
+        "the host's answer",
+    );
     // With a view the view answers, and the host stays silent.
     let viewed = Dir::new();
-    start(&viewed, "while [ ! -f go ]; do sleep 0.02; done; stty raw -echo; printf '\\033[6n'; head -c 6 > reply; exec cat");
+    start(
+        &viewed,
+        "while [ ! -f go ]; do sleep 0.02; done; stty raw -echo; printf '\\033[6n'; head -c 6 > reply; exec cat",
+    );
     let mut view = View::attach(&viewed, 80, 24);
     view.pump(100);
     fs::write(viewed.file("go"), b"").unwrap();
     view.until("\x1b[6n", 5);
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(viewed.read("reply"), "", "the host answered while a view was attached");
+    assert_eq!(
+        viewed.read("reply"),
+        "",
+        "the host answered while a view was attached"
+    );
     view.type_text(b"\x1b[7;7R");
-    wait_for(|| viewed.read("reply") == "\x1b[7;7R", 5, "the view's answer");
+    wait_for(
+        || viewed.read("reply") == "\x1b[7;7R",
+        5,
+        "the view's answer",
+    );
 }
 
 #[test]
@@ -234,28 +294,62 @@ fn the_socket_is_private() {
     assert_eq!(mode(&dir.socket()) & 0o777, 0o600);
     assert_eq!(mode(&dir.path), 0o755, "the folder's mode changed");
     wait_for(|| !dir.read("umask").is_empty(), 5, "umask");
-    assert_eq!(dir.read("umask").trim(), "0022", "the program got another umask");
+    assert_eq!(
+        dir.read("umask").trim(),
+        "0022",
+        "the program got another umask"
+    );
 }
 
 #[test]
 fn the_listener_is_the_parent_of_the_command() {
     let dir = Dir::new();
-    let out = start_with(HOST, &dir, "exec sleep 100", &[("MERIDIAN_TEST_MARK", "mark-1234")]);
+    let out = start_with(
+        HOST,
+        &dir,
+        "exec sleep 100",
+        &[("MERIDIAN_TEST_MARK", "mark-1234")],
+    );
     assert!(out.status.success());
     let (host, program) = (dir.pid("host.pid"), dir.pid("program.pid"));
-    let ppid = Command::new("/bin/ps").args(["-o", "ppid=", "-p", &program.to_string()]).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&ppid.stdout).trim(), host.to_string());
+    let ppid = Command::new("/bin/ps")
+        .args(["-o", "ppid=", "-p", &program.to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ppid.stdout).trim(),
+        host.to_string()
+    );
     let socket = dir.socket().to_string_lossy().into_owned();
-    let listeners = Command::new("/usr/sbin/lsof").args(["-t", "-a", "-U", "-c", "meridian-host", &socket]).output().unwrap();
-    assert!(String::from_utf8_lossy(&listeners.stdout).split_whitespace().any(|p| p == host.to_string()));
+    let listeners = Command::new("/usr/sbin/lsof")
+        .args(["-t", "-a", "-U", "-c", "meridian-host", &socket])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&listeners.stdout)
+            .split_whitespace()
+            .any(|p| p == host.to_string())
+    );
     // The bridge reads the environment of the listener, as it does of dtach. (macOS shows no environment for
     // its own binaries, such as the sleep here.)
-    let shown = Command::new("/bin/ps").args(["eww", "-o", "command=", "-p", &host.to_string()]).output().unwrap();
-    assert!(String::from_utf8_lossy(&shown.stdout).contains("MERIDIAN_TEST_MARK=mark-1234"), "environment of the host");
+    let shown = Command::new("/bin/ps")
+        .args(["eww", "-o", "command=", "-p", &host.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&shown.stdout).contains("MERIDIAN_TEST_MARK=mark-1234"),
+        "environment of the host"
+    );
     // The program holds neither the socket nor the master side of its terminal.
-    let files = Command::new("/usr/sbin/lsof").args(["-p", &program.to_string()]).output().unwrap();
+    let files = Command::new("/usr/sbin/lsof")
+        .args(["-p", &program.to_string()])
+        .output()
+        .unwrap();
     let files = String::from_utf8_lossy(&files.stdout);
-    assert!(!files.contains(&socket) && !files.contains("ptmx"), "the program inherited: {files}");
+    assert!(
+        !files.contains(&socket) && !files.contains("ptmx"),
+        "the program inherited: {files}"
+    );
 }
 
 #[test]
@@ -265,12 +359,21 @@ fn starting_returns_at_once_and_reports_errors() {
     // Output captured through pipes: the host must not keep them open.
     let out = start_with(HOST, &dir, "exec sleep 100", &[]);
     assert!(out.status.success());
-    assert!(started.elapsed() < Duration::from_secs(3), "start took {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "start took {:?}",
+        started.elapsed()
+    );
     let again = start_with(HOST, &dir, "exec sleep 100", &[]);
     assert_eq!(again.status.code(), Some(1));
     assert!(!again.stderr.is_empty());
     let other = Dir::new();
-    let missing = Command::new(HOST).arg("-n").arg(other.socket()).arg("/no/such/program").output().unwrap();
+    let missing = Command::new(HOST)
+        .arg("-n")
+        .arg(other.socket())
+        .arg("/no/such/program")
+        .output()
+        .unwrap();
     assert_eq!(missing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("/no/such/program"));
     assert!(!other.socket().exists(), "a socket was left behind");
@@ -293,11 +396,28 @@ fn hosts() -> Vec<String> {
 fn push_reaches_the_program_on_either_host() {
     for host in hosts() {
         let dir = Dir::new();
-        assert!(start_with(&host, &dir, "exec cat > typed", &[]).status.success());
-        let mut push = Command::new(HOST).arg("-p").arg(dir.socket()).stdin(Stdio::piped()).spawn().unwrap();
-        push.stdin.take().unwrap().write_all(b"pushed text\n").unwrap();
+        assert!(
+            start_with(&host, &dir, "exec cat > typed", &[])
+                .status
+                .success()
+        );
+        let mut push = Command::new(HOST)
+            .arg("-p")
+            .arg(dir.socket())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        push.stdin
+            .take()
+            .unwrap()
+            .write_all(b"pushed text\n")
+            .unwrap();
         assert!(push.wait().unwrap().success());
-        wait_for(|| dir.read("typed").contains("pushed text"), 5, &format!("input through {host}"));
+        wait_for(
+            || dir.read("typed").contains("pushed text"),
+            5,
+            &format!("input through {host}"),
+        );
     }
 }
 
@@ -320,12 +440,34 @@ impl Attached {
     fn new(dir: &Dir, cols: u16, rows: u16) -> Attached {
         use std::os::fd::FromRawFd;
         let (mut master, mut slave) = (0, 0);
-        let mut ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
-        assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) }, 0);
+        let mut ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut ws,
+                )
+            },
+            0
+        );
         unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) };
         let io = |fd: i32| unsafe { Stdio::from_raw_fd(libc::dup(fd)) };
         let mut command = Command::new(HOST);
-        command.arg("-a").arg(dir.socket()).args(["-E", "-z", "-r", "winch"]).stdin(io(slave)).stdout(io(slave)).stderr(io(slave));
+        command
+            .arg("-a")
+            .arg(dir.socket())
+            .args(["-E", "-z", "-r", "winch"])
+            .stdin(io(slave))
+            .stdout(io(slave))
+            .stderr(io(slave));
         unsafe {
             use std::os::unix::process::CommandExt;
             command.pre_exec(|| {
@@ -336,8 +478,18 @@ impl Attached {
         }
         let child = command.spawn().unwrap();
         unsafe { libc::close(slave) };
-        unsafe { libc::fcntl(master, libc::F_SETFL, libc::fcntl(master, libc::F_GETFL) | libc::O_NONBLOCK) };
-        Attached { master: unsafe { std::fs::File::from_raw_fd(master) }, child, seen: Vec::new() }
+        unsafe {
+            libc::fcntl(
+                master,
+                libc::F_SETFL,
+                libc::fcntl(master, libc::F_GETFL) | libc::O_NONBLOCK,
+            )
+        };
+        Attached {
+            master: unsafe { std::fs::File::from_raw_fd(master) },
+            child,
+            seen: Vec::new(),
+        }
     }
 
     fn until(&mut self, text: &str, seconds: u64) {
@@ -345,7 +497,11 @@ impl Attached {
         let end = Instant::now() + Duration::from_secs(seconds);
         let mut buffer = [0u8; 65536];
         while !contains(&self.seen, text.as_bytes()) {
-            assert!(Instant::now() < end, "timed out waiting for {text:?}; got {:?}", tail(&self.seen));
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for {text:?}; got {:?}",
+                tail(&self.seen)
+            );
             match self.master.read(&mut buffer) {
                 Ok(n) if n > 0 => self.seen.extend_from_slice(&buffer[..n]),
                 _ => std::thread::sleep(Duration::from_millis(10)),
@@ -355,7 +511,12 @@ impl Attached {
 
     fn resize(&mut self, cols: u16, rows: u16) {
         use std::os::fd::AsRawFd;
-        let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
         unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
     }
 }
@@ -371,7 +532,11 @@ impl Drop for Attached {
 fn attach_shows_and_types_on_either_host() {
     for host in hosts() {
         let dir = Dir::new();
-        assert!(start_with(&host, &dir, "exec /bin/sh -i", &[]).status.success());
+        assert!(
+            start_with(&host, &dir, "exec /bin/sh -i", &[])
+                .status
+                .success()
+        );
         let mut term = Attached::new(&dir, 90, 25);
         term.write_keys(b"echo hi-$((1+1))\r");
         term.until("hi-2", 5);

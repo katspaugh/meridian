@@ -39,7 +39,12 @@ pub struct Parts {
 }
 
 impl Parts {
-    pub const ALL: Parts = Parts { unwrap: true, below: true, modes: true, continuation: true };
+    pub const ALL: Parts = Parts {
+        unwrap: true,
+        below: true,
+        modes: true,
+        continuation: true,
+    };
 }
 
 pub struct Screen {
@@ -54,7 +59,9 @@ impl Screen {
     fn prepared(mut terminal: Terminal<'static>) -> Result<Screen> {
         terminal.set_continuation_max_bytes(CONTINUATION_BYTES)?;
         terminal.set_scrollback_max_bytes(Some(SCROLLBACK_BYTES))?;
-        terminal.register_effects(Answers::default())?.with_on_pty_write()?;
+        terminal
+            .register_effects(Answers::default())?
+            .with_on_pty_write()?;
         Ok(Screen { terminal })
     }
 
@@ -109,7 +116,11 @@ impl Screen {
             out.extend(format(&below.terminal, Format::Vt, extras, parts.unwrap)?);
             out.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[0m");
         }
-        let extras = if parts.modes { Extras::ALL } else { Extras::ALL - Extras::MODES };
+        let extras = if parts.modes {
+            Extras::ALL
+        } else {
+            Extras::ALL - Extras::MODES
+        };
         out.extend(format(&self.terminal, Format::Vt, extras, parts.unwrap)?);
         if parts.continuation
             && let Some(rest) = self.terminal.continuation_alloc(None)?
@@ -137,7 +148,10 @@ impl Screen {
 
     /// One bounded step of scrollback compression; true while more steps remain.
     pub fn compress_step(&mut self) -> bool {
-        matches!(self.terminal.compress(CompressionMode::Incremental), Ok(CompressionResult::Pending))
+        matches!(
+            self.terminal.compress(CompressionMode::Incremental),
+            Ok(CompressionResult::Pending)
+        )
     }
 
     /// Bytes of memory the screen holds, compressed scrollback counted at its compressed size.
@@ -148,7 +162,10 @@ impl Screen {
 
     /// The text of the scrollback and the screen, one row per line.
     pub fn text(&self) -> Result<String> {
-        Ok(String::from_utf8_lossy(&format(&self.terminal, Format::Plain, Extras::NONE, false)?).into_owned())
+        Ok(
+            String::from_utf8_lossy(&format(&self.terminal, Format::Plain, Extras::NONE, false)?)
+                .into_owned(),
+        )
     }
 
     /// Everything a view shows, for comparisons: text with styles and modes, and the cursor.
@@ -173,6 +190,9 @@ impl Screen {
 
 fn format(t: &Terminal, f: Format, extras: Extras, unwrap: bool) -> Result<Vec<u8>> {
     let mut x = Formatter::new(t)?;
-    x.set_format(f)?.set_trim(false)?.set_unwrap(unwrap)?.set_extras(extras)?;
+    x.set_format(f)?
+        .set_trim(false)?
+        .set_unwrap(unwrap)?
+        .set_extras(extras)?;
     Ok(x.format_alloc(None)?.to_vec())
 }

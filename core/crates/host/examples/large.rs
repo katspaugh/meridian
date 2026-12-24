@@ -12,7 +12,14 @@ fn rss_mb() -> f64 {
     let mut count = (size_of::<libc::mach_task_basic_info>() / size_of::<libc::natural_t>()) as u32;
     #[allow(deprecated)]
     let task = unsafe { libc::mach_task_self() };
-    unsafe { libc::task_info(task, libc::MACH_TASK_BASIC_INFO, (&raw mut info).cast(), &mut count) };
+    unsafe {
+        libc::task_info(
+            task,
+            libc::MACH_TASK_BASIC_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
     info.resident_size as f64 / 1e6
 }
 
@@ -36,7 +43,11 @@ fn measure(label: &str, s: &Screen) -> R<()> {
 }
 
 fn main() -> R<()> {
-    let megabytes: usize = std::env::args().nth(1).map(|a| a.parse()).transpose()?.unwrap_or(30);
+    let megabytes: usize = std::env::args()
+        .nth(1)
+        .map(|a| a.parse())
+        .transpose()?
+        .unwrap_or(30);
     let mut s = Screen::new(200, 50)?;
     let mut fed = 0;
     let mut n = 0u64;
@@ -60,7 +71,11 @@ fn main() -> R<()> {
     );
     measure("plain", &s)?;
     while s.compress_step() {}
-    println!("compressed: screen {:.1} MB, process {:.0} MB", s.memory()? as f64 / 1e6, rss_mb());
+    println!(
+        "compressed: screen {:.1} MB, process {:.0} MB",
+        s.memory()? as f64 / 1e6,
+        rss_mb()
+    );
     measure("after compression", &s)?;
     while s.compress_step() {}
     s.write(b"\x1b[?1049h\x1b[2J\x1b[Hfull-screen program\r\n");
