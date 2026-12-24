@@ -220,6 +220,15 @@ def _take_peer(db, terminal, text, now):
     return False
 
 
+def from_agent(db, terminal, session):
+    """Whether this is the session of an agent in another of Meridian's terminals."""
+    try:
+        return bool(session) and db.execute("SELECT 1 FROM activity WHERE session=? AND id!=?",
+                                            (session, terminal)).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False  # A store without terminals.
+
+
 # Claude Code submits these itself when a background command ends; nobody typed them.
 NOTICES = re.compile(r"(?:<task-notification>(?:(?!</task-notification>).)*</task-notification>\s*)+", re.S)
 # How Claude Code hands over a long or multi-line message typed into its terminal, a tell included.
@@ -237,6 +246,8 @@ def record_user_prompt_time(db, terminal, prompt, now=None):
     carried = peer_message.body(prompt)
     if _take_peer(db, terminal, prompt if carried is None else carried, now):
         return False  # A message Meridian sent, however late it arrived.
+    if carried is not None and from_agent(db, terminal, peer_message.sender(prompt)):
+        return False  # Such as a parent's agent that writes to its sub-workstream's directly.
     row = db.execute("SELECT tell_text, tell_time, user_prompt_time FROM manager_terminals WHERE terminal=?",
                      (terminal,)).fetchone()
     # A peer message carrying a tell arrives wrapped; only its body is compared, never the sender name.

@@ -64,6 +64,15 @@ class AddressTests(unittest.TestCase):
         self.assertIsNone(peer_message.address("", self.dir))
         self.assertIsNone(peer_message.address("s1", self.dir / "missing"))
 
+    def test_sender_is_the_live_session_at_the_address(self):
+        self.assertIsNone(peer_message.sender(PROMPT, self.dir))
+        self.entry("1", pid=os.getpid(), sessionId="s1", messagingSocketPath="/tmp/cc-socks/91590.sock")
+        self.assertEqual(peer_message.sender(PROMPT, self.dir), "s1")
+        self.assertIsNone(peer_message.sender(PROMPT + "\nand something the owner typed", self.dir))
+        self.assertIsNone(peer_message.sender("Line 1.", self.dir))
+        self.entry("1", pid=self.dead_pid(), sessionId="s1", messagingSocketPath="/tmp/cc-socks/91590.sock")
+        self.assertIsNone(peer_message.sender(PROMPT, self.dir))
+
 
 class BodyTests(unittest.TestCase):
     def test_body_unwraps_only_a_whole_cross_session_message(self):

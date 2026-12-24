@@ -1,8 +1,11 @@
 from pathlib import Path
+import json
+import os
 import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 import manager_store as store
@@ -73,6 +76,29 @@ class ManagerStoreTests(unittest.TestCase):
         # The body decides, never the sender name a peer chooses for itself.
         store.note_tell(self.db, "t2", "Meridian review 3: changes requested.", now=100)
         self.assertTrue(store.note_user_prompt(self.db, "t2", self.wrapped("Meridian review 3: changes requested.") + " extra", now=110))
+
+    def test_a_message_from_an_agent_in_another_terminal_is_not_the_user(self):
+        self.db.execute("CREATE TABLE activity (id TEXT PRIMARY KEY, session TEXT)")
+        self.db.executemany("INSERT INTO activity VALUES (?,?)", [("parent", "s-parent"), ("t1", "s-1")])
+        sessions = tempfile.TemporaryDirectory()
+        self.addCleanup(sessions.cleanup)
+        for number, session in enumerate(("s-parent", "s-1", "s-elsewhere"), 1):
+            (Path(sessions.name) / f"{number}.json").write_text(json.dumps(
+                dict(pid=os.getpid(), sessionId=session, messagingSocketPath=f"/tmp/cc-socks/{number}.sock")))
+
+        def message(number, name="bd44fea57821-30"):
+            return self.wrapped("Fix the first finding.", name).replace("/1.sock", f"/{number}.sock")
+        with patch.object(store.peer_message, "SESSIONS", Path(sessions.name)):
+            store.add_nudge(self.db, "t1")
+            self.assertFalse(store.note_user_prompt(self.db, "t1", message(1), now=110))
+            self.assertIsNone(store.user_prompt_age(self.db, "t1", now=120))
+            self.assertEqual(store.nudges(self.db, "t1"), 1)
+            # Its address decides, not the name it gives itself. A session outside Meridian, one that has ended and
+            # words around the message still count as the owner's.
+            for prompt in (message(3), message(3, "parent"), message(4), message(1) + " extra"):
+                self.assertTrue(store.note_user_prompt(self.db, "t1", prompt, now=130), prompt)
+            # The terminal's own session is no other agent.
+            self.assertTrue(store.note_user_prompt(self.db, "t1", message(2), now=140))
 
     def test_late_peer_message_is_not_the_user_even_after_another_tell(self):
         review = "Meridian review 3: changes requested.\nRead it."
