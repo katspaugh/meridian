@@ -46,6 +46,25 @@ import Testing
         #expect(host.packets.last?.columns == 80)
     }
 
+    /// A new surface reports Ghostty's default grid, then its view's own a few milliseconds later. The host sends
+    /// the screen at the first size it gets and resizes the program to it, so it must get only the view's.
+    @Test func theSurfacesDefaultSizeIsNotSentBeforeTheViewsOwn() async throws {
+        let host = try FakeSessionServer(onHello: { $0.write("meridian-host 1\n") },
+                                         onSize: { $0.write("the screen") })
+        defer { host.close() }
+        let output = OutputBox()
+        let connection = SessionConnection(path: host.path, streamID: "test-default-size", helloTimeout: .seconds(5),
+                                           onDisconnect: {})
+        connection.connect(restoreCodexMouseReporting: false, output: output.append)
+        connection.resize(InMemoryTerminalViewport(columns: 49, rows: 17, widthPixels: 800, heightPixels: 600))
+        #expect(await waitUntil { host.packets.map(\.type) == [16, 1] })
+        try await Task.sleep(for: .milliseconds(40))
+        connection.resize(Self.size)
+        #expect(await waitUntil { output.text.contains("the screen") })
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(host.packets.filter { $0.type == 3 }.map(\.columns) == [80])
+    }
+
     @Test func dtachPathIsUnchanged() async throws {
         let dtach = try FakeSessionServer(onAttach: { $0.write("new output") })
         defer { dtach.close() }

@@ -21,6 +21,9 @@ final class SessionConnection: @unchecked Sendable {
     private var held = Data()
     private var attached = false
     private var finished = false
+    private var sizesReported = 0
+    private var sizeSent: InMemoryTerminalViewport?
+    private var defaultSizeWait: DispatchWorkItem?
 
     init(path: String, streamID: String, helloTimeout: DispatchTimeInterval = .milliseconds(100),
          onDisconnect: @escaping () -> Void) {
@@ -55,8 +58,10 @@ final class SessionConnection: @unchecked Sendable {
             guard size.rows > 0, size.columns > 0 else { return }
             let firstSize = self.viewport == nil
             self.viewport = size
+            self.sizesReported += 1
             guard self.attached else { return }
-            if firstSize, self.host == .dtach { self.redraw() }
+            if self.host == .meridianHost { self.sendHostSize() }
+            else if firstSize { self.redraw() }
             else { self.sendSize(size, redraw: false) }
         }
     }
@@ -95,8 +100,29 @@ final class SessionConnection: @unchecked Sendable {
         attached = true
         WorkstreamLog.record("stream=\(streamID) meridian-host socket attached")
         send(Data([1] + Array(repeating: 0, count: 9)))
-        if let size = viewport { sendSize(size, redraw: false) }
+        sendHostSize()
         flushHeld()
+    }
+
+    /// A new surface first reports Ghostty's default grid and its view's own a few milliseconds later. The host
+    /// sends the screen at the first size it gets and resizes the program to it, so the first size waits for the
+    /// next one, at most a quarter of a second.
+    private func sendHostSize() {
+        guard let size = viewport, size != sizeSent else { return }
+        if sizesReported < 2, defaultSizeWait == nil {
+            let wait = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.sizesReported = max(self.sizesReported, 2)
+                self.sendHostSize()
+            }
+            defaultSizeWait = wait
+            queue.asyncAfter(deadline: .now() + .milliseconds(250), execute: wait)
+            return
+        }
+        if sizesReported < 2 { return }
+        defaultSizeWait?.cancel()
+        sizeSent = size
+        sendSize(size, redraw: false)
     }
 
     /// No answer: dtach, which streams new output only.
