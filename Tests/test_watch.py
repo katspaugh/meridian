@@ -327,6 +327,47 @@ class WatchTests(Fixture):
         self.assertEqual(second["streams"][0]["title"], "Renamed")
         self.assertGreater(second["built"], first["built"])
 
+    def test_a_change_in_leads_ledger_reaches_the_app_and_nothing_else_wakes_it(self):
+        lead, builds, real = streams.manager.lead, [], streams.streams
+        soon = int(5 / watch.POLL)  # Well before a timed build.
+        with patch.object(streams, "streams", lambda **kwargs: builds.append(1) or real(**kwargs)):
+            watcher, out = self.watcher()
+            watcher.loop(iterations=soon)  # The first build adds the row, which leads to one more.
+            row, = self.snapshots(out)[-1]["manager"]["commitments"]
+            self.assertEqual((row["stream"], row["outcome"], row["hold"]), ("mx-1", "Stream", ""))
+            sent, builds[:] = len(self.snapshots(out)), []
+            with streams.database() as db:
+                lead.sync(db, real())  # What a refresh outside watch does.
+            watcher.loop(iterations=soon)
+            self.assertEqual((builds, len(self.snapshots(out))), ([], sent))
+            with streams.database() as db:
+                lead.update(db, "mx-1", dict(hold="Wait for the release."))
+            watcher.loop(iterations=soon)
+            self.assertEqual(self.snapshots(out)[-1]["manager"]["commitments"][0]["hold"], "Wait for the release.")
+            with streams.database() as db:
+                question = lead.ask(db, "mx-1", "mx-1", "other", "", "Which host?", [], "")
+            watcher.loop(iterations=soon)
+            self.assertEqual([ask["summary"] for ask in self.snapshots(out)[-1]["manager"]["asks"]], ["Which host?"])
+            with streams.database() as db:
+                streams.manager_store.dismiss_ask(db, question)
+            watcher.loop(iterations=soon)
+            self.assertEqual(self.snapshots(out)[-1]["manager"]["asks"], [])
+            self.assertEqual(len(self.snapshots(out)), sent + 3)  # One for each change.
+
+    def test_a_check_time_that_passes_makes_a_sweep_due(self):
+        clock, manager = Clock(), streams.manager
+        with patch.object(streams.time, "time", clock.time):
+            manager.state(streams)  # Adds the row.
+            with streams.database() as db:
+                streams.manager_store.set_setting(db, "paused", "0")
+                manager.lead.update(db, "mx-1", dict(check_minutes=15))
+            manager.mark_swept(streams, manager.signature(streams.streams()))
+            watcher, out = self.watcher(clock)
+            watcher.loop(iterations=int(890 / watch.POLL))
+            self.assertEqual({line["manager"]["sweepDue"] for line in self.snapshots(out)}, {False})
+            watcher.loop(iterations=int((10 + watch.IDLE_REBUILD) / watch.POLL) + 1)  # No signal shows it: a timed build does.
+            self.assertTrue(self.snapshots(out)[-1]["manager"]["sweepDue"])
+
     def test_change_during_a_read_leads_to_one_more_read(self):
         watcher, out = self.watcher()
         watcher.loop(iterations=4)  # The first build writes what is new to activity.sqlite, the second nothing.

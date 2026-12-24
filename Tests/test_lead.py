@@ -206,7 +206,7 @@ class LeadLedgerTests(Fixture):
 
 
 PULL = "https://github.com/o/r/pull/12"
-REQUESTED = "Review requested from you"
+REQUESTED = streams.links.REVIEW_REQUESTED
 
 
 class LeadQuestionTests(Fixture):
@@ -572,7 +572,7 @@ class LeadQuestionTests(Fixture):
     def test_the_review_request_is_the_one_pull_details_reports(self):
         pull = json.dumps(dict(url=PULL, state="OPEN", reviewRequests=[dict(login="sam")], author=dict(login="alex")))
         with patch.object(streams.links, "command_output", side_effect=lambda args, *a, **k: "sam" if args[1] == "api" else pull):
-            self.assertIn(lead.REQUESTED, streams.links.pull_details([PULL])[PULL]["attention"])
+            self.assertIn(REQUESTED, streams.links.pull_details([PULL])[PULL]["attention"])
 
     def test_everything_goes_on_while_the_tables_wait_for_an_upgrade(self):
         # activity_schema leaves the previous release's database as it is when it cannot be backed up or locked.

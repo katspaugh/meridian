@@ -5,6 +5,7 @@ holds a commitment. manager.py gives the ledger to the model; nothing here calls
 import json
 
 import manager_store as store
+from workstream_links import REVIEW_REQUESTED
 
 WAITS = ("agent", "owner", "reviewer", "ci", "other", "nobody")
 LOOK = "Look over where this stands."
@@ -185,7 +186,6 @@ def due(db, now=None):
 # Questions. The card itself (text, options, recommendation) stays in manager_asks; lead_questions says which of those
 # cards are Lead's, what they are about, and which the owner put off.
 KINDS = ("approve", "choose", "access", "do", "other")
-REQUESTED = "Review requested from you"
 # What the owner's next prompt ends. A put-off question about a pull request waits for news of that pull request.
 ENDS_WITH_A_PROMPT = "(status='open' OR status='put_off' AND pull='')"
 
@@ -282,7 +282,7 @@ def observe_pulls(db, found, now=None):
         if pull["state"] in ("MERGED", "CLOSED"):
             _close(db, ask_id)
             continue
-        requested = REQUESTED in (pull.get("attention") or [])
+        requested = REVIEW_REQUESTED in (pull.get("attention") or [])
         if kind != "approve" or requested == before or not requested and "viewerIsAuthor" not in pull:
             continue
         if status == "open" and before and not requested:

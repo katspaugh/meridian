@@ -257,6 +257,11 @@ class UpgradeTests(Home):
         with closing(self.look()) as db:
             db.execute("PRAGMA user_version=1")
         self.assert_upgraded(rows, columns, version=1)
+        with closing(self.look()) as reader:
+            version = reader.execute("PRAGMA data_version").fetchone()
+            self.open().close()
+            self.assertEqual(reader.execute("PRAGMA data_version").fetchone(), version)  # A second open wrote nothing.
+        self.assertEqual(self.backups(), ["activity-v1.sqlite"])
 
     def test_half_finished_migration_rolls_back_and_runs_again(self):
         rows, columns = version_0(self.path, older=True)
