@@ -37,7 +37,8 @@ class Index:
         for stream, session, agent, role, state, path in db.execute(
                 'SELECT stream,session,agent,role,state,path FROM agents ORDER BY rowid'):
             self.agents.setdefault(stream, []).append((session, agent, role, state, path))
-        for stream, session, transcript in db.execute('SELECT stream,session,transcript FROM agent_sessions'):
+        for stream, session, transcript in db.execute(
+                'SELECT stream,session,transcript FROM agent_sessions ORDER BY stream,session'):
             self.sessions.setdefault(stream, {})[session] = transcript
 
 
@@ -75,12 +76,13 @@ def _meta(file):
 
 def discover(db, key, sid, transcript, live, index=None):
     stored = (index.sessions.get(key, {}) if index else
-              dict(db.execute('SELECT session,transcript FROM agent_sessions WHERE stream=?', (key,))))
+              dict(db.execute('SELECT session,transcript FROM agent_sessions WHERE stream=? ORDER BY session', (key,))))
     if transcript and stored.get(sid) != transcript:
         db.execute('INSERT OR IGNORE INTO agent_sessions VALUES (?,?,?)',(key,sid,transcript))
         db.execute('UPDATE agent_sessions SET transcript=? WHERE stream=? AND session=? AND transcript!=?',
                    (transcript,key,sid,transcript))
-        stored = dict(db.execute('SELECT session,transcript FROM agent_sessions WHERE stream=?', (key,)))
+        stored = dict(db.execute('SELECT session,transcript FROM agent_sessions WHERE stream=? ORDER BY session',
+                                 (key,)))
         if index:
             index.sessions[key] = stored
     records = {}

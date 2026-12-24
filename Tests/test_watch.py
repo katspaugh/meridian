@@ -144,7 +144,7 @@ class QuietRefreshTests(Fixture):
 
 
     def test_reminders_go_stale_while_builds_fail(self):
-        """Between idle builds watch renews the reminders only while the last build confirmed them."""
+        """Only a build renews the reminders: while builds fail they go stale, as when the app stopped refreshing."""
         clock = Clock()
         with patch.object(streams.time, "time", clock.time):
             watcher, out = self.watcher(clock)
