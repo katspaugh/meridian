@@ -62,7 +62,7 @@ private func groups(_ commitments: [String], asks: [String] = []) throws -> Lead
     #expect(Set(groups.needsYou.map(\.stream)) == ["mine", "taken"])
     #expect(Set(groups.onIt.map(\.stream)) == ["agent", "ci", "nobody"])
     #expect(Set(groups.waiting.map(\.stream)) == ["review", "release"])
-    #expect(groups.done.map(\.stream) == ["closed"])
+    #expect(groups.closed.map(\.stream) == ["closed"])
 }
 
 @Test func aQuestionMovesARowToNeedsYou() throws {
@@ -73,7 +73,7 @@ private func groups(_ commitments: [String], asks: [String] = []) throws -> Lead
     #expect(groups.needsYou.map(\.stream) == ["finished", "asked"], "The question asked first comes first.")
     #expect(groups.needsYou.last?.asks.map(\.id) == [1, 2], "Both questions stay reachable from the one row.")
     #expect(groups.waiting.isEmpty)
-    #expect(groups.done.isEmpty)
+    #expect(groups.closed.isEmpty)
     #expect(groups.onIt.map(\.stream) == ["scouted"], "Another bot's question does not move Lead's row.")
 }
 
@@ -85,9 +85,12 @@ private func groups(_ commitments: [String], asks: [String] = []) throws -> Lead
     #expect(groups.onIt.map(\.stream) == ["known"])
 }
 
-@Test func droppedRowsAreHidden() throws {
-    let hidden = try groups([rowJSON("gone", waitingOn: "owner", holder: "dropped", state: "dropped")])
-    #expect((hidden.needsYou + hidden.onIt + hidden.waiting + hidden.done).isEmpty)
+@Test func aDroppedRowIsClosedAndCanBeGivenBack() throws {
+    let dropped = try groups([rowJSON("gone", waitingOn: "owner", holder: "dropped", state: "dropped")])
+    #expect((dropped.needsYou + dropped.onIt + dropped.waiting).isEmpty)
+    #expect(dropped.closed.map(\.id) == ["gone"])
+    #expect(dropped.closed.first?.commitment?.holderChoices == [.lead])
+    #expect(dropped.ownerActs.isEmpty)
 
     // An agent can still ask for permission there. The list replaced the cards, so the question has to show.
     let asked = try groups([rowJSON("gone", state: "dropped")], asks: [askJSON(1, "gone")])
@@ -123,13 +126,13 @@ private func groups(_ commitments: [String], asks: [String] = []) throws -> Lead
         rowJSON("latest", state: "done", updated: now.timeIntervalSince1970 - 60),
         rowJSON("old", state: "done", updated: now.timeIntervalSince1970 - 8 * day)])
     #expect(groups.onIt.map(\.stream) == ["sooner", "later"])
-    #expect(groups.done.map(\.stream) == ["latest", "first"], "Done this week leaves out older rows.")
+    #expect(groups.closed.map(\.stream) == ["latest", "first"], "Closed this week leaves out older rows.")
 }
 
 @Test func rowSaysWhatItWaitsForAndWhen() throws {
     func row(_ json: String, asks: [String] = []) throws -> LeadRow {
         let groups = try groups([json], asks: asks)
-        return try #require((groups.needsYou + groups.onIt + groups.waiting + groups.done).first)
+        return try #require((groups.needsYou + groups.onIt + groups.waiting + groups.closed).first)
     }
     func timing(_ row: LeadRow) -> String { row.timing(now: now, calendar: berlin) }
 
@@ -409,5 +412,9 @@ func rowMenuHandsOverThroughTheRealBridge() async throws {
     try await choose("Give back to Lead", from: ["Open workstream", "Give back to Lead", "Drop"]) { try row().holder == "lead" }
     try await choose("Drop", from: ["Open workstream", "I’ll take it", "Drop"]) { try row().state == "dropped" }
     #expect(LeadGroups(commitments: try #require(store.state?.commitments), asks: [], now: Date()).onIt.isEmpty)
+    // The row is folded away under Closed this week now; its menu makes this call.
+    #expect(try row().holderChoices == [.lead])
+    await store.setHolder(.lead, for: "mx-1")
+    #expect(try row().state == "open" && row().holder == "lead")
     #expect(store.failures.isEmpty)
 }

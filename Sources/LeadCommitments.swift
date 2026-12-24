@@ -9,9 +9,11 @@ struct LeadCommitment: Decodable, Identifiable {
     let updated: Double
     var id: String { stream }
 
-    /// Who the row's menu can hand it to. A closed row has nothing to hand over.
+    var isDropped: Bool { state == "dropped" || holder == "dropped" }
+
+    /// Who the row's menu can hand it to. A done row has nothing to hand over, and a dropped one can only come back.
     var holderChoices: [LeadHolder] {
-        state == "done" ? [] : [holder == "owner" ? .lead : .owner, .dropped]
+        state == "done" ? [] : isDropped ? [.lead] : [holder == "owner" ? .lead : .owner, .dropped]
     }
 }
 
@@ -74,7 +76,7 @@ struct LeadRow: Identifiable {
     var detail: String {
         if let ask = asks.first { return ask.summary }
         guard let commitment else { return "" }
-        if commitment.state == "done" { return commitment.result.isEmpty ? commitment.outcome : commitment.result }
+        if commitment.state == "done" || commitment.isDropped { return commitment.result.isEmpty ? commitment.outcome : commitment.result }
         return commitment.waitingFor.isEmpty ? commitment.nextStep : commitment.waitingFor
     }
 
@@ -91,7 +93,7 @@ struct LeadRow: Identifiable {
         }
         if let ask = asks.first { return "asked " + ago(ask.time) }
         guard let commitment else { return "" }
-        if commitment.state == "done" { return ago(commitment.updated) }
+        if commitment.state == "done" || commitment.isDropped { return ago(commitment.updated) }
         if commitment.holder == "owner" { return "yours" }  // Lead does not look at it again.
         guard let time = commitment.checkAt else { return "" }
         let check = Date(timeIntervalSince1970: time)
@@ -106,14 +108,15 @@ struct LeadRow: Identifiable {
     }
 }
 
-/// The list's four parts. Dropped commitments are in none of them.
+/// The list's four parts. `closed` holds what is done, and what the owner dropped, so that a drop can be undone.
 struct LeadGroups {
-    let needsYou, onIt, waiting, done: [LeadRow]
+    let needsYou, onIt, waiting, closed: [LeadRow]
 
     init(commitments: [LeadCommitment], asks: [ManagerAsk], now: Date) {
         let asks = asks.filter { $0.bot == "manager" }.sorted { ($0.time, $0.id) < ($1.time, $1.id) }
         // Without its workstream a row can be neither opened nor handed over.
-        let shown = commitments.filter { !$0.stream.isEmpty && $0.state != "dropped" && $0.holder != "dropped" }
+        let named = commitments.filter { !$0.stream.isEmpty }
+        let shown = named.filter { !$0.isDropped }
         let rows = shown.map { commitment in
             LeadRow(commitment: commitment, asks: asks.filter { $0.stream == commitment.stream })
         }
@@ -132,7 +135,9 @@ struct LeadGroups {
         waiting = open.filter { !isOwners($0) && isOthers($0) }
         onIt = open.filter { !isOwners($0) && !isOthers($0) }
         let week = now.timeIntervalSince1970 - 7 * 86_400
-        done = quiet.filter { $0.commitment?.state == "done" && ($0.commitment?.updated ?? 0) >= week }
+        let dropped = named.filter(\.isDropped).map { LeadRow(commitment: $0, asks: []) }
+        closed = (quiet.filter { $0.commitment?.state == "done" } + dropped)
+            .filter { ($0.commitment?.updated ?? 0) >= week }
             .sorted { ($0.commitment?.updated ?? 0) > ($1.commitment?.updated ?? 0) }
     }
 
@@ -184,11 +189,11 @@ struct LeadCommitmentsList<Card: View>: View {
             section("Needs you", groups.needsYou)
             section("Lead is on it", groups.onIt)
             section("Waiting on others", groups.waiting)
-            if !groups.done.isEmpty {
+            if !groups.closed.isEmpty {
                 DisclosureGroup(isExpanded: $showsDone) {
-                    rows(groups.done).padding(.top, 8)
+                    rows(groups.closed).padding(.top, 8)
                 } label: {
-                    SectionLabel("Done this week", count: groups.done.count)
+                    SectionLabel("Closed this week", count: groups.closed.count)
                 }
                 .padding(.horizontal, 4)
             }
