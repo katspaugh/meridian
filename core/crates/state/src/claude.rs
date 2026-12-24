@@ -1,0 +1,191 @@
+//! Claude Code's hooks: `streams._hook`, `subagents.record` and `manager_store.tool_phrase`.
+
+use crate::{failed, filled, first, phrase, show, text};
+use meridian_proto::{Agent, Line, Reason, Rows, State};
+use serde_json::Value;
+
+/// How Meridian's own lines began while it reviewed a request, in rows written without a reason.
+const REVIEWING: [&str; 2] = ["Meridian is ", "The manager is "];
+
+pub fn follow(rows: &mut Rows, line: &Line) {
+    let event = &line.event;
+    let name = text(event, "hook_event_name").unwrap_or_default();
+    let tool = text(event, "tool_name").unwrap_or_default();
+    let subagent = filled(event, "agent_id").is_some();
+    let decision = line.decision.clone().unwrap_or_default();
+    // A terminal that was started again has another conversation; the old one's last events may still come. (Claude's
+    // events after /clear carry another id than their hook, and Python drops them before they are recorded.)
+    let current = rows
+        .activity
+        .as_ref()
+        .is_some_and(|row| row.session.is_some() && row.session == line.session);
+    if current {
+        match name {
+            "PreToolUse" => {
+                rows.tool = line
+                    .session
+                    .clone()
+                    .map(|session| (session, tool_phrase(event)))
+            }
+            "Stop" | "StopFailure" | "SessionStart" | "UserPromptSubmit" if !subagent => {
+                rows.tool = None
+            }
+            _ => {}
+        }
+    }
+    // PreToolUse comes for every tool; only questions and plans wait for the owner.
+    let waits = name != "PreToolUse" || matches!(tool, "AskUserQuestion" | "ExitPlanMode");
+    if subagent {
+        // Its row is kept by the event's session, whatever conversation the terminal is in now.
+        if waits && decision.output.is_none() {
+            record(rows, event, name);
+        }
+        return;
+    }
+    if !current || decision.state.is_none() && !waits || name == "Notification" && reviewing(rows) {
+        return;
+    }
+    let decided = decision
+        .state
+        .map(|state| (state, decision.detail.unwrap_or_default()));
+    let own = decided.is_none();
+    let Some((mut state, mut detail)) = decided.or_else(|| says(event, name, tool)) else {
+        return; // Not an event of ours.
+    };
+    if name == "Stop" && state == State::Review {
+        // Every finished turn is captured first. When that failed, nothing was written.
+        let Some(handoff) = &line.handoff else { return };
+        state = handoff.state.unwrap_or(state);
+        detail = handoff.detail.clone().unwrap_or_default();
+    }
+    if name != "Stop" {
+        detail = first(&detail, 2000).to_owned(); // A finished turn's reply is kept whole.
+    }
+    show(rows, state, &detail);
+    if let (Some(row), Some(path)) = (&mut rows.activity, text(event, "transcript_path")) {
+        row.transcript = Some(path.to_owned());
+    }
+    // A decision has no reason: its own text tells the owner.
+    let why = if own && state == State::NeedsYou {
+        reason(event, name)
+    } else {
+        None
+    };
+    rows.reason = why.map(|why| (detail.clone(), why));
+    if name == "StopFailure" {
+        failed(rows, &detail);
+    }
+}
+
+/// The state and detail an event gives by itself.
+fn says(event: &Value, name: &str, tool: &str) -> Option<(State, String)> {
+    let (state, detail) = match name {
+        "SessionStart" => (State::Ready, "Claude is ready for a prompt."),
+        "UserPromptSubmit" => (State::Working, "Claude is working on your request."),
+        "PermissionRequest" => {
+            return Some((State::NeedsYou, format!("Permission requested for {tool}.")));
+        }
+        "PermissionDenied" => (
+            State::Working,
+            "Claude is continuing after auto mode blocked an action.",
+        ),
+        "PreToolUse" => return Some((State::NeedsYou, format!("Claude is waiting for {tool}."))),
+        "Notification" => (
+            State::NeedsYou,
+            text(event, "message").unwrap_or("Permission requested."),
+        ),
+        "PostToolUse" => (State::Working, "Claude is continuing."),
+        "PostToolUseFailure" => (State::Working, "Claude is continuing after a tool error."),
+        "Stop" => (State::Review, ""), // The capture gives its text.
+        "StopFailure" => (
+            State::NeedsYou,
+            filled(event, "error_details").unwrap_or("Claude stopped with an error."),
+        ),
+        _ => return None,
+    };
+    Some((state, detail.to_owned()))
+}
+
+fn reason(event: &Value, name: &str) -> Option<Reason> {
+    match name {
+        "PermissionRequest" => Some(Reason::Permission),
+        "PreToolUse" => Some(Reason::Question),
+        "Notification" => match text(event, "notification_type")? {
+            "permission_prompt" => Some(Reason::Permission),
+            "elicitation_dialog" => Some(Reason::Question),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether Meridian is handling the terminal's request, so that the prompt's notification must wait.
+fn reviewing(rows: &Rows) -> bool {
+    let shown = rows
+        .activity
+        .as_ref()
+        .and_then(|row| row.detail.as_deref())
+        .unwrap_or_default();
+    match &rows.reason {
+        Some((detail, why)) if detail == shown => *why == Reason::Reviewing,
+        _ => REVIEWING.iter().any(|start| shown.starts_with(start)),
+    }
+}
+
+/// Follow a subagent. One that finished stays finished until it starts again: its last tool results may come late.
+fn record(rows: &mut Rows, event: &Value, name: &str) {
+    let state = match name {
+        "SubagentStart" | "PostToolUse" | "PostToolUseFailure" => State::Working,
+        "SubagentStop" => State::Finished,
+        "PermissionRequest" | "PreToolUse" => State::NeedsYou,
+        _ => return,
+    };
+    let old = rows.agent.take();
+    let finished = old
+        .as_ref()
+        .is_some_and(|agent| agent.state == State::Finished);
+    let (role, path, result) =
+        old.map_or((None, None, None), |old| (old.role, old.path, old.result));
+    let new = |name: &str, old: Option<String>| text(event, name).map(str::to_owned).or(old);
+    rows.agent = Some(Agent {
+        role: new("agent_type", role),
+        state: if finished && name != "SubagentStart" {
+            State::Finished
+        } else {
+            state
+        },
+        path: new("agent_transcript_path", path),
+        result: new("last_assistant_message", result),
+    });
+}
+
+fn tool_phrase(event: &Value) -> String {
+    let input = event.get("tool_input").unwrap_or(&Value::Null);
+    let path = filled(input, "file_path")
+        .or(filled(input, "path"))
+        .unwrap_or_default();
+    // The last part, as pathlib's `name` gives it.
+    let file = path
+        .split('/')
+        .rfind(|part| !matches!(*part, "" | "."))
+        .unwrap_or("files");
+    let description = filled(input, "description");
+    let said = match text(event, "tool_name").unwrap_or_default() {
+        "Read" => format!("Reading {file}"),
+        "Edit" => format!("Editing {file}"),
+        "Write" => format!("Writing {file}"),
+        "Grep" => "Searching code".to_owned(),
+        "Glob" => "Finding files".to_owned(),
+        "WebSearch" => "Searching the web".to_owned(),
+        "WebFetch" => "Reading a web page".to_owned(),
+        "Agent" => format!("Delegating: {}", description.unwrap_or("a task")),
+        "Bash" => description.unwrap_or("Running a command").to_owned(),
+        tool => format!("Using {tool}"),
+    };
+    let who = if filled(event, "agent_id").is_some() {
+        "subagent: "
+    } else {
+        ""
+    };
+    phrase(&format!("{who}{said}"))
+}

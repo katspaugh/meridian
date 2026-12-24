@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import time
 
-VERSION = 1
+VERSION = 2  # 2 adds `noted`: without it an Antigravity or OpenCode line does not say why nothing changed.
 KEEP_DAYS = 14
 DAY_LIMIT = 50_000_000
 TEXT_LIMIT = 4000
@@ -129,6 +129,15 @@ def decided(state, detail, output=None, by="decision"):
             _current.line[by] = shorten(dict(state=state, detail=None if detail is None else str(detail), output=output))
         except Exception:
             _current.on = False
+
+
+def noted(**facts):
+    """Note what decides the rows and shows in neither the event nor the rows:
+    skipped="event" when the event is not the terminal's agent's, and changes nothing;
+    skipped="turn" when the terminal went on to another turn or process before the event's state was written;
+    untrusted=True while Antigravity's trust question hides every state."""
+    if _current is not None and _current.on:
+        _current.line.update(facts)
 
 
 def write(root, line):

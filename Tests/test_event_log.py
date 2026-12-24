@@ -45,7 +45,7 @@ class EventLogTests(unittest.TestCase):
     def test_a_hook_leaves_the_event_and_both_sides(self):
         self.hook(hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}, cwd="/private")
         line, = self.lines()
-        self.assertEqual((line["version"], line["provider"], line["terminal"], line["session"]), (1, "claude", "t-1", "s"))
+        self.assertEqual((line["version"], line["provider"], line["terminal"], line["session"]), (2, "claude", "t-1", "s"))
         self.assertEqual(line["event"], {"hook_event_name": "PermissionRequest", "session_id": "s", "tool_name": "Bash",
                                          "tool_input": {}})
         self.assertEqual(line["before"]["activity"], ["s", "Ready", "Claude is ready for a prompt.", None])
@@ -53,6 +53,12 @@ class EventLogTests(unittest.TestCase):
         self.assertEqual(line["after"]["reason"], ["Permission requested for Bash.", "permission"])
         self.assertEqual(line["decision"], {"state": None, "detail": None, "output": None})
         self.assertNotIn("failed", line)
+
+    def test_an_event_of_another_conversation_leaves_no_line(self):
+        # After /clear Claude keeps its hook command, with the first session's id, and sends the new one's.
+        for name in ("PreToolUse", "Stop", "SessionStart"):
+            self.hook(hook_event_name=name, tool_name="Bash", session_id="another")
+        self.assertEqual(self.lines(), [])
 
     def test_commands_and_contents_are_left_out(self):
         for name in ("PreToolUse", "PermissionRequest", "PostToolUse"):
@@ -143,6 +149,64 @@ class EventLogTests(unittest.TestCase):
         line, = self.lines()
         self.assertEqual((line["provider"], line["terminal"], line["session"]), ("agy", "t-1", "c"))
         self.assertNotIn("lastUserInput", line["event"])
+
+    def agy(self, name, pid=None, **event):
+        with streams.database() as db:
+            db.execute("UPDATE workstream_terminals SET provider='agy'")
+            db.execute("INSERT OR REPLACE INTO agy_terminals (id,launch,pid,turns,folder) VALUES ('t-1','l',?,1,'/work')",
+                       (os.getppid() if pid is None else pid,))
+        os.environ.update(MERIDIAN_TERMINAL="t-1", MERIDIAN_AGY_LAUNCH="l")
+        event = dict(event, hookEventName=name, conversationId="s")
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), contextlib.redirect_stdout(io.StringIO()):
+            streams.agy_hook()
+        return self.lines()[-1]
+
+    def test_an_antigravity_line_says_what_its_rows_do_not(self):
+        trusted = patch.object(streams.agy_session, "trusted", return_value=True)
+        with patch.object(streams.agy_session, "trusted", return_value=False):
+            self.assertIs(self.agy("SessionStart")["untrusted"], True)
+        with trusted:
+            line = self.agy("SessionStart")
+            self.assertEqual(("untrusted" in line, "skipped" in line), (False, False))
+            line = self.agy("SessionStart", pid=1)  # An agy that runs inside the terminal's.
+            self.assertEqual((line["skipped"], line["before"]), ("event", line["after"]))
+
+    def test_an_antigravity_stop_says_why_it_was_not_the_end(self):
+        def next_turn(*_):
+            with streams.database() as db:
+                db.execute("UPDATE agy_terminals SET turns=turns+1")
+            return "Review", "Done."
+        with patch.object(streams.agy_session, "trusted", return_value=True):
+            with patch.object(streams, "_capture_handoff", side_effect=next_turn):
+                self.assertEqual(self.agy("Stop")["skipped"], "turn")
+            with patch.object(streams.scoped_rules, "handoff_rules", return_value="Check it."):
+                line = self.agy("Stop")
+        self.assertEqual(line["decision"], {"state": "Working", "detail": "Checking the project's handoff rules.",
+                                            "output": None})
+        self.assertNotIn("Check it.", json.dumps(line))
+        self.assertEqual(line["after"]["activity"][1:3], ["Working", "Checking the project's handoff rules."])
+
+    def test_an_opencode_report_of_another_process_says_so(self):
+        def report(launch, state="Working"):
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(state=state, detail="Busy")))):
+                streams.main("opencode-event", "t-1", "s", launch)
+            return self.lines()[-1]
+
+        def relaunch(*_):
+            with streams.database() as db:
+                streams.manager_store.set_setting(db, "opencode_launch:t-1", "next")
+            return "Review", "Done."
+        with streams.database() as db:
+            db.execute("UPDATE workstream_terminals SET provider='opencode'")
+            streams.manager_store.set_setting(db, "opencode_launch:t-1", "now")
+        self.assertNotIn("skipped", report("now"))
+        self.assertEqual(report("earlier")["skipped"], "event")
+        with patch.object(streams, "_capture_handoff", side_effect=relaunch):
+            self.assertEqual(report("now", "Review")["skipped"], "turn")
+
+    def test_a_note_outside_an_event_does_nothing(self):
+        event_log.noted(untrusted=True)
+        self.assertEqual(self.lines(), [])
 
     def test_it_can_be_turned_off(self):
         os.environ["MERIDIAN_EVENT_LOG"] = "0"

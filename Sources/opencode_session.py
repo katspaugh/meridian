@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import uuid
 
+import event_log
 from generated_states import State
 import scoped_rules
 
@@ -105,6 +106,7 @@ def event(bridge, key, sid, launch, message):
         raise ValueError("Invalid OpenCode activity.")
     with bridge.database() as db:
         if not current(db):
+            event_log.noted(skipped="event")
             return
         if message.get("prompt"):
             # Only the matching user inbox event acknowledges delivery. A session ID alone proves nothing.
@@ -116,5 +118,7 @@ def event(bridge, key, sid, launch, message):
         if current(db):
             if bridge.set_state(db, key, state, detail, session=sid) and message.get("failed"):
                 bridge.record_error(db, key, detail)
+        else:
+            event_log.noted(skipped="turn")
     if message.get("prompt"):
         bridge.checkpoints.boundary(bridge, key)

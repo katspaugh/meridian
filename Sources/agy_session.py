@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid
 
+import event_log
 from generated_states import State
 import scoped_rules
 import workstream_log as trace
@@ -154,6 +155,7 @@ def show(db, key, state, detail, session=None):
     """Show a hook's state, or, while agy's trust question is open, keep the question showing and remember the
     state for when it is answered. `session`, when given, limits the change to that conversation."""
     if not may_type(db, key):
+        event_log.noted(untrusted=True)
         db.execute("UPDATE agy_terminals SET parked=? WHERE id=?", (json.dumps([state, str(detail)]), key))
         db.execute(f"UPDATE activity SET state='{State.NEEDS_YOU}',detail=? WHERE id=?", (TRUST, key))
     elif session is None:

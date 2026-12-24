@@ -40,6 +40,8 @@ jobs:
         env:
           MERIDIAN_PTY_TESTS: "1"
         run: /usr/bin/python3 scripts/test_parallel.py -j 3
+      - name: The core's test cases are what the bridge does today
+        run: /usr/bin/python3 scripts/probes/core_cases.py --check
 
   swift:
     runs-on: xcode-27

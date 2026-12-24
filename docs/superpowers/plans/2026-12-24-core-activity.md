@@ -67,28 +67,31 @@ An unlisted writer shows itself: a line's `before` differs from the same termina
 ```rust
 pub struct Line { pub version: u32, pub time: f64, pub provider: Provider, pub terminal: String,
                   pub session: Option<String>, pub event: serde_json::Value,
-                  pub decision: Option<Decision>, pub handoff: Option<Decision>,
+                  pub seconds: Option<f64>, pub decision: Option<Decision>, pub handoff: Option<Decision>,
+                  pub skipped: Option<Skipped>, pub untrusted: bool,   // what neither the event nor the rows show
                   pub before: Option<Rows>, pub after: Option<Rows>, pub failed: Option<String> }
 pub struct Decision { pub state: Option<State>, pub detail: Option<String>, pub output: Option<serde_json::Value> }
 pub struct Rows { pub activity: Option<Activity>, pub reason: Option<(String, Reason)>,
                   pub tool: Option<(String, String)>, pub agent: Option<Agent> }   // None: the row does not exist
 pub enum Provider { Claude, Agy, OpenCode, Codex, Shell }
+pub enum Skipped { Event, Turn }   // another process's event; a state that came after the turn had ended
+impl Line { pub fn parse(text: &str) -> serde_json::Result<Line>; }   // half surrogate pairs become U+FFFD
 // crate state
 pub fn reduce(before: &Rows, line: &Line) -> Rows;
 ```
 
-- [ ] `reduce` follows `streams._hook`, `agy_event`, `agy_session.show`, `opencode_session.event`, `subagents.record` and the trigger `activity_reasons_follow`. A decision taken by Python comes in as `decision` or `handoff` and is not judged again. An event of another session returns `before`.
-- [ ] Unit tests, one per rule: `a_permission_request_needs_the_owner`, `a_tool_call_changes_only_the_tool_line`, `a_question_tool_needs_the_owner`, `a_notification_waits_while_meridian_reviews`, `a_finished_subagent_stays_finished`, `an_old_session_changes_nothing`, `a_new_state_drops_the_old_reason`, `a_stop_failure_is_an_error`, `an_unknown_event_name_changes_nothing`, `the_trust_question_hides_agy_states`.
-- [ ] Commit.
+- [x] `reduce` follows `streams._hook`, `agy_event`, `agy_session.show`, `opencode_session.event`, `subagents.record` and the trigger `activity_reasons_follow`. A decision taken by Python comes in as `decision` or `handoff` and is not judged again. An event of another session returns `before`, except for the row of its subagent, which Python writes.
+- [x] Unit tests, one per rule: `a_permission_request_needs_the_owner`, `a_tool_call_changes_only_the_tool_line`, `a_question_tool_needs_the_owner`, `a_notification_waits_while_meridian_reviews`, `a_finished_subagent_stays_finished`, `an_old_session_changes_nothing`, `a_new_state_drops_the_old_reason`, `a_stop_failure_is_an_error`, `an_unknown_event_name_changes_nothing`, `the_trust_question_hides_agy_states`.
+- [x] Commit.
 
 ### Task 2: The same answers as Python
 
 **Files:** create `scripts/probes/core_cases.py`, `core/crates/state/tests/{python.rs,cases.jsonl}`, `core/crates/state/src/bin/replay.rs`; modify `.github/workflows/test.yml`.
 
-- [ ] `core_cases.py` runs the real Python handlers with the event log on, in a temporary home, over every combination of provider, event name, starting state (each `State`, with and without a reason, reviewing or not), same or old session, main agent or subagent, and decision (none, Manager's, handoff's). Made-up texts only. It writes `cases.jsonl`; CI writes it again and fails on a difference, so Python and the reducer cannot drift apart unseen.
-- [ ] `python.rs`: for every line `reduce(before, line) == after`. Leaving one rule out of the reducer on purpose must fail it.
-- [ ] `replay FILE…` reads event log files and prints counts per provider and event name, then each difference as terminal id, event name and field names. Fields with a cut text are compared up to the cut. Lines with `failed` are counted, not compared. Exit code 1 on any difference or `unrecorded` change.
-- [ ] A 50 MB file replays in under 5 s. Commit.
+- [x] `core_cases.py` runs the real Python handlers with the event log on, in a temporary home, over every combination of provider, event name, starting state (each `State`, with and without a reason, reviewing or not), same or old session, main agent or subagent, and decision (none, Manager's, handoff's). Made-up texts only. It writes `cases.jsonl`; CI writes it again and fails on a difference, so Python and the reducer cannot drift apart unseen.
+- [x] `python.rs`: for every line `reduce(before, line) == after`. Leaving one rule out of the reducer on purpose must fail it.
+- [x] `replay FILE…` reads event log files and prints counts per provider and event name, then each difference as terminal id, event name and field names. Fields with a cut text are compared up to the cut. Lines with `failed` are counted, not compared. Events of one terminal that ran at the same time may explain each other's rows, but only with a value the reducer gives for the two together. Exit code 1 on any difference or `unrecorded` change.
+- [x] A 50 MB file replays in under 5 s. Commit.
 
 ### Task 3: `meridian hook`
 

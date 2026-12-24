@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""What the bridge does with every kind of agent event, as cases for the core's reducer (core/crates/state).
+
+Usage: core_cases.py [--check] [FILE]    (FILE is core/crates/state/tests/cases.jsonl unless given)
+
+It runs the real handlers (`streams.hook`, `streams.agy_hook`, `opencode-event`) with the event log on, in a temporary
+home, over every combination of event, starting rows, session, main agent or subagent, and decision, and keeps what the
+event log recorded. Only what is outside the bridge is replaced: agents, git snapshots, the list of workstreams. All
+texts are made up. --check writes nothing and exits with 1 when FILE is not what the bridge does today.
+
+FILE has two kinds of lines. {"start":N,"rows":{…}} is one set of rows an event may find. {"line":{…},"outcomes":[…]}
+is an event as the log records it, without its rows; each outcome names the starts ("0-3,7") and the rows that changed,
+null for a row that went. No outcomes: a gate refused the call before any row was read.
+"""
+import argparse
+import collections
+import concurrent.futures
+import contextlib
+import io
+import itertools
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+CASES = ROOT / "core/crates/state/tests/cases.jsonl"
+JOBS = 3
+KEY, SESSION, AGENT, LAUNCH = "t-1", "s", "a1", "launch"
+
+sys.path.insert(0, str(ROOT / "Sources"))
+sys.dont_write_bytecode = True
+from generated_states import STATES, Reason, State  # noqa: E402  (It reads nothing from the home.)
+
+TRUST = "Antigravity asks whether to trust this folder. Answer in its terminal."
+LONG = "Ünïcode 🙂 " * 700  # Longer than every limit: 100 for a tool line, 2,000 for a detail, 4,000 for the log.
+
+
+def activity_starts():
+    """The terminal's own rows: every state with and without a reason, reviewed or not, and the odd ones."""
+    tool = [SESSION, "Reading notes.md"]
+    for state in STATES:
+        yield [state, "Something."], None, tool
+        yield [state, "Something."], ["Something.", Reason.PERMISSION], tool
+        yield [state, "Meridian is reading Claude’s question."], ["Meridian is reading Claude’s question.", Reason.REVIEWING], tool
+        yield [state, "The manager is reviewing a plan."], None, tool  # Written before reasons were recorded.
+    yield [State.READY, "Something."], None, None
+    yield [State.WORKING, "Something."], None, ["old", "Reading notes.md"]
+    yield [State.NEEDS_YOU, "Meridian is asking for you."], ["Meridian is asking for you.", Reason.QUESTION], tool
+    yield [State.NEEDS_YOU, "Something."], ["Something else.", Reason.ERROR], tool  # A reason for an earlier detail.
+    yield [State.NEEDS_YOU, "Meridian is asking."], ["Something else.", Reason.ERROR], tool
+    yield [State.READY, None], None, None
+    # Rows that already show what some event writes, so its update changes neither word and no trigger runs.
+    for state, detail in ((State.WORKING, "Antigravity is continuing."), (State.NEEDS_YOU, TRUST),
+                          (State.READY, "Turn interrupted."), (State.NEEDS_YOU, "Overloaded."),
+                          (State.WORKING, "Claude is continuing."), (State.REVIEW, "All done.")):
+        yield [state, detail], [detail, Reason.ERROR], tool
+
+
+def starts():
+    """Every set of rows an event may find, as `event_log.rows` gives them."""
+    found = []
+    for session in (SESSION, "old"):
+        for (state, detail), reason, tool in activity_starts():
+            found.append(dict(activity=[session, state, detail, "earlier.jsonl"], reason=reason, tool=tool))
+    found.append(dict(activity=[None, State.READY, "Shell is ready.", None], reason=None, tool=None))
+    found.append(dict(activity=None, reason=None, tool=None))
+    main = len(found)
+    # A subagent's events find the same rows with a subagent at work, and every state of the subagent.
+    working = ["Explore", State.WORKING, None, None]
+    found += [dict(rows, agent=working) for rows in found[:main]]
+    for session in (SESSION, "old"):
+        rows = dict(activity=[session, State.WORKING, "Something.", None], reason=None, tool=None)
+        found.append(rows)
+        found += [dict(rows, agent=[role, state, path, result]) for state in STATES
+                  for role, path, result in (("Explore", "a1.jsonl", "Found it."), (None, None, None))]
+    return found, range(main), range(main, len(found))
+
+
+STARTS, MAIN, SUBAGENT = starts()
+
+
+class Kept(sqlite3.Connection):
+    def close(self):
+        pass
+
+
+class Bench:
+    """The bridge in a temporary home, with what lies outside it replaced."""
+    def __init__(self, home):
+        self.home = Path(home).resolve()
+        os.environ.clear()
+        os.environ.update(HOME=str(self.home), MERIDIAN_HOME=str(self.home / "data"), PATH="/usr/bin:/bin",
+                          TMPDIR=str(self.home), MERIDIAN_TERMINAL=KEY, MERIDIAN_AGY_LAUNCH=LAUNCH)
+        # Relative transcript paths, so that no case holds a folder of this machine.
+        os.chdir(self.home)
+        import streams
+        self.bridge, self.lines = streams, []
+        streams.TERMINALS = self.home / "sockets"
+        settings = streams.agy_session.settings_file()
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"trustedWorkspaces": [str(self.home)]}))
+        for reply in ("All done.", LONG):
+            step = dict(type="PLANNER_RESPONSE", content=reply)
+            Path("long.jsonl" if reply == LONG else "reply.jsonl").write_text(json.dumps(step) + "\n")
+        # One connection in memory for the whole run: a run opens the database about ten times, 40,000 times over.
+        kept = sqlite3.connect(":memory:", factory=Kept)
+        streams.activity_schema.migrate(kept, self.home / "data" / "activity.sqlite")
+        streams.database = lambda: kept
+        streams.streams = lambda **_: []
+        streams.checkpoints.boundary = lambda *_: None
+        streams.agent_context = lambda *_, **__: "Guide."
+        # Through JSON, as in the file. Writing the file has its own tests.
+        streams.event_log.write = lambda root, line: self.lines.append(json.loads(json.dumps(line)))
+        self.review, self.gate, self.rules = streams.manager.review, streams.question_gate, streams.scoped_rules.handoff_rules
+        self.agy_access = streams.agy_key_access
+        with streams.database() as db:
+            self.tables = [name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                                        "AND name NOT LIKE 'sqlite_%'")]
+
+    def reset(self, rows, provider, trusted=True, launch=LAUNCH, pid=None, closed=False):
+        with self.bridge.database() as db:
+            for table in self.tables:
+                db.execute(f"DELETE FROM {table}")
+            db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,?)", (KEY, KEY, provider, "Terminal"))
+            if rows["activity"]:
+                db.execute("INSERT INTO activity VALUES (?,?,?,?,?)", (KEY, *rows["activity"]))
+            if rows["reason"]:
+                db.execute("INSERT INTO activity_reasons VALUES (?,?,?)", (KEY, *rows["reason"]))
+            if rows["tool"]:
+                db.execute("INSERT INTO manager_tools VALUES (?,?,?,0)", (KEY, *rows["tool"]))
+            if rows.get("agent"):
+                db.execute("INSERT INTO agents VALUES (?,?,?,?,?,?,?)", (KEY, SESSION, AGENT, *rows["agent"]))
+            if closed:
+                db.execute("INSERT INTO closed_terminals VALUES (?)", (KEY,))
+            self.bridge.manager_store.set_setting(db, "opencode_launch:" + KEY, launch)
+            db.execute("INSERT INTO agy_terminals (id,launch,pid,turns,folder) VALUES (?,?,?,1,?)",
+                       (KEY, launch, os.getppid() if pid is None else pid, str(self.home / ("" if trusted else "new"))))
+
+    def run(self, case, rows):
+        """Handle the case's event on these rows. Returns its line from the event log."""
+        bridge, self.lines[:] = self.bridge, []
+        self.reset(rows, case["provider"], **case.get("terminal", {}))
+        outcome = case.get("decision")
+        bridge.manager.review = (lambda *_: bridge.manager.Outcome(*outcome)) if outcome else self.review
+        reply = case.get("consult")
+        bridge.manager.brain.consult = lambda *_, **__: reply
+        if "consult" in case:
+            with bridge.database() as db:
+                bridge.manager_store.set_setting(db, "bot_paused:manager", "0")
+        bridge.question_gate = failing if case.get("gate") == "failed" else self.gate
+        bridge.agy_key_access = failing if case.get("gate") == "failed" else self.agy_access
+        bridge.scoped_rules.handoff_rules = lambda *_, **__: case.get("rules") or ""
+        captured, meanwhile, fails = case.get("handoff"), case.get("meanwhile"), case.get("fails")
+        attempts = []
+
+        def capture(key, session, detail, current):
+            attempts.append(key)
+            if case.get("capture") == "failed":
+                raise RuntimeError
+            if meanwhile:  # The terminal went on while the change was captured.
+                with bridge.database() as db:
+                    db.execute(meanwhile)
+            return tuple(captured) if captured else (State.REVIEW, detail)
+        bridge._capture_handoff = capture
+        call = dict(claude=lambda: bridge.hook(KEY, SESSION, case.get("mode", "")), agy=bridge.agy_hook,
+                    opencode=lambda: bridge.main("opencode-event", KEY, SESSION, LAUNCH))[case["provider"]]
+        stdin, sys.stdin = sys.stdin, io.StringIO(json.dumps(case["event"]))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                call()
+        except Exception as error:  # The agent only sees the hook fail.
+            if type(error).__name__ != fails:
+                raise
+        finally:
+            sys.stdin = stdin
+        line, = self.lines
+        if line.get("failed") != (None if case.get("capture") == "failed" and not attempts else fails):
+            raise SystemExit(f"{line.get('failed')} in {case}")
+        if outcome and line["decision"] != dict(zip(("output", "state", "detail"), outcome)):
+            raise SystemExit(f"The decision did not reach the line: {case}")
+        if captured and line.get("handoff", {}).get("detail") not in (None, captured[1]):
+            raise SystemExit(f"The handoff did not reach the line: {case}")
+        line.pop("seconds", None)  # A refused call has none.
+        return dict(line, time=0)
+
+
+def failing(*_):
+    raise RuntimeError
+
+
+def claude_cases():
+    long_input = dict(description=LONG)
+    # The first of each name meets every decision; the others are the texts that may be missing, empty or long.
+    events = [
+        dict(hook_event_name="SessionStart"), dict(hook_event_name="SessionStart", transcript_path="now.jsonl"),
+        dict(hook_event_name="UserPromptSubmit"),
+        dict(hook_event_name="PermissionRequest", tool_name="Write"), dict(hook_event_name="PermissionRequest"),
+        dict(hook_event_name="PermissionRequest", tool_name="AskUserQuestion"),
+        dict(hook_event_name="PermissionRequest", tool_name="T" * 2100),
+        dict(hook_event_name="PermissionDenied", tool_name="Bash", tool_input=dict(command="make")),
+        dict(hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input=dict(questions=[])),
+        dict(hook_event_name="PreToolUse", tool_name="Read", tool_input=dict(file_path="/x/ Ünï  notes.md/.")),
+        dict(hook_event_name="PreToolUse", tool_name="ExitPlanMode", tool_input=dict(plan="Do it.")),
+        dict(hook_event_name="Notification", notification_type="permission_prompt", message="Claude needs your permission."),
+        dict(hook_event_name="Notification", notification_type="elicitation_dialog", message=""),
+        dict(hook_event_name="Notification", message=LONG), dict(hook_event_name="Notification"),
+        dict(hook_event_name="PostToolUse", tool_name="Write", tool_input=dict(file_path="/x"), transcript_path="now.jsonl"),
+        dict(hook_event_name="PostToolUseFailure", tool_name="Write"),
+        dict(hook_event_name="Stop", last_assistant_message="All done.", transcript_path="now.jsonl"),
+        dict(hook_event_name="Stop", last_assistant_message=""), dict(hook_event_name="Stop"),
+        dict(hook_event_name="Stop", last_assistant_message=LONG),
+        dict(hook_event_name="StopFailure", error_details="Overloaded."),
+        dict(hook_event_name="StopFailure", error_details=""), dict(hook_event_name="StopFailure"),
+        dict(hook_event_name="StopFailure", error_details=LONG),
+        dict(hook_event_name="SubagentStart", agent_type="Explore"), dict(hook_event_name="SubagentStart"),
+        dict(hook_event_name="SubagentStop", agent_type="Explore", agent_transcript_path="now-a1.jsonl",
+             last_assistant_message="Found it all."),
+        dict(hook_event_name="SubagentStop", agent_type="", agent_transcript_path="", last_assistant_message=""),
+        dict(hook_event_name="SubagentStop", last_assistant_message=LONG),
+        dict(hook_event_name="PreCompact"),  # Not one of ours: the hook fails.
+    ]
+    decisions = [None, ({"decision": "block", "reason": "Go on."}, State.WORKING, "Sent back to work."),
+                 (None, State.NEEDS_YOU, "Which of the two?"), (None, State.REVIEW, "Ready to read."),
+                 (None, State.WORKING, None), ({"hookSpecificOutput": {"additionalContext": "A note."}}, None, None)]
+    handoffs = [None, (State.REVIEW, "Implementation ready for review."), (State.NEEDS_YOU, "The change could not be read.")]
+    seen = set()
+    for event in events:
+        name = event["hook_event_name"]
+        for agent, decision in itertools.product((False, True), decisions if name not in seen else decisions[:1]):
+            agents_only = name in ("SubagentStart", "SubagentStop", "PreCompact")
+            unknown = agents_only and not agent and not (decision and decision[1])
+            finished = name == "Stop" and not agent and (not decision or decision[1] in (None, State.REVIEW))
+            if finished and name not in seen:
+                yield dict(provider="claude", decision=decision or (None, None, None), starts=MAIN, capture="failed",
+                           fails="RuntimeError", event=dict(event, session_id=SESSION))
+            for handoff in handoffs if finished and name not in seen else handoffs[:1]:
+                yield dict(provider="claude", decision=decision or (None, None, None), handoff=handoff,
+                           starts=SUBAGENT if agent else MAIN, fails="KeyError" if unknown else None,
+                           event=dict(dict(event, session_id=SESSION), **(dict(agent_id=AGENT) if agent else {})))
+        seen.add(name)
+    # Every tool line, and the owner's gates. The first of the starts are enough: the tool line hangs on the session only.
+    few = [*MAIN[:8], *MAIN[-8:]]
+    path, call = dict(file_path="/x/a.md"), dict(hook_event_name="PreToolUse", session_id=SESSION)
+    for tool, data in (("Read", path), ("Read", {}), ("Read", None), ("Read", "text"), ("Read", dict(path="/x/dir/")),
+                       ("Read", dict(file_path="/")), ("Read", dict(file_path="", path="..")), ("Edit", path), ("Edit", {}),
+                       ("Write", path), ("Write", {}), ("Grep", {}), ("Glob", {}), ("WebSearch", {}), ("WebFetch", {}),
+                       ("Agent", dict(description="Look  around\n")), ("Agent", {}), ("Bash", dict(description=" List\x1cfiles ")),
+                       ("Bash", {}), ("Bash", dict(description="")), ("Bash", long_input), ("Agent", long_input),
+                       ("mcp__x__y", {}), ("", {})):
+        for agent in ({}, dict(agent_id=AGENT)):
+            yield dict(provider="claude", starts=few, event=dict(call, tool_name=tool, tool_input=data, **agent))
+    linear_key = dict(tool_name="Bash", tool_input=dict(command="security find-generic-password -s local.meridian.linear"))
+    for agent, starts in (({}, MAIN), (dict(agent_id=AGENT), SUBAGENT)):
+        for name in ("PreToolUse", "PermissionRequest", "PermissionDenied"):
+            yield dict(provider="claude", starts=starts, event=dict(call, **dict(linear_key, hook_event_name=name), **agent))
+        yield dict(provider="claude", starts=starts, gate="failed", event=dict(call, tool_name="Read", tool_input=path, **agent))
+        for tool in ("Read", "Write", "AskUserQuestion"):  # A read-only question: refused before anything is read.
+            yield dict(provider="claude", starts=starts if tool != "Write" else starts[:1], mode="question",
+                       event=dict(call, tool_name=tool, tool_input=path, **agent))
+    # The Manager itself, answering in place of the model. It writes "Meridian is reviewing…" on the way.
+    ask, both = dict(verdict="ask", ask=dict(summary="Which?", options=["A", "B"], recommendation="A")), dict(permission_mode="auto")
+    question = dict(tool_name="AskUserQuestion", tool_input=dict(questions=[dict(question="Which?")]))
+    for event, reply in (
+            *((dict(hook_event_name="PermissionRequest", tool_name="Write", **both), reply) for reply in
+              (None, ask, dict(verdict="allow", summary="Fine."), dict(verdict="deny", summary="No.", message="Do not."))),
+            *((dict(hook_event_name="PermissionDenied", tool_name="Write", **both), reply) for reply in
+              (None, ask, dict(verdict="approve", summary="Fine."), dict(verdict="uphold", summary="No."))),
+            *((dict(call, **question), reply) for reply in (None, ask, dict(verdict="answer", summary="A.", answers={"Which?": "A"}))),
+            *((dict(call, tool_name="ExitPlanMode", tool_input=dict(plan="Do it.")), reply) for reply in
+              (None, dict(verdict="approve", summary="Good."), dict(verdict="revise", summary="Not yet.", message="Shorter."))),
+            *((dict(hook_event_name="Stop", last_assistant_message="All done."), reply) for reply in
+              (None, ask, dict(verdict="stop", summary="Done."), dict(verdict="continue", summary="Go on.", message="Test it.")))):
+        for agent, starts in (({}, MAIN), (dict(agent_id=AGENT), SUBAGENT)):
+            yield dict(provider="claude", starts=starts, consult=reply, event=dict(event, session_id=SESSION, **agent))
+
+
+def agy_cases():
+    run = dict(toolCall=dict(name="run_command", args=dict(toolSummary="Run  the tests")))
+    held = dict(toolCall=dict(name="run_command", args=dict(CommandLine="security -s local.meridian.linear")))
+    events = [dict(hookEventName="SessionStart"), dict(hookEventName="SessionStart", transcriptPath="now.jsonl"),
+              dict(run, hookEventName="PreToolUse"), dict(held, hookEventName="PreToolUse"),
+              *(dict(hookEventName="PreToolUse", toolCall=call) for call in
+                (None, dict(name="view_file"), dict(name="grep_search", args=[]), dict(name="other", args=dict(toolSummary="")),
+                 dict(name="other", args=dict(toolSummary=LONG)))),
+              dict(run, hookEventName="PostToolUse"), dict(hookEventName="PreInvocation", invocationNum=0),
+              dict(hookEventName="PreInvocation", invocationNum=2), dict(hookEventName="PreInvocation"),
+              dict(hookEventName="Stop", transcriptPath="reply.jsonl", fullyIdle=True),
+              dict(hookEventName="Stop", transcriptPath="long.jsonl"), dict(hookEventName="Stop"),
+              dict(hookEventName="Stop", terminationReason="USER_CANCELED"),
+              dict(hookEventName="Stop", terminationReason="ERROR", error=" Overloaded.\n"),
+              dict(hookEventName="Stop", terminationReason="ERROR", error=""),
+              dict(hookEventName="Stop", terminationReason="ERROR", error=LONG),
+              *(dict(hookEventName="Stop", terminationReason=reason) for reason in
+                ("MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED", "OTHER")),
+              dict(hookEventName="Other")]
+    for event in events:
+        for trusted in (True, False):
+            yield dict(provider="agy", starts=MAIN, event=dict(event, conversationId=SESSION), terminal=dict(trusted=trusted))
+    stop = dict(hookEventName="Stop", conversationId=SESSION, transcriptPath="reply.jsonl")
+    later = "UPDATE agy_terminals SET turns=turns+1"
+    for trusted in (True, False):
+        terminal = dict(trusted=trusted)
+        yield dict(provider="agy", starts=MAIN, event=stop, terminal=terminal, handoff=(State.NEEDS_YOU, "The change could not be read."))
+        yield dict(provider="agy", starts=MAIN, event=stop, terminal=terminal, rules="Check it.")
+        yield dict(provider="agy", starts=MAIN, event=stop, terminal=terminal, meanwhile=later)
+        yield dict(provider="agy", starts=MAIN, event=stop, terminal=terminal, capture="failed", fails="RuntimeError")
+        yield dict(provider="agy", starts=MAIN, terminal=terminal, gate="failed",
+                   event=dict(run, hookEventName="PreToolUse", conversationId=SESSION))
+    # Not this terminal's agy, or a subagent's own conversation.
+    first = {event["hookEventName"]: event for event in reversed(events)}
+    for event in (stop, dict(held, hookEventName="PreToolUse", conversationId=SESSION),
+                  dict(hookEventName="PreInvocation", invocationNum=2, conversationId=SESSION),
+                  *(dict(event, conversationId=SESSION) for name, event in first.items() if name != "Stop")):
+        for terminal in (dict(launch="another"), dict(pid=1)):
+            yield dict(provider="agy", starts=MAIN, event=event, terminal=terminal)
+        yield dict(provider="agy", starts=MAIN, event=dict(event, rootConversationId="root"))
+        yield dict(provider="agy", starts=MAIN, event=dict(event, rootConversationId=SESSION))
+
+
+def opencode_cases():
+    another = "UPDATE manager_settings SET value='another'"
+    for state in (State.WORKING, State.NEEDS_YOU, State.READY, State.REVIEW):
+        for detail in ("All done.", "", LONG):
+            for failed in (None, False, True):
+                event = dict(dict(state=state, detail=detail), **({} if failed is None else dict(failed=failed)))
+                yield dict(provider="opencode", starts=MAIN, event=event)
+        event = dict(state=state, detail="All done.")
+        for terminal in (dict(launch="another"), dict(closed=True)):
+            yield dict(provider="opencode", starts=MAIN, event=event, terminal=terminal)
+    yield dict(provider="opencode", starts=MAIN, event=event, handoff=(State.NEEDS_YOU, "The change could not be read."))
+    yield dict(provider="opencode", starts=MAIN, event=event, meanwhile=another)
+    yield dict(provider="opencode", starts=MAIN, event=event, capture="failed", fails="RuntimeError")
+    for failed in (1, 0, 0.0, "no", "", [0], [], {"a": 0}, {}):  # The plugin sends true; Python takes what counts as true.
+        yield dict(provider="opencode", starts=MAIN, event=dict(state=State.NEEDS_YOU, detail="No quota.", failed=failed))
+    yield dict(provider="opencode", starts=MAIN, event=dict(state=State.OFFLINE, detail="Gone."), fails="ValueError")
+
+
+def ranges(numbers):
+    """[0, 1, 2, 5] as "0-2,5"."""
+    parts = []
+    for number in sorted(numbers):
+        if parts and parts[-1][1] == number - 1:
+            parts[-1][1] = number
+        else:
+            parts.append([number, number])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in parts)
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def work(share):
+    """One process's share of the cases: [(case number, start number, line without rows, before, after)]."""
+    found = []
+    with tempfile.TemporaryDirectory(prefix="core-cases-") as home:
+        bench = Bench(home)
+        for number, case in enumerate(itertools.chain(claude_cases(), agy_cases(), opencode_cases())):
+            if number % JOBS != share:
+                continue
+            for start in case["starts"]:
+                line = bench.run(case, STARTS[start])
+                before, after = line.pop("before", None), line.pop("after", None)
+                for rows in (before, after):
+                    if rows and rows.get("agent", True) is None:
+                        del rows["agent"]  # No row, as in every line that is not a subagent's.
+                if before is not None and before != STARTS[start]:
+                    raise SystemExit(f"Start {start} did not reach the line: {before}")
+                found.append((number, start, dump(line), before is not None, dump(after)))
+    return found
+
+
+def generate():
+    with concurrent.futures.ProcessPoolExecutor(JOBS) as pool:
+        runs = sorted(itertools.chain(*pool.map(work, range(JOBS))))
+    results, order = {}, collections.OrderedDict()
+    hidden = collections.OrderedDict()
+    for number, start, line, compared, after in runs:
+        # Two runs that look the same in the log must end the same, or the reducer cannot know what to do.
+        earlier = results.setdefault((line, start), (after, number))
+        if earlier[0] != after:
+            hidden.setdefault((earlier[1], number), []).append((start, line, earlier[0], after))
+        order.setdefault(line, {}).setdefault(after if compared else None, set()).add(start)
+    if hidden:
+        for (first, second), differences in hidden.items():
+            start, line, one, other = differences[0]
+            print(f"Cases {first} and {second} differ from {len(differences)} starts, such as {start}:\n  {line[:400]}\n"
+                  f"  {one[:300]}\n  {other[:300]}", file=sys.stderr)
+        raise SystemExit("The event log lacks something that decides the result.")
+    lines = [dump(dict(start=number, rows=rows)) for number, rows in enumerate(STARTS)]
+    for line, outcomes in order.items():
+        found = {}
+        for after, numbers in outcomes.items():
+            for number in numbers if after is not None else ():  # None: refused by a gate, no rows were read.
+                rows, start = json.loads(after), STARTS[number]
+                changed = {name: rows.get(name) for name in ("activity", "reason", "tool", "agent")
+                           if rows.get(name) != start.get(name)}
+                found.setdefault(dump(changed), set()).add(number)
+        outcomes = [dict(starts=ranges(numbers), changed=json.loads(changed))
+                    for changed, numbers in sorted(found.items(), key=lambda item: min(item[1]))]
+        lines.append(dump(dict(line=json.loads(line), outcomes=outcomes)))
+    return "".join(line + "\n" for line in lines), len(runs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("file", nargs="?", type=Path, default=CASES)
+    options = parser.parse_args()
+    text, count = generate()
+    if options.check:
+        if options.file.read_text(encoding="utf-8") != text:
+            sys.exit(f"{options.file.name} is not what the bridge does today. Run scripts/probes/core_cases.py, look at the "
+                     "difference, and change the reducer in core/crates/state with it.")
+    else:
+        options.file.write_text(text, encoding="utf-8")
+    print(f"{count} runs of the bridge, {len(text.splitlines()) - len(STARTS)} events, {len(STARTS)} starting rows, {len(text) // 1024} KB")
+
+
+if __name__ == "__main__":
+    main()
