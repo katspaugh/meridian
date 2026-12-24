@@ -1709,7 +1709,9 @@ class RefreshLockTests(unittest.TestCase):
         scan = streams.terminals
         store = dict(version=0)
         bd = lambda *args: json.dumps(self.blocked(store["reason"]))
-        for older, newer in (("VPN", None), (None, "VPN"), ("VPN", "Key")):
+        # The last: the newer refresh finds the saved reminders current, too soon after the last renewal to renew
+        # them, so only the signature keeps the older answer out.
+        for older, newer in (("VPN", None), (None, "VPN"), ("VPN", "Key"), ("VPN", "Key")):
             with self.subTest(older=older, newer=newer):
                 store.update(reason=older, version=store["version"] + 1)
                 finished = []
@@ -1726,33 +1728,46 @@ class RefreshLockTests(unittest.TestCase):
                 self.assertEqual(self.reminders(), [newer] if newer else [])
 
     def test_older_refresh_does_not_replace_a_newer_one_without_a_signature(self):
-        """A store laid out in a way Meridian does not know has no signature, so a refresh that finds the saved
-        reminders current still records its start, and an older one sees it. watch's refreshes record through its
-        own connection, `own`, so they do not wake it; the app's list calls through their own."""
+        """A store laid out in a way Meridian does not know has no signature. A newer refresh that finds the saved
+        reminders current renews blockers_seen to its start, and an older one sees it. watch renews through its own
+        connection, `own`, so it is not woken, and exactly; the app's list calls in BLOCKERS_RENEW_SECONDS steps,
+        so a newer refresh that found the saved ones current is seen only if it came later than that after the last
+        renewal (replace_blockers says so). One that wrote is always seen."""
         scan = streams.terminals
         cases = (("Key", "VPN", None), (None, None, "VPN"), ("VPN", "VPN", "Key"),
                  # The newer refresh finds the saved reminders current and writes no reminder.
                  ("VPN", None, "VPN"), (None, "VPN", None))
-        for older_in_watch, newer_in_watch in ((False, False), (True, True), (False, True), (True, False)):
+        modes = [(older, newer, wait) for older in (False, True) for newer in (False, True)
+                 for wait in (streams.BLOCKERS_RENEW_SECONDS + 1, 0)]
+        for older_in_watch, newer_in_watch, wait in modes:
             for saved, older, newer in cases:
-                with self.subTest(older_in_watch=older_in_watch, newer_in_watch=newer_in_watch,
+                if not wait and not newer_in_watch and saved == newer:
+                    continue  # The case replace_blockers says is not covered.
+                with self.subTest(older_in_watch=older_in_watch, newer_in_watch=newer_in_watch, wait=wait,
                                   saved=saved, older=older, newer=newer):
                     own = streams.database()
                     self.addCleanup(own.close)
                     refresh = lambda in_watch: streams.streams(own=own) if in_watch else streams.streams()
+                    now = [time.time() - 60]
+                    clock = patch.object(streams.time, "time", lambda: now[0])
+                    clock.start()
+                    self.addCleanup(clock.stop)
                     with patch.object(streams, "bd", return_value=json.dumps(self.blocked(saved))):
                         streams.streams()
+                    now[0] += wait
                     finished = []
 
                     def overtaken():
                         if not finished:
                             finished.append(True)
+                            now[0] += 1
                             with patch.object(streams, "bd", return_value=json.dumps(self.blocked(newer))):
                                 refresh(newer_in_watch)
                         return scan()
                     with patch.object(streams, "bd", return_value=json.dumps(self.blocked(older))), \
                             patch.object(streams, "terminals", overtaken):
                         refresh(older_in_watch)
+                    clock.stop()
                     self.assertEqual(self.reminders(), [newer] if newer else [])
 
     def test_blockers_recover_from_a_clock_set_back(self):

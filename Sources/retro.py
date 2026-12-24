@@ -84,9 +84,8 @@ def observe_blockers(db, stream, children, now, step=0):
             continue
         action = meta.get("unblock_action")
         action = action if isinstance(action, str) else ""
-        # A refresh that changes nothing must write nothing, so `watch` is not woken by its own refresh. watch keeps
-        # last_seen exact through a connection whose writes do not wake it; any other refresh moves it in `step`s,
-        # LAST_SEEN_STEP, in either direction so a clock set back recovers.
+        # A refresh that changes nothing must write nothing, so last_seen moves in `step`s, LAST_SEEN_STEP, in either
+        # direction so a clock set back recovers. A blocker seen less than that before a retro was already in it.
         db.execute("""INSERT INTO blocker_history VALUES (?,?,?,?,?,?)
                       ON CONFLICT(stream,task,reason) DO UPDATE SET action=excluded.action, last_seen=excluded.last_seen
                       WHERE blocker_history.action IS NOT excluded.action

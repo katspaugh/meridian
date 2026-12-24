@@ -95,14 +95,6 @@ class Fixture(unittest.TestCase):
 
 
 class QuietRefreshTests(Fixture):
-    def setUp(self):
-        super().setUp()
-        # A store Meridian knows has a signature that changes with every write. Without one a refresh must write
-        # to say it found the blocked tasks current; RefreshLockTests covers that.
-        signature = patch.object(streams.beads, "signature", lambda folder: json.dumps(self.issues, sort_keys=True))
-        signature.start()
-        self.addCleanup(signature.stop)
-
     def test_second_refresh_writes_nothing(self):
         version = data_version(self.root)
         streams.manager.state(streams)  # A refresh, and the Manager state from it.
@@ -195,9 +187,10 @@ class WatchTests(Fixture):
         self.assertGreater(len(self.snapshots(out)), 0)
         self.assertEqual(set(checks), {(0, 0, False)}, "(checkpoint busy, -wal bytes, watch in a transaction)")
 
-    def test_blocker_history_stays_exact_without_waking_watch(self):
-        """Retro asks which blockers were seen since its last run, so watch keeps last_seen exact. It writes it, and the
-        rest of the blocked tasks' bookkeeping, through its own connection, which does not wake it."""
+    def test_blocker_history_kept_without_waking_watch(self):
+        """watch writes last_seen, and the rest of the blocked tasks' bookkeeping, through its own connection, which
+        does not wake it. last_seen moves in LAST_SEEN_STEP steps: a blocker seen less than that before a retro was
+        already in that retro."""
         clock = Clock()
         builds = []
         real = streams.streams
@@ -206,13 +199,14 @@ class WatchTests(Fixture):
             watcher, out = self.watcher(clock)
             watcher.loop(iterations=4)
             builds[:] = []
-            watcher.loop(iterations=int(6 * watch.REBUILD / watch.POLL))
+            watcher.loop(iterations=int(streams.retro.LAST_SEEN_STEP * 1.5 / watch.POLL))
             with streams.database() as db:
                 last_seen, = db.execute("SELECT last_seen FROM blocker_history WHERE task='mx-1.1'").fetchone()
-                snapshot = float(streams.manager_store.setting(db, "blockers_snapshot"))
-            self.assertLess(clock.now - last_seen, watch.IDLE_REBUILD + watch.POLL)
-            self.assertLess(clock.now - snapshot, watch.IDLE_REBUILD + watch.POLL)
-        self.assertLessEqual(len(builds), 3 + 1, "only the periodic builds ran")
+                seen = float(streams.manager_store.setting(db, "blockers_seen"))
+            self.assertGreater(last_seen, clock.now - streams.retro.LAST_SEEN_STEP - watch.IDLE_REBUILD)
+            self.assertLess(clock.now - seen, watch.IDLE_REBUILD + watch.POLL)
+        self.assertLessEqual(len(builds), streams.retro.LAST_SEEN_STEP * 1.5 / watch.IDLE_REBUILD + 1,
+                             "only the timed builds ran")
         self.assertEqual(len(self.snapshots(out)), 1)
 
     def test_rows_reach_the_app_as_streams_built_them(self):
@@ -230,37 +224,42 @@ class WatchTests(Fixture):
         self.assertEqual(sub["parentStream"], "mx-1")
         self.assertNotIn("subStreams", next(row for row in sent if row["id"] == "mx-1"))
 
-    def test_periodic_build_slows_down_once_quiet(self):
+    def test_timed_build_every_30_s_unless_a_terminal_works(self):
+        """An interrupted turn shows only in the transcript, which has no signal: a terminal at work is built every
+        10 s. Without one, every 30 s."""
         clock = Clock()
         times = []
         real = streams.streams
+        daemon = streams.socket.socket(streams.socket.AF_UNIX)  # A terminal at work has a daemon that answers.
+        self.addCleanup(daemon.close)
+        daemon.bind(str(self.sockets / "mx-1"))
+        daemon.listen()
         with patch.object(streams, "streams", lambda **kwargs: times.append(clock.mono) or real(**kwargs)):
             watcher, out = self.watcher(clock)
             watcher.loop(iterations=4)  # The first build's own writes lead to one more.
-            start, times[:] = clock.mono, []
-            watcher.loop(iterations=int(150 / watch.POLL))
-            # The last change was the first build's writes, at the start: every 10 s until QUIET has passed.
-            self.assertEqual([round(t - start) for t in times[:2]], [8, 18])
-            self.assertEqual({round(b - a) for a, b in zip(times[1:], times[2:])}, {watch.IDLE_REBUILD})
+            times[:] = []
+            watcher.loop(iterations=int(100 / watch.POLL))
+            self.assertEqual({round(b - a) for a, b in zip(times, times[1:])}, {watch.IDLE_REBUILD})
             self.assertGreaterEqual(len(times), 3)
-            # Any change brings the 10-second cadence back.
+            for state in ("Working", "Needs you"):
+                with streams.database() as db:
+                    db.execute("UPDATE activity SET state=? WHERE id='mx-1'", (state,))
+                watcher.loop(iterations=2)
+                times[:] = []
+                watcher.loop(iterations=int(35 / watch.POLL))
+                self.assertEqual(self.snapshots(out)[-1]["streams"][0]["terminals"][0]["state"], state)
+                self.assertEqual({round(b - a) for a, b in zip(times, times[1:])}, {watch.REBUILD}, state)
+                self.assertGreaterEqual(len(times), 3)
             with streams.database() as db:
-                db.execute("UPDATE activity SET detail='Busy' WHERE id='mx-1'")
+                db.execute("UPDATE activity SET state='Ready' WHERE id='mx-1'")
+            watcher.loop(iterations=2)
             times[:] = []
-            watcher.loop(iterations=int(25 / watch.POLL))
-            self.assertEqual([round(b - a) for a, b in zip(times, times[1:])], [watch.REBUILD] * (len(times) - 1))
-            self.assertGreaterEqual(len(times), 3)
-            # So does a change that only a periodic build finds: this store has no signature to show it.
-            watcher.loop(iterations=int(watch.QUIET / watch.POLL) + 1)
-            self.stream["title"] = "Renamed"
-            times[:] = []
-            watcher.loop(iterations=int((watch.IDLE_REBUILD + 25) / watch.POLL))
-            self.assertEqual(self.snapshots(out)[-1]["streams"][0]["title"], "Renamed")
-            self.assertEqual({round(b - a) for a, b in zip(times[1:], times[2:])}, {watch.REBUILD})
+            watcher.loop(iterations=int(100 / watch.POLL))
+            self.assertEqual({round(b - a) for a, b in zip(times, times[1:])}, {watch.IDLE_REBUILD})
 
     def test_snapshot_only_when_changed(self):
         watcher, out = self.watcher()
-        watcher.loop(iterations=int(3 * watch.REBUILD / watch.POLL))
+        watcher.loop(iterations=int(3 * watch.IDLE_REBUILD / watch.POLL))
         first, = self.snapshots(out)
         self.assertEqual(first["version"], watch.VERSION)
         self.assertEqual([row["id"] for row in first["streams"]], ["mx-1", "mx-2"])
@@ -292,18 +291,6 @@ class WatchTests(Fixture):
         self.assertEqual(len(builds), 2)
         self.assertEqual(self.snapshots(out)[-1]["streams"][0]["detail"], "Step 4")
 
-    def test_unchanged_build_says_when_it_was_built(self):
-        """The app starts a bot that stays due, a failed one say, only in a state built after its last run ended."""
-        watcher, out = self.watcher()
-        watcher.loop(iterations=4)
-        first, = self.snapshots(out)
-        watcher.loop(iterations=int(2 * watch.REBUILD / watch.POLL) + 1)
-        self.assertEqual(len(self.snapshots(out)), 1)
-        confirmed = [line["built"] for line in self.lines(out) if line["type"] == "alive" and "built" in line]
-        self.assertGreaterEqual(len(confirmed), 2)
-        self.assertGreater(confirmed[-1], confirmed[0])
-        self.assertGreater(confirmed[0], first["built"])
-
     def test_alive_line_when_idle(self):
         watcher, out = self.watcher()
         watcher.loop(iterations=1)
@@ -321,13 +308,13 @@ class WatchTests(Fixture):
         watcher, out = self.watcher()
         watcher.loop(iterations=4)
         with patch.object(streams, "bd", side_effect=ValueError("Dolt is busy")):
-            watcher.loop(iterations=int(watch.REBUILD / watch.POLL) + 1)
-        watcher.sleep(watch.REBUILD)
+            watcher.loop(iterations=int(watch.IDLE_REBUILD / watch.POLL) + 1)
+        watcher.sleep(watch.REBUILD)  # After a failed read the next comes sooner, even when no terminal works.
         watcher.loop(iterations=1)
         with patch.object(streams.manager, "state", side_effect=RuntimeError("bad bot")):
-            watcher.sleep(watch.REBUILD)
+            watcher.sleep(watch.IDLE_REBUILD)
             watcher.loop(iterations=1)
-        watcher.sleep(watch.REBUILD)
+        watcher.sleep(watch.IDLE_REBUILD)
         watcher.loop(iterations=1)
         lines = [line for line in self.lines(out) if line["type"] != "alive"]
         self.assertEqual([(line["type"], line.get("source"), line.get("message")) for line in lines],

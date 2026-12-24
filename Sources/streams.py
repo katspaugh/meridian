@@ -1343,32 +1343,31 @@ def mark_vanished(db, vanished):
                            OR id IN (SELECT id FROM closed_terminals))""", (key, session, transcript))
 
 
-def replace_blockers(db, started, blocked, version=None, *, record=False):
+def replace_blockers(db, started, blocked, version=None):
     """Save every blocked task as (stream, task, title, reason, action, prerequisites) when they differ from the saved
     ones, and return whether the saved ones are now this refresh's. Leaves its transaction open for the caller.
 
-    An older refresh never replaces a newer one's answer. It is kept out by blockers_snapshot, the start of the newest
-    refresh that wrote, unless that time is in the future, from before the clock was set back; and by `version`, the
-    Beads signature taken before this refresh's read: if the store changed since, the answer may be old.
+    An older refresh never replaces a newer one's answer. It is kept out by the later of blockers_snapshot, the start
+    of the newest refresh that wrote, and blockers_seen, the start of the newest that renewed the saved ones; a time in
+    the future is from before the clock was set back and does not count. It is also kept out by `version`, the Beads
+    signature taken before this refresh's read: if the store changed since, the answer may be old.
 
-    Without `record`, a refresh that finds the saved tasks current writes nothing, so it does not wake `watch`. That
-    is safe while there is a signature: an older refresh whose answer differs read the store before it changed. With
-    `record`, such a refresh also moves blockers_snapshot to its start; the caller asks for it when there is no
-    signature. In watch `db` is its own connection, whose writes do not wake it."""
+    A refresh that finds the saved tasks current writes nothing here, so it does not wake `watch`. Not covered: outside
+    watch blockers_seen moves in BLOCKERS_RENEW_SECONDS steps, so on a store without a signature an older refresh can
+    still replace the answer of a newer one that found the saved tasks current less than that after the last renewal.
+    In watch `db` is its own connection, whose writes do not wake it, and blockers_seen is exact."""
     def unchanged():
         return set(db.execute("SELECT stream,task,title,reason,action,prerequisites FROM current_blockers")) == set(blocked)
     db.commit()
     # Looked at first without the write lock, which hooks wait for, and again inside it.
-    if not record and unchanged():
+    if unchanged():
         return True
     db.execute("BEGIN IMMEDIATE")
-    latest = float(manager_store.setting(db, "blockers_snapshot", 0))
-    newer = started < latest <= time.time()  # A time in the future is from before the clock was set back.
+    now = time.time()
+    marks = [float(manager_store.setting(db, key, 0) or 0) for key in ("blockers_snapshot", "blockers_seen")]
     if unchanged():
-        if record and not newer:
-            manager_store.set_setting(db, "blockers_snapshot", repr(started))
         return True
-    if newer:
+    if started < max([mark for mark in marks if mark <= now], default=0):
         return False
     if version is not None and beads.signature(ROOT / ".beads") != version:
         return False
@@ -1477,8 +1476,7 @@ def streams(*, created=None, own=None):
         try:
             for issue in issues:
                 if issue.get("parent") in parents and issue.get("status") == "blocked":
-                    retro.observe_blockers(books, issue["parent"], [issue], time.time(),
-                                           step=retro.LAST_SEEN_STEP if own is None else 0)
+                    retro.observe_blockers(books, issue["parent"], [issue], time.time(), step=retro.LAST_SEEN_STEP)
             books.commit()
         except sqlite3.Error as exc:
             books.rollback()
@@ -1491,7 +1489,7 @@ def streams(*, created=None, own=None):
                 prerequisites_closed[task] = done
                 blocked.append((parent_of[task], task, title, reason, action, json.dumps(done)))
             # Only a complete snapshot can replace other streams' prompt reminders.
-            if created is None and replace_blockers(books, started, blocked, version, record=version is None):
+            if created is None and replace_blockers(books, started, blocked, version):
                 renew_blockers(books, started, BLOCKERS_RENEW_SECONDS if own is None else 0)
             books.commit()
         except sqlite3.Error as exc:
