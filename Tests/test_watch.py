@@ -97,11 +97,10 @@ class Fixture(unittest.TestCase):
 class QuietRefreshTests(Fixture):
     def test_second_refresh_writes_nothing(self):
         version = data_version(self.root)
-        rows = streams.streams()
-        streams.manager.state(streams, rows)
+        streams.manager.state(streams)  # A refresh, and the Manager state from it.
         before = version()
         for _ in range(2):
-            streams.manager.state(streams, streams.streams())
+            streams.manager.state(streams)
         self.assertEqual(version(), before)
         with streams.database() as db:
             self.assertEqual(db.execute("SELECT task FROM current_blockers").fetchall(), [("mx-1.1",)])
@@ -112,21 +111,29 @@ class QuietRefreshTests(Fixture):
         streams.streams()
         self.assertNotEqual(version(), before)
 
+    def reminded(self):
+        return "The VPN is disconnected" in streams.agent_context("mx-1", "UserPromptSubmit")
+
     def test_blockers_stay_fresh_without_changes(self):
         clock = Clock()
-        with patch.object(streams.time, "time", clock.time):
+        builds = []
+        real = streams.streams
+        with patch.object(streams.time, "time", clock.time), \
+                patch.object(streams, "streams", lambda **kwargs: builds.append(1) or real(**kwargs)):
             watcher, out = self.watcher(clock)
             version = data_version(self.root)
-            watcher.loop(iterations=2)
-            before = version()
-            watcher.loop(iterations=int(3 * streams.BLOCKERS_FRESH_SECONDS / watch.POLL))
-            self.assertIn("The VPN is disconnected", streams.agent_context("mx-1", "UserPromptSubmit"))
-            # The renewals go through the watcher's own connection, so they never wake it.
+            watcher.loop(iterations=4)
+            before, builds[:] = version(), []
+            idle = 3 * streams.BLOCKERS_FRESH_SECONDS
+            watcher.loop(iterations=int(idle / watch.POLL))
+            self.assertTrue(self.reminded(), "the reminder went stale")
+            self.assertNotEqual(version(), before, "blockers_seen was renewed")
+            # The renewals go through the watcher's own connection, so they never wake it: only the periodic builds ran.
+            self.assertLessEqual(len(builds), idle / watch.REBUILD + 1)
             self.assertEqual(len(self.snapshots(out)), 1)
-            self.assertNotEqual(version(), before)
             # Once watch stops, the reminders go stale as they did when the app stopped refreshing.
             clock.sleep(streams.BLOCKERS_FRESH_SECONDS + 1)
-            self.assertNotIn("The VPN is disconnected", streams.agent_context("mx-1", "UserPromptSubmit"))
+            self.assertFalse(self.reminded(), "the reminder outlived watch")
 
 
 class WatchTests(Fixture):
@@ -182,6 +189,8 @@ class WatchTests(Fixture):
         watcher.loop(iterations=4)
         with patch.object(streams, "bd", side_effect=ValueError("Dolt is busy")):
             watcher.loop(iterations=int(watch.REBUILD / watch.POLL) + 1)
+        watcher.sleep(watch.REBUILD)
+        watcher.loop(iterations=1)
         with patch.object(streams.manager, "state", side_effect=RuntimeError("bad bot")):
             watcher.sleep(watch.REBUILD)
             watcher.loop(iterations=1)
@@ -189,12 +198,13 @@ class WatchTests(Fixture):
         watcher.loop(iterations=1)
         lines = self.lines(out)
         self.assertEqual([(line["type"], line.get("source"), line.get("message")) for line in lines],
-                         [("snapshot", None, None), ("error", "streams", "Dolt is busy"),
+                         [("snapshot", None, None), ("error", "streams", "Dolt is busy"), ("snapshot", None, None),
                           ("error", "manager", "bad bot"), ("snapshot", None, None), ("snapshot", None, None)])
-        self.assertIsNone(lines[3]["manager"])
-        # The rows did not change, and still arrive after the error, so the app can clear it.
-        self.assertEqual(lines[3]["streams"], lines[0]["streams"])
-        self.assertEqual(lines[4]["manager"]["bots"], lines[0]["manager"]["bots"])
+        # Nothing changed, and the rows still came after the error, so the app can clear it.
+        self.assertEqual(lines[2]["streams"], lines[0]["streams"])
+        self.assertEqual(lines[2]["manager"], lines[0]["manager"])
+        self.assertIsNone(lines[4]["manager"])
+        self.assertEqual(lines[5]["manager"], lines[0]["manager"])
 
     def test_manager_state_uses_the_rows_and_still_confirms_a_sweep_under_the_lock(self):
         rows = streams.streams()
@@ -251,21 +261,29 @@ class WatchProcessTests(unittest.TestCase):
         (self.root / "issues.json").write_text(json.dumps([self.stream]))
         self.manifest.write_text(os.urandom(8).hex())
 
+    PARENT = """import subprocess, sys, time
+watch = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+holder = subprocess.Popen(["sleep", "60"], pass_fds=[watch.stdin.fileno()] if sys.argv[1] == "leak" else [])
+print(watch.pid, holder.pid, flush=True)
+time.sleep(600)
+"""
+
     def start(self, *, parent=None):
         self.lines = queue.Queue()
         command = [sys.executable, str(SOURCES / "streams.py"), "watch"]
         if parent:
-            # A parent that holds the pipe and then dies without closing anything, as a crashed app does.
-            command = [sys.executable, "-c", "import subprocess,sys,time; p=subprocess.Popen(sys.argv[1:], "
-                       "stdin=subprocess.PIPE); print(p.pid, flush=True); time.sleep(600)", *command]
+            # A parent that holds the pipe and then dies without closing anything, as a crashed app does. With
+            # "leak", another of its children holds the write end too, so only the parent's death can end watch.
+            command = [sys.executable, "-c", self.PARENT, parent, *command]
         process = subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.addCleanup(process.stdout.close)
         self.addCleanup(process.stdin.close)
         self.addCleanup(process.wait)
         self.addCleanup(lambda: process.poll() is None and process.kill())  # Runs first.
         if parent:
-            child = int(process.stdout.readline())
-            self.addCleanup(lambda: os.kill(child, signal.SIGKILL) if alive(child) else None)
+            child, holder = map(int, process.stdout.readline().split())
+            for pid in (child, holder):
+                self.addCleanup(lambda pid=pid: os.kill(pid, signal.SIGKILL) if alive(pid) else None)
             return process, child
 
         def read():
@@ -286,9 +304,14 @@ class WatchProcessTests(unittest.TestCase):
                 return arrived, message, line
         self.fail("no matching line from watch")
 
-    def test_hook_write_appears_within_one_second(self):
+    def settled(self):
+        """Watch's first build writes what is new to activity.sqlite, which leads to one more; let both pass."""
         self.start()
         self.until(lambda m: m["type"] == "snapshot")
+        time.sleep(2)
+
+    def test_hook_write_appears_within_one_second(self):
+        self.settled()
         written = time.monotonic()
         with patch.object(streams, "ROOT", self.root):
             with streams.database() as db:  # What a hook does when the agent starts work.
@@ -298,9 +321,27 @@ class WatchProcessTests(unittest.TestCase):
         read = time.time() - snapshot["built"] - (time.monotonic() - arrived)
         self.assertLess(arrived - written, 1 + read, f"one read took {read:.2f} s")
 
-    def test_beads_write_appears(self):
+    def test_terminal_socket_appears(self):
+        """A launch's daemon starts listening after its rows are written: the socket folder is a signal of its own."""
+        with patch.object(streams, "ROOT", self.root):
+            with streams.database() as db:
+                db.execute("INSERT INTO workstream_terminals VALUES ('term-2','mx-1','codex','Codex')")
+                db.execute("INSERT INTO activity VALUES ('term-2','s2','Ready','Ready',NULL)")
         self.start()
-        self.until(lambda m: m["type"] == "snapshot")
+        self.until(lambda m: m["type"] == "snapshot" and [t["live"] for t in m["streams"][0]["terminals"]] == [True, False])
+        time.sleep(1)
+        daemon = streams.socket.socket(streams.socket.AF_UNIX)
+        self.addCleanup(lambda: (self.sockets / "term-2").unlink())
+        self.addCleanup(daemon.close)
+        listening = time.monotonic()
+        daemon.bind(str(self.sockets / "term-2"))
+        daemon.listen()
+        arrived, snapshot, _ = self.until(lambda m: m["type"] == "snapshot" and all(t["live"] for t in m["streams"][0]["terminals"]))
+        read = time.time() - snapshot["built"] - (time.monotonic() - arrived)
+        self.assertLess(arrived - listening, 1 + read, f"one read took {read:.2f} s")
+
+    def test_beads_write_appears(self):
+        self.settled()
         self.stream["title"] = "Renamed by an agent"
         written = time.monotonic()
         self.write_beads()
@@ -331,17 +372,20 @@ class WatchProcessTests(unittest.TestCase):
         self.assertLess(time.monotonic() - closed, 2)
 
     def test_watch_exits_when_its_parent_is_killed(self):
-        parent, child = self.start(parent=True)
-        deadline = time.monotonic() + 30
-        while not (self.root / "activity.sqlite").exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        parent.kill()
-        parent.wait()
-        killed = time.monotonic()
-        while alive(child) and time.monotonic() - killed < 10:
-            time.sleep(0.1)
-        self.assertFalse(alive(child))
-        self.assertLess(time.monotonic() - killed, 5)
+        for mode in ("pipe", "leak"):
+            with self.subTest(mode):
+                parent, child = self.start(parent=mode)
+                deadline = time.monotonic() + 30
+                while not (self.root / "activity.sqlite").exists() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                time.sleep(1)
+                parent.kill()
+                parent.wait()
+                killed = time.monotonic()
+                while alive(child) and time.monotonic() - killed < 10:
+                    time.sleep(0.1)
+                self.assertFalse(alive(child))
+                self.assertLess(time.monotonic() - killed, 5)
 
 
 def alive(pid):

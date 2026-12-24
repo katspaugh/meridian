@@ -1725,6 +1725,28 @@ class RefreshLockTests(unittest.TestCase):
                     streams.streams()
                 self.assertEqual(self.reminders(), [newer] if newer else [])
 
+    def test_older_refresh_does_not_replace_a_newer_write_without_a_signature(self):
+        """In a store laid out in a way Meridian does not know, there is no signature, and the time of the last write
+        is what keeps an older refresh out. A newer refresh that wrote nothing leaves no time behind, so that case
+        rests on the next refresh."""
+        scan = streams.terminals
+        for saved, older, newer in (("Key", "VPN", None), (None, None, "VPN"), ("VPN", "VPN", "Key")):
+            with self.subTest(saved=saved, older=older, newer=newer):
+                with patch.object(streams, "bd", return_value=json.dumps(self.blocked(saved))):
+                    streams.streams()
+                finished = []
+
+                def overtaken():
+                    if not finished:
+                        finished.append(True)
+                        with patch.object(streams, "bd", return_value=json.dumps(self.blocked(newer))):
+                            streams.streams()
+                    return scan()
+                with patch.object(streams, "bd", return_value=json.dumps(self.blocked(older))), \
+                        patch.object(streams, "terminals", overtaken):
+                    streams.streams()
+                self.assertEqual(self.reminders(), [newer] if newer else [])
+
     def test_blockers_recover_from_a_clock_set_back(self):
         with patch.object(streams.time, "time", return_value=time.time() + 3600), \
                 patch.object(streams, "bd", return_value=json.dumps(self.blocked("VPN"))):
