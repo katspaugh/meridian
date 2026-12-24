@@ -17,6 +17,7 @@ import uuid
 
 from generated_states import Reason, ReviewStatus, State
 import bot_profiles
+import event_log
 import manager
 import manager_store
 import worktree_setup
@@ -705,10 +706,10 @@ def tick(bridge):
             if issue["status"] == "closed":
                 finish(db, key, ReviewStatus.FAILED, "Workstream was completed before review finished.")
                 continue
-            db.execute("INSERT OR IGNORE INTO workstream_terminals VALUES (?,?,?,?)", (key, stream, provider, NAMES[provider]))
-            db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.WORKING}',?,NULL)", (key, NAMES[provider] + " is reviewing."))
-            db.execute(f"UPDATE workstream_reviewers SET status='{ReviewStatus.REVIEWING}',attempts=attempts+1 WHERE terminal=?", (key,))
-            db.commit()
+            with event_log.change(bridge, "review-terminal", key, db=db):
+                db.execute("INSERT OR IGNORE INTO workstream_terminals VALUES (?,?,?,?)", (key, stream, provider, NAMES[provider]))
+                db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.WORKING}',?,NULL)", (key, NAMES[provider] + " is reviewing."))
+                db.execute(f"UPDATE workstream_reviewers SET status='{ReviewStatus.REVIEWING}',attempts=attempts+1 WHERE terminal=?", (key,))
             try:
                 bridge.run([bridge.session_host(), "-n", str(bridge.TERMINALS / key), "-r", "winch", sys.executable,
                             str(Path(bridge.__file__).resolve()), "review-worker", key],

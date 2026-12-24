@@ -370,18 +370,18 @@ def cancellations(log, offset):
     return found, offset + complete
 
 
-def run(key, db, bridge_python, bridge_path, prompt=None, logs=None):
+def run(key, db, bridge_python, bridge_path, prompt=None, logs=None, bridge=None):
     """Start agy for one terminal and correct the state its hooks cannot report."""
     launch = uuid.uuid4().hex
     row = db.execute("SELECT session,transcript FROM activity WHERE id=?", (key,)).fetchone()
     # Resume only a conversation agy saved; a new terminal or a lost transcript starts afresh.
     conversation = row[0] if row and row[0] and row[1] and Path(row[1]).is_file() else None
     folder = os.getcwd()
-    db.execute("INSERT OR REPLACE INTO agy_terminals (id,launch,pid,turns,folder,started,parked) "
-               "VALUES (?,?,NULL,0,?,NULL,NULL)", (key, launch, folder))
-    # Text typed into the trust prompt would answer it, so the terminal takes no prompts until it is trusted.
-    show(db, key, *READY)
-    db.commit()
+    with event_log.change(bridge, "agy", key, db=db):
+        db.execute("INSERT OR REPLACE INTO agy_terminals (id,launch,pid,turns,folder,started,parked) "
+                   "VALUES (?,?,NULL,0,?,NULL,NULL)", (key, launch, folder))
+        # Text typed into the trust prompt would answer it, so the terminal takes no prompts until it is trusted.
+        show(db, key, *READY)
     env = dict(os.environ, MERIDIAN_AGY_PYTHON=bridge_python, MERIDIAN_AGY_BRIDGE=bridge_path, MERIDIAN_AGY_LAUNCH=launch)
     args = command(conversation, None if conversation else prompt)
     log = None
@@ -405,7 +405,7 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None):
         offset, seen = 0, None
         while agent.poll() is None:
             time.sleep(0.5)
-            offset, seen = watch(db, key, launch, log, offset, seen)
+            offset, seen = watch(db, key, launch, log, offset, seen, bridge)
     finally:
         if agent.poll() is None:
             agent.terminate()
@@ -413,7 +413,7 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None):
     return agent.returncode
 
 
-def watch(db, key, launch, log, offset, seen):
+def watch(db, key, launch, log, offset, seen, bridge=None):
     """Mark a turn the owner canceled, and show the hooks' state once agy's trust question is answered. Returns the
     log offset and transcript version read so far."""
     # agy writes its log from start-up; until it can be read, the transcript is all there is.
@@ -427,14 +427,15 @@ def watch(db, key, launch, log, offset, seen):
         # A resumed conversation runs no SessionStart hook, so the answer is read from agy's settings.
         if may_type(db, key):
             # What the hooks reported behind the question: a first turn still working, or one that finished.
-            db.execute(f"UPDATE activity SET state=?,detail=? WHERE id=? AND state='{State.NEEDS_YOU}' AND detail=?",
-                       (*unpark(db, key), key, TRUST))
+            with event_log.change(bridge, "agy", key, db=db):
+                db.execute(f"UPDATE activity SET state=?,detail=? WHERE id=? AND state='{State.NEEDS_YOU}' AND detail=?",
+                           (*unpark(db, key), key, TRUST))
         db.commit()
         return offset, seen
     if state[0] in (State.READY, State.REVIEW) and not may_type(db, key):
         # The owner removed the folder from agy's trusted list, or no hook has run since agy started.
-        show(db, key, state[0], state[3])
-        db.commit()
+        with event_log.change(bridge, "agy", key, db=db):
+            show(db, key, state[0], state[3])
         return offset, seen
     try:
         stamp = os.stat(state[1]).st_mtime_ns if state[1] else None
@@ -453,10 +454,11 @@ def watch(db, key, launch, log, offset, seen):
         interrupt = stamp is not None and stamp != seen and canceled_in_turn(state[1], turn_marker(launch, state[4]))
     if interrupt:
         # Only while the same process is still on the same turn.
-        marked = db.execute(f"UPDATE activity SET state='{State.READY}',detail='Turn interrupted.' WHERE id=? "
-                            f"AND state IN ('{State.WORKING}','{State.NEEDS_YOU}') AND EXISTS "
-                            "(SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?)", (key, key, launch, state[4]))
-        if marked.rowcount:
-            db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
-        db.commit()
+        with event_log.change(bridge, "agy", key, db=db):
+            marked = db.execute(f"UPDATE activity SET state='{State.READY}',detail='Turn interrupted.' WHERE id=? "
+                                f"AND state IN ('{State.WORKING}','{State.NEEDS_YOU}') AND EXISTS "
+                                "(SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?)",
+                                (key, key, launch, state[4]))
+            if marked.rowcount:
+                db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
     return offset, stamp
