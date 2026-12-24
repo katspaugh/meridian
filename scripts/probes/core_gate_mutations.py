@@ -36,6 +36,8 @@ MUTATIONS = [
     ("gates.rs", '&& parts[0] == "mcp"', '', GATES),
     ("gates.rs", 'parts[parts.len() - 1].to_lowercase()', 'parts[parts.len() - 1].to_owned()', GATES),
     ("gates.rs", 'matches!(rest, "p" | "q")', 'matches!(rest, "p" | "q" | "w")', GATES),
+    ("gates.rs", "(!rest[..end].ends_with('\\\\'))", 'true', GATES),
+    ("gates.rs", '$!-=~^+["', '$!-~^+["', GATES),
     ("gates.rs", 'is_some_and(|script| sed_prints(script))', 'is_some_and(|_| true)', GATES),
     ("gates.rs", '"-n" | "--quiet"', '"-n" | "-i" | "--quiet"', GATES),
     ("gates.rs", "|| quote.is_none() && matches!(next, '\\'' | '\"')", '', GATES),

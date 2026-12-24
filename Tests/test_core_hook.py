@@ -158,8 +158,8 @@ class GateTests(unittest.TestCase):
             for target in ("/dev/null", "1", "2", "3", "f", "ls", ""):
                 commands += [f"ls {operator} {target}", f"ls{operator}{target}", f"ls 2{operator}{target} | wc -l",
                              f"{operator} {target}", f"ls '{operator}' {target}", f"ls \\{operator} {target}"]
-        for first in ("", "1", "$", "/a/", "/a", "a", "12,"):
-            for second in ("", ",", ",2", ",$", ",/b/", ",x"):
+        for first in ("", "1", "$", "/a/", "/a", "a", "12,", "/a\\/", "/a\\\\/", "//", "/[/"):
+            for second in ("", ",", ",2", ",$", ",/b/", ",x", ",/w x/", ",/b\\/"):
                 commands += [f"sed -n '{first}{second}{end}' f" for end in ("p", "q", "w", "pq", "", "p;p")]
         commands += [f'grep "a{end}" f' for end in ("\\\\", '\\"', "\\$", "\\`", "\\", "\\n", "\\\\\\\\")]
         for flag in ("-n", "--quiet", "--silent", "-E", "-r", "-i", "-e", "-f", "-s", "-ni", "--posix"):
@@ -216,7 +216,7 @@ class GateTests(unittest.TestCase):
 class Commands:
     """Shell commands near the border between allowed and denied."""
     WORDS = ["f", "a.py", "'a b'", '"a b"', "Sources/*.py", "HEAD~1", "'HEAD@{1}'", "-n", "-5", "-la", "--oneline", "--",
-             "-name", "'*.py'", "'1,20p'", "'/a/,$p'", "1p", "s/a/b/w", "$HOME", "'$HOME'", "\\$X", '"$X"', '"a$"', "a?b", "[ab]",
+             "-name", "'*.py'", "'1,20p'", "'/a/,$p'", "'/a\\/,/w x/p'", "$=_", "1p", "s/a/b/w", "$HOME", "'$HOME'", "\\$X", '"$X"', '"a$"', "a?b", "[ab]",
              "{a,b}", "a{1}", "'{a,b}'", "\\{a,b", "x{a..b}", "''", '""', "é", "=", "-", "!", "#x", "~", "1", "2"]
     OPERATORS = ["|", "||", "&&", ";", "&", "|&", ">", ">>", "2>", "&>", ">&", "<", "<<", "(", ")", "\n", "\\\n", "\t",
                  "2>/dev/null", "2>&1", "</dev/null", "&>/dev/null", ">|"]

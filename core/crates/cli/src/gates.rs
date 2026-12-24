@@ -303,7 +303,9 @@ fn sed_prints(script: &str) -> bool {
             return Some(rest);
         }
         if let Some(rest) = script.strip_prefix('/') {
-            return rest.find('/').map(|end| &rest[end + 1..]);
+            // After a backslash the slash belongs to the text, and what follows would be a command.
+            let end = rest.find('/')?;
+            return (!rest[..end].ends_with('\\')).then(|| &rest[end + 1..]);
         }
         let rest = script.trim_start_matches(|c: char| c.is_ascii_digit());
         (rest.len() < script.len()).then_some(rest)
@@ -337,8 +339,9 @@ fn shell_expansions(command: &[char]) -> Expansions {
     for (index, &c) in command.iter().enumerate() {
         let opens = command.get(index + 1).is_some_and(|&next| {
             // $X and ${X:-…} expand in and out of double quotes; $'…' and $"…" only outside them.
+            // $=X, $~X, $^X and $+X are zsh's: $=X even splits the value into words.
             next.is_alphanumeric()
-                || "_{(@*#?$!-".contains(next)
+                || "_{(@*#?$!-=~^+[".contains(next)
                 || quote.is_none() && matches!(next, '\'' | '"')
         });
         if escaped {

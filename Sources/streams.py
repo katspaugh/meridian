@@ -172,7 +172,8 @@ GIT_OPTIONS = ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs",
 DENIED_ARGUMENTS = {"find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"),
                     "rg": ("--pre", "--hostname-bin"), "sort": ("--output", "--compress-program", "-o"),
                     "git": ("--output", "--open-files-in-pager", "-O")}
-SED_READ = re.compile(r"(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?)?[pq]")
+# An address never ends in a backslash: sed reads \/ as part of it, and what follows as a command.
+SED_READ = re.compile(r"(?:(?:\d+|\$|/(?:[^/]*[^/\\])?/)(?:,(?:\d+|\$|/(?:[^/]*[^/\\])?/))?)?[pq]")
 OPERATORS = set("();<>|&")
 # Programs without option that runs or writes, so a file named like an option cannot turn a glob into one.
 GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgrep", "diff", "cmp", "comm", "nl",
@@ -568,9 +569,10 @@ def shell_expansions(command):
             escaped = True
         elif quote == "'":
             quote = None if char == "'" else quote
-        elif char == "$" and following and (following.isalnum() or following in "_{(@*#?$!-"
+        elif char == "$" and following and (following.isalnum() or following in "_{(@*#?$!-=~^+["
                                             or (quote is None and following in "'\"")):
             # $X and ${X:-…} expand in and out of double quotes; $'…' and $"…" only outside them.
+            # $=X, $~X, $^X and $+X are zsh's: $=X even splits the value into words.
             parameter = True
         elif quote:
             quote = None if char == quote else quote

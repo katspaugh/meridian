@@ -373,7 +373,10 @@ DENIED = ['sed -i x f', 'echo a > f', 'make', 'npm test', 'swift build', 'git co
           'echo x >&1\x0cout', 'ls >&2\u00a0f', 'ls\x0b>&1\x0bf', 'cat < ;rm f', 'ls > |cat', 'ls >& &',
           'git log HEAD@{1}..HEAD', 'git diff HEAD@{1} -- ../Sources',
           'find . -name a -o -{delete,true}', 'find . {a\\},-delete}', 'find . {a"}",-delete}', 'find . {{x},-delete}',
-          'sort {a\\},-o,out} in', 'find . {a,b\\}-delete}', 'find . -{x..y}', 'rg foo *', 'find * -name x', 'sort -n *', 'git log -- *']
+          'sort {a\\},-o,out} in', 'find . {a,b\\}-delete}', 'find . -{x..y}', 'rg foo *', 'find * -name x', 'sort -n *', 'git log -- *',
+          # zsh expands these too: $=_ splits the last argument into words. sed reads \/ as part of the address.
+          "echo '. -delete'; find $=_", 'find $~_', 'find "$^_"', 'echo $+x', 'echo "$[1]"',
+          "sed -n '/a\\/,/w sub/p' f", "sed -n '/a\\/p' f"]
 ALLOWED = ["git log 'HEAD@{1}..HEAD'", 'ls\t-la', 'git log -5', 'rg foo', 'ls -la', 'cat README.md', 'bd show X',
            'ls 2>/dev/null', 'git log --oneline | head -5', 'grep -n foo a.py | wc -l', "sed -n '1,20p' f",
            "sed -n '/start/,/end/p' f", 'git -C repo status', "find . -name '*.py'", 'cd Sources && rg -n hook',
@@ -381,7 +384,7 @@ ALLOWED = ["git log 'HEAD@{1}..HEAD'", 'ls\t-la', 'git log -5', 'rg foo', 'ls -l
            'git status --porcelain 2>&1', 'head -n 40 a.py', "grep -E 'a|b' f", 'wc -l < f', 'git log --oneline -3',
            'sort -rn a', 'sort --reverse a', "grep 'foo$' f", 'ls *.py', "rg foo -g '*.py'", 'cat Sources/*.swift',
            'git show HEAD@{1}', "grep -n '[a-z]' f", "rg 'a?b' Sources", 'wc -l Tests/*.py', 'grep "a$" f', "grep 'a$|b' f", 'ls \\*', 'find . \\$X -name "a*"', "grep -E 'a{1,3}' f", 'find . -name a{b}', "grep -E 'a|b;c&&d' f", 'grep "<tag>" f',
-           "git log --format='%h %s' -3", "cat 'file with spaces.txt'", "grep '' f"]
+           "git log --format='%h %s' -3", "cat 'file with spaces.txt'", "grep '' f", "sed -n '/a\\.b/,/[c]/p' f", "grep 'a$=b' f"]
 
 
 class ToolDecisionTests(unittest.TestCase):
