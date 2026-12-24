@@ -1,0 +1,138 @@
+import contextlib
+from datetime import datetime, timedelta, timezone
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+import event_log
+import streams
+
+
+class EventLogTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for item in (patch.object(streams, "ROOT", self.root), patch.object(streams, "TERMINALS", self.root / "sockets"),
+                     patch.object(streams.manager, "review", lambda *a: self.outcome),
+                     patch.object(streams.checkpoints, "boundary"), patch.object(streams, "agent_context", return_value=""),
+                     patch.dict(os.environ)):
+            item.start()
+            self.addCleanup(item.stop)
+        os.environ.pop("MERIDIAN_EVENT_LOG", None)
+        self.outcome = streams.manager.NOTHING
+        with streams.database() as db:
+            db.execute("INSERT INTO workstream_terminals VALUES ('t-1','t-1','claude','Claude')")
+            db.execute("INSERT INTO activity VALUES ('t-1','s','Ready','Claude is ready for a prompt.',NULL)")
+
+    def hook(self, mode="", **event):
+        out = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(dict(session_id="s"), **event)))), \
+             contextlib.redirect_stdout(out):
+            streams.hook("t-1", "s", mode)
+        return out.getvalue()
+
+    def lines(self):
+        return [json.loads(line) for path in sorted((self.root / "events").glob("*.jsonl"))
+                for line in path.read_text().splitlines()]
+
+    def test_a_hook_leaves_the_event_and_both_sides(self):
+        self.hook(hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}, cwd="/private")
+        line, = self.lines()
+        self.assertEqual((line["version"], line["provider"], line["terminal"], line["session"]), (1, "claude", "t-1", "s"))
+        self.assertEqual(line["event"], {"hook_event_name": "PermissionRequest", "session_id": "s", "tool_name": "Bash",
+                                         "tool_input": {"command": "ls"}})
+        self.assertEqual(line["before"]["activity"], ["s", "Ready", "Claude is ready for a prompt.", None])
+        self.assertEqual(line["after"]["activity"], ["s", "Needs you", "Permission requested for Bash.", None])
+        self.assertEqual(line["after"]["reason"], ["Permission requested for Bash.", "permission"])
+        self.assertEqual(line["decision"], {"state": None, "detail": None, "output": None})
+        self.assertNotIn("failed", line)
+
+    def test_a_finished_call_does_not_repeat_its_input(self):
+        self.hook(hook_event_name="PostToolUse", tool_name="Read", tool_input={"file_path": "/x"}, tool_response="text")
+        line, = self.lines()
+        self.assertEqual(line["event"], {"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Read"})
+
+    def test_a_decision_taken_elsewhere_is_noted(self):
+        self.outcome = streams.manager.Outcome({"decision": "block"}, "Working", "Asked to go on.")
+        self.hook(hook_event_name="Stop", last_assistant_message="Done.")
+        line, = self.lines()
+        self.assertEqual(line["decision"], {"state": "Working", "detail": "Asked to go on.", "output": {"decision": "block"}})
+        self.outcome = streams.manager.NOTHING
+        with patch.object(streams, "_capture_handoff", return_value=("Review", "Done.")):
+            self.hook(hook_event_name="Stop", last_assistant_message="Done.")
+        self.assertEqual(self.lines()[1]["handoff"], {"state": "Review", "detail": "Done.", "output": None})
+
+    def test_a_subagents_row_is_kept(self):
+        self.hook(hook_event_name="SubagentStart", agent_id="a1", agent_type="Explore")
+        line, = self.lines()
+        self.assertIsNone(line["before"]["agent"])
+        self.assertEqual(line["after"]["agent"], ["Explore", "Working", None, None])
+
+    def test_a_refused_call_opens_no_database(self):
+        with patch.object(streams, "database", side_effect=AssertionError("opened")):
+            out = self.hook("question", hook_event_name="PreToolUse", tool_name="Write", tool_input={"file_path": "/x"})
+        self.assertIn("deny", out)
+        line, = self.lines()
+        self.assertEqual(line["decision"]["output"], json.loads(out))
+        self.assertNotIn("before", line)
+
+    def test_only_the_owner_reads_it_and_long_texts_are_cut(self):
+        self.hook(hook_event_name="Notification", message="x" * 10_000)
+        path, = (self.root / "events").iterdir()
+        self.assertEqual((path.stat().st_mode & 0o777, path.parent.stat().st_mode & 0o777), (0o600, 0o700))
+        self.assertEqual(self.lines()[0]["event"]["message"], "x" * event_log.TEXT_LIMIT + "…[cut]")
+
+    def test_old_days_go_and_a_full_day_stops(self):
+        folder = self.root / "events"
+        folder.mkdir()
+        today = datetime.now(timezone.utc).date()
+        for days in (event_log.KEEP_DAYS + 1, event_log.KEEP_DAYS):
+            (folder / f"{today - timedelta(days=days)}.jsonl").write_text("{}\n")
+        (folder / "notes.jsonl").write_text("{}\n")
+        event_log.write(self.root, {"a": 1})
+        self.assertEqual({p.name for p in folder.iterdir()},
+                         {f"{today - timedelta(days=event_log.KEEP_DAYS)}.jsonl", "notes.jsonl", f"{today}.jsonl"})
+        with patch.object(event_log, "DAY_LIMIT", 10):
+            event_log.write(self.root, {"a": 2})
+        self.assertEqual((folder / f"{today}.jsonl").read_text(), '{"a":1}\n')
+
+    def test_a_folder_that_cannot_be_written_changes_nothing(self):
+        (self.root / "events").write_text("in the way")
+        self.hook(hook_event_name="UserPromptSubmit", prompt="Go")
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT state FROM activity").fetchone(), ("Working",))
+
+    def test_an_opencode_event_leaves_a_line(self):
+        message = dict(state="Working", detail="Busy", prompt="private", failed=False)
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(message))), \
+             patch.object(streams.opencode_session, "event") as handled:
+            streams.main("opencode-event", "t-1", "s", "launch")
+        handled.assert_called_once_with(streams, "t-1", "s", "launch", message)
+        line, = self.lines()
+        self.assertEqual((line["provider"], line["event"]), ("opencode", {"state": "Working", "detail": "Busy", "failed": False}))
+
+    def test_an_antigravity_hook_leaves_a_line(self):
+        os.environ["MERIDIAN_TERMINAL"] = "t-1"
+        event = dict(hookEventName="PreInvocation", conversationId="c", lastUserInput="private")
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), contextlib.redirect_stdout(io.StringIO()), \
+             patch.object(streams, "agy_event", return_value={}):
+            streams.agy_hook()
+        line, = self.lines()
+        self.assertEqual((line["provider"], line["terminal"], line["session"]), ("agy", "t-1", "c"))
+        self.assertNotIn("lastUserInput", line["event"])
+
+    def test_it_can_be_turned_off(self):
+        os.environ["MERIDIAN_EVENT_LOG"] = "0"
+        self.hook(hook_event_name="UserPromptSubmit", prompt="Go")
+        self.assertEqual(self.lines(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
