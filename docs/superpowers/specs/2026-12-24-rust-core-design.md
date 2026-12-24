@@ -114,13 +114,13 @@ Each step gets its own plan, sub-workstreams, one review and an installation the
 | --- | --- | --- |
 | **1. Session host** | host, build, new terminals use it, old ones stay on dtach | targets for terminals met in the installed app; Claude, Codex, Antigravity, OpenCode and a shell each opened, quit, reopened; an app update with a program running |
 | **2. Shared states and CI** | `proto`, generated Swift and Python, first workflow that runs the Python, Swift and Rust tests on pull requests, the core crates also on Linux | no state word is compared as a literal outside generated code |
-| **3. Core: activity** | socket, reducer, store; hooks, terminals, snapshots; replaces `watch` and the 3-second loop's reading | a week in shadow, then the hook and sidebar targets met |
+| **3. Core: activity** | socket, reducer, store; hooks, terminals, snapshots; replaces `watch` and the 3-second loop's reading | two days in shadow, then the hook and sidebar targets met |
 | **4. Core: outside actions** | stored effects; pull requests, comments, merges, sub-workstreams, Linear | killing the core at every point of each effect never does one twice |
 | **5. The rest** | manager, reviews, Retro, bots, checkpoints, worktrees, settings; adapters finished; Python removed | the bundle has no `.py` file |
 
 Steps 1 and 2 do not depend on each other and run at the same time, after stage 1 is installed.
 
-**Shadow (step 3).** The core receives the same events as Python and computes the same rows, but nobody uses them. Differences are logged by row id and field name, without contents. It takes over after seven days without an unexplained difference.
+**Shadow (step 3).** The core receives the same events as Python and computes the same rows, but nobody uses them. Differences are logged by row id and field name, without contents. Before that, the events recorded so far are replayed and compared. It takes over after two days without an unexplained difference; one starts the count again. Python stays available as the fallback throughout. (Two days instead of the first plan's seven, to finish sooner: a case that comes up once a week may show only after the change.)
 
 **Moving a group of tables.** All its writers move in one change. Python that still needs the data calls `meridian`. The schema number has one owner: `activity_schema.py` until step 3, the core after it. Going back to the previous app version must keep working for one release, so a step only adds tables and columns; the next release removes the old ones.
 
@@ -142,7 +142,7 @@ Not shown: Antigravity and OpenCode, a working agent in a long session, colours 
 
 - **`libghostty-vt` is young.** Its Rust binding is used at a pinned commit, not a release, and its interface may change. Only one file of the host uses it. Its snapshot format carries no promise between versions, so a replacement also passes the screen as terminal output. The prototype did not try that path.
 - **Zig is needed to build it.** `scripts/helpers.sh` fetches the pinned version and checks its sum, as it does for `bd` and dtach. The first build takes 3 to 4 minutes. People who install Meridian need neither Rust nor Zig.
-- **Differences nobody wrote down.** The Python tests run against the core through the same commands wherever possible; the shadow week finds others.
+- **Differences nobody wrote down.** The Python tests run against the core through the same commands wherever possible; the replayed events and the shadow days find others.
 - **macOS privacy prompts.** Programs may ask under a different name when their parent changes. Step 1 checks folder, network and notification prompts before and after. A process that replaces its own binary keeps the identity it started with, and for that reason Tern starts a successor process on macOS instead. Which of the two the host uses was open until step 1 compared them.
 
   **Step 1 compared them** (`scripts/probes/session-host/replace-ways/run.sh`, 2026-12-24). The host uses `exec` in place:
@@ -160,5 +160,5 @@ Not shown: Antigravity and OpenCode, a working agent in a long session, colours 
 - Rust with one thread for state and a small pool for outside calls. SQLite through `rusqlite`, with the bundled library. No async framework unless step 4 shows a need.
 - One host per terminal instead of one for all.
 - JSON lines instead of a binary protocol: easy to read in a log, and the volume is small.
-- 10 MB of scrollback, 10 s until compression, seven days of shadow, one release of going back.
+- 10 MB of scrollback, 10 s until compression, two days of shadow, one release of going back.
 - Events are kept for 30 days for diagnosis. The state tables, not the events, are the record.

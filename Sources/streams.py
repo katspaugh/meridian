@@ -27,6 +27,7 @@ from generated_states import Reason, ReviewStatus, State
 import workstream_log as trace
 import activity_schema
 import beads
+import event_log
 import workstream_links as links
 import linear_workstreams as linear
 import subagents
@@ -1067,6 +1068,12 @@ def reviewing(detail, why):
 def capture_handoff(key, session, detail, current=None):
     """`current(db)`, when given, says whether the turn that wrote `detail` is still the terminal's; a stale one
     queues no review and ends no sub-workstream turn."""
+    result = _capture_handoff(key, session, detail, current)
+    event_log.decided(*result, by="handoff")
+    return result
+
+
+def _capture_handoff(key, session, detail, current):
     if question_stream(key):
         # Questions are never reviewed, even when the agent adds a review comment: it is only stripped.
         found = workstream_review.split_handoff(str(detail))
@@ -1091,7 +1098,8 @@ def hook(key, sid, mode=""):
         held = question_gate(key, event, mode == "question")
         if held is not None and held.output is not None:
             # A question's denial is printed before any database work, so no later failure can lose it.
-            print(json.dumps(held.output))
+            print(json.dumps(held.output), flush=True)
+            event_log.Entry(sys.modules[__name__], "claude", key, sid, event, event_log.CLAUDE).gate(held.output)
             return
         held = held if held is not None else manager.key_access(event)
     except Exception as error:
@@ -1103,6 +1111,11 @@ def hook(key, sid, mode=""):
         if held is not None and held.output is not None:
             print(json.dumps(held.output))
         return
+    with event_log.Entry(sys.modules[__name__], "claude", key, sid, event, event_log.CLAUDE):
+        _hook(key, sid, event, held)
+
+
+def _hook(key, sid, event, held):
     # A hook killed mid-review must still replace the "manager is reviewing" line; unwinding
     # through subprocess.run also kills the consult.
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -1125,6 +1138,7 @@ def hook(key, sid, mode=""):
     except Exception as error:
         trace.record(f"manager review failed type={type(error).__name__}")
         outcome = manager.NOTHING
+    event_log.decided(outcome.state, outcome.detail, outcome.output)
     name = event["hook_event_name"]
     tool = event.get("tool_name", "")
     # PreToolUse fires for every tool; only questions and plans wait for the user.
@@ -1317,7 +1331,10 @@ def agy_hook():
     if isinstance(event, dict):
         held = agy_gate(event)
         try:
-            output = agy_event(event, held)
+            with event_log.Entry(sys.modules[__name__], "agy", os.environ.get("MERIDIAN_TERMINAL"),
+                                 event.get("conversationId"), event, event_log.AGY):
+                event_log.decided(None, None, held)
+                output = agy_event(event, held)
         except Exception as error:
             trace.record(f"agy hook failed type={type(error).__name__}")
             # A held command stays held when the bookkeeping fails.
@@ -2429,7 +2446,9 @@ def main(action, *args):
         opencode_session.start(sys.modules[__name__], key, guide, prompt)
         return
     if action == "opencode-event":
-        opencode_session.event(sys.modules[__name__], *args, json.load(sys.stdin))
+        message = json.load(sys.stdin)
+        with event_log.Entry(sys.modules[__name__], "opencode", *args[:2], message, event_log.OPENCODE):
+            opencode_session.event(sys.modules[__name__], *args, message)
         return
     if action == "opencode-rules":
         print(json.dumps(dict(text=opencode_session.rules(sys.modules[__name__], *args, json.load(sys.stdin)))))
