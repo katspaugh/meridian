@@ -6,7 +6,8 @@
 #   BUILD_APP   a Meridian.app that build.sh produced. The probe runs a copy with its own bundle ID, preferences, home
 #               folder and an empty Beads store holding two workstreams of its own, so it can reach no real worktree,
 #               pull request or Linear thread. The copy shows no window, never takes focus and asks for no
-#               notifications.
+#               notifications. Its streams.py is a wrapper that logs each call, with its parent and the time, before it
+#               runs the bundle's real streams.py, so the counts are exact.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 build=$(cd "$1" && pwd)
@@ -33,6 +34,15 @@ echo "commit $(git -C "$here" rev-parse HEAD), uncommitted files: $(git -C "$her
 for file in "$here"/../../Sources/*.py; do cmp "$file" "$build/Contents/Resources/$(basename "$file")"; done
 echo "bundle Python modules match Sources, watch.py included: $(ls "$build/Contents/Resources/watch.py" | xargs basename)"
 cp -R "$build" "$T/Meridian.app"
+resources="$T/Meridian.app/Contents/Resources"
+mv "$resources/streams.py" "$resources/streams_real.py"
+cat > "$resources/streams.py" <<P
+import os, sys, time
+with open("$T/calls", "a") as log:
+    log.write(f"{time.time():.3f} {os.getppid()} {(sys.argv[1:] or ['-'])[0]}\\n")
+os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "streams_real.py")]
+         + sys.argv[1:])
+P
 /usr/libexec/PlistBuddy -c "Set CFBundleIdentifier $id" "$T/Meridian.app/Contents/Info.plist"
 codesign --force --sign - "$T/Meridian.app" 2>/dev/null
 cp "$build/Contents/MacOS/Meridian" "$T/built"
@@ -78,16 +88,15 @@ wait_watch() {
     done
     echo "$pid"
 }
-# Counts the distinct bridge calls the app starts during $1 seconds, from one process listing every 30 ms.
+# Counts the bridge calls the app starts during $1 seconds, from the wrapper's log.
 sample() {
-    local until=$((SECONDS + $1)) script="$T/Meridian.app/Contents/Resources/streams.py"
-    while [ $SECONDS -lt $until ]; do
-        ps -A -o pid=,ppid=,args= | awk -v app="$app" -v script="$script" \
-            '$2 == app { for (i = 3; i < NF; i++) if ($i == script) print $(i + 1) ":" $1 }'
-        sleep 0.03
-    done | sort -u > "$T/seen"
+    local from to
+    from=$(now)
+    sleep "$1"
+    to=$(now)
     for action in list manager-state substream-tick watch; do
-        printf '%s=%s ' "$action" "$(grep -c "^$action:" "$T/seen" || true)"
+        printf '%s=%s ' "$action" "$(awk -v app="$app" -v from="$from" -v to="$to" -v action="$action" \
+            '$2 == app && $1 >= from && $1 < to && $3 == action' "$T/calls" | wc -l | tr -d ' ')"
     done
     echo
 }
@@ -131,7 +140,8 @@ kill -USR1 "$app"
 quit=$(now) limit=$((SECONDS + 15))
 while alive "$watch" && [ $SECONDS -lt $limit ]; do sleep 0.05; done
 expect '! alive "$watch"' "watch $watch exited $(since "$quit") s after the app was asked to quit"
-while alive "$app" && [ $((SECONDS - quit)) -lt 15 ]; do sleep 0.1; done
+limit=$((SECONDS + 15))
+while alive "$app" && [ $SECONDS -lt $limit ]; do sleep 0.1; done
 expect '! alive "$app"' "the app exited"
 expect 'grep -q "PROBE applicationWillTerminate" "$T/app.log"' "it quit through applicationWillTerminate"
 app=
@@ -145,4 +155,5 @@ killed=$(now) limit=$((SECONDS + 15))
 while alive "$watch" && [ $SECONDS -lt $limit ]; do sleep 0.05; done
 expect '! alive "$watch"' "watch $watch exited $(since "$killed") s after SIGKILL to app $app"
 app=
+echo "every bridge call the app started, by action: $(awk '{print $3}' "$T/calls" | sort | uniq -c | tr -s ' ' | tr '\n' ',')"
 [ $ok = yes ] && echo PASS || { echo FAIL; exit 1; }

@@ -174,8 +174,11 @@ def main(home):
 
         event = json.dumps(dict(hook_event_name="UserPromptSubmit", session_id=SESSION, prompt="Probe prompt", cwd=stream["folder"]))
         reader = sqlite3.connect(home / "activity.sqlite", timeout=10, check_same_thread=False)
-        committed = Committed(lambda: reader.execute("SELECT state FROM activity WHERE id=?", (TERMINAL,)).fetchone()
-                              == ("Working",))
+        version = lambda: reader.execute("PRAGMA data_version").fetchone()[0]
+        before = version()
+        # The first commit by another connection after this; a build of watch's in that moment counts too, so the
+        # time can only come out longer.
+        committed = Committed(lambda: version() != before)
         started = time.monotonic()
         subprocess.run([sys.executable, str(STREAMS), "hook", TERMINAL, SESSION], input=event, text=True, env=env,
                        capture_output=True, check=True)
