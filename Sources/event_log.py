@@ -2,8 +2,9 @@
 
 The Rust core that will own agent activity is checked against real events before it takes over: each line holds the
 event, the terminal's rows before and after it, and the decision Python took, so the core's reducer can be run on the
-same input and its answer compared. The lines hold agents' texts, as the activity database and the transcripts do, so
-they stay in Meridian's own folder, readable by the owner only, and are deleted after KEEP_DAYS.
+same input and its answer compared. The lines hold agents' replies, as the activity database does, but no commands, file
+contents, tool results or prompts. They stay in Meridian's own folder, readable by the owner only, and are deleted
+after KEEP_DAYS.
 
 Nothing here may fail or delay a hook: every error is swallowed, and a day's file stops growing at DAY_LIMIT.
 MERIDIAN_EVENT_LOG=0 turns it off.
@@ -44,6 +45,21 @@ def shorten(value):
     return value
 
 
+def told(event, fields):
+    """The event's fields, with only the parts of a tool call that its "now" line is made of (`tool_phrase`). Commands
+    and file contents can hold passwords and keys, and no state depends on them."""
+    kept = {name: event[name] for name in fields if name in event}
+    if "tool_input" in kept:
+        data = kept["tool_input"] if isinstance(kept["tool_input"], dict) else {}
+        kept["tool_input"] = {name: Path(str(data[name])).name if name != "description" else data[name]
+                              for name in ("file_path", "path", "description") if data.get(name)}
+    if "toolCall" in kept:
+        call = kept["toolCall"] if isinstance(kept["toolCall"], dict) else {}
+        args = call.get("args") if isinstance(call.get("args"), dict) else {}
+        kept["toolCall"] = dict(name=call.get("name"), args={k: args[k] for k in ("toolSummary",) if k in args})
+    return kept
+
+
 def rows(db, key, session=None, agent=None):
     """The rows an event may change: the terminal's activity, reason and running tool, and one subagent's."""
     def one(query, *values):
@@ -68,9 +84,7 @@ class Entry:
             try:
                 self.agent = event.get("agent_id")
                 self.line = dict(version=VERSION, time=time.time(), provider=provider, terminal=key, session=session,
-                                 event=shorten({name: event[name] for name in fields if name in event}))
-                if event.get("hook_event_name") in ("PostToolUse", "PostToolUseFailure"):
-                    self.line["event"].pop("tool_input", None)  # Its PreToolUse line has it.
+                                 event=shorten(told(event, fields)))
             except Exception:
                 self.on = False
 
