@@ -299,6 +299,20 @@ class WatchTests(Fixture):
             watcher.loop(iterations=int(100 / watch.POLL))
             self.assertEqual({round(b - a) for a, b in zip(times, times[1:])}, {watch.IDLE_REBUILD})
 
+    def test_a_snapshot_carries_only_changed_rows(self):
+        """All rows of a long-used Meridian are more than ten megabytes, so only the first snapshot has them all, and
+        the one after an error, when the app may have lost some."""
+        watcher, out = self.watcher()
+        watcher.loop(iterations=4)
+        self.stream["title"] = "Renamed"
+        watcher.loop(iterations=int(watch.IDLE_REBUILD / watch.POLL) + 1)
+        with patch.object(streams, "bd", side_effect=ValueError("Dolt is busy")):
+            watcher.loop(iterations=int(watch.IDLE_REBUILD / watch.POLL) + 1)
+        watcher.loop(iterations=int(watch.IDLE_REBUILD / watch.POLL) + 1)
+        sent = self.snapshots(out)
+        self.assertEqual([line["order"] for line in sent], [["mx-1", "mx-2"]] * 3)
+        self.assertEqual([[row["id"] for row in line["streams"]] for line in sent], [["mx-1", "mx-2"], ["mx-1"], ["mx-1", "mx-2"]])
+
     def test_snapshot_only_when_changed(self):
         watcher, out = self.watcher()
         watcher.loop(iterations=int(3 * watch.IDLE_REBUILD / watch.POLL))

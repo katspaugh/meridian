@@ -7,9 +7,13 @@ or the passing of time. An interrupted turn shows only in its transcript, so whi
 it runs every REBUILD seconds, and otherwise every IDLE_REBUILD seconds; each build keeps the blocked-task reminders
 fresh. It writes one JSON object per line to stdout:
 
-    {"type": "snapshot", "version": 1, "built": T, "streams": [...], "manager": {...}}   when the content changed
+    {"type": "snapshot", "version": 1, "built": T, "order": [...], "streams": [...], "manager": {...}}
+                                                                                         when the content changed
     {"type": "alive"}                                                                    at least every ALIVE seconds
     {"type": "error", "source": "streams" | "manager", "message": "..."}                 and it keeps going
+
+`order` holds the ID of every row, and `streams` only the rows that changed since the process's last snapshot, or all
+of them in the first one and after an error: all rows together can be more than ten megabytes.
 
 `built` is the time before the build read anything, so everything in the snapshot is at least that new.
 
@@ -90,8 +94,10 @@ class Watch:
             manager = None
         content = (rows, manager)
         if content != self.sent:
+            before = {row["id"]: row for row in self.sent[0]} if self.sent else {}
             self.sent = content
-            self.emit(dict(type="snapshot", version=VERSION, built=built, streams=rows, manager=manager))
+            self.emit(dict(type="snapshot", version=VERSION, built=built, order=[row["id"] for row in rows],
+                           streams=[row for row in rows if before.get(row["id"]) != row], manager=manager))
 
     def period(self):
         """Seconds between timed builds: REBUILD while the last rows had a terminal at work, or none came yet."""

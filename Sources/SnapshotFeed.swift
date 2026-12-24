@@ -1,10 +1,75 @@
 import Foundation
 
-/// A child process that writes newline-separated data until it exits. The feed's only view of `watch`.
+/// A child process that writes `watch`'s lines until it exits. The feed's only view of it.
 @MainActor protocol FeedProcess: AnyObject {
-    /// Each chunk and the exit reach the main queue in the order they happened.
-    func start(onData: @escaping @MainActor (Data) -> Void, onExit: @escaping @MainActor () -> Void) throws
+    /// Each read, with the lines it completed, and the exit reach the main queue in the order they happened.
+    func start(onLines: @escaping @MainActor ([FeedLine]) -> Void, onExit: @escaping @MainActor () -> Void) throws
     func stop()
+}
+
+/// What one line of `watch` means to the app.
+enum FeedLine {
+    case snapshot([Stream], ManagerState?, built: Double)
+    case error(source: String, message: String)
+    /// A snapshot this app cannot read. Later ones build on it, so the feed starts watch afresh.
+    case unreadable
+    /// An "alive" line, or one from a newer watch: heard from, and nothing more.
+    case other
+}
+
+/// Turns the bytes of one `watch` process into lines. A first snapshot is several megabytes and arrives in hundreds
+/// of reads, so this runs off the main thread and looks at each byte once.
+final class FeedReader {
+    private var pending = Data()
+    /// Every row the process has sent, by ID: a snapshot carries only the rows that changed.
+    private var known = [String: Stream]()
+
+    func read(_ data: Data) -> [FeedLine] {
+        var lines = [FeedLine](), rest = data[...]
+        while let end = rest.firstIndex(of: 0x0A) {
+            pending.append(rest[..<end])
+            lines.append(line(pending))
+            pending = Data()
+            rest = rest[rest.index(after: end)...]
+        }
+        pending.append(rest)
+        return lines
+    }
+
+    private struct Header: Decodable { let type: String; let version: Int?; let source, message: String? }
+    private struct Snapshot: Decodable {
+        let built: Double
+        let order: [String]
+        let streams: [Stream]
+        let manager: ManagerState?
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            built = try container.decode(Double.self, forKey: .built)
+            order = try container.decode([String].self, forKey: .order)
+            streams = try container.decode([Stream].self, forKey: .streams)
+            // A Manager state this app cannot read leaves the last one, like a failed manager-state call.
+            manager = (try? container.decodeIfPresent(ManagerState.self, forKey: .manager)) ?? nil
+        }
+        private enum CodingKeys: String, CodingKey { case built, order, streams, manager }
+    }
+
+    private func line(_ data: Data) -> FeedLine {
+        guard let header = try? JSONDecoder().decode(Header.self, from: data) else { return .other }
+        switch header.type {
+        case "error":
+            return .error(source: header.source ?? "", message: header.message ?? "")
+        case "snapshot" where header.version == SnapshotFeed.version:
+            guard let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return .unreadable }
+            for row in snapshot.streams { known[row.id] = row }
+            let rows = snapshot.order.compactMap { known[$0] }
+            guard rows.count == snapshot.order.count else { return .unreadable }
+            if known.count > rows.count { known = Dictionary(rows.map { ($0.id, $0) }) { $1 } }
+            return .snapshot(rows, snapshot.manager, built: snapshot.built)
+        default:
+            return .other
+        }
+    }
 }
 
 /// `streams.py watch`, with the environment every bridge call gets. Its stdin is a pipe the app never writes to:
@@ -13,7 +78,7 @@ import Foundation
     private let process = Process()
     private let input = Pipe(), output = Pipe()
 
-    func start(onData: @escaping @MainActor (Data) -> Void, onExit: @escaping @MainActor () -> Void) throws {
+    func start(onLines: @escaping @MainActor ([FeedLine]) -> Void, onExit: @escaping @MainActor () -> Void) throws {
         guard let script = Bundle.main.url(forResource: "streams", withExtension: "py") else {
             throw CocoaError(.fileNoSuchFile)
         }
@@ -30,10 +95,13 @@ import Foundation
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         // The handlers run on their own queues; the main queue keeps chunks and the exit in order.
+        let reader = FeedReader()
         output.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
+            guard !data.isEmpty else { return }
+            let lines = reader.read(data)
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { if !data.isEmpty { onData(data) } }
+                MainActor.assumeIsolated { onLines(lines) }
             }
         }
         process.terminationHandler = { [output] _ in
@@ -68,7 +136,6 @@ import Foundation
     private var process: FeedProcess?
     /// Which process the events come from; an older one's late lines and exit are ignored.
     private var generation = 0
-    private var pending = Data()
     private var lastHeard = Date.distantPast
     private var nextStart = Date.distantPast
     private var delay: TimeInterval = 1
@@ -115,11 +182,10 @@ import Foundation
         guard process == nil, now >= nextStart else { return }
         generation += 1
         let current = generation, started = makeProcess()
-        pending = Data()
         lastHeard = now
         process = started
         do {
-            try started.start(onData: { [weak self] in self?.receive($0, from: current) },
+            try started.start(onLines: { [weak self] in self?.receive($0, from: current) },
                               onExit: { [weak self] in self?.exited(current) })
         } catch {
             process = nil
@@ -140,59 +206,26 @@ import Foundation
         return manager.takeNewState()
     }
 
-    func receive(_ data: Data, from source: Int) {
+    func receive(_ lines: [FeedLine], from source: Int) {
         guard source == generation, process != nil else { return }
         lastHeard = clock()
-        pending.append(data)
-        while let end = pending.firstIndex(of: 0x0A) {
-            let line = pending[pending.startIndex..<end]
-            pending = Data(pending[pending.index(after: end)...])
-            handle(Data(line))
-        }
-    }
-
-    private struct Line: Decodable {
-        let type: String
-        let version: Int?
-        let built: Double?
-        let streams: [Stream]?
-        let manager: ManagerState?
-        let source, message: String?
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            type = try container.decode(String.self, forKey: .type)
-            version = try container.decodeIfPresent(Int.self, forKey: .version)
-            built = try container.decodeIfPresent(Double.self, forKey: .built)
-            source = try container.decodeIfPresent(String.self, forKey: .source)
-            message = try container.decodeIfPresent(String.self, forKey: .message)
-            // A snapshot of another version may have rows this app cannot read; it is ignored, not an error.
-            streams = version == SnapshotFeed.version ? try container.decodeIfPresent([Stream].self, forKey: .streams) : nil
-            // A Manager state this app cannot read leaves the last one, like a failed manager-state call.
-            manager = version == SnapshotFeed.version ? (try? container.decodeIfPresent(ManagerState.self, forKey: .manager)) ?? nil : nil
-        }
-        private enum CodingKeys: String, CodingKey { case type, version, built, streams, manager, source, message }
-    }
-
-    private func handle(_ data: Data) {
-        guard let line = try? JSONDecoder().decode(Line.self, from: data) else { return }
-        switch line.type {
-        case "snapshot":
-            guard line.version == Self.version, let rows = line.streams, let built = line.built else { return }
-            store.apply(rows, built: built)
-            if let state = line.manager { manager.apply(state, built: built) }
-            isLive = true
-            delay = 1
-        case "alive":
-            break  // Heard from, which is all an alive line says.
-        case "error":
-            if line.source == "manager" {
-                manager.showError(line.message ?? "")
-            } else {
-                store.showError(line.message ?? "")
+        for line in lines {
+            switch line {
+            case let .snapshot(rows, state, built):
+                store.apply(rows, built: built)
+                if let state { manager.apply(state, built: built) }
+                isLive = true
+                delay = 1
+            case let .error(source, message):
+                if source == "manager" { manager.showError(message) } else { store.showError(message) }
+            case .unreadable:
+                // The fallback refresh takes over, and shows its own error if it cannot read the rows either.
+                end()
+                failed(at: clock())
+                return
+            case .other:
+                break
             }
-        default:
-            break  // A line from a newer watch.
         }
     }
 

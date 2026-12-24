@@ -11,19 +11,21 @@ private func managerState(due: Bool = false, briefing: String = "") -> String {
 }
 
 private func snapshot(_ ids: [String], built: Double, manager: String? = managerState(), version: Int = 1) -> String {
-    #"{"type":"snapshot","version":\#(version),"built":\#(built),"streams":[\#(ids.map { row($0) }.joined(separator: ","))],"manager":\#(manager ?? "null")}"# + "\n"
+    #"{"type":"snapshot","version":\#(version),"built":\#(built),"order":[\#(ids.map { "\"\($0)\"" }.joined(separator: ","))],"streams":[\#(ids.map { row($0) }.joined(separator: ","))],"manager":\#(manager ?? "null")}"# + "\n"
 }
 
 @MainActor private final class FakeProcess: FeedProcess {
-    var onData: (@MainActor (Data) -> Void)?
+    private let reader = FeedReader()
+    private var onLines: (@MainActor ([FeedLine]) -> Void)?
     var onExit: (@MainActor () -> Void)?
     var stopped = false
-    func start(onData: @escaping @MainActor (Data) -> Void, onExit: @escaping @MainActor () -> Void) throws {
-        self.onData = onData
+    func start(onLines: @escaping @MainActor ([FeedLine]) -> Void, onExit: @escaping @MainActor () -> Void) throws {
+        self.onLines = onLines
         self.onExit = onExit
     }
     func stop() { stopped = true }
-    func send(_ text: String) { onData?(Data(text.utf8)) }
+    func send(_ text: String) { send(Data(text.utf8)) }
+    func send(_ data: Data) { onLines?(reader.read(data)) }
     func exit() { onExit?() }
 }
 
@@ -96,11 +98,11 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     let line = Data(snapshot(["mx-a"], built: h.now).utf8) + Data(#"{"type":"alive"}"#.utf8 + [0x0A])
         + Data(snapshot(["mx-b"], built: h.now + 1).utf8)
     let cut = line.count / 3
-    h.process.onData?(line.prefix(cut))
+    h.process.send(line.prefix(cut))
     #expect(h.store.rows.isEmpty)
-    h.process.onData?(line.dropFirst(cut).prefix(cut))
+    h.process.send(line.dropFirst(cut).prefix(cut))
     #expect(h.store.rows.map(\.id) == ["mx-a"])
-    h.process.onData?(line.dropFirst(2 * cut))
+    h.process.send(line.dropFirst(2 * cut))
     #expect(h.store.rows.map(\.id) == ["mx-b"])
 }
 
@@ -263,4 +265,40 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     h.heldManager?.resume()
     #expect(await fallback.value, "the loop still schedules the bots of the state it shows")
     #expect(h.manager.state?.briefing == "fed" && h.manager.due(h.manager.state!.bots[0]))
+}
+
+@MainActor @Test func aSnapshotCarriesOnlyTheRowsThatChanged() {
+    let h = Harness()
+    h.tick()
+    let line = { (order: String, rows: String, built: Double) in
+        #"{"type":"snapshot","version":1,"built":\#(built),"order":[\#(order)],"streams":[\#(rows)],"manager":null}"# + "\n"
+    }
+    h.process.send(line(#""a","b","c""#, [row("a"), row("b"), row("c")].joined(separator: ","), h.now))
+    h.process.send(line(#""c","a""#, row("a", title: "Renamed"), h.now + 1))
+    #expect(h.store.rows.map(\.id) == ["c", "a"] && h.store.rows.map(\.title) == ["Stream", "Renamed"])
+    // A row it never sent: start afresh instead of showing a gap, and let the fallback fill in.
+    h.process.send(line(#""c","b""#, "", h.now + 2))
+    #expect(!h.feed.isLive && h.processes[0].stopped && h.store.rows.map(\.id) == ["c", "a"])
+    h.tick(after: 1)
+    #expect(h.processes.count == 2)
+    // So is a row this app cannot read.
+    h.process.send(line(#""a""#, #"{"id":"a"}"#, h.now))
+    #expect(!h.feed.isLive && h.process.stopped)
+}
+
+@Test func aTenMegabyteSnapshotInSmallReadsIsReadQuickly() {
+    let ids = (0..<400).map { "mx-\($0)" }, padding = String(repeating: "x", count: 27_000)
+    let text = #"{"type":"snapshot","version":1,"built":1,"order":[\#(ids.map { "\"\($0)\"" }.joined(separator: ","))],"streams":[\#(ids.map { row($0, title: padding) }.joined(separator: ","))],"manager":null}"# + "\n"
+    let data = Data(text.utf8), reader = FeedReader(), size = 8192
+    #expect(data.count > 10_000_000)
+    var lines = [FeedLine]()
+    let time = ContinuousClock().measure {
+        for start in stride(from: 0, to: data.count, by: size) {
+            lines += reader.read(data.subdata(in: start..<min(start + size, data.count)))
+        }
+    }
+    guard case let .snapshot(rows, _, _)? = lines.first else { Issue.record("no snapshot"); return }
+    #expect(lines.count == 1 && rows.count == 400)
+    // Scanning everything pending again for each read took minutes.
+    #expect(time < .seconds(5), "\(time)")
 }
