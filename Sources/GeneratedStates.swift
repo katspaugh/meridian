@@ -21,10 +21,12 @@ enum AgentState: Hashable, Sendable {
     case done
     /// A subagent that ended.
     case finished
+    /// A subagent known only from its record, which says nothing of its state.
+    case recorded
     /// A word this version does not know, kept as it was written: a newer Meridian may have written it.
     case unknown(String)
 
-    static let known: [AgentState] = [.needsYou, .working, .ready, .review, .offline, .queued, .answered, .done, .finished]
+    static let known: [AgentState] = [.needsYou, .working, .ready, .review, .offline, .queued, .answered, .done, .finished, .recorded]
 
     init(word: String) {
         switch word {
@@ -37,6 +39,7 @@ enum AgentState: Hashable, Sendable {
         case "Answered": self = .answered
         case "Done": self = .done
         case "Finished": self = .finished
+        case "Recorded": self = .recorded
         default: self = .unknown(word)
         }
     }
@@ -52,6 +55,7 @@ enum AgentState: Hashable, Sendable {
         case .answered: return "Answered"
         case .done: return "Done"
         case .finished: return "Finished"
+        case .recorded: return "Recorded"
         case .unknown(let word): return word
         }
     }
@@ -102,10 +106,12 @@ enum ReviewStatus: Hashable, Sendable {
     case failed
     /// A stage only: a reviewer failed and none requested changes.
     case incomplete
+    /// A stage only: a round whose findings an earlier version dropped (`workstream_reviews.delivered` 2).
+    case previousRevision
     /// A word this version does not know, kept as it was written: a newer Meridian may have written it.
     case unknown(String)
 
-    static let known: [ReviewStatus] = [.queued, .reviewing, .passed, .changesRequested, .failed, .incomplete]
+    static let known: [ReviewStatus] = [.queued, .reviewing, .passed, .changesRequested, .failed, .incomplete, .previousRevision]
 
     init(word: String) {
         switch word {
@@ -115,6 +121,7 @@ enum ReviewStatus: Hashable, Sendable {
         case "Changes requested": self = .changesRequested
         case "Failed": self = .failed
         case "Incomplete": self = .incomplete
+        case "Previous revision": self = .previousRevision
         default: self = .unknown(word)
         }
     }
@@ -127,6 +134,7 @@ enum ReviewStatus: Hashable, Sendable {
         case .changesRequested: return "Changes requested"
         case .failed: return "Failed"
         case .incomplete: return "Incomplete"
+        case .previousRevision: return "Previous revision"
         case .unknown(let word): return word
         }
     }

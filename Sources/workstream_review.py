@@ -673,7 +673,7 @@ def histories(db, streams):
             owners.add(owner)
             entries.append(dict(id=i, revision=revision, rules=rules, awaitingDelivery=awaiting,
                                 delivered=delivered == 1, merged=created < merged,
-                                status="Previous revision" if delivered == 2 else stage(statuses),
+                                status=ReviewStatus.PREVIOUS_REVISION if delivered == 2 else stage(statuses),
                                 request=handoff["request"], evidence=handoff["evidence"], diff=str(path / "change.diff"),
                                 images=[str(path / n) for n in handoff["images"]],
                                 localEvidence=[str(path / n) for n in handoff.get("localEvidence", [])],

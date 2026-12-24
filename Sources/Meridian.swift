@@ -140,7 +140,7 @@ func stateColor(_ state: AgentState) -> Color {
     case .review: return .purple
     case .working: return .blue
     case .finished, .done: return .green
-    case .ready, .offline, .queued, .answered, .unknown: return .secondary
+    case .ready, .offline, .queued, .answered, .recorded, .unknown: return .secondary
     }
 }
 

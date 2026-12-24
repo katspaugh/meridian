@@ -72,6 +72,8 @@ class GeneratedStatesTests(unittest.TestCase):
         self.assertEqual((ReviewStatus.QUEUED, ReviewStatus.REVIEWING, ReviewStatus.PASSED,
                           ReviewStatus.CHANGES_REQUESTED, ReviewStatus.FAILED, ReviewStatus.INCOMPLETE),
                          ("Queued", "Reviewing", "Passed", "Changes requested", "Failed", "Incomplete"))
+        # Words the bridge writes into its rows rather than the database: a subagent's default, a dropped round.
+        self.assertEqual((State.RECORDED, ReviewStatus.PREVIOUS_REVISION), ("Recorded", "Previous revision"))
         self.assertEqual((PullAttention.CHANGES_REQUESTED, PullAttention.MERGE_CONFLICT),
                          ("Changes requested", "Merge conflict"))
         self.assertEqual(set(REASONS), {"question", "permission", "error", "limit", "reviewing"})

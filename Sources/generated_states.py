@@ -13,6 +13,7 @@ class State(str):
     ANSWERED = "Answered"
     DONE = "Done"
     FINISHED = "Finished"
+    RECORDED = "Recorded"
 
 
 class Reason(str):
@@ -33,6 +34,7 @@ class ReviewStatus(str):
     CHANGES_REQUESTED = "Changes requested"
     FAILED = "Failed"
     INCOMPLETE = "Incomplete"
+    PREVIOUS_REVISION = "Previous revision"
 
 
 class PullAttention(str):
@@ -42,8 +44,8 @@ class PullAttention(str):
 
 
 STATES = (State.NEEDS_YOU, State.WORKING, State.READY, State.REVIEW, State.OFFLINE, State.QUEUED, State.ANSWERED,
-          State.DONE, State.FINISHED)
+          State.DONE, State.FINISHED, State.RECORDED)
 REASONS = (Reason.QUESTION, Reason.PERMISSION, Reason.ERROR, Reason.LIMIT, Reason.REVIEWING)
 REVIEW_STATUSES = (ReviewStatus.QUEUED, ReviewStatus.REVIEWING, ReviewStatus.PASSED, ReviewStatus.CHANGES_REQUESTED,
-                   ReviewStatus.FAILED, ReviewStatus.INCOMPLETE)
+                   ReviewStatus.FAILED, ReviewStatus.INCOMPLETE, ReviewStatus.PREVIOUS_REVISION)
 PULL_ATTENTION = (PullAttention.CHANGES_REQUESTED, PullAttention.MERGE_CONFLICT)

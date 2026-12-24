@@ -12,6 +12,7 @@ export const State = Object.freeze({
   ANSWERED: "Answered",
   DONE: "Done",
   FINISHED: "Finished",
+  RECORDED: "Recorded",
 })
 
 // Why a terminal needs the owner, or what Meridian does for it meanwhile. Stored in `activity_reasons`, and valid
@@ -32,6 +33,7 @@ export const ReviewStatus = Object.freeze({
   CHANGES_REQUESTED: "Changes requested",
   FAILED: "Failed",
   INCOMPLETE: "Incomplete",
+  PREVIOUS_REVISION: "Previous revision",
 })
 
 // What a pull request needs from its author, as the bridge reads it from GitHub.

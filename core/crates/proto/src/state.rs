@@ -88,6 +88,8 @@ words! {
         Done = "Done",
         /// A subagent that ended.
         Finished = "Finished",
+        /// A subagent known only from its record, which says nothing of its state.
+        Recorded = "Recorded",
     }
 }
 
@@ -125,6 +127,8 @@ words! {
         Failed = "Failed",
         /// A stage only: a reviewer failed and none requested changes.
         Incomplete = "Incomplete",
+        /// A stage only: a round whose findings an earlier version dropped (`workstream_reviews.delivered` 2).
+        PreviousRevision = "Previous revision",
     }
 }
 

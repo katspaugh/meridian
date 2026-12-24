@@ -10,11 +10,20 @@ SCRATCH_HOME, so the newer one's schema upgrade never reaches the older one's ro
 only the system folders and a copy of the app's bd, and no GitHub or Linear token is set, so neither version can reach
 GitHub, Linear or a real agent. Prints the differences by path and field name, never their contents, apart from the
 state words themselves.
+
+No daemon runs in the copies, so the plain list shows nearly every terminal Offline. A third read, list with every
+terminal live, calls streams() with terminals() answering for every activity row: it reaches the Needs-you, failed,
+reason and prompt-state paths. The probe prints its terminals by state and failed for both versions, the reasons the
+newer one gives, and the distinct words stored in each column of SCRATCH_HOME's database with whether each has a
+generated constant.
 """
+import collections
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,6 +35,19 @@ PYTHON = "/usr/bin/python3"
 # Fields that change between two runs of the same code: clocks, and the field this change adds.
 VOLATILE = {"now", "nowStarted", "lastUserMessage", "seen", "age", "updated", "reason"}
 WORDS = None
+# Runs in a child: the list as the app reads it, with every terminal answering as if its daemon ran.
+LIVE_LIST = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import streams
+with streams.database() as db:
+    ids = {key for key, in db.execute("SELECT id FROM activity")}
+streams.terminals = lambda: set(ids)
+print(json.dumps(streams.streams()))
+"""
+# Each column that stores a word, and the generated family it belongs to.
+COLUMNS = {("activity", "state"): "STATES", ("agents", "state"): "STATES", ("codex_children", "state"): "STATES",
+           ("workstream_reviewers", "status"): "REVIEW_STATUSES"}
 
 
 def sources(commit, temp):
@@ -44,7 +66,8 @@ def run(code, home, user, bin_dir, action):
     env = dict(HOME=str(user), MERIDIAN_HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
                TMPDIR=os.environ.get("TMPDIR", "/tmp"), USER=os.environ.get("USER", "probe"), LANG="en_US.UTF-8")
     start = time.monotonic()
-    done = subprocess.run([PYTHON, code / "streams.py", action], env=env, capture_output=True, text=True, timeout=300)
+    command = [PYTHON, "-c", LIVE_LIST, str(code)] if action == "list-live" else [PYTHON, code / "streams.py", action]
+    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
     seconds = time.monotonic() - start
     if done.returncode:
         sys.exit(f"{action} failed in {code}: {done.stderr[-2000:]}")
@@ -58,6 +81,9 @@ def differences(a, b, path=""):
                 continue
             if key not in a or key not in b:
                 yield f"{path}.{key} only in {'after' if key in b else 'before'}"
+            elif key == "terminalSocket" and a[key] and b[key]:
+                # Each copy has its own socket folder; the socket's name is what must match.
+                yield from differences(Path(a[key]).name, Path(b[key]).name, f"{path}.{key}")
             else:
                 yield from differences(a[key], b[key], f"{path}.{key}")
     elif isinstance(a, list) and isinstance(b, list):
@@ -109,8 +135,25 @@ def main(home, before=None, after=None):
                               f"{' '.join(f'{t:.2f}' for t in times[name, action])}, {results[name][action][2] // 1024} KB"
                               for action in ("list", "manager-state")))
         print(f"load average {' '.join(f'{x:.1f}' for x in os.getloadavg())}")
+        for name, (commit, code, copy, user) in sides.items():
+            results[name]["list-live"] = run(code, copy, user, bin_dir, "list-live")
+            terminals = [t for r in results[name]["list-live"][0] for t in r.get("terminals") or []]
+            counts = collections.Counter((t["state"], t["failed"]) for t in terminals)
+            print(f"{name}, every terminal live: " + ", ".join(f"{state}{' failed' if failed else ''} {n}"
+                                                             for (state, failed), n in sorted(counts.items())))
+            if name == "after":
+                reasons = collections.Counter(t["reason"] for t in terminals if "reason" in t)
+                print(f"after, reasons in the list: {dict(sorted(reasons.items())) or 'none'}")
+        sys.path.insert(0, str(REPOSITORY / "Sources"))
+        import generated_states
+        with closing(sqlite3.connect(f"file:{home / 'activity.sqlite'}?mode=ro", uri=True)) as db:
+            for (table, column), family in COLUMNS.items():
+                known = getattr(generated_states, family)
+                stored = db.execute(f"SELECT {column}, count(*) FROM {table} GROUP BY {column} ORDER BY {column}").fetchall()
+                print(f"stored {table}.{column}: " + ", ".join(
+                    f"{word!r} {n}{'' if word in known else ' NO CONSTANT'}" for word, n in stored))
         found = 0
-        for action in ("list", "manager-state"):
+        for action in ("list", "manager-state", "list-live"):
             for line in differences(results["before"][action][0], results["after"][action][0], action):
                 found += 1
                 if found <= 40:

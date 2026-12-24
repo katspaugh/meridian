@@ -115,7 +115,7 @@ def discover(db, key, sid, transcript, live, index=None):
         item['id'] = session + '/' + agent
         item['role'] = item.get('role') or 'Subagent'
         item['title'] = item.get('title') or (item['role'] + ' · ' + agent[-6:])
-        state = item.get('state', 'Recorded')
+        state = item.get('state', State.RECORDED)
         item['state'] = State.OFFLINE if state in (State.NEEDS_YOU,State.WORKING) and (session != sid or not live) else state
         try:
             item['revision'] = str(os.stat(item['path']).st_mtime_ns)

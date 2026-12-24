@@ -979,7 +979,7 @@ def ready_note(row, pull, current_revision, head_tree):
     passed = latest.get('status') == ReviewStatus.PASSED
     # A review from before the last merge covers finished work, but one still running or with findings to send blocks.
     earlier = latest.get('merged')
-    settled = passed or latest.get('delivered') or earlier and latest.get('status') in (ReviewStatus.INCOMPLETE, 'Previous revision')
+    settled = passed or latest.get('delivered') or earlier and latest.get('status') in (ReviewStatus.INCOMPLETE, ReviewStatus.PREVIOUS_REVISION)
     if not settled or not latest.get('revision'):
         return None
     try:

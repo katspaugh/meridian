@@ -1021,6 +1021,22 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
         self.assertEqual(self.activity(key), ("Working", "OpenCode is working."))
 
+    def test_a_stale_failure_leaves_the_current_session_alone(self):
+        key = self.register(provider="claude", state="Working", sid="new")
+        self.run_hook(key, "new", hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertEqual(self.reason_of(key), "permission")
+        # The previous session's process fails late: its row is gone, so neither its error nor a reason is written.
+        self.run_hook(key, "old", hook_event_name="StopFailure", error_details="Usage limit reached")
+        self.assertEqual(self.reason_of(key), "permission")
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM agent_errors WHERE id=?", (key,)).fetchone()[0], 0)
+
+    def test_set_state_for_a_session_matches_a_row_without_one(self):
+        key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid=None)
+        with streams.database() as db:
+            self.assertTrue(streams.set_state(db, key, streams.State.READY, "Ready", session=None))
+        self.assertEqual(self.activity(key), ("Ready", "Ready"))
+
     def test_reasons_wait_for_the_upgrade(self):
         # An upgrade that waits for the lock leaves the database at version 1, without the table: the text decides.
         key = self.register(provider="claude", state="Needs you", detail="Claude stopped with an error.", sid="sid")

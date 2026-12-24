@@ -990,7 +990,7 @@ def record_error(db, key, detail):
 def set_state(db, key, state, detail, reason=None, *, session=...):
     """Write the terminal's state and detail with the reason it is in that state, or forget an earlier reason, in the
     caller's transaction. With session, only while the row is still that session's. Returns whether it wrote."""
-    guard, values = ("", ()) if session is ... else (" AND session=?", (session,))
+    guard, values = ("", ()) if session is ... else (" AND session IS ?", (session,))
     if not db.execute("UPDATE activity SET state=?,detail=? WHERE id=?" + guard, (state, str(detail), key, *values)).rowcount:
         return False
     activity_schema.remember_reason(db, key, detail, reason)
@@ -1134,8 +1134,8 @@ def hook(key, sid, mode=""):
                         why = (NOTIFICATION_REASONS.get(event.get("notification_type")) if name == "Notification"
                                else HOOK_REASONS.get(name))
                     activity_schema.remember_reason(db, key, written, why)
-                if name == "StopFailure":
-                    record_error(db, key, str(detail)[:2000])
+                    if name == "StopFailure":
+                        record_error(db, key, str(detail)[:2000])
                 if name == "Stop" and outcome.state == State.NEEDS_YOU:
                     linear.remember_stopped_question(db, key, sid, str(detail))
         if name in ("SessionStart", "UserPromptSubmit"):
