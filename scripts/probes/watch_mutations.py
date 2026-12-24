@@ -8,8 +8,8 @@ import concurrent.futures, pathlib, shutil, subprocess, sys, tempfile
 W, S, G, R = 'Sources/watch.py', 'Sources/streams.py', 'Sources/manager.py', 'Sources/retro.py'
 Q, T, P = 'Tests.test_watch.QuietRefreshTests.', 'Tests.test_watch.WatchTests.', 'Tests.test_watch.WatchProcessTests.'
 L = 'Tests.test_workstream_terminals.'
-M = [(W, '                self.seen, self.rebuilt = current, self.monotonic()\n                self.build()\n',
-      '                self.build()\n                self.seen, self.rebuilt = self.signals(), self.monotonic()\n',
+M = [(W, '                self.seen, self.rebuilt = current, now\n                self.confirmed = current[0] if self.build() else None\n',
+      '                self.confirmed = current[0] if self.build() else None\n                self.seen, self.rebuilt = self.signals(), self.monotonic()\n',
       T + 'test_change_during_a_read_leads_to_one_more_read'),
      (W, 'if current != self.seen or', 'if', P + 'test_hook_write_appears_within_one_second'),
      (W, 'if current != self.seen or', 'if', P + 'test_beads_write_appears'),
@@ -39,6 +39,14 @@ M = [(W, '                self.seen, self.rebuilt = current, self.monotonic()\n 
       L + 'RefreshLockTests.test_older_refresh_does_not_replace_a_newer_one_without_a_signature'),
      (W, '        else:\n            self.emit(dict(type="alive", built=built))', '',
       T + 'test_unchanged_build_says_when_it_was_built'),
+     (W, '            elif current[0] is not None and current[0] == self.confirmed:\n                self.renew()\n', '',
+      Q + 'test_blockers_stay_fresh_without_changes'),
+     (W, 'self.confirmed = current[0] if self.build() else None', 'self.build(); self.confirmed = current[0]',
+      Q + 'test_reminders_go_stale_while_builds_fail'),
+     (W, 'period = REBUILD if now - self.changed < QUIET else IDLE_REBUILD', 'period = REBUILD',
+      T + 'test_periodic_build_slows_down_once_quiet'),
+     (W, '            self.changed = self.monotonic()\n            self.emit(dict(type="snapshot"', '            self.emit(dict(type="snapshot"',
+      T + 'test_periodic_build_slows_down_once_quiet'),
      (W, '        self.sent = None\n        message', '        message', T + 'test_error_line_then_recovery'),
      (W, 'if content != self.sent:', 'if True:', T + 'test_snapshot_only_when_changed'),
      (W, 'ensure_ascii=True', 'ensure_ascii=False', P + 'test_lines_are_whole_json'),

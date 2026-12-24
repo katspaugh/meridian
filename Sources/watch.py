@@ -2,7 +2,10 @@
 
 Twice a second it looks at three cheap signals: the Beads signature, SQLite's `PRAGMA data_version` and the names in
 the terminal socket folder. When one changed, or REBUILD seconds passed, it builds the rows once and derives the
-Manager state from the same rows. It writes one JSON object per line to stdout:
+Manager state from the same rows. The periodic build catches what no signal shows, such as a transcript, a dead
+daemon or the passing of time. Once nothing has changed for QUIET seconds it runs only every IDLE_REBUILD seconds, so
+an idle app costs little; meanwhile blocked-task reminders are kept fresh without a build, because they follow from
+Beads alone and its signature has not changed. It writes one JSON object per line to stdout:
 
     {"type": "snapshot", "version": 1, "built": T, "streams": [...], "manager": {...}}   when the content changed
     {"type": "alive", "built": T}                                    after a build that found the content unchanged
@@ -31,6 +34,9 @@ import workstream_log as trace
 VERSION = 1
 POLL = 0.5
 REBUILD = 10
+# One full build takes a few tenths of a second of CPU with hundreds of workstreams, so an idle app builds less often.
+QUIET = 30
+IDLE_REBUILD = 60
 ALIVE = 10
 # A build that has run this long is stuck: alive lines stop, so the app restarts this process.
 STALLED = 60
@@ -43,7 +49,8 @@ class Watch:
         self.clock, self.monotonic, self.sleep, self.exit = clock, monotonic, sleep, exit
         self.write_lock = threading.Lock()
         self.last_line = self.progress = monotonic()
-        self.sent = self.seen = self.rebuilt = None
+        self.sent = self.seen = self.rebuilt = self.confirmed = None
+        self.changed = monotonic()
         self.signal_db = None
         self.parent = os.getppid()
 
@@ -72,13 +79,15 @@ class Watch:
         return beads.signature(self.bridge.ROOT / ".beads"), version, sockets
 
     def build(self):
-        """Emit a snapshot if the rows or the Manager state changed since the last one."""
+        """Emit a snapshot if the rows or the Manager state changed since the last one. Returns whether this build
+        confirmed the saved blocked tasks."""
         built = self.clock()
         try:
             # The blocked tasks' bookkeeping is written through signal_db, which does not see its own commits.
             rows = self.bridge.streams(own=self.signal_db)
         except Exception as error:
-            return self.error("streams", error)
+            self.error("streams", error)
+            return False
         try:
             manager = self.bridge.manager.state(self.bridge, rows)
         except Exception as error:
@@ -87,9 +96,25 @@ class Watch:
         content = (rows, manager)
         if content != self.sent:
             self.sent = content
+            self.changed = self.monotonic()
             self.emit(dict(type="snapshot", version=VERSION, built=built, streams=rows, manager=manager))
         else:
             self.emit(dict(type="alive", built=built))
+        try:
+            # streams() renews blockers_seen to its own start whenever it confirms the saved blocked tasks.
+            return float(self.bridge.manager_store.setting(self.signal_db, "blockers_seen", 0) or 0) >= built
+        except Exception:
+            return False
+
+    def renew(self):
+        """Keep blocked-task reminders fresh between idle builds. Only called while the Beads signature is the one a
+        build confirmed them for; written through signal_db, so it does not wake this loop."""
+        try:
+            self.bridge.renew_blockers(self.signal_db, self.clock())
+            self.signal_db.commit()
+        except Exception as error:
+            self.signal_db.rollback()
+            trace.record(f"watch blocker renewal failed type={type(error).__name__}")
 
     def error(self, source, error):
         # The app shows the error until a snapshot comes, so the next good build sends one even if nothing changed.
@@ -126,12 +151,17 @@ class Watch:
             if self.orphaned():
                 self.exit(0)
                 return
-            self.progress = self.monotonic()
+            self.progress = now = self.monotonic()
             current = self.signals()
-            if current != self.seen or self.rebuilt is None or self.monotonic() - self.rebuilt >= REBUILD:
+            if current != self.seen:
+                self.changed = now
+            period = REBUILD if now - self.changed < QUIET else IDLE_REBUILD
+            if current != self.seen or self.rebuilt is None or now - self.rebuilt >= period:
                 # Taken before the build, so what changes during it is seen next time: one more build, not a queue.
-                self.seen, self.rebuilt = current, self.monotonic()
-                self.build()
+                self.seen, self.rebuilt = current, now
+                self.confirmed = current[0] if self.build() else None
+            elif current[0] is not None and current[0] == self.confirmed:
+                self.renew()
             self.sleep(POLL)
 
     def run(self, stdin):

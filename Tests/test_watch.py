@@ -133,15 +133,35 @@ class QuietRefreshTests(Fixture):
             watcher.loop(iterations=4)
             before, builds[:] = version(), []
             idle = 3 * streams.BLOCKERS_FRESH_SECONDS
+            stale = []
+
+            def step(seconds):  # Asked every 2 s, also between the idle builds.
+                clock.sleep(seconds)
+                if round(clock.mono / seconds) % 4 == 0 and not self.reminded():
+                    stale.append(clock.now)
+            watcher.sleep = step
             watcher.loop(iterations=int(idle / watch.POLL))
-            self.assertTrue(self.reminded(), "the reminder went stale")
+            self.assertEqual(stale, [], "the reminder went stale")
             self.assertNotEqual(version(), before, "blockers_seen was renewed")
             # The renewals go through the watcher's own connection, so they never wake it: only the periodic builds ran.
-            self.assertLessEqual(len(builds), idle / watch.REBUILD + 1)
+            self.assertLessEqual(len(builds), idle / watch.IDLE_REBUILD + 3)
             self.assertEqual(len(self.snapshots(out)), 1)
             # Once watch stops, the reminders go stale as they did when the app stopped refreshing.
             clock.sleep(streams.BLOCKERS_FRESH_SECONDS + 1)
             self.assertFalse(self.reminded(), "the reminder outlived watch")
+
+
+    def test_reminders_go_stale_while_builds_fail(self):
+        """Between idle builds watch renews the reminders only while the last build confirmed them."""
+        clock = Clock()
+        with patch.object(streams.time, "time", clock.time):
+            watcher, out = self.watcher(clock)
+            watcher.loop(iterations=4)
+            self.assertTrue(self.reminded())
+            with patch.object(streams, "bd", side_effect=ValueError("Dolt is busy")):
+                watcher.sleep(watch.IDLE_REBUILD)
+                watcher.loop(iterations=int(3 * streams.BLOCKERS_FRESH_SECONDS / watch.POLL))
+            self.assertFalse(self.reminded(), "renewed although no build confirmed them")
 
 
 class WatchTests(Fixture):
@@ -190,9 +210,9 @@ class WatchTests(Fixture):
             with streams.database() as db:
                 last_seen, = db.execute("SELECT last_seen FROM blocker_history WHERE task='mx-1.1'").fetchone()
                 snapshot = float(streams.manager_store.setting(db, "blockers_snapshot"))
-            self.assertLess(clock.now - last_seen, watch.REBUILD + watch.POLL)
-            self.assertLess(clock.now - snapshot, watch.REBUILD + watch.POLL)
-        self.assertLessEqual(len(builds), 6 + 1, "only the periodic builds ran")
+            self.assertLess(clock.now - last_seen, watch.IDLE_REBUILD + watch.POLL)
+            self.assertLess(clock.now - snapshot, watch.IDLE_REBUILD + watch.POLL)
+        self.assertLessEqual(len(builds), 3 + 1, "only the periodic builds ran")
         self.assertEqual(len(self.snapshots(out)), 1)
 
     def test_rows_reach_the_app_as_streams_built_them(self):
@@ -210,6 +230,34 @@ class WatchTests(Fixture):
         self.assertEqual(sub["parentStream"], "mx-1")
         self.assertNotIn("subStreams", next(row for row in sent if row["id"] == "mx-1"))
 
+    def test_periodic_build_slows_down_once_quiet(self):
+        clock = Clock()
+        times = []
+        real = streams.streams
+        with patch.object(streams, "streams", lambda **kwargs: times.append(clock.mono) or real(**kwargs)):
+            watcher, out = self.watcher(clock)
+            watcher.loop(iterations=4)  # The first build's own writes lead to one more.
+            start, times[:] = clock.mono, []
+            watcher.loop(iterations=int(150 / watch.POLL))
+            # The last change was the first build's writes, at the start: every 10 s until QUIET has passed.
+            self.assertEqual([round(t - start) for t in times[:2]], [8, 18])
+            self.assertEqual({round(b - a) for a, b in zip(times[1:], times[2:])}, {watch.IDLE_REBUILD})
+            self.assertGreaterEqual(len(times), 3)
+            # Any change brings the 10-second cadence back.
+            with streams.database() as db:
+                db.execute("UPDATE activity SET detail='Busy' WHERE id='mx-1'")
+            times[:] = []
+            watcher.loop(iterations=int(25 / watch.POLL))
+            self.assertEqual([round(b - a) for a, b in zip(times, times[1:])], [watch.REBUILD] * (len(times) - 1))
+            self.assertGreaterEqual(len(times), 3)
+            # So does a change that only a periodic build finds: this store has no signature to show it.
+            watcher.loop(iterations=int(watch.QUIET / watch.POLL) + 1)
+            self.stream["title"] = "Renamed"
+            times[:] = []
+            watcher.loop(iterations=int((watch.IDLE_REBUILD + 25) / watch.POLL))
+            self.assertEqual(self.snapshots(out)[-1]["streams"][0]["title"], "Renamed")
+            self.assertEqual({round(b - a) for a, b in zip(times[1:], times[2:])}, {watch.REBUILD})
+
     def test_snapshot_only_when_changed(self):
         watcher, out = self.watcher()
         watcher.loop(iterations=int(3 * watch.REBUILD / watch.POLL))
@@ -218,8 +266,8 @@ class WatchTests(Fixture):
         self.assertEqual([row["id"] for row in first["streams"]], ["mx-1", "mx-2"])
         self.assertIn("bots", first["manager"])
         self.assertGreaterEqual(self.bd_calls, 3, "the periodic rebuild still reads")
-        self.stream["title"] = "Renamed"
-        watcher.loop(iterations=int(watch.REBUILD / watch.POLL) + 1)
+        self.stream["title"] = "Renamed"  # No signal shows it here: this store has no signature.
+        watcher.loop(iterations=int(watch.IDLE_REBUILD / watch.POLL) + 1)
         second = self.snapshots(out)[1]
         self.assertEqual(second["streams"][0]["title"], "Renamed")
         self.assertGreater(second["built"], first["built"])

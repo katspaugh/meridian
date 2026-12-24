@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Measure the CPU `streams.py watch` uses over 60 idle seconds on a scratch home, its bd reads included.
 
-Usage: scripts/probes/watch_idle_cpu.py SCRATCH_HOME [SECONDS]     (about 75 s)
-SCRATCH_HOME comes from scratch_home.py. Nothing writes to it meanwhile, so watch only polls, rebuilds every 10 s and
-reads Beads again when its cached list turns 60 s old. The kernel's own accounting for the process gives the CPU
-time: proc_pid_rusage counts the process and every child it has waited for, so each bd it ran is in it.
+Usage: scripts/probes/watch_idle_cpu.py SCRATCH_HOME [SECONDS]     (about 110 s)
+SCRATCH_HOME comes from scratch_home.py, and scratch_activity.py may add a copy of the live activity database to it.
+Nothing writes to it meanwhile. The measurement starts once watch has been quiet for its QUIET seconds, when it polls,
+builds every IDLE_REBUILD seconds and reads Beads again when its cached list is older than 60 s. The kernel's own
+accounting for the process gives the CPU time: proc_pid_rusage counts the process and every child it has waited for,
+so each bd it ran is in it.
 """
 import ctypes
 import json
@@ -20,6 +22,8 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from watch_live import STREAMS, check_isolated, environment  # noqa: E402
+sys.path.insert(0, str(STREAMS.parent))
+import watch as watch_module  # noqa: E402
 
 
 class Usage(ctypes.Structure):
@@ -64,10 +68,13 @@ def main(home, window=60.0):
         watch = subprocess.Popen([sys.executable, str(STREAMS), "watch"], env=environment(home, user),
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         lines = queue.Queue()
-        threading.Thread(target=lambda: [lines.put(json.loads(line)["type"]) for line in watch.stdout], daemon=True).start()
-        while lines.get(timeout=120) != "snapshot":
+        kind = lambda line: "build: snapshot" if line["type"] == "snapshot" else (
+            "build: unchanged" if "built" in line else line["type"])
+        threading.Thread(target=lambda: [lines.put(kind(json.loads(line))) for line in watch.stdout], daemon=True).start()
+        while lines.get(timeout=120) != "build: snapshot":
             pass
-        time.sleep(10)  # The first build's own writes lead to one more build; let it pass.
+        # The first build's own writes lead to one more; from that one on, watch counts QUIET seconds.
+        time.sleep(watch_module.QUIET + 10)
         while not lines.empty():
             lines.get()
         print("load averages before:", os.getloadavg())
