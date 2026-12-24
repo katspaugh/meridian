@@ -239,7 +239,7 @@ private func stream(_ id: String, _ title: String, blockedTask: String? = nil) -
     return Meridian.Stream(terminals: [], agents: [], tasks: tasks.map { [$0] } ?? [], links: [], pipeline: nil, documents: [],
                            provider: "claude", session: nil, terminalSocket: nil, sourceFolder: nil, worktreeBranch: nil,
                            primary: nil, linearQuestions: nil, live: false, nativeView: false, id: id, title: title,
-                           folder: "/tmp", reference: "", state: "Working", detail: "", created: "")
+                           folder: "/tmp", reference: "", state: .working, detail: "", created: "")
 }
 
 /// The whole panel in an offscreen window. The bot is paused, so no terminal opens beside it.

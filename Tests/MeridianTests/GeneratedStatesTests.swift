@@ -37,6 +37,7 @@ private let labels: [String: Set<String>] = [
         #"content.subtitle = stream.terminals.contains { $0.id == id && $0.failed == true } ? "Agent error" : "Needs you""#,
     ],
     "ManagerStore.swift": [#"Button("Review", action: openRetro).buttonStyle(.borderedProminent)"#],
+    "LeadCommitments.swift": [#"section("Needs you", groups.needsYou)"#],
     "SetupSheet.swift": [#"Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Ready")"#],
     "StreamStatus.swift": [
         #"if isWorking { return make(.working, "Working", detail) }"#,
