@@ -209,6 +209,28 @@ class WatchTests(Fixture):
                              "only the timed builds ran")
         self.assertEqual(len(self.snapshots(out)), 1)
 
+    def test_transcript_scan_does_not_wake_watch(self):
+        """A growing transcript is scanned for links on the timed build. What the scan records is in that build's
+        rows, so it is written through watch's own connection: no second build follows."""
+        transcript = self.root / "work" / "session.jsonl"
+        transcript.write_text(json.dumps(dict(type="user", message=dict(content="Start"))) + "\n")
+        with streams.database() as db:
+            db.execute("UPDATE activity SET transcript=? WHERE id='mx-1'", (str(transcript),))
+        clock = Clock()
+        builds = []
+        real = streams.streams
+        with patch.object(streams, "streams", lambda **kwargs: builds.append(clock.mono) or real(**kwargs)):
+            watcher, out = self.watcher(clock)
+            watcher.loop(iterations=4)
+            with transcript.open("a") as file:
+                file.write(json.dumps(dict(type="assistant", message=dict(content=[dict(type="text", text="Done")]))) + "\n")
+            builds[:] = []
+            watcher.loop(iterations=int(watch.IDLE_REBUILD / watch.POLL) + 4)
+        self.assertEqual(len(builds), 1)
+        with streams.database() as db:
+            offset, = db.execute("SELECT offset FROM link_index WHERE stream='mx-1'").fetchone()
+        self.assertEqual(offset, transcript.stat().st_size)
+
     def test_rows_reach_the_app_as_streams_built_them(self):
         """watch derives the Manager state from the same rows before it sends them; that must not change them."""
         self.issues.append(dict(id="mx-3", title="Sub", status="open", external_ref="https://github.com/o/r/pull/8",

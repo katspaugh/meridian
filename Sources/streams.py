@@ -1465,8 +1465,10 @@ def streams(*, created=None, own=None):
                 continue
             agents[key] = subagents.discover(db, key, sid, transcript, key in live, found)
             db.commit()
-            links.backfill(db, key, transcript, folders.get(key))
-            db.commit()
+            # What it finds is in this refresh's rows, so in watch it writes through `own` and wakes nobody.
+            scanned = db if own is None else own
+            links.backfill(scanned, key, transcript, folders.get(key))
+            scanned.commit()
         if vanished:
             mark_vanished(db, vanished)
             db.commit()

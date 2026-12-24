@@ -70,6 +70,7 @@ M = [(W, '                self.seen, self.rebuilt = current, now\n              
       T + 'test_rows_reach_the_app_as_streams_built_them'),
      (G, '    if rows is None:\n        rows = bridge.streams()', '    rows = bridge.streams()',
       T + 'test_manager_state_uses_the_rows_and_still_confirms_a_sweep_under_the_lock'),
+     (S, '            scanned = db if own is None else own', '            scanned = db', T + 'test_transcript_scan_does_not_wake_watch'),
      (A, 'if cached and cached[0] == mtime:', 'if cached:', C + 'test_subagents_folder_and_meta_changes_show'),
      (A, "    cached = _metas.get(file)\n        if cached and cached[0] == key:", "    cached = _metas.get(file)\n        if cached:",
       C + 'test_subagents_folder_and_meta_changes_show'),
