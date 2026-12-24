@@ -4,8 +4,9 @@ how much CPU it, watch and the core's shadow use, while a terminal's state chang
 leaves a line in the event log. Then that the app starts a killed shadow again, a minute after the start before, and
 ends it when it quits.
 
-Usage: scripts/probes/watch_app_real_size.py BUILD_APP SCRATCH_HOME [--without-shadow] [SECONDS]     (about 1.5 minutes)
---without-shadow takes `meridian` out of the copied app, which must then behave as if there were no shadow.
+Usage: scripts/probes/watch_app_real_size.py BUILD_APP SCRATCH_HOME [--without-shadow | --broken-shadow] [SECONDS]
+(about 1.5 minutes). --without-shadow takes `meridian` out of the copied app, and --broken-shadow puts a program in its
+place that ends with an error and an output that is no text. The app must then behave as if there were no shadow.
 SCRATCH_HOME comes from scratch_home.py and scratch_activity.py. Its rows point at real worktrees and pull requests, so
 the copied app's bridge runs only `watch`, `list`, `manager-state`, `settings state` and `bot-profiles`, which read those,
 and refuses every other action. PROBE_SETTINGS=FILE.png also draws the settings window.
@@ -80,10 +81,13 @@ def follow_shadow(app, copy, env, first, started, count):
     return good and ended
 
 
-def main(build, home, window=30.0, with_shadow=True):
+def main(build, home, window=30.0, with_shadow=True, broken=False):
     home = Path(home).resolve()
     if not (home / "activity.sqlite").is_file() or home == (Path.home() / "Library/Application Support/Meridian").resolve():
         sys.exit("Give a scratch home with a copied activity.sqlite.")
+    shutil.rmtree(home / "events", ignore_errors=True)  # From an earlier run.
+    for name in ("shadow.sqlite", "shadow.sqlite-wal", "shadow.sqlite-shm", "shadow.log"):
+        (home / name).unlink(missing_ok=True)
     temp = Path(tempfile.mkdtemp(prefix="mwr.", dir="/tmp")).resolve()
     bundle, app = f"local.meridian.watch-probe-{os.getpid()}", None
     try:
@@ -96,6 +100,11 @@ def main(build, home, window=30.0, with_shadow=True):
         claude.chmod(0o755)
         if not with_shadow:
             (copy / "Contents/Helpers/meridian").unlink()
+        if broken:
+            helper = copy / "Contents/Helpers/meridian"
+            helper.write_text(f"#!/bin/sh\necho \"$*\" >> {temp}/starts\nprintf '\\377'\nexit 1\n")
+            helper.chmod(0o755)
+            subprocess.run(["codesign", "--force", "--sign", "-", helper], check=True, capture_output=True)
         resources = copy / "Contents/Resources"
         (resources / "streams.py").rename(resources / "streams_real.py")
         (resources / "streams.py").write_text(WRAPPER)
@@ -145,6 +154,10 @@ def main(build, home, window=30.0, with_shadow=True):
         if picture:
             app.send_signal(signal.SIGUSR2)
             print("the settings are drawn" if wait(lambda: Path(picture).exists(), 15) else "no picture of the settings")
+        if broken:
+            starts = (temp / "starts").read_text().splitlines()
+            print("the app called the broken helper with:", starts)
+            good = good and starts.count("serve --shadow") == 1
         if with_shadow:
             good = follow_shadow(app, copy, env, shadow, started, n) and good
         print("PASS" if good else "FAIL")
@@ -164,7 +177,9 @@ def main(build, home, window=30.0, with_shadow=True):
 
 
 if __name__ == "__main__":
-    args = [arg for arg in sys.argv[1:] if arg != "--without-shadow"]
+    args = [arg for arg in sys.argv[1:] if arg not in ("--without-shadow", "--broken-shadow")]
+    broken = "--broken-shadow" in sys.argv
     if len(args) not in (2, 3):
         sys.exit(__doc__)
-    sys.exit(main(*args[:2], *map(float, args[2:]), with_shadow="--without-shadow" not in sys.argv))
+    sys.exit(main(*args[:2], *map(float, args[2:]), broken=broken,
+                  with_shadow=not broken and "--without-shadow" not in sys.argv))

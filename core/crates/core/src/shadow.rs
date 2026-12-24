@@ -109,18 +109,19 @@ impl Shadow {
         ended: bool,
         poll: &mut Poll,
     ) -> Result<()> {
-        let about = match fs::metadata(path) {
+        let file = match File::open(path) {
             // Python has just deleted it. The next call finds it gone.
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            about => about?,
+            file => file?,
         };
+        let about = file.metadata()?;
         if about.len() < position {
             return self.store.skip(day, about.len(), Gap::Unreadable);
         }
         if about.len() == position {
             return Ok(());
         }
-        let mut file = BufReader::with_capacity(1 << 16, File::open(path)?);
+        let mut file = BufReader::with_capacity(1 << 16, file);
         file.seek(SeekFrom::Start(position))?;
         let mut text = Vec::new();
         while poll.lines < BATCH {

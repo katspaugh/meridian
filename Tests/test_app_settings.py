@@ -37,7 +37,8 @@ class SettingsTests(Fixture):
             self.assertEqual(app_settings.shadow(), '2 days compared, 0 differences')
         for broken in (dict(return_value=Mock(returncode=1, stdout='')),
                        dict(side_effect=app_settings.subprocess.TimeoutExpired('meridian', 5)),
-                       dict(side_effect=PermissionError())):
+                       dict(side_effect=PermissionError()),
+                       dict(side_effect=UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte'))):
             with patch.object(app_settings.subprocess, 'run', **broken):
                 self.assertEqual(app_settings.shadow(), 'Not running')
 

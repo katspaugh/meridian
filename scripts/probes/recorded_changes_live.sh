@@ -4,6 +4,7 @@
 # their place, closes a terminal at work, and checks that the lines join up with each other and with the rows.
 #
 # Usage: scripts/probes/recorded_changes_live.sh     (about a minute; needs the installed Meridian's helpers)
+# KEEP_EVENTS=FOLDER keeps the log there, in FOLDER/events, for replay or for the core's shadow with that MERIDIAN_HOME.
 # Everything runs in a new MERIDIAN_HOME and HOME, so no agent is logged in, and none gets a prompt: Codex shows its login
 # screen, and the probe starts an empty thread for its observer to find. It ends only processes it started itself.
 set -u
@@ -75,5 +76,6 @@ sys.exit(not (joined and same and expected <= found and "s3cret" not in text))
 P
 code=$?
 for key in "${opened[@]}"; do bridge close-terminal "$key" 2> /dev/null; done
+[ -z "${KEEP_EVENTS:-}" ] || { mkdir -p "$KEEP_EVENTS" && cp -R "$MERIDIAN_HOME/events" "$KEEP_EVENTS/"; }
 rm -rf "$probe"
 exit $code

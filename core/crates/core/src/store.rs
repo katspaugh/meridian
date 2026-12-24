@@ -364,7 +364,8 @@ fn read_to(change: &Transaction, day: &str, position: u64) -> Result<()> {
     Ok(())
 }
 
-/// Lines are missing from here to the next one that is read. What still waits may have been explained by them.
+/// Lines are missing from here to the next one that is read. What waits since the longest hook may have begun may have
+/// been explained by them.
 fn gap(change: &Transaction, why: Gap) -> Result<()> {
     let end: Option<f64> = change.query_row("SELECT max(end) FROM events", [], |row| row.get(0))?;
     let Some(end) = end else {
@@ -373,8 +374,8 @@ fn gap(change: &Transaction, why: Gap) -> Result<()> {
     // The lines of a full file have gaps between them. They are one.
     let known = change.execute(
         "UPDATE gaps SET until=NULL WHERE number=(SELECT max(number) FROM gaps)
-         AND (until IS NULL OR why=?1 AND until>=?2)",
-        params![why.word(), end],
+         AND (why=?3)=(?1=?3) AND (until IS NULL OR why=?1 AND until>=?2)",
+        params![why.word(), end, Gap::Reducer.word()],
     )?;
     if known == 0 {
         change.execute(
@@ -384,9 +385,9 @@ fn gap(change: &Transaction, why: Gap) -> Result<()> {
     }
     let waiting: Vec<Event> = change
         .prepare(&format!(
-            "SELECT {EVENT} FROM events WHERE differs OR unrecorded"
+            "SELECT {EVENT} FROM events WHERE (differs OR unrecorded) AND end>=?1"
         ))?
-        .query_map([], event)?
+        .query_map([end - HOLD], event)?
         .collect::<rusqlite::Result<_>>()?;
     for event in waiting {
         let after = event.line.after.unwrap_or_default();
@@ -532,18 +533,19 @@ fn again(change: &Transaction, number: i64) -> Result<bool> {
         .query_row([number], event)?;
     let beside = |event: &Event| at_the_same_time(change, event);
     let others: Vec<Line> = beside(&this)?.into_iter().map(|other| other.line).collect();
-    // Whether lines are missing since the event that is known, or while this one ran.
-    let lost = |since: f64, until: f64| {
+    // Whether lines are missing since the event that is known, or while this one ran. Another reducer begins anew as
+    // after a gap, but no line that could explain anything is missing.
+    let lost = |since: f64, until: f64, except: &str| {
         change
             .prepare_cached(
-                "SELECT 1 FROM gaps WHERE start<=?2 AND coalesce(until,?1)>=?1 LIMIT 1",
+                "SELECT 1 FROM gaps WHERE start<=?2 AND coalesce(until,?1)>=?1 AND why!=?3 LIMIT 1",
             )?
-            .exists(params![since, until])
+            .exists(params![since, until, except])
     };
     let known = |about| -> Result<Option<Known>> {
         Ok(
             match before(change, &this.line.terminal, this.start, about)? {
-                Some(known) if !lost(known.end, this.start)? => Some(Known {
+                Some(known) if !lost(known.end, this.start, "")? => Some(Known {
                     beside: match known.line.provider {
                         Provider::Meridian => (beside(&known)?.into_iter())
                             .filter(|other| other.line.provider != Provider::Meridian)
@@ -573,7 +575,7 @@ fn again(change: &Transaction, number: i64) -> Result<bool> {
     else {
         return Ok(false);
     };
-    if differs | unrecorded != 0 && lost(this.start, this.end + HOLD)? {
+    if differs | unrecorded != 0 && lost(this.start, this.end + HOLD, Gap::Reducer.word())? {
         // A line that is missing may explain it.
         own = this.line.after.clone().unwrap_or_default();
         (differs, unrecorded) = (0, 0);

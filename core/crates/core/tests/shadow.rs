@@ -436,6 +436,20 @@ fn what_missing_lines_may_explain_is_no_difference() {
 }
 
 #[test]
+fn a_gap_forgives_only_what_it_may_explain() {
+    // All in one reading: the wrong prompt was over long before the line was lost.
+    let mut wrong = prompt(1.0);
+    wrong["after"]["activity"] = shown(("Review", "Other."));
+    let mut next = prompt(5_000.0);
+    next["terminal"] = json!("t-2");
+    let home = Home::new();
+    home.add(DAY, &text(&[wrong, next]));
+    home.add(DAY, "no event\n");
+    home.read(START + 80_000.0);
+    assert_eq!(home.found(), [1, 0, 0], "{}", home.log());
+}
+
+#[test]
 fn a_full_file_is_a_gap_and_no_difference() {
     let home = Home::new();
     let mut first = vec![prompt(1.0), tool(5.0, "a.md", None, "a.md")];
@@ -513,6 +527,21 @@ fn another_reducer_starts_the_run_again() {
             && status.contains("Gaps in the log: 0\n"),
         "{status}"
     );
+    // Its own mistakes count from the first hook on: no line is missing.
+    let home = judged(&[prompt(1.0)]);
+    let mut wrong = prompt(4_000.0);
+    wrong["after"]["activity"] = shown(("Review", "Other."));
+    home.add(DAY, &text(std::slice::from_ref(&wrong)));
+    let mut shadow = Shadow::open(&home.0, 2).unwrap();
+    read(&mut shadow, START + 80_000.0);
+    assert_eq!(home.found(), [1, 0, 0], "{}", home.log());
+    // A line that is lost right after the change is a gap of its own.
+    let home = judged(&[prompt(1.0)]);
+    let mut shadow = Shadow::open(&home.0, 2).unwrap();
+    home.add(DAY, "no event\n");
+    home.add(DAY, &text(&[wrong]));
+    read(&mut shadow, START + 80_000.0);
+    assert!(home.status().contains("Gaps in the log: 1 "));
 }
 
 #[test]

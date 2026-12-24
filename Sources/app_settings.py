@@ -25,7 +25,7 @@ def shadow():
     program = Path(__file__).resolve().parent.parent / 'Helpers' / 'meridian'
     try:
         done = subprocess.run([str(program), 'shadow-status', '--short'], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.TimeoutExpired):  # ValueError: its output is no text.
         return 'Not running'
     return done.stdout.strip() if done.returncode == 0 else 'Not running'
 
