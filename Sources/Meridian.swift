@@ -456,7 +456,7 @@ private struct ConnectedTerminal: View {
         state.isSurfaceVisible = options.visible
         state.makePlatformView = { WorkstreamTerminalView(frame: .zero) }
         if let socket = options.socket {
-            let session = DtachConnection(path: socket, streamID: streamID, onDisconnect: disconnected)
+            let session = SessionConnection(path: socket, streamID: streamID, onDisconnect: disconnected)
                 .start(restoreCodexMouseReporting: options.isCodex)
             state.configuration = TerminalSurfaceOptions(backend: .inMemory(session), waitAfterCommand: false)
             return state
