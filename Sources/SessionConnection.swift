@@ -24,6 +24,7 @@ final class SessionConnection: @unchecked Sendable {
     private var sizesReported = 0
     private var sizeSent: InMemoryTerminalViewport?
     private var defaultSizeWait: DispatchWorkItem?
+    private var attachedAt = DispatchTime.now()
 
     init(path: String, streamID: String, helloTimeout: DispatchTimeInterval = .milliseconds(100),
          onDisconnect: @escaping () -> Void) {
@@ -98,6 +99,7 @@ final class SessionConnection: @unchecked Sendable {
         }
         host = .meridianHost
         attached = true
+        attachedAt = .now()
         WorkstreamLog.record("stream=\(streamID) meridian-host socket attached")
         send(Data([1] + Array(repeating: 0, count: 9)))
         sendHostSize()
@@ -121,6 +123,10 @@ final class SessionConnection: @unchecked Sendable {
         }
         if sizesReported < 2 { return }
         defaultSizeWait?.cancel()
+        if sizeSent == nil {
+            let waited = (DispatchTime.now().uptimeNanoseconds - attachedAt.uptimeNanoseconds) / 1_000_000
+            WorkstreamLog.record("stream=\(streamID) meridian-host size \(size.columns)x\(size.rows) sent \(waited) ms after the attach")
+        }
         sizeSent = size
         sendSize(size, redraw: false)
     }

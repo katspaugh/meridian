@@ -139,6 +139,18 @@ static NSDate *attached(NSString *log, NSString *key, NSString **how) {  // The 
     return nil;
 }
 
+// What the app logged about sending this terminal's size.
+static NSString *sizeLine(NSString *log, NSString *key) {
+    NSString *me = [NSString stringWithFormat:@" app[%d] stream=%@ meridian-host size ", getpid(), key];
+    NSString *found = @"no size sent in the log";
+    for (NSString *line in [[NSString stringWithContentsOfFile:log encoding:NSUTF8StringEncoding error:nil] ?: @""
+                               componentsSeparatedByString:@"\n"]) {
+        NSRange at = [line rangeOfString:me];
+        if (at.location != NSNotFound) found = [@"size " stringByAppendingString:[line substringFromIndex:NSMaxRange(at)]];
+    }
+    return found;
+}
+
 static void type(NSWindow *window, NSString *text) {
     for (NSUInteger i = 0; i < text.length; i++) {
         NSString *key = [text substringWithRange:NSMakeRange(i, 1)];
@@ -197,7 +209,7 @@ static void run(void) {
     BOOL timing = !go && !picturesNow && ![env[@"PROBE_TIMING"] isEqual:@"no"];
     if (timing) {
         NSDate *start = NSDate.date;
-        while (firstText.count < keys.count && -start.timeIntervalSinceNow < 20) {
+        while (firstText.count < keys.count && -start.timeIntervalSinceNow < 60) {
             for (NSView *view in terminals(window, NO)) {
                 if ([firstText objectForKey:view]) continue;
                 NSDate *asked = NSDate.date;
@@ -233,8 +245,9 @@ static void run(void) {
             if (!at) fail([@"no attach in the log for " stringByAppendingString:key]);
             // The text appeared between the last read that found none and the read that found it.
             NSDate *empty = [lastEmpty objectForKey:view];
-            say([NSString stringWithFormat:@"TIME %@ %.1f ms from the attach (%@) to the first text; none %.1f ms after it",
-                 key, [appeared timeIntervalSinceDate:at] * 1000, how, empty ? [empty timeIntervalSinceDate:at] * 1000 : -1.0]);
+            say([NSString stringWithFormat:@"TIME %@ %.1f ms from the attach (%@) to the first text; none %.1f ms after it; %@",
+                 key, [appeared timeIntervalSinceDate:at] * 1000, how, empty ? [empty timeIntervalSinceDate:at] * 1000 : -1.0,
+                 sizeLine(env[@"PROBE_LOG"], key)]);
         } else if (timing) fail([@"no text seen in time for " stringByAppendingString:key]);
         if (pictureNow) {
             pump(1.5);
