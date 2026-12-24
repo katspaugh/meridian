@@ -54,6 +54,8 @@ class HostLifecycle:
             '                cwd=streams.ROOT, stdin=streams.subprocess.DEVNULL)\n'
             "elif action == 'close':\n"
             '    streams.close_terminal(key)\n'
+            "elif action == 'live':\n"
+            '    print(sorted(streams.terminals()))\n'
             "elif action == 'hello':\n"
             '    print(streams.answers_hello(path))\n'
             "elif action == 'type':\n"
@@ -189,6 +191,24 @@ class HostLifecycle:
         self.wait_for(lambda: self.provider(key) == 'shell')
         self.send(replacement, b'\x04')
         self.wait_for(lambda: self.closed(key))
+
+    def test_a_killed_host_leaves_a_dead_socket_that_is_removed(self):
+        self.start('killed')
+        result = subprocess.run(['/usr/sbin/lsof', '-t', '-a', '-U', *(f for h in HOSTS for f in ('-c', h)),
+                                 str(self.sockets / 'killed')], capture_output=True, text=True)
+        os.kill(int(result.stdout.split()[0]), signal.SIGKILL)
+        self.wait_for(lambda: not self.listening('killed'))
+        self.assertTrue((self.sockets / 'killed').is_socket(), 'SIGKILL leaves the socket behind')
+        self.assertEqual(self.helper_run('live', 'killed'), b'[]\n')
+        self.assertFalse((self.sockets / 'killed').exists())
+        # A new host starts at the same path.
+        connection = self.start('killed')
+        self.helper_run('type', 'killed', data=b'again\n')
+        self.read_until(connection, b'again\r\n')
+
+    def listening(self, key):
+        with socket.socket(socket.AF_UNIX) as probe:
+            return probe.connect_ex(str(self.sockets / key)) == 0
 
 
 @runs_on('dtach')
