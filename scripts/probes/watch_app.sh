@@ -166,5 +166,6 @@ app=
 echo "every bridge call the app started, by action: $(awk '$2 != "-" {print $3}' "$T/calls" | sort | uniq -c | tr -s ' ' | tr '\n' ',')"
 echo "list, manager-state and watch calls, in seconds since the first launch:"
 awk 'NR == 1 { start = $1 } $2 == "-" || $3 == "list" || $3 == "manager-state" || $3 == "watch" {
-    printf "  %6.2f %s\n", $1 - start, $2 == "-" ? substr($0, index($0, "[")) : $3 }' "$T/calls"
+    what = $3; if ($2 == "-") what = substr($0, index($0, "["))
+    printf "  %6.2f %s\n", $1 - start, what }' "$T/calls"
 [ $ok = yes ] && echo PASS || { echo FAIL; exit 1; }
