@@ -1,0 +1,672 @@
+"""`meridian hook` against `streams.py hook`: the same calls to both programs get the same answers.
+
+The gates are compared in two ways. A few hundred calls go through the built program and through streams.hook. Thousands
+of generated ones go through the same Rust function in one process (core/crates/cli/examples/gates.rs) and through the
+Python functions. An answer that lets through more than Python's is reported first and on its own.
+
+The programs are built here with cargo. Without cargo the module is skipped, except on CI, where it fails.
+"""
+import collections
+import concurrent.futures
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_manager
+import test_researcher
+import test_workstream_terminals as fixture
+
+streams, manager = fixture.streams, fixture.streams.manager
+ROOT = Path(__file__).resolve().parents[1]
+DENIED, ALLOWED = test_researcher.DENIED, test_researcher.ALLOWED
+KEY_COMMANDS = test_manager.LinearWritesTests.KEY_COMMANDS
+GATED = ("PreToolUse", "PermissionRequest", "PermissionDenied")
+GENERATED = int(os.environ.get("MERIDIAN_GENERATED") or 20_000)
+HELLO = b'{"hello":1}\n'
+PROGRAM = GATES = None
+
+
+def setUpModule():
+    global PROGRAM, GATES
+    cargo = shutil.which("cargo") or shutil.which("cargo", path=str(Path.home() / ".cargo/bin"))
+    if not cargo:
+        if os.environ.get("CI"):
+            raise RuntimeError("CI must compare the two programs, and cargo is missing.")
+        raise unittest.SkipTest("cargo is not installed")
+    built = subprocess.run([cargo, "build", "--locked", "-j", "4", "-p", "meridian-cli", "--bins", "--examples"],
+                           cwd=ROOT / "core", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if built.returncode:
+        raise RuntimeError(built.stdout)
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "core/target") / "debug"
+    PROGRAM, GATES = target / "meridian", target / "examples/gates"
+
+
+def call(tool, tool_input, name="PreToolUse", **fields):
+    return dict(fields, session_id="sid", hook_event_name=name, tool_name=tool, tool_input=tool_input)
+
+
+def bash(command, name="PreToolUse", **fields):
+    return call("Bash", {"command": command}, name, **fields)
+
+
+# Every tool call of test_researcher.py and test_manager.py, and inputs of the wrong type.
+TOOLS = [(tool, {}) for tool in ("ExitPlanMode", "Edit", "Write", "NotebookEdit", "MultiEdit", "Monitor", "SomeNewTool",
+                                 "mcp__github__create_pull_request", "mcp__playwright__browser_click",
+                                 "AskUserQuestion", "", "mcp__get_x", "mcp__a__b__GET_x", "MCP__a__get_x", "mcp____get_")]
+TOOLS += [(tool, {"file_path": "a"}) for tool in ("Read", "Grep", "Glob", "WebFetch", "WebSearch", "Task", "Write",
+                                                  "mcp__linear__get_issue", "mcp__github__list_pull_requests")]
+TOOLS += [test_manager.LinearWritesTests.WRITE, ("mcp__plugin_linear_linear__save_issue", {"id": "ABC-1", "state": "Done"})]
+TOOLS += [("Bash", value) for value in ({}, "ls", None, [], 0, {"command": None}, {"command": ""}, {"command": 0},
+                                        "security -s local.meridian.linear")]
+COMMANDS = DENIED + ALLOWED + list(KEY_COMMANDS) + [
+    "make dist", "make clean", "make", "rm -rf ~/x", "npm test", "psql -c 'DROP TABLE x'", "x" * 1000,
+    "curl -s https://api.linear.app/graphql -d @body.json"]
+# Values Python prints before it looks for the key: only Python judges those.
+UNPRINTED = [call("Bash", value) for value in ({"command": ["security", "local.meridian.linear"]}, {"command": 5},
+                                               ["linear-ask"], {"command": {"a": "linear-share"}}, True)]
+
+
+def python_verdict(event, marked, question):
+    """What streams.hook does with its gates' answer, in one word. `question` None: the lookup fails."""
+    def lookup(key):
+        if question is None:
+            raise RuntimeError
+        return question
+    kept, streams.question_stream = streams.question_stream, lookup  # patch.object is slow for 100,000 calls.
+    try:
+        held = streams.question_gate("t", event, marked)
+        if held is not None and held.output is not None:
+            return "refuse"
+        held = held if held is not None else manager.key_access(event)
+    except Exception:
+        return "hold" if event["hook_event_name"] == "PreToolUse" else "python"
+    finally:
+        streams.question_stream = kept
+    return "open" if held is None else "hold" if held.output is not None else "owner"
+
+
+STRICT = {"open": 0, "owner": 1, "hold": 2, "refuse": 3}
+
+
+class GateTests(unittest.TestCase):
+    """The Rust function against the Python functions."""
+
+    def compare(self, cases):
+        """Judge (event, marked, question) cases on both sides; returns the verdicts both gave, counted."""
+        text = "".join(json.dumps(dict(event=event, marked=marked, question=question)) + "\n"
+                       for event, marked, question in cases)
+        done = subprocess.run([str(GATES)], input=text, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        answers = done.stdout.split()
+        self.assertEqual(len(answers), len(cases))
+        looser, other, both = [], [], collections.Counter()
+        for (event, marked, question), rust in zip(cases, answers):
+            python = python_verdict(event, marked, question)
+            if rust == python:
+                both[python] += 1
+            elif rust != "python" and STRICT[rust] < STRICT.get(python, 9):
+                looser.append((python, rust, event))
+            else:
+                other.append((python, rust, event))
+        self.assertEqual(looser[:20], [], f"{len(looser)} calls get more from Rust than from Python (python, rust, event)")
+        self.assertEqual(other[:20], [], f"{len(other)} calls get another answer (python, rust, event)")
+        return both
+
+    def test_every_call_of_the_python_tests(self):
+        events = [call(tool, value, name) for tool, value in TOOLS for name in GATED + ("PostToolUse", "Stop")]
+        events += [bash(command, name) for command in COMMANDS for name in GATED + ("PostToolUse",)]
+        events += [call(tool, {}) for tool in (None, 5, 0, ["Read"], {"Read": 1}, True)]
+        events += [dict(session_id="sid", hook_event_name=name) for name in (None, 5, "", *GATED)]
+        both = self.compare([(event, marked, question) for event in events
+                             for marked, question in ((True, None), (False, True), (False, False), (False, None))])
+        self.assertGreater(min(both[word] for word in STRICT), 20, both)
+
+    def test_values_python_would_print_are_left_to_python(self):
+        text = "".join(json.dumps(dict(event=event, marked=False, question=False)) + "\n" for event in UNPRINTED)
+        done = subprocess.run([str(GATES)], input=text, capture_output=True, text=True)
+        self.assertEqual(done.stdout.split(), ["python"] * len(UNPRINTED))
+
+    def test_every_allowed_name_and_option(self):
+        """Each entry of Python's lists alone, so that one missing or extra on the Rust side shows."""
+        commands = []
+        for program, subcommands in streams.READ_ONLY_COMMANDS.items():
+            for sub in [None, "x", *sorted(subcommands or ())]:
+                words = [program] + ([sub] if sub else [])
+                commands += [" ".join(words), " ".join(words + ["*"]), " ".join(words + ["-n", "1p"])]
+            for option in sorted({option for options in streams.DENIED_ARGUMENTS.values() for option in options}):
+                for arg in [option[:end] for end in range(1, len(option) + 1)] + [option + "=x", option + "x"]:
+                    commands += [f"{program} {arg} f", f"{program} log {arg} f", f"{program} show {arg}"]
+        for option in (*streams.GIT_OPTIONS, "-C", "-c", "--git-dir=x", "--paginate", "-p"):
+            commands += [f"git {option} log", f"git {option} x log", f"git {option}", f"git log {option}"]
+        for operator in ("|", "||", "&&", ";", "&", "|&", ";;", "(", ")", "<(", "<<", "<<<", "<>", ">", ">>", "&>", "&>>",
+                         ">|", ">&", "<", "<&", "&&&", ">>>", ";&"):
+            for target in ("/dev/null", "1", "2", "3", "f", "ls", ""):
+                commands += [f"ls {operator} {target}", f"ls{operator}{target}", f"ls 2{operator}{target} | wc -l",
+                             f"{operator} {target}", f"ls '{operator}' {target}", f"ls \\{operator} {target}"]
+        for first in ("", "1", "$", "/a/", "/a", "a", "12,"):
+            for second in ("", ",", ",2", ",$", ",/b/", ",x"):
+                commands += [f"sed -n '{first}{second}{end}' f" for end in ("p", "q", "w", "pq", "", "p;p")]
+        commands += [f'grep "a{end}" f' for end in ("\\\\", '\\"', "\\$", "\\`", "\\", "\\n", "\\\\\\\\")]
+        for flag in ("-n", "--quiet", "--silent", "-E", "-r", "-i", "-e", "-f", "-s", "-ni", "--posix"):
+            commands += [f"sed {flag} 1p f", f"sed 1p f {flag}"]
+        tools = sorted(streams.READ_ONLY_TOOLS) + [tool.lower() for tool in sorted(streams.READ_ONLY_TOOLS)]
+        tools += [f"mcp__s__{read}{rest}" for read in streams.MCP_READS for rest in ("", "x")]
+        tools += [f"mcp__s__{read[:-1]}" for read in streams.MCP_READS]
+        self.compare([(bash(command), True, None) for command in commands]
+                     + [(call(tool, {}), True, None) for tool in tools])
+
+    def test_generated_commands(self):
+        seed = int(os.environ.get("MERIDIAN_SEED") or 20261224)
+        commands = Commands(random.Random(seed))
+        cases = [(bash(commands.next()), True, None) for _ in range(GENERATED)]
+        asked = self.compare(cases)
+        keys = self.compare([(bash(commands.next_key()), False, False) for _ in range(GENERATED // 4)])
+        print(f"\n{GENERATED} generated question commands: {dict(asked)}; {GENERATED // 4} key commands: {dict(keys)}; "
+              f"seed {seed}", file=sys.stderr)
+        # Commands that one side of the comparison always refuses would prove nothing.
+        self.assertGreater(min(asked["owner"], asked["refuse"]), GENERATED // 10)
+        self.assertGreater(min(keys["open"], keys["hold"]), GENERATED // 40)
+
+    def test_every_character_python_treats_specially(self):
+        """Python's answer depends on Unicode tables that Rust has in another version: never the looser way."""
+        letters = {c for name in ("local.meridian.linear", "linear-ask", "linear-share") for c in name}
+        cases, spaces = [], 0
+        for code in range(0x110000):
+            char = chr(code)
+            if 0xD800 <= code < 0xE000:
+                continue
+            if char.isalnum() or code < 256:
+                cases.append((bash(f"echo ${char}"), True, None))
+            if char.isspace() or code < 256:
+                spaces += char.isspace()
+                cases += [(bash(f"ls{char}f"), True, None), (bash(f"x linear-{char}ask"), False, False)]
+            folded = {char.lower(), char.upper(), char.casefold(), char.lower()[0], char.upper()[0]}
+            if code > 127 and folded & (letters | {c.upper() for c in letters}):
+                for name in ("local.meridian.linear", "linear-ask", "linear-share"):
+                    cases += [(bash("x " + name.replace(c, char)), False, False) for c in sorted(set(name))]
+                cases += [(call("mcp__s__" + read.replace(c, char), {}), True, None)
+                          for read in streams.MCP_READS for c in sorted(set(read))]
+        self.assertGreater(spaces, 25)
+        self.assertGreater(self.compare(cases)["refuse"], 100_000)
+
+    def test_digits_outside_ascii_are_refused(self):
+        # Python's \d takes them in a sed address, and sed does not. Rust is stricter here on purpose.
+        event = bash("sed -n '\u0661p' f")
+        self.assertEqual(python_verdict(event, True, None), "owner")
+        done = subprocess.run([str(GATES)], input=json.dumps(dict(event=event, marked=True, question=None)) + "\n",
+                              capture_output=True, text=True)
+        self.assertEqual(done.stdout.split(), ["refuse"])
+
+
+class Commands:
+    """Shell commands near the border between allowed and denied."""
+    WORDS = ["f", "a.py", "'a b'", '"a b"', "Sources/*.py", "HEAD~1", "'HEAD@{1}'", "-n", "-5", "-la", "--oneline", "--",
+             "-name", "'*.py'", "'1,20p'", "'/a/,$p'", "1p", "s/a/b/w", "$HOME", "'$HOME'", "\\$X", '"$X"', '"a$"', "a?b", "[ab]",
+             "{a,b}", "a{1}", "'{a,b}'", "\\{a,b", "x{a..b}", "''", '""', "é", "=", "-", "!", "#x", "~", "1", "2"]
+    OPERATORS = ["|", "||", "&&", ";", "&", "|&", ">", ">>", "2>", "&>", ">&", "<", "<<", "(", ")", "\n", "\\\n", "\t",
+                 "2>/dev/null", "2>&1", "</dev/null", "&>/dev/null", ">|"]
+    PIECES = ["'", '"', "\\", "`", "$", "$(", "${", "{", "}", ",", "..", "*", "?", "[", " ", "\t", "\n", "\r", "\x0b", "\x0c",
+              "\x1c", "\x7f", "\u00a0", "\u2028", ">", "<", "|", "&", ";", "(", ")", "-", "=", "~", "#", "!", "é"]
+
+    def __init__(self, chance):
+        self.chance = chance
+        self.programs = sorted(streams.READ_ONLY_COMMANDS)
+        self.options = sorted({option for options in streams.DENIED_ARGUMENTS.values() for option in options})
+
+    def next(self):
+        pick = self.chance.random()
+        text = self.built() if pick < 0.5 else self.chance.choice(DENIED + ALLOWED + ALLOWED)
+        if pick > 0.9:
+            text += self.chance.choice([" | ", " && ", "; ", " "]) + self.chance.choice(DENIED + ALLOWED)
+        for _ in range(self.chance.choice([0, 0, 1, 1, 2, 4])):
+            text = self.mutated(text)
+        return text
+
+    def next_key(self):
+        text = self.chance.choice(KEY_COMMANDS + ("x linear-ask", "x linear-share y", "local.meridian.linear"))
+        for _ in range(self.chance.choice([1, 2, 4, 8])):
+            text = self.mutated(text)
+        return text
+
+    def built(self):
+        parts = []
+        for _ in range(self.chance.choice([1, 1, 1, 2, 3])):
+            program = self.chance.choice(self.programs + ["rm", "sort", "find", "rg", "git", "git", "sed", "tee"])
+            words = [program]
+            subcommands = streams.READ_ONLY_COMMANDS.get(program)
+            if program == "git" and self.chance.random() < 0.3:
+                words += self.chance.choice([["-C", "repo"], ["-C"], ["--no-pager"], ["-P"], ["-c", "a=b"], ["--git-dir=x"]])
+            if subcommands and self.chance.random() < 0.9:
+                words.append(self.chance.choice(sorted(subcommands) + ["commit"]))
+            if program == "sed" and self.chance.random() < 0.8:
+                words += [self.chance.choice(["-n", "-n", "-E", "-i", "--quiet"]), self.chance.choice(["1p", "'1,$p'", "/x/q", "1d"])]
+            words += self.chance.choices(self.WORDS, k=self.chance.choice([0, 1, 1, 2, 3]))
+            if self.chance.random() < 0.25:
+                option = self.chance.choice(self.options)
+                words.append(option[:self.chance.randint(1, len(option))] + self.chance.choice(["", "", "=x", "x"]))
+            parts.append(" ".join(words))
+        text = parts[0]
+        for part in parts[1:]:
+            text += " " + self.chance.choice(["|", "|", "&&", ";"] + self.OPERATORS) + " " + part
+        return text + self.chance.choice(["", "", "", " 2>/dev/null", " 2>&1", " > f", " < f", " &"])
+
+    def mutated(self, text):
+        at = self.chance.randint(0, len(text))
+        end = min(len(text), at + self.chance.randint(1, 6))
+        kind = self.chance.randrange(6)
+        if kind == 0:
+            return text[:at] + self.chance.choice(self.PIECES) + text[at:]
+        if kind == 1:
+            return text[:at] + text[end:]
+        if kind == 2:
+            quote = self.chance.choice("'\"")
+            return text[:at] + quote + text[at:end] + quote + text[end:]  # Quotes spliced into a word.
+        if kind == 3:
+            return text[:at] + "\\" + self.chance.choice(["", "\n"]) + text[at:]
+        if kind == 4:
+            return text[:at] + " " + self.chance.choice(self.OPERATORS + self.WORDS + self.options) + " " + text[at:]
+        return text[:at] + text[at:end].swapcase() + text[end:]
+
+
+class Core:
+    """A stand-in for `meridian serve` that keeps what it is sent and behaves as `reply(message)` says."""
+
+    def __init__(self, home, reply):
+        self.reply, self.messages, self.open = reply, [], []
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(str(home / "core.sock"))
+        self.server.listen(64)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                peer, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.talk, args=(peer,), daemon=True).start()
+
+    def talk(self, peer):
+        self.open.append(peer)
+        with contextlib.suppress(OSError, ValueError):
+            lines = peer.makefile("rb")
+            hello, message = lines.readline(), json.loads(lines.readline())
+            self.messages.append((hello, message))
+            answer = self.reply(message)
+            if answer is None:
+                return  # Silent: the connection stays open.
+            peer.sendall(answer)
+        with contextlib.suppress(OSError):
+            peer.shutdown(socket.SHUT_RDWR)
+
+    def close(self):
+        self.server.close()
+        for peer in self.open:
+            peer.close()
+
+
+def done(output=None):
+    return lambda message: HELLO + json.dumps(dict(done=output)).encode() + b"\n"
+
+
+STUB = """import json, os, signal, sys, time
+if os.path.exists(os.environ["HOME"] + "/wait"):
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit("stopped"))
+    open(os.environ["HOME"] + "/waiting", "w").close()
+    time.sleep(60)
+data = sys.stdin.buffer.read()
+with open(os.environ["HOME"] + "/ran", "a") as log:
+    log.write(json.dumps([os.getpid(), sys.argv[1:], data.decode("latin-1")]) + "\\n")
+print(json.dumps({"stub": sys.argv[1:]}))
+sys.exit(3)
+"""
+
+
+class ProgramTests(unittest.TestCase):
+    """The built program, in a bundle and a home of its own."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.home, self.user = self.root / "m", self.root / "u"
+        self.home.mkdir(mode=0o700)
+        self.user.mkdir()
+        self.env = dict(PATH=os.environ["PATH"], HOME=str(self.user), MERIDIAN_HOME=str(self.home))
+        self.program = self.bundle("app", ROOT / "Sources")
+        (self.root / "stub").mkdir()
+        (self.root / "stub/streams.py").write_text(STUB)
+        self.stubbed = self.bundle("stubbed", self.root / "stub")
+        with patch.object(streams, "ROOT", self.home), contextlib.closing(streams.database()) as db, db:
+            for key, stream in (("t-1", "t-1"), ("t-q", "question"), ("t-2", "question")):
+                db.execute("INSERT INTO workstream_terminals VALUES (?,?,'claude','Claude')", (key, stream))
+                db.execute("INSERT INTO activity VALUES (?,'sid','Working','Busy',NULL)", (key,))
+            streams.manager_store.mark_question(db, "question")
+
+    def bundle(self, name, resources):
+        helpers = self.root / name / "Helpers"
+        helpers.mkdir(parents=True)
+        shutil.copy2(PROGRAM, helpers / "meridian")
+        (self.root / name / "Resources").symlink_to(resources)
+        return helpers / "meridian"
+
+    def core(self, reply):
+        core = Core(self.home, reply)
+        self.addCleanup(core.close)
+        return core
+
+    def run_program(self, event, key="t-1", *mode, program=None):
+        data = event if isinstance(event, bytes) else json.dumps(event).encode()
+        return subprocess.run([str(program or self.program), "hook", key, "sid", *mode], input=data, env=self.env,
+                              capture_output=True, timeout=60)
+
+    def run_python(self, event, key="t-1", *mode):
+        data = event if isinstance(event, bytes) else json.dumps(event).encode()
+        return subprocess.run(["/usr/bin/python3", str(ROOT / "Sources/streams.py"), "hook", key, "sid", *mode],
+                              input=data, env=self.env, capture_output=True, timeout=60)
+
+    def stub_runs(self):
+        path = self.user / "ran"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def until(self, condition):
+        """Python may still be recording a held call when the hook has ended."""
+        end = time.monotonic() + 30
+        while not condition() and time.monotonic() < end:
+            time.sleep(0.02)
+
+    def spooled(self):
+        folder = self.home / "spool"
+        return sorted(folder.iterdir()) if folder.exists() else []
+
+    def permission(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = result.stdout.decode()
+        return json.loads(text)["hookSpecificOutput"].get("permissionDecision") if text.strip() else None
+
+    # The same answers.
+
+    def in_process(self, event, *mode):
+        out = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), contextlib.redirect_stdout(out):
+            streams.hook("t-1", "sid", *mode)
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_every_call_of_the_python_tests(self):
+        cases = [(call(tool, value), mode) for tool, value in TOOLS for mode in ((), ("question",))]
+        cases += [(bash(command), mode) for command in COMMANDS for mode in ((), ("question",))]
+        cases += [(bash(command, session_id="after-clear"), ()) for command in KEY_COMMANDS]
+        cases += [(bash(command, name), ()) for command in KEY_COMMANDS for name in GATED]
+        chance = Commands(random.Random(7))
+        cases += [(bash(chance.next()), ("question",)) for _ in range(150)]
+        for event, _ in cases:
+            event.setdefault("session_id", "sid")
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        with patch.object(streams, "ROOT", self.home), patch.object(manager, "review", return_value=manager.NOTHING):
+            expected = [self.in_process(event, *mode) for event, mode in cases]
+        self.core(done())
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda case: self.run_program(case[0], "t-1", *case[1]), cases))
+        wrong = [(event, mode, answer, result.stdout) for (event, mode), answer, result in zip(cases, expected, results)
+                 if result.returncode or [json.loads(line) for line in result.stdout.splitlines()] != answer]
+        self.assertEqual(wrong[:10], [], f"{len(wrong)} of {len(cases)} answers differ")
+        answers = collections.Counter(json.dumps(answer)[:80] for answer in expected)
+        self.assertEqual(len(answers), 3, answers)  # Nothing, deny and ask.
+
+    def test_both_programs_side_by_side(self):
+        self.core(lambda message: HELLO + b'{"python":true}\n')
+        half = b'{"session_id":"sid","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"linear-ask \\ud800"}}'
+        cases = [(bash("make"), "t-1"), (bash("make"), "t-q"), (bash("ls"), "t-2"), (bash("make"), "t-1", "question"),
+                 (bash(KEY_COMMANDS[1]), "t-1"), (bash(KEY_COMMANDS[1], "PermissionRequest"), "t-1"), (half, "t-1"),
+                 (UNPRINTED[0], "t-1"), (bash("make"), "unknown"), (b"[]", "t-1"), (b"", "t-1"),
+                 (dict(session_id="sid", hook_event_name="SessionStart", source="startup"), "t-1"),
+                 (dict(session_id="sid", hook_event_name="NoSuchEvent"), "t-1")]
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            python = list(pool.map(lambda case: self.run_python(*case), cases))
+            rust = list(pool.map(lambda case: self.run_program(*case), cases))
+        for case, expected, found in zip(cases, python, rust):
+            with self.subTest(case=case):
+                self.assertEqual((found.returncode, found.stdout.strip() and json.loads(found.stdout)),
+                                 (expected.returncode, expected.stdout.strip() and json.loads(expected.stdout)))
+        self.assertEqual([self.permission(result) for result in rust[:9]],
+                         [None, "deny", None, "deny", "ask", None, "ask", "ask", None])
+
+    # What the database says.
+
+    def test_a_question_is_found_without_the_wal_files_and_leaves_them(self):
+        self.core(done())
+        files = [self.home / ("activity.sqlite" + suffix) for suffix in ("-wal", "-shm")]
+        for file in files:
+            file.unlink(missing_ok=True)
+        for _ in range(2):
+            self.assertEqual(self.permission(self.run_program(bash("make"), "t-q")), "deny")
+            self.assertEqual(self.permission(self.run_program(bash("make"), "t-1")), None)
+        with contextlib.closing(sqlite3.connect((self.home / "activity.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM activity").fetchone(), (3,))
+
+    def test_a_writer_does_not_delay_the_gate(self):
+        self.core(done())
+        with contextlib.closing(sqlite3.connect(self.home / "activity.sqlite", isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE activity SET detail='x'")
+            started = time.monotonic()
+            self.assertEqual(self.permission(self.run_program(bash("make"), "t-q")), "deny")
+            self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_broken_database_holds_a_call(self):
+        self.core(done())
+        (self.home / "activity.sqlite").write_bytes(b"not a database" * 100)
+        for suffix in ("-wal", "-shm"):
+            (self.home / ("activity.sqlite" + suffix)).unlink(missing_ok=True)
+        self.assertEqual(self.permission(self.run_program(bash("ls"))), "ask")
+        self.assertEqual(self.permission(self.run_program(bash("make"), "t-1", "question")), "deny")
+        # The same event on the way to the Manager is Python's.
+        self.run_program(bash("ls", "PermissionRequest"), program=self.stubbed)
+        self.assertEqual(len(self.stub_runs()), 1)
+
+    def test_a_missing_database_is_pythons(self):
+        for file in self.home.glob("activity.sqlite*"):
+            file.unlink()
+        self.assertEqual(self.permission(self.run_program(bash(KEY_COMMANDS[0]))), "ask")
+        self.assertTrue((self.home / "activity.sqlite").exists())
+
+    # The core.
+
+    def test_the_core_answers(self):
+        output = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "caf\u00e9"}}
+        core = self.core(done(output))
+        event = dict(session_id="sid", hook_event_name="UserPromptSubmit", prompt="private", cwd="/private",
+                     transcript_path="/t.jsonl")
+        result = self.run_program(event, program=self.stubbed)
+        self.assertEqual((result.returncode, json.loads(result.stdout)), (0, output))
+        (hello, message), = core.messages
+        self.assertEqual(hello, HELLO)
+        self.assertRegex(message["id"], r"^\d{10}\.\d{6}-\d+$")
+        line = message["hook"]
+        self.assertLess(abs(line.pop("time") - time.time()), 60)
+        self.assertEqual(line, dict(version=1, provider="claude", terminal="t-1", session="sid", event=dict(
+            session_id="sid", hook_event_name="UserPromptSubmit", transcript_path="/t.jsonl")))
+        self.assertEqual((self.stub_runs(), self.spooled()), ([], []))
+
+    def test_the_event_has_the_fields_of_the_event_log(self):
+        core = self.core(done())
+        event = dict({name: name for name in streams.event_log.CLAUDE}, session_id="sid", tool_response="x", prompt="x")
+        for name in ("Stop", "PostToolUse", "PostToolUseFailure"):
+            self.run_program(dict(event, hook_event_name=name, last_assistant_message="x" * 100_000))
+        sent = [message["hook"]["event"] for _, message in core.messages]
+        self.assertEqual(set(sent[0]), set(streams.event_log.CLAUDE))
+        self.assertEqual(len(sent[0]["last_assistant_message"]), 100_000)
+        for item in sent[1:]:
+            self.assertEqual(set(item), set(streams.event_log.CLAUDE) - {"tool_input"})
+
+    def test_python_answers_when_the_core_says_so(self):
+        self.core(lambda message: HELLO + b'{"python":true}\n')
+        event = json.dumps(dict(session_id="sid", hook_event_name="PostToolUse", tool_response="x" * 300_000)).encode()
+        process = subprocess.Popen([str(self.stubbed), "hook", "t-1", "sid", "mode"], env=self.env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        output, _ = process.communicate(event, timeout=60)
+        (pid, arguments, stdin), = self.stub_runs()
+        # The same process: Claude's signals, its parent and the exit status are Python's.
+        self.assertEqual((pid, process.returncode), (process.pid, 3))
+        self.assertEqual((arguments, stdin.encode("latin-1")), (["hook", "t-1", "sid", "mode"], event))
+        self.assertEqual(json.loads(output), {"stub": arguments})
+
+    def test_a_stopped_hook_stops_python(self):
+        (self.user / "wait").touch()
+        process = subprocess.Popen([str(self.stubbed), "hook", "t-1", "sid"], env=self.env, stdin=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+        process.stdin.write(json.dumps(dict(session_id="sid", hook_event_name="Stop")).encode())
+        process.stdin.close()
+        self.until((self.user / "waiting").exists)
+        process.terminate()
+        self.assertEqual((process.wait(30), process.stderr.read().strip()), (1, b"stopped"))
+        process.stderr.close()
+
+    FAILURES = {"silent": lambda message: None, "closed": lambda message: b"", "hello only": lambda message: HELLO,
+                "half a line": lambda message: HELLO + b'{"done":', "no line end": lambda message: HELLO + b'{"done":null}',
+                "another version": lambda message: b'{"hello":2}\n{"done":null}\n',
+                "no hello": lambda message: b'{"done":null}\n{"done":null}\n',
+                "another answer": lambda message: HELLO + b'{"done":"yes"}\n'}
+
+    def test_a_core_that_does_not_answer(self):
+        notification = dict(session_id="sid", hook_event_name="Notification", message="Permission requested.")
+        for name, reply in self.FAILURES.items():
+            with self.subTest(core=name):
+                core = Core(self.home, reply)
+                before = len(self.stub_runs()), len(self.spooled())
+                started = time.monotonic()
+                kept = self.run_program(notification, program=self.stubbed)
+                seconds = time.monotonic() - started
+                self.assertEqual((kept.returncode, kept.stdout), (0, b""))
+                self.assertEqual((len(self.stub_runs()), len(self.spooled())), (before[0], before[1] + 1))
+                self.assertEqual(json.loads(self.spooled()[-1].read_text()), core.messages[0][1])
+                answered = self.run_program(bash("make"), program=self.stubbed)
+                self.assertEqual((answered.returncode, len(self.stub_runs())), (3, before[0] + 1))
+                started = time.monotonic()
+                held = self.run_program(bash(KEY_COMMANDS[0]), program=self.stubbed)
+                self.assertLess(time.monotonic() - started, 5)  # 1 s for the core and 1 s for Python, on a busy Mac.
+                self.assertEqual(self.permission(held), "ask")
+                self.until(lambda: len(self.stub_runs()) >= before[0] + 2)
+                self.assertEqual(len(self.stub_runs()), before[0] + 2)  # Python records it; its answer is dropped.
+                core.close()
+                (self.home / "core.sock").unlink()
+                if name == "silent":
+                    self.assertGreater(seconds, 1.9)
+                self.assertLess(seconds, 10)
+
+    def test_without_a_core_an_event_without_an_answer_waits_in_the_spool(self):
+        (self.home / "core.sock").write_text("")  # Left behind, nobody listens.
+        for name in ("Notification", "StopFailure", "SubagentStart", "SubagentStop"):
+            result = self.run_program(dict(session_id="sid", hook_event_name=name, agent_id="a"), program=self.stubbed)
+            self.assertEqual((result.returncode, result.stdout), (0, b""))
+        files = self.spooled()
+        self.assertEqual([json.loads(file.read_text())["hook"]["event"]["hook_event_name"] for file in files],
+                         ["Notification", "StopFailure", "SubagentStart", "SubagentStop"])
+        for file in files:
+            self.assertEqual(file.name, json.loads(file.read_text())["id"] + ".json")
+            self.assertEqual((file.stat().st_mode & 0o777, file.parent.stat().st_mode & 0o777), (0o600, 0o700))
+        self.assertEqual(self.stub_runs(), [])
+
+    def test_without_a_core_python_answers_every_other_event(self):
+        names = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse",
+                 "PostToolUseFailure", "Stop", "NoSuchEvent"]
+        for name in names:
+            self.run_program(call("Read", {}, name), program=self.stubbed)
+        self.assertEqual([json.loads(run[2])["hook_event_name"] for run in self.stub_runs()], names)
+        self.assertEqual(self.spooled(), [])
+
+    def test_python_never_answers_the_events_of_the_spool(self):
+        """The list in hook.rs, checked against the bridge."""
+        events = [dict(session_id="sid", hook_event_name=name, message="m", error_details="e", agent_type="x",
+                       **({"agent_id": "a"} if name.startswith("Subagent") else {}))
+                  for name in ("Notification", "StopFailure", "SubagentStart", "SubagentStop")]
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            for event, result in zip(events, pool.map(self.run_python, events)):
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""), event)
+
+    def test_a_full_spool_leaves_the_event_to_python(self):
+        (self.home / "spool").mkdir()
+        for number in range(10_000):
+            (self.home / f"spool/{number}.json").touch()
+        self.run_program(dict(session_id="sid", hook_event_name="Notification"), program=self.stubbed)
+        self.assertEqual((len(self.spooled()), len(self.stub_runs())), (10_000, 1))
+
+    # The gates and the core.
+
+    def test_a_held_call_is_the_owners_whatever_the_core_says(self):
+        allow = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+        core = self.core(done(allow))
+        result = self.run_program(bash(KEY_COMMANDS[0]), program=self.stubbed)
+        self.assertEqual(self.permission(result), "ask")
+        self.assertEqual(core.messages[0][1]["hook"]["decision"], dict(
+            state="Needs you", detail="Approve or reject the agent's command that uses Meridian's Linear key.",
+            output=json.loads(result.stdout)))
+        # A question's read and a prompt for the key go to the owner's own settings; nobody approves them here.
+        for event, key in ((bash("ls"), "t-q"), (bash(KEY_COMMANDS[0], "PermissionRequest"), "t-1")):
+            self.assertEqual(self.run_program(event, key, program=self.stubbed).stdout, b"")
+            self.assertEqual(core.messages[-1][1]["hook"]["decision"], dict(state=None, detail=None, output=None))
+        # An ordinary call takes the core's answer.
+        self.assertEqual(self.permission(self.run_program(bash("make"), program=self.stubbed)), "allow")
+        self.assertNotIn("decision", core.messages[-1][1]["hook"])
+
+    def test_context_from_the_core_reaches_a_question(self):
+        context = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "A rule."}}
+        self.core(done(context))
+        self.assertEqual(json.loads(self.run_program(bash("ls"), "t-q").stdout), context)
+
+    def test_a_refused_call_and_another_session_end_here(self):
+        core = self.core(done())
+        self.assertEqual(self.permission(self.run_program(bash("make"), "t-q", program=self.stubbed)), "deny")
+        for command, expected in ((KEY_COMMANDS[0], "ask"), ("make", None)):
+            event = dict(bash(command), session_id="after-clear")
+            self.assertEqual(self.permission(self.run_program(event, program=self.stubbed)), expected)
+        self.assertEqual((core.messages, self.stub_runs(), self.spooled()), ([], [], []))
+
+    def test_a_held_call_is_recorded_without_a_core(self):
+        self.assertEqual(self.permission(self.run_program(bash(KEY_COMMANDS[0]))), "ask")
+        with contextlib.closing(sqlite3.connect(self.home / "activity.sqlite")) as db:
+            def state():
+                return db.execute("SELECT state FROM activity WHERE id='t-1'").fetchone()
+            self.until(lambda: state() == ("Needs you",))
+            self.assertEqual(state(), ("Needs you",))
+
+    def test_without_python_a_tool_call_waits_for_the_owner(self):
+        (self.root / "empty").mkdir()
+        program = self.bundle("bare", self.root / "empty")
+        for data in (bash("make"), b"not json", b'{"hook_event_name":"PreToolUse","a":"\\ud800"}'):
+            self.assertEqual(self.permission(self.run_program(data, program=program)), "ask")
+        self.assertEqual(self.run_program(call("Read", {}, "Stop"), program=program).returncode, 1)
+
+    def test_the_data_folder_is_pythons(self):
+        """Without MERIDIAN_HOME, and with the folder an earlier version left."""
+        self.env.pop("MERIDIAN_HOME")
+        support = self.user / "Library/Application Support"
+        support.mkdir(parents=True)
+        self.home.rename(support / "Muxteroid")
+        self.home = support / "Meridian"
+        self.assertEqual(self.permission(self.run_program(bash("make"), "t-q")), "deny")  # Python moves the folder.
+        self.assertTrue(self.home.is_dir() and (support / "Muxteroid").is_symlink())
+        self.assertEqual(self.permission(self.run_program(bash("make"), "t-q", program=self.stubbed)), "deny")
+        self.env["MERIDIAN_HOME"] = str(support / "Muxteroid")
+        self.assertEqual(self.permission(self.run_program(bash("make"), "t-q", program=self.stubbed)), "deny")
+        self.assertEqual(self.stub_runs(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
