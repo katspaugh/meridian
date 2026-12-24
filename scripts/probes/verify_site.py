@@ -980,7 +980,7 @@ def main():
             (
                 "merged",
                 "Merged Pull Requests",
-                "Counts pull requests you authored and merged. Lead only surfaces a merge-ready card when CI is green, GitHub reports no conflicts, and the PR head matches the reviewed commit.",
+                "Counts pull requests you authored and merged. Lead only surfaces a merge-ready card when CI is green, GitHub reports no conflicts, and nothing is left unpushed.",
                 [
                     ["Merged (example 30d)", "14 PRs"],
                     ["Final merge authority", "Owner only"],
