@@ -4,7 +4,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
 
-static dispatch_source_t quit;
+static dispatch_source_t quit, settings;
 
 __attribute__((constructor)) static void load(void) {
     // Only the app itself is probed, not the tools it starts.
@@ -40,6 +40,38 @@ __attribute__((constructor)) static void load(void) {
             usleep(100000);
         }
     }];
+    // On SIGUSR2 it opens the settings out of sight and draws them to a PNG file.
+    if (getenv("PROBE_SETTINGS")) {
+        signal(SIGUSR2, SIG_IGN);
+        settings = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR2, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(settings, ^{
+            NSSet *before = [NSSet setWithArray:NSApp.windows];
+            NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;
+            for (NSMenuItem *item in menu.itemArray)
+                if ([item.keyEquivalent isEqual:@","]) [menu performActionForItemAtIndex:[menu indexOfItem:item]];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                for (NSWindow *window in NSApp.windows) {
+                    if ([before containsObject:window] || !window.contentView) continue;
+                    NSScrollView *scroll = nil;
+                    NSMutableArray *views = [NSMutableArray arrayWithObject:window.contentView];
+                    for (NSUInteger i = 0; i < views.count; i++) {
+                        if (!scroll && [views[i] isKindOfClass:NSScrollView.class]) scroll = views[i];
+                        [views addObjectsFromArray:[views[i] subviews]];
+                    }
+                    // The core's line is the last one.
+                    NSView *document = scroll.documentView;
+                    [document scrollPoint:NSMakePoint(0, document.isFlipped ? NSMaxY(document.bounds) : 0)];
+                    [window displayIfNeeded];
+                    NSView *view = window.contentView;
+                    NSBitmapImageRep *image = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+                    [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];
+                    [[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+                        writeToFile:@(getenv("PROBE_SETTINGS")) atomically:YES];
+                }
+            });
+        });
+        dispatch_resume(settings);
+    }
     signal(SIGUSR1, SIG_IGN);
     quit = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(quit, ^{ [NSApp terminate:nil]; });

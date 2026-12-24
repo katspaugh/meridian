@@ -53,10 +53,12 @@ pub fn follow(rows: &mut Rows, line: &Line) {
         return; // Not an event of ours.
     };
     if name == "Stop" && state == State::Review {
-        // Every finished turn is captured first. When that failed, nothing was written.
-        let Some(handoff) = &line.handoff else { return };
-        state = handoff.state.unwrap_or(state);
-        detail = handoff.detail.clone().unwrap_or_default();
+        if let Some(handoff) = &line.handoff {
+            state = handoff.state.unwrap_or(state);
+            detail = handoff.detail.clone().unwrap_or_default();
+        } else if line.failed.is_some() {
+            return; // Python captures every finished turn first. When that failed, it wrote nothing.
+        }
     }
     if name != "Stop" {
         detail = first(&detail, 2000).to_owned(); // A finished turn's reply is kept whole.
@@ -96,7 +98,10 @@ fn says(event: &Value, name: &str, tool: &str) -> Option<(State, String)> {
         ),
         "PostToolUse" => (State::Working, "Claude is continuing."),
         "PostToolUseFailure" => (State::Working, "Claude is continuing after a tool error."),
-        "Stop" => (State::Review, ""), // The capture gives its text.
+        "Stop" => (
+            State::Review,
+            filled(event, "last_assistant_message").unwrap_or("Claude finished its turn."),
+        ),
         "StopFailure" => (
             State::NeedsYou,
             filled(event, "error_details").unwrap_or("Claude stopped with an error."),

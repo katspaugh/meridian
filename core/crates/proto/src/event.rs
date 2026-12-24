@@ -18,6 +18,9 @@ pub struct Line {
     pub seconds: Option<f64>,
     pub provider: Provider,
     pub terminal: String,
+    /// What wrote a recorded change, such as "open-terminal". Only lines of `Provider::Meridian` have it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub session: Option<String>,
     pub event: Value,
     /// What a gate, a rule, a sub-workstream or the Manager decided. Without a state, the event decides.
@@ -49,6 +52,8 @@ pub enum Provider {
     OpenCode,
     Codex,
     Shell,
+    /// A write of Meridian's own that no agent's event led to. Its event is empty, and `after` is right by definition.
+    Meridian,
 }
 
 /// Why an event left the terminal's state alone.

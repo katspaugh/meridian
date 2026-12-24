@@ -3,7 +3,7 @@ name = "meridian-cli"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "meridian: the client that agents' hooks run. It judges the owner's two gates and hands the event to the core."
+description = "meridian: the core, and the client that agents' hooks run, which judges the owner's two gates and hands the event to the core."
 
 [lib]
 name = "meridian_cli"
@@ -13,6 +13,7 @@ name = "meridian"
 path = "src/main.rs"
 
 [dependencies]
+meridian-core = { path = "../core" }
 meridian-proto = { path = "../proto" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

@@ -6,12 +6,35 @@
 
 mod agy;
 mod claude;
+pub mod compare;
 mod opencode;
 
 use meridian_proto::{Line, Provider, Reason, Rows, Skipped, State};
 use serde_json::Value;
 
-/// The rows after the event.
+/// Another number for every other reducer: what the shadow found out about one says nothing about the next.
+pub const VERSION: u64 = {
+    let sources: [&[u8]; 5] = [
+        include_bytes!("lib.rs"),
+        include_bytes!("agy.rs"),
+        include_bytes!("claude.rs"),
+        include_bytes!("compare.rs"),
+        include_bytes!("opencode.rs"),
+    ];
+    // FNV-1a.
+    let (mut hash, mut file) = (0xcbf2_9ce4_8422_2325u64, 0);
+    while file < sources.len() {
+        let mut at = 0;
+        while at < sources[file].len() {
+            hash = (hash ^ sources[file][at] as u64).wrapping_mul(0x0100_0000_01b3);
+            at += 1;
+        }
+        file += 1;
+    }
+    hash
+};
+
+/// The rows after the event. A recorded change is not judged: it gives the columns it wrote.
 pub fn reduce(before: &Rows, line: &Line) -> Rows {
     let mut rows = before.clone();
     if line.skipped != Some(Skipped::Event) {
@@ -20,6 +43,7 @@ pub fn reduce(before: &Rows, line: &Line) -> Rows {
             Provider::Agy => agy::follow(&mut rows, line),
             Provider::OpenCode => opencode::follow(&mut rows, line),
             Provider::Codex | Provider::Shell => {} // They send no events yet.
+            Provider::Meridian => compare::write(&mut rows, line),
         }
     }
     rows

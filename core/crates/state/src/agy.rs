@@ -79,9 +79,9 @@ pub fn follow(rows: &mut Rows, line: &Line) {
                     return see(rows, state, decision.detail.as_deref().unwrap_or_default());
                 }
                 (None, None) => match outcome(event) {
-                    Some(end) => end,
-                    // Every finished turn is captured first. When that failed, nothing was written.
-                    None => return,
+                    // Python captures every finished turn first. When that failed, it wrote nothing.
+                    (State::Review, _) if line.failed.is_some() => return,
+                    end => end,
                 },
             };
             rows.tool = None;
@@ -94,10 +94,10 @@ pub fn follow(rows: &mut Rows, line: &Line) {
     }
 }
 
-/// How a turn ended that was canceled or failed; `None` for one that finished.
-fn outcome(event: &Value) -> Option<(State, String)> {
+/// How a turn ended when it left nothing to hand off.
+fn outcome(event: &Value) -> (State, String) {
     match text(event, "terminationReason").unwrap_or_default() {
-        "USER_CANCELED" => Some((State::Ready, "Turn interrupted.".to_owned())),
+        "USER_CANCELED" => (State::Ready, "Turn interrupted.".to_owned()),
         reason @ ("ERROR"
         | "MAX_INVOCATIONS"
         | "MAX_FORCED_INVOCATIONS"
@@ -114,9 +114,9 @@ fn outcome(event: &Value) -> Option<(State, String)> {
             } else {
                 error.to_owned()
             };
-            Some((State::NeedsYou, detail))
+            (State::NeedsYou, detail)
         }
-        _ => None,
+        _ => (State::Review, "Antigravity finished its turn.".to_owned()),
     }
 }
 
