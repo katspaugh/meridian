@@ -2124,8 +2124,9 @@ class SessionHostProbeTests(unittest.TestCase):
         self.assertEqual(self.received, [self.HELLO])
 
     def test_an_answer_split_across_reads(self):
+        # A busy machine can take longer than the usual 0.1 s between the parts, and this is not about the limit.
         self.serve(b"meridian-", b"host 1\n", pause=0.02)
-        self.assertTrue(streams.answers_hello(self.path))
+        self.assertTrue(streams.answers_hello(self.path, timeout=5))
 
     def test_another_answer_is_not_the_host(self):
         for answer in (b"meridian-host 2\n", b"meridian-host 1", b"\n"):
