@@ -9,10 +9,11 @@
 //!
 //! Events of one terminal can be handled at the same time, such as those of parallel tool calls. Then a line's rows
 //! also hold what the others wrote. A value is explained, and only counted, when the reducer gives it for the event
-//! together with one that ran at the same time, in either order.
+//! together with one that ran at the same time, in either order. An event that failed in Python may have written a part,
+//! so what it left counts too.
 
 use meridian_proto::event::CUT;
-use meridian_proto::{Decision, Line, Provider, Rows, Skipped, State};
+use meridian_proto::{Line, Rows};
 use meridian_state::reduce;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -34,8 +35,6 @@ const FIELDS: [&str; 10] = [
 ];
 /// The first field of the subagent's row, which only a subagent's lines hold.
 const SUBAGENT: usize = 6;
-/// The first version whose Antigravity and OpenCode lines say why an event was skipped or hidden.
-const NOTED: u32 = 2;
 
 type Texts = [Option<String>; FIELDS.len()];
 type Hashes = [u64; FIELDS.len()];
@@ -128,6 +127,17 @@ impl Again {
         }
         made
     }
+
+    /// Whether this event failed in Python and left this text in the field. It may have written it before it failed.
+    fn left(&self, field: usize, text: &Option<String>, subagent: &Subagent) -> bool {
+        let after = self
+            .line
+            .after
+            .as_ref()
+            .filter(|_| self.line.failed.is_some());
+        after.is_some_and(|after| same(text, &texts(after)[field]))
+            && (field < SUBAGENT || self.subagent == *subagent)
+    }
 }
 
 /// A terminal's events by their start, with what it takes to find those that ran at the same time.
@@ -196,7 +206,9 @@ impl Timeline {
             let last = texts(&other.make(&ours, &event.subagent));
             let first = texts(&reduce(&other.make(before, &event.subagent), &event.line));
             let fits = |field: &usize| {
-                same(&after[*field], &last[*field]) || same(&after[*field], &first[*field])
+                same(&after[*field], &last[*field])
+                    || same(&after[*field], &first[*field])
+                    || other.left(*field, &after[*field], &event.subagent)
             };
             fields.extend(self.events[index].differs.iter().copied().filter(fits));
         }
@@ -221,57 +233,17 @@ impl Timeline {
             if let (Some(before), Some(known)) = (&event.line.before, &known.line.after) {
                 let before = texts(before);
                 for &other in others {
-                    let made =
-                        texts(&Again::read(&self.events[other]).make(known, &event.subagent));
-                    explained.extend(
-                        changed
-                            .iter()
-                            .copied()
-                            .filter(|&field| same(&before[field], &made[field])),
-                    );
+                    let other = Again::read(&self.events[other]);
+                    let made = texts(&other.make(known, &event.subagent));
+                    explained.extend(changed.iter().copied().filter(|&field| {
+                        same(&before[field], &made[field])
+                            || other.left(field, &before[field], &event.subagent)
+                    }));
                 }
             }
         }
         (changed, explained)
     }
-}
-
-/// Whether Python's rows are those of an event that was skipped, hidden by the trust question or sent back by a handoff
-/// rule. A line from before `NOTED` does not say so.
-fn fits_unsaid(line: &Line, before: &Rows, python: &Texts) -> bool {
-    let checking = Decision {
-        state: Some(State::Working),
-        detail: Some("Checking the project's handoff rules.".to_owned()),
-        output: None,
-    };
-    let cases = [
-        (Some(Skipped::Event), false, None),
-        (Some(Skipped::Turn), false, None),
-        (None, true, None),
-        (None, false, Some(&checking)),
-        (None, true, Some(&checking)),
-    ];
-    cases.into_iter().any(|(skipped, untrusted, decision)| {
-        let mut line = line.clone();
-        (line.skipped, line.untrusted) = (skipped, untrusted);
-        if let Some(decision) = decision {
-            if line.handoff.is_some()
-                || line
-                    .event
-                    .get("hookEventName")
-                    .and_then(|name| name.as_str())
-                    != Some("Stop")
-            {
-                return false;
-            }
-            line.decision = Some(decision.clone());
-        }
-        let ours = texts(&reduce(before, &line));
-        python
-            .iter()
-            .zip(&ours)
-            .all(|(python, ours)| same(python, ours))
-    })
 }
 
 #[derive(Default)]
@@ -280,8 +252,6 @@ struct Report {
     compared: usize,
     failed: usize,
     refused: usize,
-    /// Lines of an early version whose rows fit only if the event was skipped or hidden.
-    unsaid: usize,
     together: usize,
     explained: usize,
     unreadable: Vec<(usize, usize)>,
@@ -345,11 +315,6 @@ impl Report {
             differs = (0..FIELDS.len())
                 .filter(|&field| !same(&python[field], &ours[field]))
                 .collect();
-            let early = line.version < NOTED && line.provider != Provider::Claude;
-            if early && !differs.is_empty() && fits_unsaid(&line, before, &python) {
-                self.unsaid += 1;
-                differs.clear();
-            }
         }
         let agent = field("agent_id")
             .filter(|id| !id.is_empty())
@@ -421,8 +386,8 @@ impl Report {
             println!("{count:8} {provider:9} {name}");
         }
         println!(
-            "{} compared, {} failed in Python, {} refused by a gate, {} early ones that fit only if skipped or hidden",
-            self.compared, self.failed, self.refused, self.unsaid
+            "{} compared, {} failed in Python, {} refused by a gate",
+            self.compared, self.failed, self.refused
         );
         println!(
             "{} ran at the same time as another, which explains {} fields",

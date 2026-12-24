@@ -215,49 +215,62 @@ fn events_that_only_share_a_neighbour_do_not_explain_each_other() {
     assert!(!out.contains("neighbour.jsonl:2"), "{out}");
 }
 
-/// An Antigravity line from before the log said why an event was skipped.
-fn early(event: Value, before: Value, after: Value) -> Value {
-    let mut line = line(1.0, event, before, after);
-    (line["version"], line["provider"]) = (json!(1), json!("agy"));
-    line
+#[test]
+fn a_failed_event_explains_what_it_left() {
+    // Python failed after it had written a state that the reducer does not know of.
+    let odd = shown("Needs you", "Half done.");
+    let mut failed = prompt(5.0);
+    (failed["failed"], failed["after"]) = (
+        json!("OperationalError"),
+        json!({"activity": odd[0], "reason": null, "tool": null}),
+    );
+    let late = |time| {
+        let mut late = prompt(time);
+        late["after"] = failed["after"].clone();
+        late
+    };
+    let (code, out) = replay("failed-together", &[failed.clone(), late(5.5)]);
+    assert_eq!(code, 0, "{out}");
+    let mut found = prompt(5.5);
+    found["before"] = failed["after"].clone();
+    let first = line(
+        1.0,
+        json!({"hook_event_name": "SessionStart"}),
+        shown("Offline", "Gone."),
+        shown(READY.0, READY.1),
+    );
+    let (code, out) = replay("failed-before", &[first, failed.clone(), found]);
+    assert_eq!(code, 0, "{out}");
+    // One that had ended explains nothing.
+    let (code, out) = replay("failed-earlier", &[failed.clone(), late(9.0)]);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("failed-earlier.jsonl:2 t-1 UserPromptSubmit: state, detail\n"),
+        "{out}"
+    );
 }
 
 #[test]
-fn an_early_line_is_compared_as_far_as_it_can_be() {
-    let start = json!({"hookEventName": "SessionStart"});
-    let trust = "Antigravity asks whether to trust this folder. Answer in its terminal.";
-    let ready = shown("Ready", "Antigravity is ready for a prompt.");
-    let (code, out) = replay(
-        "early",
-        &[early(start.clone(), shown("Offline", "Gone."), ready)],
-    );
-    assert_eq!(code, 0, "{out}");
-    assert!(
-        out.contains("1 compared, ") && out.contains(", 0 early ones that fit only"),
-        "{out}"
-    );
-    // Skipped, or hidden by the trust question: the line does not say, and either fits.
-    for after in [shown("Offline", "Gone."), shown("Needs you", trust)] {
-        let (code, out) = replay(
-            "fits",
-            &[early(start.clone(), shown("Offline", "Gone."), after)],
-        );
-        assert_eq!(code, 0, "{out}");
-        assert!(out.contains(", 1 early ones that fit only"), "{out}");
-    }
-    let (code, out) = replay(
-        "early-wrong",
-        &[early(
-            start,
+fn every_provider_is_compared() {
+    for (provider, event) in [
+        ("agy", json!({"hookEventName": "SessionStart"})),
+        ("opencode", json!({"state": "Ready", "detail": "Idle."})),
+    ] {
+        let mut line = line(
+            1.0,
+            event,
             shown("Offline", "Gone."),
-            shown("Working", "Busy."),
-        )],
-    );
-    assert_eq!(code, 1);
-    assert!(
-        out.contains("early-wrong.jsonl:1 t-1 SessionStart: state, detail\n"),
-        "{out}"
-    );
+            shown("Offline", "Gone."),
+        );
+        line["provider"] = json!(provider);
+        let (code, out) = replay(provider, &[line]);
+        assert_eq!(code, 1);
+        assert!(
+            out.contains(": state, detail\n")
+                && out.contains("1 compared, 0 failed in Python, 0 refused by a gate\n"),
+            "{out}"
+        );
+    }
 }
 
 #[test]
@@ -276,7 +289,7 @@ fn what_cannot_be_compared_is_counted() {
     let (code, out) = replay("counted", &[failed, refused]);
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("0 compared, 1 failed in Python, 1 refused by a gate, "),
+        out.contains("0 compared, 1 failed in Python, 1 refused by a gate\n"),
         "{out}"
     );
     // Rows that are missing without a refusal are a fault of the log.
