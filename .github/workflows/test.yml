@@ -15,8 +15,8 @@ concurrency:
 
 jobs:
   python:
-    # macOS 27 with Xcode 27.0, as on the owner's Mac.
-    runs-on: xcode-27
+    # GitHub often has no macOS 27 runner for a quarter of an hour, and then cancels the job. Only swift needs one.
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, xcode-27]
+        os: [ubuntu-24.04, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
