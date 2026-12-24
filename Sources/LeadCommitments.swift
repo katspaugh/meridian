@@ -61,8 +61,8 @@ struct LeadRow: Identifiable {
     let asks: [ManagerAsk]
 
     var stream: String { commitment?.stream ?? asks.first?.stream ?? "" }
-    /// The prefixes keep a workstream called "ask-1" apart from question 1.
-    var id: String { commitment.map { "commitment-" + $0.id } ?? "ask-\(asks.first?.id ?? 0)" }
+    /// No workstream id has a colon, so a question without a commitment never shares a row's id.
+    var id: String { commitment?.id ?? "ask:\(asks.first?.id ?? 0)" }
 
     /// "PR 2771" when the commitment is about a pull request.
     var pullRequest: String? {
@@ -136,8 +136,35 @@ struct LeadGroups {
             .sorted { ($0.commitment?.updated ?? 0) > ($1.commitment?.updated ?? 0) }
     }
 
-    /// The workstreams under **Needs you**. The other parts say nothing about a task that waits for the owner.
-    var needsYouStreams: Set<String> { Set(needsYou.map(\.stream)) }
+    /// The workstreams whose row tells the owner to act. A row the owner merely took does not.
+    var ownerActs: Set<String> {
+        Set(needsYou.filter { !$0.asks.isEmpty || $0.commitment?.waitingOn == "owner" }.map(\.stream))
+    }
+}
+
+/// How a bot's panel shows its questions: in Lead's list, when the bridge keeps a ledger, and otherwise as cards.
+enum ManagerQuestions {
+    case list(LeadGroups), cards([ManagerAsk])
+
+    init(bot: String, state: ManagerState?, now: Date) {
+        let asks = state?.asks.filter { $0.bot == bot } ?? []
+        if bot == "manager", let commitments = state?.commitments {
+            self = .list(LeadGroups(commitments: commitments, asks: asks, now: now))
+        } else {
+            self = .cards(asks)
+        }
+    }
+
+    /// Blocked tasks that wait for the owner, except where a row or card already tells them to act.
+    func otherBlockers(in streams: [Stream]) -> [(stream: Stream, task: BeadsTask)] {
+        let covered = switch self {
+        case let .list(groups): groups.ownerActs
+        case let .cards(asks): Set(asks.map(\.stream))
+        }
+        return streams.filter { $0.state != "Done" && !covered.contains($0.id) }.flatMap { stream in
+            stream.tasks.filter { $0.needsOwner }.map { (stream: stream, task: $0) }
+        }
+    }
 }
 
 /// Lead's commitments beside Home Chat. A row with a question unfolds to its card; other rows open their workstream.

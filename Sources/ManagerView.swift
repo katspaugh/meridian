@@ -35,13 +35,8 @@ struct ManagerView: View {
     @State private var showsDone = false
 
     private var state: ManagerState? { store.state }
-    private var asks: [ManagerAsk] { state?.asks.filter { $0.bot == bot.id } ?? [] }
+    private var questions: ManagerQuestions { ManagerQuestions(bot: bot.id, state: state, now: Date()) }
     private var events: [ManagerEvent] { state?.events.filter { $0.bot == bot.id } ?? [] }
-    /// Lead's list, when the bridge keeps a ledger. Other bots show their questions as cards.
-    private var lead: LeadGroups? {
-        guard bot.id == "manager", let commitments = state?.commitments else { return nil }
-        return LeadGroups(commitments: commitments, asks: asks, now: Date())
-    }
     private var running: Bool { store.running.contains(bot.id) }
 
     private func stream(_ id: String) -> Stream? { streams.first { $0.id == id } }
@@ -107,13 +102,14 @@ struct ManagerView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     summary.padding(.horizontal, 4).padding(.bottom, 8)
-                    if let lead {
-                        LeadCommitmentsList(groups: lead, streams: streams, unfolded: $unfoldedRows, showsDone: $showsDone,
+                    switch questions {
+                    case let .list(groups):
+                        LeadCommitmentsList(groups: groups, streams: streams, unfolded: $unfoldedRows, showsDone: $showsDone,
                                             openStream: openStream,
                                             setHolder: { holder, stream in Task { await store.setHolder(holder, for: stream) } }) {
                             askCard($0, titled: false)
                         }
-                    } else {
+                    case let .cards(asks):
                         ForEach(asks) { askCard($0) }
                     }
                     if bot.id == "manager" { otherBlockers }
@@ -205,12 +201,8 @@ struct ManagerView: View {
         .card()
     }
 
-    /// Blocked tasks that wait for you to act, in workstreams without a card or a **Needs you** row above.
     @ViewBuilder private var otherBlockers: some View {
-        let covered = lead?.needsYouStreams ?? Set(asks.map(\.stream))
-        let blocked = streams.filter { $0.state != "Done" && !covered.contains($0.id) }.flatMap { stream in
-            stream.tasks.filter { $0.needsOwner }.map { (stream: stream, task: $0) }
-        }
+        let blocked = questions.otherBlockers(in: streams)
         if !blocked.isEmpty {
             DisclosureGroup(isExpanded: $otherBlockersExpanded) {
                 VStack(alignment: .leading, spacing: 2) {

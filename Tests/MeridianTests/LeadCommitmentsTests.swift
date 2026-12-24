@@ -164,9 +164,9 @@ private func groups(_ commitments: [String], asks: [String] = []) throws -> Lead
 }
 
 @Test func aWorkstreamNamedLikeAQuestionKeepsItsOwnRow() throws {
-    let rows = try groups([rowJSON("ask-1")], asks: [askJSON(2, "ask-1"), askJSON(1, "part")]).needsYou
+    let rows = try groups([rowJSON("ask-1")], asks: [askJSON(1, "part"), askJSON(2, "ask-1")]).needsYou
     #expect(rows.count == 2)
-    #expect(Set(rows.map(\.id)).count == 2, "Rows with one id would unfold together.")
+    #expect(rows.map(\.id) == ["ask:1", "ask-1"], "Rows with one id would unfold together.")
 }
 
 @Test func aRowWithoutAWorkstreamIsLeftOutButItsQuestionIsNot() throws {
@@ -177,11 +177,31 @@ private func groups(_ commitments: [String], asks: [String] = []) throws -> Lead
     #expect(groups.needsYou.first?.commitment == nil, "The menu has no workstream to hand over.")
 }
 
-/// ManagerView lists owner-blocked tasks outside these workstreams under "Other items blocked on you".
-@Test func onlyNeedsYouCoversAnOwnersBlockedTask() throws {
-    let groups = try groups([rowJSON("mine", waitingOn: "owner"), rowJSON("agent"), rowJSON("ci", waitingOn: "ci"),
-                             rowJSON("review", waitingOn: "reviewer"), rowJSON("closed", state: "done")], asks: [askJSON(1, "asked")])
-    #expect(groups.needsYouStreams == ["mine", "asked"])
+@Test func aRowHidesABlockedTaskOnlyWhenItTellsTheOwnerToAct() throws {
+    let commitments = [rowJSON("mine", waitingOn: "owner"), rowJSON("asked", waitingOn: "ci"), rowJSON("agent"),
+                       rowJSON("ci", waitingOn: "ci"), rowJSON("review", waitingOn: "reviewer"), rowJSON("taken", holder: "owner"),
+                       rowJSON("closed", waitingOn: "owner", state: "done")]
+    let ids = ["mine", "asked", "agent", "ci", "review", "taken", "closed", "unlisted"]
+    let streams = ids.map { stream($0, $0, blockedTask: "Choose a name") }
+    func shown(_ commitments: [String]?) throws -> [String] {
+        ManagerQuestions(bot: "manager", state: try managerState(commitments, asks: [askJSON(1, "asked")]), now: now)
+            .otherBlockers(in: streams).map(\.stream.id)
+    }
+    #expect(try shown(commitments) == ["agent", "ci", "review", "taken", "closed", "unlisted"])
+    #expect(try shown(nil) == ["mine", "agent", "ci", "review", "taken", "closed", "unlisted"], "As before the ledger.")
+}
+
+@Test func onlyLeadWithALedgerGetsTheList() throws {
+    let asks = [askJSON(1, "a"), askJSON(2, "a", bot: "scout")]
+    func questions(_ bot: String, _ commitments: [String]?) throws -> ManagerQuestions {
+        ManagerQuestions(bot: bot, state: try managerState(commitments, asks: asks), now: now)
+    }
+    guard case let .list(groups) = try questions("manager", [rowJSON("a")]) else { Issue.record("Lead has no list."); return }
+    #expect(groups.needsYou.map { $0.asks.map(\.id) } == [[1]])
+    for (bot, commitments, id) in [("manager", nil, 1), ("scout", [rowJSON("a")], 2), ("scout", nil, 2)] {
+        guard case let .cards(cards) = try questions(bot, commitments) else { Issue.record("\(bot) lost its cards."); continue }
+        #expect(cards.map(\.id) == [id])
+    }
 }
 
 @MainActor @Test func setHolderCallsTheBridgeReloadsAndShowsARefusal() async throws {
