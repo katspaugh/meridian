@@ -58,18 +58,12 @@ fn read_question(path: &Path, terminal: &str) -> rusqlite::Result<bool> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let db = Connection::open_with_flags(path, flags)?;
     db.busy_timeout(LOCK_WAIT)?;
-    let owner: Option<String> = db
-        .query_row(
-            "SELECT stream FROM workstream_terminals WHERE id=?",
-            [terminal],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let key = format!("question:{}", owner.as_deref().unwrap_or(terminal));
+    // One statement, so the owner and its mark come from the same state of the database.
     let marked = db
         .query_row(
-            "SELECT value FROM manager_settings WHERE key=?",
-            [key],
+            "SELECT value FROM manager_settings WHERE key = 'question:' ||
+             coalesce((SELECT stream FROM workstream_terminals WHERE id=?1), ?1)",
+            [terminal],
             |row| Ok(row.get_ref(0)? == ValueRef::Text(b"1")),
         )
         .optional()?;

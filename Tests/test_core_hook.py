@@ -57,7 +57,7 @@ def setUpModule():
 
 
 def call(tool, tool_input, name="PreToolUse", **fields):
-    return dict(fields, session_id="sid", hook_event_name=name, tool_name=tool, tool_input=tool_input)
+    return dict(dict(session_id="sid", hook_event_name=name, tool_name=tool, tool_input=tool_input), **fields)
 
 
 def bash(command, name="PreToolUse", **fields):
@@ -410,7 +410,9 @@ class ProgramTests(unittest.TestCase):
     def test_every_call_of_the_python_tests(self):
         cases = [(call(tool, value), mode) for tool, value in TOOLS for mode in ((), ("question",))]
         cases += [(bash(command), mode) for command in COMMANDS for mode in ((), ("question",))]
-        cases += [(bash(command, session_id="after-clear"), ()) for command in KEY_COMMANDS]
+        other = [(bash(command, name, session_id="after-clear"), mode) for name in GATED + ("PostToolUse",)
+                 for command in KEY_COMMANDS + ("make", "ls") for mode in ((), ("question",))]
+        cases += other
         cases += [(bash(command, name), ()) for command in KEY_COMMANDS for name in GATED]
         chance = Commands(random.Random(7))
         cases += [(bash(chance.next()), ("question",)) for _ in range(150)]
@@ -420,7 +422,7 @@ class ProgramTests(unittest.TestCase):
             self.addCleanup(signal.signal, number, signal.getsignal(number))
         with patch.object(streams, "ROOT", self.home), patch.object(manager, "review", return_value=manager.NOTHING):
             expected = [self.in_process(event, *mode) for event, mode in cases]
-        self.core(done())
+        core = self.core(done())
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda case: self.run_program(case[0], "t-1", *case[1]), cases))
         wrong = [(event, mode, answer, result.stdout) for (event, mode), answer, result in zip(cases, expected, results)
@@ -428,6 +430,10 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(wrong[:10], [], f"{len(wrong)} of {len(cases)} answers differ")
         answers = collections.Counter(json.dumps(answer)[:80] for answer in expected)
         self.assertEqual(len(answers), 3, answers)  # Nothing, deny and ask.
+        # A session other than the argument's: the gates answer as ever, and the core hears nothing.
+        self.assertEqual({event["session_id"] for event, _ in other}, {"after-clear"})
+        self.assertEqual(len({json.dumps(answer)[:80] for case, answer in zip(cases, expected) if case in other}), 3)
+        self.assertEqual({message["hook"]["event"]["session_id"] for _, message in core.messages}, {"sid"})
 
     def test_both_programs_side_by_side(self):
         self.core(lambda message: HELLO + b'{"python":true}\n')
@@ -504,16 +510,41 @@ class ProgramTests(unittest.TestCase):
             session_id="sid", hook_event_name="UserPromptSubmit", transcript_path="/t.jsonl")))
         self.assertEqual((self.stub_runs(), self.spooled()), ([], []))
 
-    def test_the_event_has_the_fields_of_the_event_log(self):
+    def test_the_event_is_what_the_event_log_keeps(self):
         core = self.core(done())
-        event = dict({name: name for name in streams.event_log.CLAUDE}, session_id="sid", tool_response="x", prompt="x")
-        for name in ("Stop", "PostToolUse", "PostToolUseFailure"):
-            self.run_program(dict(event, hook_event_name=name, last_assistant_message="x" * 100_000))
+        whole = dict({name: name for name in streams.event_log.CLAUDE}, session_id="sid", tool_response="x", prompt="x")
+        events = [dict(whole, hook_event_name="Stop", last_assistant_message="x" * 100_000)]
+        for value in ({"command": "x", "description": "Run it", "path": "/a/b.py", "other": 1}, {"file_path": "", "path": None},
+                      {"description": ""}, "text", None, [], *({"file_path": path} for path in (
+                          "b.py", "/a/b/", "/a/.", "..", "a/..", ".", "/", "//b", "a//b", ".env", "/caf\u00e9/\u00e9 x"))):
+            events += [call("Read", value), call("Read", value, "PostToolUse")]
+        for event in events:
+            self.assertEqual(self.run_program(event).returncode, 0)
         sent = [message["hook"]["event"] for _, message in core.messages]
-        self.assertEqual(set(sent[0]), set(streams.event_log.CLAUDE))
-        self.assertEqual(len(sent[0]["last_assistant_message"]), 100_000)
-        for item in sent[1:]:
-            self.assertEqual(set(item), set(streams.event_log.CLAUDE) - {"tool_input"})
+        for event, found in zip(events, sent):
+            self.assertEqual(found, streams.event_log.told(event, streams.event_log.CLAUDE))
+        self.assertEqual((len(sent), len(sent[0]["last_assistant_message"])), (len(events), 100_000))
+
+    def test_no_command_or_content_leaves_the_hook(self):
+        secret = "hunter2-secret"
+        inputs = [("Bash", {"command": f"TOKEN={secret} make", "description": "Build"}),
+                  ("Bash", {"command": f"security -s local.meridian.linear {secret}"}), ("Bash", secret),
+                  ("Write", {"file_path": f"/{secret}/a.py", "content": secret}),
+                  ("Edit", {"file_path": "/x/a.py", "old_string": secret, "new_string": secret}),
+                  ("mcp__x__send", {"body": {"text": secret}})]
+        core = self.core(done())
+        for tool, value in inputs:
+            for name in ("PreToolUse", "PermissionRequest", "PostToolUse"):
+                self.run_program(call(tool, value, name, tool_response=secret, prompt=secret), program=self.stubbed)
+        self.assertEqual(len(core.messages), len(inputs) * 3)
+        self.assertNotIn(secret, json.dumps([message for _, message in core.messages]))
+        core.close()
+        (self.home / "core.sock").unlink()
+        for tool, value in inputs:
+            self.run_program(call(tool, value, "SubagentStop", agent_id="a", prompt=secret), program=self.stubbed)
+        self.assertEqual(len(self.spooled()), len(inputs))
+        self.assertNotIn(secret, "".join(file.read_text() for file in self.spooled()))
+        self.assertEqual(self.stub_runs(), [])
 
     def test_python_answers_when_the_core_says_so(self):
         self.core(lambda message: HELLO + b'{"python":true}\n')

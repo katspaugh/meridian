@@ -19,7 +19,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -41,7 +41,7 @@ const HELD_WAIT: Duration = Duration::from_secs(1);
 const ANSWER_LIMIT: u64 = 16 * 1024 * 1024;
 /// The interpreter the app runs the bridge with.
 const PYTHON: &str = "/usr/bin/python3";
-/// What the reducer reads: `event_log.CLAUDE`.
+/// What the reducer reads: `event_log.CLAUDE`. Of `tool_input` only `told_input`.
 const FIELDS: &[&str] = &[
     "hook_event_name",
     "session_id",
@@ -277,6 +277,34 @@ fn id() -> String {
     )
 }
 
+/// What `event_log.told` keeps of a tool's input: what the terminal's "now" line is made of. Commands and file contents
+/// can hold passwords, and no state depends on them; an event that needs them goes to Python, which has the original.
+fn told_input(input: &Value) -> Value {
+    let mut kept = Map::new();
+    for name in ["file_path", "path"] {
+        if let Some(path) = input.get(name).and_then(Value::as_str)
+            && !path.is_empty()
+        {
+            kept.insert(name.into(), file_name(path).into());
+        }
+    }
+    if let Some(description) = input.get("description").and_then(Value::as_str)
+        && !description.is_empty()
+    {
+        kept.insert("description".into(), description.into());
+    }
+    Value::Object(kept)
+}
+
+/// Python's `Path(path).name`.
+fn file_name(path: &str) -> String {
+    match Path::new(path).components().next_back() {
+        Some(Component::Normal(name)) => name.to_string_lossy().into_owned(),
+        Some(Component::ParentDir) => "..".into(),
+        _ => String::new(),
+    }
+}
+
 fn message(
     id: &str,
     key: &str,
@@ -285,9 +313,8 @@ fn message(
     decision: Option<Decision>,
 ) -> Vec<u8> {
     event.retain(|name, _| FIELDS.contains(&name.as_str()));
-    let name = event.get("hook_event_name").and_then(Value::as_str);
-    if matches!(name, Some("PostToolUse" | "PostToolUseFailure")) {
-        event.remove("tool_input"); // Its PreToolUse event had it.
+    if let Some(input) = event.get_mut("tool_input") {
+        *input = told_input(input);
     }
     let line = Line {
         version: 1,

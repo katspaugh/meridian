@@ -2,12 +2,15 @@
 """Break one rule of `meridian hook` at a time and check that Tests/test_core_hook.py notices.
 
 Usage: core_gate_mutations.py [-j JOBS]    (a job is one cargo build and one test process; default 3)
-Each job works in its own copy of core/, Sources/ and Tests/ in a temporary folder. Exits 1 when a broken rule passes.
+Each job works in its own copy of core/, Sources/ and Tests/ in a temporary folder. The tests must pass there before
+anything is broken. A rule counts as noticed only when the run ends with failed assertions and no errors. Exits 1 when a
+broken rule is not noticed.
 """
 import argparse
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -67,7 +70,9 @@ MUTATIONS = [
     ("gates.rs", 'other => other,', '_ => None,', GATES),
     ("gates.rs", 'Err(Unknown::Failed) if call => Verdict::Hold(unjudged()),', 'Err(Unknown::Failed) if call => Verdict::Open,', GATES),
     ("gates.rs", 'Ok(true) if !call || question_allows(event)', 'Ok(true) if question_allows(event)', GATES),
-    ("home.rs", 'owner.as_deref().unwrap_or(terminal)', 'terminal', ["ProgramTests.test_a_question_is_found_without_the_wal_files_and_leaves_them"]),
+    ("home.rs", 'SELECT stream FROM workstream_terminals WHERE id=?1', 'SELECT NULL', ["ProgramTests.test_a_question_is_found_without_the_wal_files_and_leaves_them"]),
+    ("hook.rs", 'told_input(input)', 'input.clone()', ["ProgramTests.test_no_command_or_content_leaves_the_hook"]),
+    ("hook.rs", 'Some(Component::Normal(name)) => name.to_string_lossy().into_owned(),', 'Some(Component::Normal(_)) => path.into(),', ["ProgramTests.test_no_command_or_content_leaves_the_hook"]),
     ("hook.rs", '(!only_owner || only_adds_context(&output))', '(!only_owner || !only_adds_context(&Value::Null))', ["ProgramTests.test_a_held_call_is_the_owners_whatever_the_core_says"]),
     ("hook.rs", '_ if held => self.record(),', '_ if held => 0,', ["ProgramTests.test_a_held_call_is_recorded_without_a_core"]),
     ("hook.rs", "if line.pop() != Some(b'\\n') {", "if line.is_empty() {", ["ProgramTests.test_a_core_that_does_not_answer"]),
@@ -76,12 +81,29 @@ MUTATIONS = [
 ]
 
 
-def work(jobs, results, folder, cargo):
+def prepare(folder):
+    folder.mkdir()
     for part in ("core", "Sources", "Tests"):
         # A clone, so the build folder costs nothing and only meridian-cli is compiled again.
         subprocess.run(["cp", "-cR", str(ROOT / part), str(folder / part)], check=True)
+
+
+def run(folder, tests, cargo, *options):
     env = dict(os.environ, PATH=f"{Path(cargo).parent}:{os.environ['PATH']}", CARGO_INCREMENTAL="1")
     env.pop("CARGO_TARGET_DIR", None)
+    return subprocess.run(["/usr/bin/python3", "-m", "unittest", *options, *["test_core_hook." + test for test in tests]],
+                          cwd=folder / "Tests", env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def judge(done):
+    if not done.returncode:
+        return "passed"
+    if "could not compile" in done.stdout:
+        return "does not build"
+    return "noticed" if re.search(r"^FAILED \(failures=\d+\)$", done.stdout, re.M) else "error"
+
+
+def work(jobs, results, folder, cargo):
     while True:
         try:
             number, (name, old, new, tests) = jobs.get_nowait()
@@ -93,10 +115,11 @@ def work(jobs, results, folder, cargo):
         if source.count(old) == 1:
             path.write_text(source.replace(old, new))
             os.utime(path, (time.time() + number, time.time() + number))  # cargo compares times.
-            done = subprocess.run(["/usr/bin/python3", "-m", "unittest", "-f", *["test_core_hook." + test for test in tests]],
-                                  cwd=folder / "Tests", env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            done = run(folder, tests, cargo, "-f")
             path.write_text(source)
-            verdict = "passed" if not done.returncode else "does not build" if "could not compile" in done.stdout else "noticed"
+            verdict = judge(done)
+            if verdict == "error":
+                print(done.stdout[-1500:], flush=True)
         results[number] = verdict
         print(f"{verdict:14} {name}: {' '.join(old.split())[:70]}  ->  {' '.join(new.split())[:50]}", flush=True)
 
@@ -110,10 +133,18 @@ def main():
     for item in enumerate(MUTATIONS):
         jobs.put(item)
     with tempfile.TemporaryDirectory() as temp:
+        folders = [Path(temp) / str(number) for number in range(options.j)]
+        for folder in folders:
+            prepare(folder)
+        tests = sorted({test for *_, named in MUTATIONS for test in named})
+        unchanged = run(folders[0], tests, cargo)
+        print(unchanged.stdout[-400:].strip(), flush=True)
+        if unchanged.returncode or f"Ran {len(tests)} tests" not in unchanged.stdout or "skipped" in unchanged.stdout:
+            print("The tests do not pass unchanged, so nothing was broken on purpose.")
+            return True
+        print(f"The {len(tests)} named tests pass unchanged.", flush=True)
         threads = []
-        for number in range(options.j):
-            folder = Path(temp) / str(number)
-            folder.mkdir()
+        for folder in folders:
             threads.append(threading.Thread(target=work, args=(jobs, results, folder, cargo)))
             threads[-1].start()
         for thread in threads:
