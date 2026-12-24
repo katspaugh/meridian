@@ -195,7 +195,12 @@ fn state_of(server: &Server) -> Result<Vec<u8>> {
     w.u64(server.inode.1);
     w.u64(server.screen.cols() as u64);
     w.u64(server.screen.rows() as u64);
-    w.bytes(server.to_program.bytes());
+    // Input that waited in views for the program goes first in the new host's queue.
+    let mut to_program = server.to_program.bytes().to_vec();
+    for v in &server.views {
+        to_program.extend_from_slice(v.waiting.bytes());
+    }
+    w.bytes(&to_program);
     w.u64(server.views.len() as u64);
     for v in &server.views {
         w.i32(v.io.as_raw_fd());

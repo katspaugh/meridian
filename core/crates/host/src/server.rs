@@ -19,8 +19,8 @@ use std::{
 pub const VIEW_BUFFER: usize = 8 << 20;
 /// Input waiting for the program beyond this stops reading from views, so a paste waits in their sockets.
 const INPUT_BUFFER: usize = 64 << 10;
-/// Packets a view sent that wait for room in the program's input. Past this, that view is not read until it shrinks;
-/// the other views are read, so a view can attach while a paste waits for a program that stopped reading.
+/// Input from one view that waits for room in the program's input. Past this, that view is not read until the
+/// program takes some; the other views are read, and every view's hello, attach, detach and sizes are handled.
 const VIEW_BACKLOG: usize = 16 << 10;
 /// Scrollback is compressed after this long without output.
 const IDLE: Duration = Duration::from_secs(10);
@@ -80,6 +80,8 @@ pub struct View {
     pub io: UnixStream,
     pub state: State,
     pub input: Vec<u8>,
+    /// Input this view typed that waits, in order, for room in the program's input.
+    pub waiting: Queue,
     pub output: Queue,
     /// The view has closed its side; it is dropped once its packets are handled.
     pub closed: bool,
@@ -93,6 +95,7 @@ impl View {
             io,
             state,
             input: Vec::new(),
+            waiting: Queue::default(),
             output: Queue::default(),
             closed: false,
             replace_path: Vec::new(),
@@ -246,7 +249,7 @@ impl Server {
             let reading: Vec<bool> = self
                 .views
                 .iter()
-                .map(|v| v.input.len() < VIEW_BACKLOG)
+                .map(|v| v.waiting.len() < VIEW_BACKLOG)
                 .collect();
             for (v, &read) in self.views.iter().zip(&reading) {
                 let wants_out = !v.output.is_empty() || v.state == State::Behind;
@@ -262,7 +265,7 @@ impl Server {
             }
             // Input waiting in a view goes on as soon as the program's queue has room.
             let waiting = self.to_program.len() < INPUT_BUFFER
-                && self.views.iter().any(|v| v.input.len() >= packet::SIZE);
+                && self.views.iter().any(|v| !v.waiting.is_empty());
             let timeout = if waiting {
                 0
             } else if self.compressed {
@@ -307,14 +310,14 @@ impl Server {
                     self.read_view(i);
                 }
             }
-            self.handle_packets()?;
+            self.handle_packets();
+            self.take_waiting_input();
             if self.replace_request.is_some() {
                 // The views keep their place in the list: the request names one of them.
                 return Ok(End::Replace);
             }
             // A view that closed after a paste stays until the program has taken it.
-            self.views
-                .retain(|v| !v.closed || v.input.len() >= packet::SIZE);
+            self.views.retain(|v| !v.closed || !v.waiting.is_empty());
             self.write_views();
             self.write_program();
             if !self.compressed && self.last_output.elapsed() >= IDLE {
@@ -410,7 +413,20 @@ impl Server {
         }
     }
 
-    fn handle_packets(&mut self) -> Result<()> {
+    /// Input that waited in views goes to the program while it has room, oldest view first.
+    fn take_waiting_input(&mut self) {
+        for v in &mut self.views {
+            let room = INPUT_BUFFER.saturating_sub(self.to_program.len());
+            let n = room.min(v.waiting.len());
+            if n > 0 {
+                self.to_program.push(&v.waiting.bytes()[..n]);
+                v.waiting.take(n);
+            }
+        }
+    }
+
+    /// A screen error closes the view that asked, and never ends the program.
+    fn handle_packets(&mut self) {
         for i in 0..self.views.len() {
             let mut at = 0;
             while self.replace_request.is_none() && self.views[i].input.len() - at >= packet::SIZE {
@@ -419,10 +435,12 @@ impl Server {
                     .unwrap();
                 at += packet::SIZE;
                 match packet::parse(&p) {
-                    Packet::Input(_) if self.to_program.len() >= INPUT_BUFFER => {
-                        // The program is behind: this view's packets wait, in order, until it reads.
-                        at -= packet::SIZE;
-                        break;
+                    // The program is behind: this view's input waits; its other packets are handled.
+                    Packet::Input(bytes)
+                        if !self.views[i].waiting.is_empty()
+                            || self.to_program.len() >= INPUT_BUFFER =>
+                    {
+                        self.views[i].waiting.push(bytes)
                     }
                     Packet::Input(bytes) => self.to_program.push(bytes),
                     Packet::Attach => self.views[i].state = State::Waiting,
@@ -431,9 +449,16 @@ impl Server {
                         self.views[i].output.clear();
                     }
                     Packet::Winch(size) | Packet::Redraw(size) => {
-                        self.resize(size)?;
-                        if self.views[i].state == State::Waiting {
-                            self.send_screen(i, false)?;
+                        let shown = self.resize(size).and_then(|_| {
+                            if self.views[i].state == State::Waiting {
+                                self.send_screen(i, false)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        if shown.is_err() {
+                            self.views[i].close();
+                            break;
                         }
                     }
                     Packet::Hello => {
@@ -453,9 +478,13 @@ impl Server {
                     Packet::Other => {}
                 }
             }
-            self.views[i].input.drain(..at);
+            let v = &mut self.views[i];
+            if v.closed {
+                v.input.clear();
+            } else {
+                v.input.drain(..at);
+            }
         }
-        Ok(())
     }
 
     fn resize(&mut self, size: packet::Size) -> Result<()> {
@@ -513,8 +542,7 @@ impl Server {
                 }
             }
         }
-        self.views
-            .retain(|v| !v.closed || v.input.len() >= packet::SIZE);
+        self.views.retain(|v| !v.closed || !v.waiting.is_empty());
     }
 
     fn write_program(&mut self) {

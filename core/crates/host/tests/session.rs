@@ -191,7 +191,7 @@ fn a_view_attaches_while_a_paste_waits_for_a_program_that_does_not_read() {
     // The program reads nothing until the file go exists, then takes 512 KB.
     start(
         &dir,
-        "stty raw -echo; echo READY; while [ ! -e go ]; do sleep 0.05; done; head -c 524288 > pasted; echo PASTED; exec cat",
+        "stty raw -echo; echo READY; while [ ! -e go ]; do sleep 0.05; done; head -c 524288 > pasted; stty sane; echo PASTED; exec /bin/sh -i",
     );
     let mut first = View::attach(&dir, 80, 24);
     first.until("READY", 5);
@@ -216,11 +216,16 @@ fn a_view_attaches_while_a_paste_waits_for_a_program_that_does_not_read() {
     second.send(&size_packet(3, 80, 24));
     let took = second.until("READY", 5);
     assert!(took < Duration::from_secs(1), "the screen took {took:?}");
+    // A view that is not pasting changes the size meanwhile.
+    first.send(&size_packet(3, 100, 30));
+    first.pump(200);
     fs::write(dir.file("go"), b"").unwrap();
     writer.join().unwrap().unwrap();
     assert!(paste.wait().unwrap().success());
     second.until("PASTED", 30);
     assert_eq!(fs::read(dir.file("pasted")).unwrap().len(), 524288);
+    second.type_text(b"stty size\r");
+    second.until("30 100", 10);
 }
 
 #[test]
