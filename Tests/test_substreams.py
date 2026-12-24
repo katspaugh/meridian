@@ -1367,6 +1367,40 @@ class ReviewFourTests(PullCase):
         with self.assertRaisesRegex(ValueError, "CI on PR #12 has not reported yet"):
             substreams.merge(streams, self.epic, self.child)
 
+    def only_workflow(self, text):
+        """The sub-workstream's pull request, reviewed and without checks, in a repository with this one workflow."""
+        root = Path(self.child_meta["worktreeRoot"])
+        (root / ".github/workflows").mkdir(parents=True)
+        (root / ".github/workflows/pages.yml").write_text(text)
+        git(root, "add", ".github")
+        git(root, "commit", "-qm", "workflow")
+        self.open_pull()
+        self.pass_review()
+        self.state.write_text(json.dumps(dict(self.gh(), no_checks=["12"])))
+
+    def test_merge_does_not_wait_for_a_workflow_that_never_runs_on_it(self):
+        self.only_workflow("on:\n  push:\n    branches: [main]\n    paths:\n      - 'site/**'\n  workflow_dispatch:\n\njobs:\n")
+        self.poll()
+        self.assertEqual(self.kinds().count("ready"), 1)
+        self.assertTrue(substreams.merge(streams, self.epic, self.child).startswith("Merged."))
+
+    def test_which_workflows_may_check_a_pull_request(self):
+        never = ["on: workflow_dispatch", "on: [schedule, workflow_dispatch]  # by hand", "'on':\n  - workflow_call\n",
+                 "on:\n  schedule:\n    - cron: '0 0 * * *'\njobs:\n  pull_request:\n",
+                 "on:\n  push:\n    tags: ['v*']\n  release:\n    types: [published]\n",
+                 "on:\n  push:\n    branches:\n    - main  # the site\n    - \"release\"\n"]
+        may = ["", "name: no trigger", "on: push", "on: [push, pull_request]", "on: [push,\n  pull_request]", "on: {push: {branches: [main]}}",
+               "on:\n  pull_request:\n    branches: [main]\n", "on:\n  - push\n", "on:\n  push:\n", "on:\n  push:\n    paths: ['a']\n",
+               "on:\n  push: {branches: [main]}\n", "on:\n  push:\n    branches: ['**']\n", "on:\n  push:\n    branches: [main, meridian/x]\n",
+               "on:\n  push:\n    branches: [main,\n      meridian/x]\n", "on:\n  push:\n    branches: *shared\n",
+               "on:\n  push:\n    branches-ignore: [main]\n    tags: [v1]\n", "on:\n  push:\n    tags: [v1]\n    branches:\n",
+               "on:\n  workflow_dispatch:\n  merge_group:\n", "on:\n  workflow_dispatch:\non:\n  push:\n", "on:\n  <<: *shared\n",
+               "on:\n  push:\n    'branches': ['**']\n    tags: [v1]\n"]
+        for expected, texts in ((False, never), (True, may)):
+            for text in texts:
+                with self.subTest(text):
+                    self.assertIs(substreams.may_check(text, "meridian/x"), expected)
+
     def test_ready_notice_once_reviewed_pr_turns_green(self):
         self.open_pull()
         self.pass_review()

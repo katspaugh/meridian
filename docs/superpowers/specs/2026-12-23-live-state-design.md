@@ -95,8 +95,8 @@ The comparison opens clones, whose Dolt backup setting still points at the live 
 
 New bridge action `watch`, a long-lived child of the app.
 
-- Twice a second it checks cheap signals: the Beads signature, SQLite's `PRAGMA data_version`, the names in the terminal socket folder. When one changed, or 10 s passed, it builds the rows once and derives the manager state from the same rows.
-- It writes one JSON object per line to stdout: `{"type":"snapshot","version":1,"streams":[…],"manager":{…}}` when the content changed, and `{"type":"alive"}` at least every 10 s. Errors are `{"type":"error","message":…}`, and it keeps going.
+- Twice a second it checks cheap signals: the Beads signature, SQLite's `PRAGMA data_version`, the names in the terminal socket folder. When one changed, or 10 s passed (30 s while no terminal works), it builds the rows once and derives the manager state from the same rows.
+- It writes one JSON object per line to stdout: `{"type":"snapshot","version":1,"order":[…],"streams":[…],"manager":{…}}` when the content changed. `order` has the ID of every row and `streams` only the rows that changed, because all rows together are more than 10 MB, and `{"type":"alive"}` at least every 10 s. Errors are `{"type":"error","message":…}`, and it keeps going.
 - It exits when stdin closes, so it never outlives the app, including after a crash or an update.
 - `streams()` must write only real differences. Otherwise each refresh changes `data_version` and triggers the next one. The 60-second freshness of blocker reminders moves to one timestamp that `watch` renews every 20 s.
 - In the app, `SnapshotFeed` owns the process, applies snapshots to `Store` and `ManagerStore`, and restarts it after an exit or 30 s of silence, with 1, 2, 4… up to 30 s between attempts. While it is down the app refreshes with `list` and `manager-state` as today.

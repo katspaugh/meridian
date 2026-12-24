@@ -524,7 +524,7 @@ def merge(bridge, parent, stream, checked=""):
         raise ValueError(f"PR #{number} is not the code its reviewers passed, and it gets no second review. Read its "
                          f"findings and changes in {root}, then merge it with "
                          f"{command(bridge, 'substream-merge', parent)} {stream} {head}.")
-    green = checks_green(root, number)
+    green = checks_green(root, number, meta["worktreeBranch"])
     if green is None:
         raise ValueError(f"CI on PR #{number} has not reported yet. Meridian tells you when it is green.")
     if not green:
@@ -928,25 +928,81 @@ def notify_ready(bridge, stream, parent, meta, pull):
         kind = "ready-changed"
     else:
         kind = "ready-unfixed" if review[3] else "ready"  # Findings are delivered only when changes were requested.
-    if checks_green(meta["worktreeRoot"], str(pull["number"])) is not True:
+    if checks_green(meta["worktreeRoot"], str(pull["number"]), meta["worktreeBranch"]) is not True:
         return
     with bridge.database() as db:
         if once(db, key):
             queue(db, parent, stream, "ready", pull_text(kind, pull["url"], command(bridge, "substream-merge", parent)))
 
 
-def checks_green(root, number):
+def checks_green(root, number, branch):
     """True when every check passed, False when one failed or is pending, None when none reported.
 
     All checks, not only required ones: a sub-workstream's base branch is rarely protected. No checks
-    counts as green only in a repository without GitHub Actions workflows, where none will ever come."""
+    counts as green only when no GitHub Actions workflow can run for the branch, so none will ever come."""
     proc = gh(root, "pr", "checks", number, check=False)
     if not proc.returncode:
         return True
     if "no checks reported" in (proc.stdout + proc.stderr).lower():
-        workflows = Path(root) / ".github" / "workflows"
-        return None if workflows.is_dir() and any(workflows.glob("*.y*ml")) else True
+        files = (Path(root) / ".github/workflows").glob("*.y*ml")
+        return None if any(may_check(file.read_text(errors="replace"), branch) for file in files) else True
     return False
+
+
+# Workflow events that never report on a pull request's commit.
+UNRELATED = {"workflow_dispatch", "repository_dispatch", "workflow_call", "schedule", "release"}
+
+
+def may_check(text, branch):
+    """Whether this workflow file may run for a pull request from `branch`.
+
+    macOS Python has no YAML parser, so this reads only the usual ways to write triggers. Anything else may run:
+    a merge that waits is better than one before its checks."""
+    lines = [re.sub(r"(^|\s)#.*", "", line).rstrip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    starts = [i for i, line in enumerate(lines) if re.match(r"""["']?on["']?\s*:""", line)]
+    if len(starts) != 1:
+        return True
+    inline = lines[starts[0]].split(":", 1)[1].strip()
+    if inline:
+        return not re.fullmatch(r"\w+|\[[\w\s,]+\]", inline) or bool(set(re.findall(r"\w+", inline)) - UNRELATED)
+    events = entries(lines[starts[0] + 1:])
+    return not events or any(name not in UNRELATED and not (name == "push" and value == "" and skips(body, branch))
+                             for name, value, body in events)
+
+
+def entries(lines):
+    """The (key, inline value, deeper lines) of the YAML block that `lines` starts with. A list item is a key too."""
+    found, indent = [], None
+    for line in lines:
+        item = line.strip()
+        depth = len(line) - len(line.lstrip()) + item.startswith("- ")  # A list may stand level with its key.
+        indent = depth if indent is None else indent
+        if not depth or depth < indent:
+            break
+        if depth > indent:
+            found[-1][2].append(line)
+        else:
+            key, _, value = re.sub(r"^- +", "", item).partition(":")
+            found.append((key, value.strip(), []))
+    return found
+
+
+FILTERS = {"branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"}
+
+
+def skips(body, branch):
+    """Whether the filters of a push trigger leave out pushes to `branch`."""
+    filters = {key: (value, rest) for key, value, rest in entries(body)}
+    if set(filters) - FILTERS or "branches-ignore" in filters:
+        return False
+    if "branches" not in filters:
+        return bool({"tags", "tags-ignore"} & set(filters))  # With only tag filters, no push to a branch runs it.
+    value, rest = filters["branches"]
+    if value and (rest or not re.fullmatch(r"\[.*\]", value)):
+        return False
+    names = [name.strip().strip("'\"") for name in (value[1:-1].split(",") if value else [key for key, _, _ in entries(rest)])]
+    return bool(names) and all(re.fullmatch(r"[\w./-]+", name) and name != branch for name in names)
 
 
 SEPARATOR = set(";&|()\n")

@@ -67,12 +67,16 @@ def initialize(db):
     if "triggers" not in {row[1] for row in db.execute("PRAGMA table_info(retro_proposals)")}:
         try:
             db.execute("ALTER TABLE retro_proposals ADD COLUMN triggers TEXT")
-        except sqlite3.OperationalError:
-            pass  # Another bridge added it first.
+        except sqlite3.OperationalError as error:
+            if "duplicate column" not in str(error):
+                raise  # Only another bridge adding it first is expected.
     db.execute("CREATE TABLE IF NOT EXISTS retro_assessed (review INTEGER PRIMARY KEY, time REAL)")
 
 
-def observe_blockers(db, stream, children, now):
+LAST_SEEN_STEP = 600
+
+
+def observe_blockers(db, stream, children, now, step=0):
     """Beads forgets a blocker when the agent resumes, so keep every reason Meridian has seen."""
     for child in children:
         meta = child.get("metadata") or {}
@@ -81,9 +85,13 @@ def observe_blockers(db, stream, children, now):
             continue
         action = meta.get("unblock_action")
         action = action if isinstance(action, str) else ""
+        # A refresh that changes nothing must write nothing, so last_seen moves in `step`s, LAST_SEEN_STEP, in either
+        # direction so a clock set back recovers. A blocker seen less than that before a retro was already in it.
         db.execute("""INSERT INTO blocker_history VALUES (?,?,?,?,?,?)
-                      ON CONFLICT(stream,task,reason) DO UPDATE SET action=excluded.action, last_seen=excluded.last_seen""",
-                   (stream, str(child.get("id") or ""), reason.strip(), action.strip(), now, now))
+                      ON CONFLICT(stream,task,reason) DO UPDATE SET action=excluded.action, last_seen=excluded.last_seen
+                      WHERE blocker_history.action IS NOT excluded.action
+                         OR NOT excluded.last_seen - blocker_history.last_seen BETWEEN -? AND ?""",
+                   (stream, str(child.get("id") or ""), reason.strip(), action.strip(), now, now, step, step))
 
 
 def blockers_since(db, since):

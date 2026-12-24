@@ -207,7 +207,7 @@ private func groups(_ commitments: [String], asks: [String] = []) throws -> Lead
 @MainActor @Test func setHolderCallsTheBridgeReloadsAndShowsARefusal() async throws {
     var calls = [[String]]()
     var refuse = false
-    let store = ManagerStore(bridge: { args in
+    let store = ManagerStore(run: { args in
         calls.append(args)
         if args[0] == "manager-state" { return Data(managerStateJSON([rowJSON("mx-1", holder: "owner")]).utf8) }
         if refuse { throw NSError(domain: "Meridian", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unknown command."]) }
@@ -319,7 +319,7 @@ func panelDrawsTheListAndTheCardsItReplaces() throws {
 
     func draw(_ name: String, _ commitments: [String]? = nil, asks: [String], bot: String = "manager",
               _ appearance: NSAppearance.Name = .aqua, clicking point: NSPoint? = nil, opens: [String] = []) throws -> Data {
-        let store = ManagerStore(bridge: { _ in throw CancellationError() })
+        let store = ManagerStore(run: { _ in throw CancellationError() })
         store.state = try managerState(commitments, asks: asks, briefing: briefing)
         var opened = [String]()
         let panel = Panel(store, bot: bot, streams: streams, appearance: appearance) { opened.append($0.id) }
@@ -366,7 +366,7 @@ func rowMenuHandsOverThroughTheRealBridge() async throws {
         streams.main(*sys.argv[1:])
         """
     let path = sources.path
-    let store = ManagerStore(bridge: { args in
+    let store = ManagerStore(run: { args in
         guard ["manager-state", "lead-holder"].contains(args[0]) else { throw CancellationError() }
         return try await Task.detached {
             let process = Process(), output = Pipe()

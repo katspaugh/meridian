@@ -1,0 +1,8 @@
+[package]
+name = "meridian-host-spike"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2.192"
+libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "2ebb50de", features = ["vendored"] }

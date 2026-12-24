@@ -441,9 +441,13 @@ def watch_comments(bridge):
         return store.watch_preference(db, "scout", bridge.ROOT)
 
 
-def state(bridge):
+def state(bridge, rows=None):
+    """What the app shows of the bots. `rows` are the sidebar's, when the caller has just built them, as `watch` has.
+
+    A sweep is due only once _confirmed() has looked under bridge.lock, wherever the rows came from."""
     import substreams
-    rows = bridge.streams()  # Without bridge.lock, like list: the app asks every few seconds.
+    if rows is None:
+        rows = bridge.streams()  # Without bridge.lock, like list: the app asks every few seconds.
     # Signatures match what sweep() stores: sub-workstreams folded into their parents.
     folded = substreams.managed(rows)
     due = signature(folded)
