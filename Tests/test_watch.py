@@ -379,6 +379,7 @@ time.sleep(600)
                 while not (self.root / "activity.sqlite").exists() and time.monotonic() < deadline:
                     time.sleep(0.1)
                 time.sleep(1)
+                self.assertTrue(alive(child), "watch was not running")
                 parent.kill()
                 parent.wait()
                 killed = time.monotonic()
