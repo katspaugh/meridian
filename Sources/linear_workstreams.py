@@ -14,6 +14,7 @@ from urllib.request import HTTPRedirectHandler, build_opener, Request
 
 from generated_states import State
 import beads
+import event_log
 import manager_store
 import worktree_setup
 
@@ -210,7 +211,7 @@ def remember_stopped_question(db, terminal, session, detail):
                   ORDER BY id DESC LIMIT 1""", (session, detail, terminal))
 
 
-def poll_reply(db, api, stream, ask):
+def poll_reply(bridge, db, api, stream, ask):
     row = db.execute("""SELECT q.comment FROM linear_questions q JOIN manager_asks a ON a.id=q.ask
                         WHERE q.ask=? AND a.stream=? AND a.status='open' AND q.reply IS NULL
                         AND q.url IS NOT NULL""", (ask, stream)).fetchone()
@@ -221,23 +222,27 @@ def poll_reply(db, api, stream, ask):
         return
     answer = nodes[0]
     reply = f"{answer['user']['name']}: {answer['body']}"
-    # Recheck after the HTTP request. A local dismissal or another poll may have won.
-    updated = db.execute("""UPDATE linear_questions SET reply=? WHERE ask=? AND reply IS NULL
-                            AND EXISTS(SELECT 1 FROM manager_asks WHERE id=? AND status='open')""",
-                         (reply, ask, ask)).rowcount
-    if updated:
-        terminal, summary = db.execute("SELECT terminal,summary FROM manager_asks WHERE id=?", (ask,)).fetchone()
-        manager_store.record_event(db, stream, terminal, "linear", "reply", summary, {"message": reply})
-        # The reply is available to the agent and inspector, including after a restart.
-        manager_store.resolve_asks(db, ask_id=int(ask))
-        db.execute(f"""UPDATE activity SET state='{State.REVIEW}',detail='Linear reply received.'
-                      WHERE id=? AND state='{State.NEEDS_YOU}' AND EXISTS (
-                      SELECT 1 FROM linear_stopped_questions WHERE ask=?
-                      AND session=activity.session AND detail=activity.detail)""", (terminal, ask))
-        session = db.execute("SELECT session FROM activity WHERE id=?", (terminal,)).fetchone()
-        if session and session[0]:
-            db.execute("UPDATE linear_questions SET received=?,session=?,pending=1 WHERE ask=?",
-                       (time.time(), session[0], ask))
+    asked = db.execute("SELECT terminal,summary FROM manager_asks WHERE id=?", (ask,)).fetchone()
+    if not asked:
+        return
+    terminal, summary = asked
+    with event_log.change(bridge, "linear-reply", terminal, db=db):
+        # Recheck after the HTTP request. A local dismissal or another poll may have won.
+        updated = db.execute("""UPDATE linear_questions SET reply=? WHERE ask=? AND reply IS NULL
+                                AND EXISTS(SELECT 1 FROM manager_asks WHERE id=? AND status='open')""",
+                             (reply, ask, ask)).rowcount
+        if updated:
+            manager_store.record_event(db, stream, terminal, "linear", "reply", summary, {"message": reply})
+            # The reply is available to the agent and inspector, including after a restart.
+            manager_store.resolve_asks(db, ask_id=int(ask))
+            db.execute(f"""UPDATE activity SET state='{State.REVIEW}',detail='Linear reply received.'
+                          WHERE id=? AND state='{State.NEEDS_YOU}' AND EXISTS (
+                          SELECT 1 FROM linear_stopped_questions WHERE ask=?
+                          AND session=activity.session AND detail=activity.detail)""", (terminal, ask))
+            session = db.execute("SELECT session FROM activity WHERE id=?", (terminal,)).fetchone()
+            if session and session[0]:
+                db.execute("UPDATE linear_questions SET received=?,session=?,pending=1 WHERE ask=?",
+                           (time.time(), session[0], ask))
 
 
 def deliver(bridge, db, stream, ask):
@@ -365,7 +370,7 @@ def command(bridge, action, args, api, *, start=False):
         elif action == "linear-ask":
             ask_linear(db, api, stream, int(args[1]))
         elif action == "linear-poll":
-            poll_reply(db, api, stream, int(args[1]))
+            poll_reply(bridge, db, api, stream, int(args[1]))
             db.commit()
             deliver(bridge, db, stream, int(args[1]))
         elif action == "linear-deliver":

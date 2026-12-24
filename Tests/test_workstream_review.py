@@ -698,10 +698,10 @@ class ReviewerTests(unittest.TestCase):
         client.call.side_effect = rpc
         cache = {}
         with bridge.database() as db:
-            previous = codex_session.observe(client, db, self.owner, None, cache, bridge.capture_handoff)
+            previous = codex_session.observe(client, db, self.owner, None, cache, bridge.capture_handoff, bridge=None)
             active = False
             for _ in range(2):
-                codex_session.observe(client, db, self.owner, previous, cache, bridge.capture_handoff)
+                codex_session.observe(client, db, self.owner, previous, cache, bridge.capture_handoff, bridge=None)
             self.assertEqual(db.execute("SELECT session FROM workstream_reviews").fetchall(), [("thread",)])
             self.assertEqual(db.execute("SELECT detail FROM activity WHERE id=?", (self.owner,)).fetchone()[0], "Done.")
 

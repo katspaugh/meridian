@@ -11,6 +11,7 @@ import subprocess
 import time
 
 import activity_schema
+import event_log
 from generated_states import Reason, State
 import manager_store
 import pipeline_tracker as tracker
@@ -154,7 +155,7 @@ def observe_prompts(db, key, path, cache):
         return
 
 
-def observe(client, db, key, previous, cache, capture_handoff=None, turn_started=None):
+def observe(client, db, key, previous, cache, capture_handoff=None, turn_started=None, *, bridge):
     ids = []
     cursor = None
     while True:
@@ -174,6 +175,7 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
         new_turn = False
         if not parent:
             observe_prompts(db, key, thread.get("path"), cache)
+            db.commit()  # Hooks wait for the write lock, and the calls to Codex below take a while.
         if thread["status"]["type"] == "active":
             idle = cache.pop(identity, None)
             cache.pop(("handoff", identity), None)
@@ -189,8 +191,8 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
                     raise
                 # A brand new, empty thread cannot be resumed after exit.
                 if not parent:
-                    db.execute(f"UPDATE activity SET state='{State.READY}',detail='Codex is ready for a prompt.' WHERE id=?", (key,))
-                    db.commit()
+                    with event_log.change(bridge, "codex", key, db=db):
+                        db.execute(f"UPDATE activity SET state='{State.READY}',detail='Codex is ready for a prompt.' WHERE id=?", (key,))
                 seen.add(identity)
                 continue
             summary = next(iter(page["data"]), {})
@@ -206,8 +208,8 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
             receipt = cache.get(("handoff", identity))
             if new_turn and identity in seen:
                 # The provider thread ID also identifies the implementation session in the handoff.
-                db.execute("UPDATE activity SET session=? WHERE id=?", (identity, key))
-                db.commit()
+                with event_log.change(bridge, "codex", key, db=db):
+                    db.execute("UPDATE activity SET session=? WHERE id=?", (identity, key))
                 receipt = (latest["id"], capture_handoff(key, identity, detail))
                 cache[("handoff", identity)] = receipt
             if receipt and receipt[0] == latest["id"]:
@@ -218,10 +220,11 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
                        (key,identity,title,thread.get("agentRole") or "Subagent",State.FINISHED if state==State.REVIEW else state))
         else:
             previous = identity
-            db.execute("UPDATE activity SET session=?,state=?,detail=? WHERE id=?", (identity,state,detail,key))
-            if state == State.NEEDS_YOU and not thread["status"].get("activeFlags") and failed(thread, latest):
-                db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
-                activity_schema.remember_reason(db, key, detail, Reason.ERROR)
+            with event_log.change(bridge, "codex", key, db=db):
+                db.execute("UPDATE activity SET session=?,state=?,detail=? WHERE id=?", (identity,state,detail,key))
+                if state == State.NEEDS_YOU and not thread["status"].get("activeFlags") and failed(thread, latest):
+                    db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
+                    activity_schema.remember_reason(db, key, detail, Reason.ERROR)
         if new_turn and latest:
             for item in latest["items"]:
                 if item["type"] == "agentMessage":
@@ -263,7 +266,7 @@ def tui_command(path, previous, prompt, read_only=False):
 
 
 def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=False, prompt=None,
-        turn_started=None):
+        turn_started=None, bridge):
     path = endpoint(directory,key)
     started = time.time()
     path.unlink(missing_ok=True)
@@ -300,12 +303,12 @@ def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=Fal
                 try:
                     with contextlib.closing(Client(path)) as client:
                         while tui.poll() is None:
-                            previous = observe(client,db,key,previous,cache,capture_handoff,turn_started)
+                            previous = observe(client,db,key,previous,cache,capture_handoff,turn_started,bridge=bridge)
                             time.sleep(1)
                 except (OSError, ValueError, EOFError, struct.error) as error:
-                    db.execute(f"UPDATE activity SET detail=? WHERE id=? AND state='{State.READY}'",
-                               ("Waiting for Codex session: "+str(error),key))
-                    db.commit()
+                    with event_log.change(bridge, "codex", key, db=db):
+                        db.execute(f"UPDATE activity SET detail=? WHERE id=? AND state='{State.READY}'",
+                                   ("Waiting for Codex session: "+str(error),key))
                     time.sleep(.5)
         finally:
             if tui.poll() is None:

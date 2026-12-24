@@ -440,7 +440,7 @@ class BoundaryTests(Case):
         cache = {"started": 0}
         with streams.database() as db:
             observe = lambda: codex_session.observe(Client(), db, self.stream, "s", cache, None,
-                                                    lambda key: checkpoints.boundary(streams, key))
+                                                    lambda key: checkpoints.boundary(streams, key), bridge=None)
             observe()
             self.assertEqual(self.rows(), [])
             (self.work / "a.txt").write_text("owner edit\n")

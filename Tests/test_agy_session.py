@@ -240,7 +240,7 @@ class HookEventTests(unittest.TestCase):
                                    content="<SYSTEM_MESSAGE>\n" + text + "\n</SYSTEM_MESSAGE>")) + "\n"
         def watch():
             with streams.database() as db:
-                agy_session.watch(db, "mx-agy", "launch-1", None, 0, None)
+                agy_session.watch(db, "mx-agy", "launch-1", None, 0, None, bridge=None)
             return self.activity()[1:3]
         lines = guidance(0) + step("USER_INPUT", "one", index=1) + "\n"
         # Esc in turn 1, the next prompt right away, and agy writing turn 1's canceled step only afterwards.
@@ -299,13 +299,13 @@ class HookEventTests(unittest.TestCase):
                 launch = db.execute("SELECT launch FROM agy_terminals").fetchone()[0]
                 # Trusted while the turn still runs: the supervisor shows what it is doing.
                 with patch.object(streams.agy_session, "trusted", return_value=True):
-                    streams.agy_session.watch(db, "mx-agy", launch, None, 0, None)
+                    streams.agy_session.watch(db, "mx-agy", launch, None, 0, None, bridge=None)
                 self.assertEqual(db.execute("SELECT state,detail FROM activity").fetchone(), ("Working", "Antigravity: Running a command"))
             with patch.object(streams, "capture_handoff", side_effect=lambda key, session, detail, current: ("Review", detail)):
                 streams.agy_event(self.event("Stop", terminationReason="NO_TOOL_CALL"))
             self.assertEqual(self.activity()[1:3], ("Needs you", streams.agy_session.TRUST))
         with streams.database() as db:
-            streams.agy_session.watch(db, "mx-agy", launch, None, 0, None)
+            streams.agy_session.watch(db, "mx-agy", launch, None, 0, None, bridge=None)
         self.assertEqual(self.activity()[1:3], ("Review", "Fixed the bug."))
 
     def test_a_terminal_started_before_folders_were_recorded_keeps_working(self):
@@ -572,20 +572,20 @@ class WatchTests(unittest.TestCase):
 
     def test_without_a_log_a_cancel_in_the_transcript_counts_once(self):
         self.transcript.write_text(self.turn(1, 1) + self.canceled(3))
-        offset, seen = agy_session.watch(self.db, "t", "launch", None, 0, None)
+        offset, seen = agy_session.watch(self.db, "t", "launch", None, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
         # The next turn starts before agy writes its marker: the canceled step is still last.
         self.next_turn()
-        offset, seen = agy_session.watch(self.db, "t", "launch", None, offset, seen)
+        offset, seen = agy_session.watch(self.db, "t", "launch", None, offset, seen, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
 
     def test_while_agys_log_cannot_be_read_a_cancel_in_the_transcript_counts_once(self):
         self.log.unlink()
         self.transcript.write_text(self.turn(1, 1) + self.canceled(3))
-        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
         self.next_turn()
-        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
 
     def late_cancel_from_turn_one(self, gap):
@@ -593,20 +593,20 @@ class WatchTests(unittest.TestCase):
         after turn 2 started: whatever the clock says, the step belongs to turn 1."""
         self.log.unlink()
         self.transcript.write_text(self.turn(1, 1))
-        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         # Turn 2 starts 0.95 s into a second; agy dates turn 1's canceled step `gap` seconds earlier, to the second.
         start = int(self.started) + 0.95
         self.db.execute("UPDATE agy_terminals SET turns=2,started=? WHERE id='t'", (start,))
         with self.transcript.open("a") as file:
             file.write(self.canceled(3, start - gap))
         os.utime(self.transcript, ns=(time.time_ns(), time.time_ns() + 1_000_000))
-        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
         # Then agy writes turn 2's marker and prompt: still no cancel in turn 2.
         with self.transcript.open("a") as file:
             file.write(self.turn(2, 4))
         os.utime(self.transcript, ns=(time.time_ns(), time.time_ns() + 2_000_000))
-        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
 
     def test_without_a_log_a_late_written_cancel_from_the_turn_before_leaves_this_turn_alone(self):
@@ -622,7 +622,7 @@ class WatchTests(unittest.TestCase):
         self.log.unlink()
         self.db.execute("UPDATE agy_terminals SET turns=2 WHERE id='t'")
         self.transcript.write_text(self.turn(1, 1) + self.canceled(3) + self.turn(2, 4) + self.canceled(6))
-        agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
 
     def test_without_a_log_a_resumed_conversation_ending_in_an_old_cancel_keeps_working(self):
@@ -630,26 +630,26 @@ class WatchTests(unittest.TestCase):
         self.log.unlink()
         old = injected(agy_session.turn_marker("earlier-launch", 1), 1) + "\n" + self.canceled(2)
         self.transcript.write_text(old)
-        agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
 
     def test_with_a_readable_log_only_a_logged_cancel_ends_the_turn(self):
         # The canceled step in the transcript is dated in this turn, but agy's log, which records every cancel, has
         # none yet; the log decides.
         self.transcript.write_text(self.turn(1, 1) + self.canceled(3))
-        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
         self.log.write_text(self.line(self.started + 2))
-        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen, bridge=None)
         self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
 
     def test_a_cancel_in_the_log_counts_once(self):
         self.transcript.write_text(step("USER_INPUT", "go") + "\n")
         self.log.write_text(self.line(self.started + 2))
-        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
         self.state("Working")
-        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
 
     def test_a_cancel_read_after_the_next_turn_started_leaves_that_turn_alone(self):
@@ -659,18 +659,18 @@ class WatchTests(unittest.TestCase):
         self.transcript.write_text(step("USER_INPUT", "go") + "\n" + step("GENERIC", status="CANCELED") + "\n")
         with self.db:
             self.db.execute("INSERT INTO manager_tools VALUES ('t','conv','Running tests',1)")
-        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None)
-        agy_session.watch(self.db, "t", "launch", self.log, offset, seen)
+        offset, seen = agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
+        agy_session.watch(self.db, "t", "launch", self.log, offset, seen, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
         self.assertEqual(self.db.execute("SELECT count(*) FROM manager_tools").fetchone(), (1,))
 
     def test_a_cancel_just_before_the_turn_started_is_the_previous_turns(self):
         # Esc, then the next prompt 300 ms later: that cancel belongs to the turn before.
         self.log.write_text(self.line(self.started - 0.3))
-        agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
         self.log.write_text(self.line(self.started - 0.3) + self.line(self.started + 0.01))
-        agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+        agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Ready", "Turn interrupted."))
 
     def test_log_times_read_back_in_local_time(self):
@@ -687,10 +687,10 @@ class WatchTests(unittest.TestCase):
         with patch.object(agy_session, "settings_file", return_value=settings):
             # A trusted parent folder does not count, as in agy.
             settings.write_text(json.dumps(dict(trustedWorkspaces=[self.temp.name])))
-            agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+            agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
             self.assertEqual(self.state(), ("Needs you", agy_session.TRUST))
             settings.write_text(json.dumps(dict(trustedWorkspaces=[self.temp.name, str(folder)])))
-            agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+            agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Ready", "Antigravity is ready for a prompt."))
 
     def test_a_turn_that_ends_behind_the_trust_question_waits_for_the_owner(self):
@@ -699,17 +699,17 @@ class WatchTests(unittest.TestCase):
         self.db.execute("UPDATE agy_terminals SET folder=?", (self.temp.name,))
         self.db.execute("UPDATE activity SET state='Review',detail='Done.'")
         with patch.object(agy_session, "settings_file", return_value=settings):
-            agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+            agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
             self.assertEqual(self.state(), ("Needs you", agy_session.TRUST))
             # Once trusted, the turn's Review comes back.
             settings.write_text(json.dumps(dict(trustedWorkspaces=[self.temp.name])))
-            agy_session.watch(self.db, "t", "launch", self.log, 0, None)
+            agy_session.watch(self.db, "t", "launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Review", "Done."))
         self.assertEqual(self.db.execute("SELECT parked FROM agy_terminals").fetchone(), (None,))
 
     def test_another_launch_is_left_alone(self):
         self.log.write_text("I1214 Cancelling in-progress response for conversation conv\n")
-        agy_session.watch(self.db, "t", "old-launch", self.log, 0, None)
+        agy_session.watch(self.db, "t", "old-launch", self.log, 0, None, bridge=None)
         self.assertEqual(self.state(), ("Working", "Working."))
 
 
