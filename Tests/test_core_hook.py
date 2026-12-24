@@ -548,6 +548,34 @@ class ProgramTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect((self.home / "activity.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM activity").fetchone(), (3,))
 
+    def test_a_terminal_that_moves_between_questions_stays_one(self):
+        """It belongs to a question in every state of the database, so no call may see it outside of one."""
+        self.core(done())
+        stop = threading.Event()
+        moves = []
+
+        def move():
+            with contextlib.closing(sqlite3.connect(self.home / "activity.sqlite", isolation_level=None, timeout=30)) as db:
+                names = ["question", "another"]
+                while not stop.is_set():
+                    names.reverse()
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("UPDATE workstream_terminals SET stream=? WHERE id='t-q'", (names[0],))
+                    db.execute("DELETE FROM manager_settings WHERE key=?", ("question:" + names[1],))
+                    streams.manager_store.mark_question(db, names[0])
+                    db.execute("COMMIT")
+                    moves.append(names[0])
+        writer = threading.Thread(target=move)
+        writer.start()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(3) as pool:
+                answers = list(pool.map(lambda _: self.permission(self.run_program(bash("make"), "t-q")), range(300)))
+        finally:
+            stop.set()
+            writer.join()
+        self.assertEqual(collections.Counter(answers), {"deny": 300})
+        self.assertGreater(len(moves), 300)
+
     def test_a_writer_does_not_delay_the_gate(self):
         self.core(done())
         with contextlib.closing(sqlite3.connect(self.home / "activity.sqlite", isolation_level=None)) as db:
@@ -712,6 +740,25 @@ class ProgramTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             for event, result in zip(events, pool.map(self.run_python, events)):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""), event)
+
+    def test_pythons_other_rules_hold_without_an_answer_from_the_core(self):
+        """With the real bridge: a sub-workstream's merge is refused, and an approval is used up by a failed call."""
+        used = bash("make dist", "PostToolUseFailure")
+        with contextlib.closing(sqlite3.connect(self.home / "activity.sqlite")) as db, db:
+            db.execute("INSERT INTO substream_links (stream,parent,epic,terminal,title) VALUES ('t-1','p','epic','p','Part')")
+            for key in ("t-1", "unknown"):
+                streams.manager_store.approve(db, key, "Bash", used["tool_input"])
+        for name in ("silent", "none"):
+            with self.subTest(core=name):
+                core = Core(self.home, lambda message: None) if name == "silent" else None
+                self.assertEqual(self.permission(self.run_program(bash("gh pr merge 5"))), "deny")
+                self.assertEqual(self.permission(self.run_program(bash("gh pr view 5"))), None)
+                self.run_program(used, {"silent": "t-1", "none": "unknown"}[name])
+                if core:
+                    core.close()
+                    (self.home / "core.sock").unlink()
+        with contextlib.closing(sqlite3.connect(self.home / "activity.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT terminal FROM manager_approvals").fetchall(), [])
 
     def test_a_full_spool_leaves_the_event_to_python(self):
         (self.home / "spool").mkdir()
