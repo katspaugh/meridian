@@ -1443,6 +1443,7 @@ def streams(*, created=None, own=None):
         attached = terminals()
         live = attached | legacy
         sessions, vanished = {}, []
+        found = subagents.Index(db)
         for key, sid, state, detail, transcript in activity:
             if key not in folders or key in closed:
                 # Only a complete inventory can establish that a recorded worker disappeared.
@@ -1462,7 +1463,7 @@ def streams(*, created=None, own=None):
                 agents[key] = [dict(id=i,title=t,role=r,state=("Offline" if key not in live and st in ("Working","Needs you") else st),revision="")
                                for i,t,r,st in db.execute("SELECT id,title,role,state FROM codex_children WHERE stream=?", (key,))]
                 continue
-            agents[key] = subagents.discover(db, key, sid, transcript, key in live)
+            agents[key] = subagents.discover(db, key, sid, transcript, key in live, found)
             db.commit()
             links.backfill(db, key, transcript, folders.get(key))
             db.commit()
@@ -1496,7 +1497,7 @@ def streams(*, created=None, own=None):
             books.rollback()
             trace.record(f"current blockers failed type={type(exc).__name__}")
         db.commit()
-        reviews = {key: workstream_review.history(db, key) for key in parents}
+        reviews = workstream_review.histories(db, list(parents))
         bots_paused = manager_store.paused(db, "reviewer", ROOT)
         primary = linear.cards(db)
         questions = linear.question_state(db)

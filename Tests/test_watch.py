@@ -341,6 +341,61 @@ class WatchTests(Fixture):
         reread.assert_not_called()
 
 
+class BuildCacheTests(unittest.TestCase):
+    """A build reads subagent folders, their .meta.json and review handoffs through caches keyed on mtime: a change
+    must still show on the next build."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        streams.subagents.initialize(self.db)
+
+    def test_subagents_folder_and_meta_changes_show(self):
+        transcript = self.root / "session.jsonl"
+        folder = self.root / "session" / "subagents"
+        folder.mkdir(parents=True)
+        meta = folder / "agent-a1.meta.json"
+        meta.write_text(json.dumps(dict(description="Explore", agentType="Explore", finished=False)))
+        found = lambda: {item["id"]: (item["title"], item["state"]) for item in streams.subagents.discover(
+            self.db, "t1", "s1", str(transcript), True, streams.subagents.Index(self.db))}
+        self.assertEqual(found(), {"s1/a1": ("Explore", "Working")})
+        meta.write_text(json.dumps(dict(description="Explore more", agentType="Explore", finished=True)))
+        os.utime(meta, ns=(meta.stat().st_atime_ns, meta.stat().st_mtime_ns + 1000))
+        (folder / "agent-b2.meta.json").write_text(json.dumps(dict(description="Plan", finished=False)))
+        os.utime(folder, ns=(folder.stat().st_atime_ns, folder.stat().st_mtime_ns + 1000))
+        self.assertEqual(found(), {"s1/a1": ("Explore more", "Finished"), "s1/b2": ("Plan", "Working")})
+        # Without an index, as `messages` calls it, the same.
+        self.assertEqual(len(streams.subagents.discover(self.db, "t1", "s1", str(transcript), True)), 2)
+
+    def test_review_handoff_change_shows(self):
+        streams.workstream_review.initialize(self.db)
+        self.db.execute("CREATE TABLE IF NOT EXISTS manager_settings (key TEXT PRIMARY KEY, value TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS activity (id TEXT, session TEXT, state TEXT, detail TEXT, transcript TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS closed_terminals (id TEXT PRIMARY KEY)")
+        packet = self.root / "packet"
+        packet.mkdir()
+        handoff = packet / "handoff.json"
+        handoff.write_text(json.dumps(dict(request="First", evidence="", images=[])))
+        self.db.execute("INSERT INTO workstream_reviews (id,stream,owner,session,revision,packet,rules,created) "
+                        "VALUES (1,'mx-1','t1','s1','abc',?,'',1)", (str(packet),))
+        self.db.execute("INSERT INTO workstream_reviewers VALUES ('r1',1,'claude','m','Approved','',0)")
+        reviews = lambda: streams.workstream_review.histories(self.db, ["mx-1", "mx-2"])
+        self.assertEqual([(r["request"], [x["status"] for x in r["reviewers"]]) for r in reviews()["mx-1"]],
+                         [("First", ["Approved"])])
+        self.assertEqual(reviews()["mx-2"], [])
+        handoff.write_text(json.dumps(dict(request="Second, longer", evidence="", images=[])))
+        self.assertEqual(reviews()["mx-1"][0]["request"], "Second, longer")
+        self.assertEqual(streams.workstream_review.history(self.db, "mx-1"), reviews()["mx-1"])
+        # Meridian's own merge of the stream ends the round; a key that only looks like it does not.
+        self.assertFalse(reviews()["mx-1"][0]["merged"])
+        self.db.execute("INSERT INTO manager_settings VALUES ('reviewXmerge:mx-1', '5')")
+        self.assertFalse(reviews()["mx-1"][0]["merged"])
+        self.db.execute("INSERT INTO manager_settings VALUES ('review_merge:mx-1', '5')")
+        self.assertTrue(reviews()["mx-1"][0]["merged"])
+
+
 class WatchProcessTests(unittest.TestCase):
     """`streams.py watch` as the app runs it, with a fake bd over a store laid out as Dolt's."""
 

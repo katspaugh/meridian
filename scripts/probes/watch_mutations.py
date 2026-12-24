@@ -6,8 +6,10 @@ Beads cache and the lock-free refresh.
 """
 import concurrent.futures, pathlib, shutil, subprocess, sys, tempfile
 W, S, G, R = 'Sources/watch.py', 'Sources/streams.py', 'Sources/manager.py', 'Sources/retro.py'
+A, V = 'Sources/subagents.py', 'Sources/workstream_review.py'
 Q, T, P = 'Tests.test_watch.QuietRefreshTests.', 'Tests.test_watch.WatchTests.', 'Tests.test_watch.WatchProcessTests.'
 L = 'Tests.test_workstream_terminals.'
+C = 'Tests.test_watch.BuildCacheTests.'
 M = [(W, '                self.seen, self.rebuilt = current, now\n                self.build()\n',
       '                self.build()\n                self.seen, self.rebuilt = self.signals(), self.monotonic()\n',
       T + 'test_change_during_a_read_leads_to_one_more_read'),
@@ -67,7 +69,18 @@ M = [(W, '                self.seen, self.rebuilt = current, now\n              
      (G, '    folded = substreams.managed(rows)', '    folded = rows[:] = substreams.managed(rows)',
       T + 'test_rows_reach_the_app_as_streams_built_them'),
      (G, '    if rows is None:\n        rows = bridge.streams()', '    rows = bridge.streams()',
-      T + 'test_manager_state_uses_the_rows_and_still_confirms_a_sweep_under_the_lock')]
+      T + 'test_manager_state_uses_the_rows_and_still_confirms_a_sweep_under_the_lock'),
+     (A, 'if cached and cached[0] == mtime:', 'if cached:', C + 'test_subagents_folder_and_meta_changes_show'),
+     (A, "    cached = _metas.get(file)\n        if cached and cached[0] == key:", "    cached = _metas.get(file)\n        if cached:",
+      C + 'test_subagents_folder_and_meta_changes_show'),
+     (A, "    if transcript and stored.get(sid) != transcript:", "    if False:",
+      C + 'test_subagents_folder_and_meta_changes_show'),
+     (V, "    cached = _handoffs.get(file)\n        if cached and cached[0] == key:",
+      "    cached = _handoffs.get(file)\n        if cached:", C + 'test_review_handoff_change_shows'),
+     (V, '        if stream in merged:\n            merged[stream] = float(value or 0)', '        pass',
+      C + 'test_review_handoff_change_shows'),
+     (V, '            if stream in merged:\n                merged[stream] = max(', '            if False:\n                merged[stream] = max(',
+      'Tests.test_workstream_review')]
 
 
 def one(m):
