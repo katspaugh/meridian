@@ -1343,25 +1343,32 @@ def mark_vanished(db, vanished):
                            OR id IN (SELECT id FROM closed_terminals))""", (key, session, transcript))
 
 
-def replace_blockers(db, started, blocked, version=None):
+def replace_blockers(db, started, blocked, version=None, *, record=False):
     """Save every blocked task as (stream, task, title, reason, action, prerequisites) when they differ from the saved
-    ones, and return whether the saved ones are now this refresh's.
+    ones, and return whether the saved ones are now this refresh's. Leaves its transaction open for the caller.
 
-    Nothing is written when nothing changed, so a refresh does not wake `watch`. That leaves no trace of a refresh
-    that found the saved tasks current, so two checks keep an older answer from replacing a newer one: a refresh that
-    started before the last one that wrote leaves them alone, and so does one whose Beads store has changed since
-    `version`, the signature taken before its read. The next refresh reads the change and writes it."""
+    An older refresh never replaces a newer one's answer. It is kept out by blockers_snapshot, the start of the newest
+    refresh that wrote, unless that time is in the future, from before the clock was set back; and by `version`, the
+    Beads signature taken before this refresh's read: if the store changed since, the answer may be old.
+
+    Without `record`, a refresh that finds the saved tasks current writes nothing, so it does not wake `watch`. That
+    is safe while there is a signature: an older refresh whose answer differs read the store before it changed. With
+    `record`, such a refresh also moves blockers_snapshot to its start; the caller asks for it when there is no
+    signature. In watch `db` is its own connection, whose writes do not wake it."""
     def unchanged():
         return set(db.execute("SELECT stream,task,title,reason,action,prerequisites FROM current_blockers")) == set(blocked)
     db.commit()
     # Looked at first without the write lock, which hooks wait for, and again inside it.
-    if unchanged():
+    if not record and unchanged():
         return True
     db.execute("BEGIN IMMEDIATE")
-    if unchanged():
-        return True
     latest = float(manager_store.setting(db, "blockers_snapshot", 0))
-    if started < latest <= time.time():  # A time in the future is from before the clock was set back.
+    newer = started < latest <= time.time()  # A time in the future is from before the clock was set back.
+    if unchanged():
+        if record and not newer:
+            manager_store.set_setting(db, "blockers_snapshot", repr(started))
+        return True
+    if newer:
         return False
     if version is not None and beads.signature(ROOT / ".beads") != version:
         return False
@@ -1371,11 +1378,11 @@ def replace_blockers(db, started, blocked, version=None):
     return True
 
 
-def renew_blockers(db, started):
-    """Mark the saved blocked tasks as current as of `started`, at most every BLOCKERS_RENEW_SECONDS: a hook shows them
-    only while this is recent, and a refresh that changed nothing must write nothing."""
+def renew_blockers(db, started, step=BLOCKERS_RENEW_SECONDS):
+    """Mark the saved blocked tasks as current as of `started`, at most every `step` seconds: a hook shows them only
+    while this is recent, and a refresh that changed nothing must write nothing."""
     seen = float(manager_store.setting(db, "blockers_seen", 0) or 0)
-    if started - seen >= BLOCKERS_RENEW_SECONDS or seen > time.time():
+    if started - seen >= step or seen > time.time():
         manager_store.set_setting(db, "blockers_seen", repr(started))
 
 
@@ -1386,11 +1393,12 @@ def blockers_fresh(db, now=None):
     return 0 <= now - float(manager_store.setting(db, "blockers_seen", 0) or 0) < BLOCKERS_FRESH_SECONDS
 
 
-def streams(*, created=None, confirmed=None):
+def streams(*, created=None, own=None):
     """Render the sidebar, or just a newly created issue while its terminal starts.
 
-    Writes only what changed, so `watch` can take any write to activity.sqlite as news. When the saved blocked tasks
-    are found current, `confirmed(started)` is called if given; otherwise blockers_seen is renewed here."""
+    Writes only what changed, so `watch` can take any write to activity.sqlite as news. `own` is watch's connection,
+    whose writes do not wake it: the bookkeeping of blocked tasks, which changes with every refresh when kept exact,
+    goes through it. Without it the bookkeeping moves in steps."""
     started = time.time()  # Before the issues are read: they are at least this new.
     # Before the read too: a write after this may or may not be in the issues.
     version = beads.signature(ROOT / ".beads") if created is None else None
@@ -1464,11 +1472,16 @@ def streams(*, created=None, confirmed=None):
             db.commit()
         for issue in parents.values():
             links.collect(db, issue['id'], issue.get('external_ref') or '')
+        db.commit()
+        books = db if own is None else own
         try:
             for issue in issues:
                 if issue.get("parent") in parents and issue.get("status") == "blocked":
-                    retro.observe_blockers(db, issue["parent"], [issue], time.time())
+                    retro.observe_blockers(books, issue["parent"], [issue], time.time(),
+                                           step=retro.LAST_SEEN_STEP if own is None else 0)
+            books.commit()
         except sqlite3.Error as exc:
+            books.rollback()
             trace.record(f"blocker history failed type={type(exc).__name__}")
         prerequisites_closed = {}
         try:
@@ -1478,13 +1491,11 @@ def streams(*, created=None, confirmed=None):
                 prerequisites_closed[task] = done
                 blocked.append((parent_of[task], task, title, reason, action, json.dumps(done)))
             # Only a complete snapshot can replace other streams' prompt reminders.
-            if created is None and replace_blockers(db, started, blocked, version):
-                if confirmed is None:
-                    renew_blockers(db, started)
-                else:
-                    db.commit()
-                    confirmed(started)
+            if created is None and replace_blockers(books, started, blocked, version, record=version is None):
+                renew_blockers(books, started, BLOCKERS_RENEW_SECONDS if own is None else 0)
+            books.commit()
         except sqlite3.Error as exc:
+            books.rollback()
             trace.record(f"current blockers failed type={type(exc).__name__}")
         db.commit()
         reviews = {key: workstream_review.history(db, key) for key in parents}

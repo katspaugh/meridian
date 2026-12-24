@@ -74,9 +74,9 @@ class Watch:
     def build(self):
         """Emit a snapshot if the rows or the Manager state changed since the last one."""
         built = self.clock()
-        confirmed = []
         try:
-            rows = self.bridge.streams(confirmed=confirmed.append)
+            # The blocked tasks' bookkeeping is written through signal_db, which does not see its own commits.
+            rows = self.bridge.streams(own=self.signal_db)
         except Exception as error:
             return self.error("streams", error)
         try:
@@ -84,24 +84,12 @@ class Watch:
         except Exception as error:
             self.error("manager", error)
             manager = None
-        if confirmed:
-            self.renew(confirmed[0])
         content = (rows, manager)
         if content != self.sent:
             self.sent = content
             self.emit(dict(type="snapshot", version=VERSION, built=built, streams=rows, manager=manager))
         else:
             self.emit(dict(type="alive", built=built))
-
-    def renew(self, started):
-        """Keep blocked-task reminders fresh while nothing changes. Written through the connection that reads
-        data_version, which does not count its own writes, so the renewal never wakes this loop."""
-        try:
-            self.bridge.renew_blockers(self.signal_db, started)
-            self.signal_db.commit()
-        except Exception as error:
-            self.signal_db.rollback()
-            trace.record(f"watch blocker renewal failed type={type(error).__name__}")
 
     def error(self, source, error):
         # The app shows the error until a snapshot comes, so the next good build sends one even if nothing changed.

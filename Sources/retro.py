@@ -75,7 +75,7 @@ def initialize(db):
 LAST_SEEN_STEP = 600
 
 
-def observe_blockers(db, stream, children, now):
+def observe_blockers(db, stream, children, now, step=0):
     """Beads forgets a blocker when the agent resumes, so keep every reason Meridian has seen."""
     for child in children:
         meta = child.get("metadata") or {}
@@ -84,14 +84,14 @@ def observe_blockers(db, stream, children, now):
             continue
         action = meta.get("unblock_action")
         action = action if isinstance(action, str) else ""
-        # A refresh that changes nothing must write nothing, so `watch` is not woken by its own refresh: last_seen
-        # moves only in steps, in either direction so a clock set back recovers. Retro looks back days, so ten minutes
-        # make no difference to it.
+        # A refresh that changes nothing must write nothing, so `watch` is not woken by its own refresh. watch keeps
+        # last_seen exact through a connection whose writes do not wake it; any other refresh moves it in `step`s,
+        # LAST_SEEN_STEP, in either direction so a clock set back recovers.
         db.execute("""INSERT INTO blocker_history VALUES (?,?,?,?,?,?)
                       ON CONFLICT(stream,task,reason) DO UPDATE SET action=excluded.action, last_seen=excluded.last_seen
                       WHERE blocker_history.action IS NOT excluded.action
                          OR NOT excluded.last_seen - blocker_history.last_seen BETWEEN -? AND ?""",
-                   (stream, str(child.get("id") or ""), reason.strip(), action.strip(), now, now, LAST_SEEN_STEP, LAST_SEEN_STEP))
+                   (stream, str(child.get("id") or ""), reason.strip(), action.strip(), now, now, step, step))
 
 
 def blockers_since(db, since):

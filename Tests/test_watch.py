@@ -95,6 +95,14 @@ class Fixture(unittest.TestCase):
 
 
 class QuietRefreshTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        # A store Meridian knows has a signature that changes with every write. Without one a refresh must write
+        # to say it found the blocked tasks current; RefreshLockTests covers that.
+        signature = patch.object(streams.beads, "signature", lambda folder: json.dumps(self.issues, sort_keys=True))
+        signature.start()
+        self.addCleanup(signature.stop)
+
     def test_second_refresh_writes_nothing(self):
         version = data_version(self.root)
         streams.manager.state(streams)  # A refresh, and the Manager state from it.
@@ -166,6 +174,26 @@ class WatchTests(Fixture):
         self.assertNotEqual(seen(), renewed, "watch renewed blockers_seen meanwhile")
         self.assertGreater(len(self.snapshots(out)), 0)
         self.assertEqual(set(checks), {(0, 0, False)}, "(checkpoint busy, -wal bytes, watch in a transaction)")
+
+    def test_blocker_history_stays_exact_without_waking_watch(self):
+        """Retro asks which blockers were seen since its last run, so watch keeps last_seen exact. It writes it, and the
+        rest of the blocked tasks' bookkeeping, through its own connection, which does not wake it."""
+        clock = Clock()
+        builds = []
+        real = streams.streams
+        with patch.object(streams.time, "time", clock.time), \
+                patch.object(streams, "streams", lambda **kwargs: builds.append(1) or real(**kwargs)):
+            watcher, out = self.watcher(clock)
+            watcher.loop(iterations=4)
+            builds[:] = []
+            watcher.loop(iterations=int(6 * watch.REBUILD / watch.POLL))
+            with streams.database() as db:
+                last_seen, = db.execute("SELECT last_seen FROM blocker_history WHERE task='mx-1.1'").fetchone()
+                snapshot = float(streams.manager_store.setting(db, "blockers_snapshot"))
+            self.assertLess(clock.now - last_seen, watch.REBUILD + watch.POLL)
+            self.assertLess(clock.now - snapshot, watch.REBUILD + watch.POLL)
+        self.assertLessEqual(len(builds), 6 + 1, "only the periodic builds ran")
+        self.assertEqual(len(self.snapshots(out)), 1)
 
     def test_snapshot_only_when_changed(self):
         watcher, out = self.watcher()
