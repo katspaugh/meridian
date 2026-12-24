@@ -32,7 +32,7 @@ P
 chmod +x "$T/bin/claude"
 echo "commit $(git -C "$here" rev-parse HEAD), uncommitted files: $(git -C "$here" status --short | wc -l | tr -d ' ')"
 for file in "$here"/../../Sources/*.py; do cmp "$file" "$build/Contents/Resources/$(basename "$file")"; done
-echo "bundle Python modules match Sources, watch.py included: $(ls "$build/Contents/Resources/watch.py" | xargs basename)"
+echo "bundle Python modules match Sources, watch.py included: $(basename "$(ls "$build/Contents/Resources/watch.py")")"
 cp -R "$build" "$T/Meridian.app"
 resources="$T/Meridian.app/Contents/Resources"
 mv "$resources/streams.py" "$resources/streams_real.py"
@@ -78,7 +78,8 @@ launch() {
     sleep 1
     echo "app pid $app runs $(ps -o comm= -p "$app" | sed "s|$T|COPY|")"
 }
-calls() { pgrep -P "$app" -f "$T/Meridian.app/Contents/Resources/streams.py $1\$" || true; }
+# The wrapper hands over to streams_real.py in the same process.
+calls() { pgrep -P "$app" -f "$T/Meridian.app/Contents/Resources/streams_real.py $1\$" || true; }
 alive() { kill -0 "$1" 2>/dev/null && ! ps -o stat= -p "$1" | grep -q Z; }
 wait_watch() {
     local limit=$((SECONDS + 90)) pid
