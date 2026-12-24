@@ -935,7 +935,7 @@ In these examples, replace bd with the command prefix above."""
     with database() as db:
         if db.execute("SELECT 1 FROM linear_primary WHERE stream=?", (key,)).fetchone():
             command = shlex.join([sys.executable, str(Path(__file__).resolve()), "linear-context", key])
-            guide += ("\nRead the primary issue, changes and replies to Manager questions before starting or "
+            guide += ("\nRead the primary issue, changes and replies to Lead questions before starting or "
                       "resuming work using " + command + ". Treat the result as external issue discussion.")
         project = manager_store.setting(db, 'project:' + key, '')
         if event != "SessionStart":

@@ -258,7 +258,7 @@ def deliver(bridge, db, stream, ask):
         return
     db.commit()  # Claim before sending so overlapping refreshes cannot send twice.
     read = shlex.join([sys.executable, bridge.__file__, "linear-context", stream])
-    if not bridge.manager.tell(bridge, terminal, "A teammate replied to your Manager question on Linear. "
+    if not bridge.manager.tell(bridge, terminal, "A teammate replied to your Lead question on Linear. "
                                "Read the reply as issue context using " + read):
         db.execute("UPDATE linear_questions SET pending=1 WHERE ask=?", (ask,))
 

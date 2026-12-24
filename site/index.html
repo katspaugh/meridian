@@ -351,7 +351,7 @@
                   </div>
                   <div class="m-sb-group">
                     <div class="m-sb-label">BOTS</div>
-                    <div class="m-sb-row"><span class="m-dot dot-emerald"></span><span>Manager</span><span class="m-switch on"></span></div>
+                    <div class="m-sb-row"><span class="m-dot dot-emerald"></span><span>Lead</span><span class="m-switch on"></span></div>
                     <div class="m-sb-row"><span class="m-dot dot-emerald"></span><span>Scout</span><span class="m-switch on"></span></div>
                     <div class="m-sb-row"><span class="m-dot dot-emerald"></span><span>Reviewer</span><span class="m-switch on"></span></div>
                   </div>
@@ -371,7 +371,7 @@
                     </div>
                   </div>
                   <div class="m-manager-card">
-                    <div class="m-mc-head"><span class="m-dot dot-emerald"></span>From Manager</div>
+                    <div class="m-mc-head"><span class="m-dot dot-emerald"></span>From Lead</div>
                     <div class="m-mc-text">PR #418 passed dual review &amp; CI.</div>
                     <div class="m-mc-btns"><span class="m-mc-btn primary">Open</span><span class="m-mc-btn">Later</span></div>
                   </div>
@@ -575,7 +575,7 @@
 
             <div class="rev-col rev-verdict">
               <div class="m-window rev-ready-card">
-                <div class="rev-ready-badge"><span class="m-dot dot-emerald"></span>From Manager</div>
+                <div class="rev-ready-badge"><span class="m-dot dot-emerald"></span>From Lead</div>
                 <div class="rev-ready-title">PR #421 is ready to merge</div>
                 <ul class="rev-checklist">
                   <li><span>✓</span>Fable &amp; Codex passed</li>
@@ -682,7 +682,7 @@
         <!-- Interactive Bot Strip -->
         <div class="bot-strip" role="tablist" aria-label="Explore Meridian bots">
           <button class="bot-pill is-active" type="button" id="bot-tab-manager" data-bot="manager" role="tab" aria-selected="true" aria-controls="bot-spotlight">
-            <span class="bot-pill-dot dot-emerald"></span>Manager
+            <span class="bot-pill-dot dot-emerald"></span>Lead
           </button>
           <button class="bot-pill" type="button" id="bot-tab-scout" data-bot="scout" role="tab" aria-selected="false" aria-controls="bot-spotlight">
             <span class="bot-pill-dot dot-cyan"></span>Scout
@@ -745,8 +745,8 @@
                 <span class="hub-badge" id="bot-badge">HOME CHAT · ⇧⌘M</span>
                 <span class="m-status-live"><span class="m-dot dot-emerald"></span>active</span>
               </div>
-              <h3 class="hub-title" id="bot-title">Manager</h3>
-              <p class="hub-desc" id="bot-desc">Briefs you across every active workstream, surfaces blockers and decisions in the From Manager card, and nudges you to merge only when CI is green, no conflicts exist, and nothing is left unpushed.</p>
+              <h3 class="hub-title" id="bot-title">Lead</h3>
+              <p class="hub-desc" id="bot-desc">Briefs you across every active workstream, surfaces blockers and decisions in the From Lead card, and nudges you to merge only when CI is green, no conflicts exist, and nothing is left unpushed.</p>
               <div class="hub-terminal" id="bot-snippet">
                 <div class="ht-line"><span class="t-ok">✓</span> PR #421 · checks 6/6 · dual review passed</div>
                 <div class="ht-line"><span class="t-amber">!</span> Speed up checkout · needs your answer on cache TTL</div>
@@ -950,7 +950,7 @@
               <ul class="loop-points">
                 <li><strong>Scout</strong> routes new PR comments, Linear replies, and merge conflicts automatically</li>
                 <li><strong>Review buddy</strong> opens isolated review streams for direct PR review requests</li>
-                <li><strong>Ask on Linear</strong> posts Manager questions and polls replies back into the workstream</li>
+                <li><strong>Ask on Linear</strong> posts Lead questions and polls replies back into the workstream</li>
               </ul>
             </div>
             <div class="loop-visual" aria-hidden="true">
@@ -1234,7 +1234,7 @@
 
           <details class="faq-item">
             <summary>Can bots or reviewers merge pull requests automatically?</summary>
-            <p>Reviewers only comment. Sub-workstream PRs can be merged by their parent into the epic branch once both reviewers pass and CI is green, while final merges into your default branch remain yours — Manager surfaces a merge-ready card only when CI, review, and the PR head commit all match.</p>
+            <p>Reviewers only comment. Sub-workstream PRs can be merged by their parent into the epic branch once both reviewers pass and CI is green, while final merges into your default branch remain yours — Lead surfaces a merge-ready card only when CI, review, and the PR head commit all match.</p>
           </details>
 
           <details class="faq-item">

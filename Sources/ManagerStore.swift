@@ -186,7 +186,7 @@ struct ManagerMessageCard: View {
     }
 }
 
-/// The "From Manager" card at the foot of the sidebar. With a workstream selected it pages through that
+/// The "From Lead" card at the foot of the sidebar. With a workstream selected it pages through that
 /// workstream's questions and suggestions; elsewhere it pages through everything the bots have raised.
 struct ManagerSlot: View {
     /// The selected workstream, or nil for every workstream.
@@ -225,7 +225,7 @@ struct ManagerSlot: View {
         let ask = asks[index]
         Task { await store.readAsk(ask) }
     }
-    /// "From Manager" beside a workstream; elsewhere the bot and the workstream the item is about.
+    /// "From Lead" beside a workstream; elsewhere the bot and the workstream the item is about.
     private var sender: String {
         let page = current
         let bot = switch page {
@@ -233,7 +233,7 @@ struct ManagerSlot: View {
         case .retro: "retro"
         case .message, .nothing: "manager"
         }
-        let name = store.state?.bots.first { $0.id == bot }?.name ?? "Manager"
+        let name = store.state?.bots.first { $0.id == bot }?.name ?? "Lead"
         guard stream == nil else { return "From " + name }
         let id = switch page {
         case let .ask(i): asks[i].stream

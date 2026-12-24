@@ -182,7 +182,7 @@ struct WorkstreamInspector: View {
                 }
                 if stream.queuedUpdates > 0 {
                     HStack {
-                        Text("\(stream.queuedUpdates) \(stream.queuedUpdates == 1 ? "update" : "updates") for the manager")
+                        Text("\(stream.queuedUpdates) \(stream.queuedUpdates == 1 ? "update" : "updates") for the parent")
                         Spacer(minLength: 4)
                         Button("Deliver") { deliverUpdates() }.disabled(busy)
                             .help("Type the waiting sub-workstream updates into this workstream's agent now")

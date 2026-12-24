@@ -1457,7 +1457,7 @@ struct TerminalCommands: Commands {
             Button("New Question") { newQuestion?() }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(newQuestion == nil)
-            Button("Manager Home Chat") { openManagerChat?() }
+            Button("Lead Home Chat") { openManagerChat?() }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(openManagerChat == nil)
             Button(closeTitle ?? "Close Terminal") { closeTerminal?() }

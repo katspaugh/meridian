@@ -9,6 +9,7 @@ import subprocess
 import time
 import unicodedata
 
+import bot_profiles
 import manager_brain as brain
 import manager_store as store
 import peer_message
@@ -628,7 +629,7 @@ def _act_one(bridge, item, stream, trigger, summary, exclude):
         with transaction(bridge) as db:
             bot = {"comments": "scout", "reviews": "reviews"}.get(trigger, "manager")
             if store.paused(db, bot, bridge.ROOT):
-                return bot + " is paused"
+                return bot_profiles.ROLES[bot][0] + " is paused"
             if trigger == "sweep" and store.nudges(db, terminal) >= store.MAX_NUDGES:
                 if not db.execute("SELECT 1 FROM manager_asks WHERE terminal=? AND status='open'",
                                   (terminal,)).fetchone():
@@ -709,7 +710,7 @@ def mark_swept(bridge, due):
 def chat(bridge, text):
     with transaction(bridge) as db:
         if store.is_deleted(db, "manager"):
-            raise ValueError("Manager has been deleted.")
+            raise ValueError("Lead has been deleted.")
         store.add_chat(db, "user", text)
         history = db.execute("""SELECT role,text FROM manager_chat WHERE role IN ('user','manager')
                                 ORDER BY id DESC LIMIT 20""").fetchall()

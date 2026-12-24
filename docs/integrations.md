@@ -31,7 +31,7 @@ If lookup fails, choose **Retry lookup**, open **Settings…** to test the conne
 
 ## Get a decision or share a PR on Linear
 
-- **Post a question.** In a workstream with a primary issue, open **Details** on a Manager question and click **Ask on Linear**. Reply in the resulting Linear thread. With Scout enabled, Meridian checks about every 45 seconds. The answer appears under **Linear replies** and in Scout’s activity. An idle agent can receive it immediately, and a busy terminal can pick it up on a later turn.
+- **Post a question.** In a workstream with a primary issue, open **Details** on a Lead question and click **Ask on Linear**. Reply in the resulting Linear thread. With Scout enabled, Meridian checks about every 45 seconds. The answer appears under **Linear replies** and in Scout’s activity. An idle agent can receive it immediately, and a busy terminal can pick it up on a later turn.
 - **Hand off a PR.** With both a primary issue and a linked PR, click **Pull request → Share for review…**. Choose the PR, describe what you verified and what remains open, then click **Share to Linear**. Sharing again updates the same workstream attachment with the current summary and PR.
 - **Agent posts.** Linear activity can sync to Slack. Claude agents may post Linear comments, replies, issue edits, and status changes directly; Meridian adds no prompt of its own. Codex and Antigravity agents are instructed to present every proposed Linear write in their conversation and wait for your approval.
 
