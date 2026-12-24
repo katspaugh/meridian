@@ -47,17 +47,33 @@ class EventLogTests(unittest.TestCase):
         line, = self.lines()
         self.assertEqual((line["version"], line["provider"], line["terminal"], line["session"]), (1, "claude", "t-1", "s"))
         self.assertEqual(line["event"], {"hook_event_name": "PermissionRequest", "session_id": "s", "tool_name": "Bash",
-                                         "tool_input": {"command": "ls"}})
+                                         "tool_input": {}})
         self.assertEqual(line["before"]["activity"], ["s", "Ready", "Claude is ready for a prompt.", None])
         self.assertEqual(line["after"]["activity"], ["s", "Needs you", "Permission requested for Bash.", None])
         self.assertEqual(line["after"]["reason"], ["Permission requested for Bash.", "permission"])
         self.assertEqual(line["decision"], {"state": None, "detail": None, "output": None})
         self.assertNotIn("failed", line)
 
-    def test_a_finished_call_does_not_repeat_its_input(self):
-        self.hook(hook_event_name="PostToolUse", tool_name="Read", tool_input={"file_path": "/x"}, tool_response="text")
+    def test_commands_and_contents_are_left_out(self):
+        for name in ("PreToolUse", "PermissionRequest", "PostToolUse"):
+            self.hook(hook_event_name=name, tool_name="Bash", tool_response="s3cret",
+                      tool_input={"command": "curl -H 'Authorization: s3cret'", "description": "Call the service"})
+        self.hook(hook_event_name="PreToolUse", tool_name="Write",
+                  tool_input={"file_path": "/private/s3cret/note.txt", "content": "s3cret"})
+        self.hook(hook_event_name="PreToolUse", tool_name="Odd", tool_input="s3cret")
+        inputs = [line["event"]["tool_input"] for line in self.lines()]
+        self.assertEqual(inputs, [{"description": "Call the service"}] * 3 + [{"file_path": "note.txt"}, {}])
+        self.assertNotIn("s3cret", "".join(p.read_text() for p in (self.root / "events").iterdir()))
+
+    def test_antigravity_commands_are_left_out(self):
+        os.environ["MERIDIAN_TERMINAL"] = "t-1"
+        event = dict(hookEventName="PreToolUse", conversationId="c",
+                     toolCall=dict(name="run_command", args=dict(CommandLine="echo s3cret", toolSummary="Greeting")))
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), contextlib.redirect_stdout(io.StringIO()), \
+             patch.object(streams, "agy_event", return_value={}):
+            streams.agy_hook()
         line, = self.lines()
-        self.assertEqual(line["event"], {"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Read"})
+        self.assertEqual(line["event"]["toolCall"], {"name": "run_command", "args": {"toolSummary": "Greeting"}})
 
     def test_a_decision_taken_elsewhere_is_noted(self):
         self.outcome = streams.manager.Outcome({"decision": "block"}, "Working", "Asked to go on.")
