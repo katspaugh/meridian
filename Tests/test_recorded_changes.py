@@ -159,6 +159,18 @@ class WriterTests(unittest.TestCase):
                           ("manager", "review"), ("linear_workstreams", "poll_reply"), ("agy_session", "run"),
                           ("agy_session", "watch"), ("codex_session", "observe"), ("codex_session", "run")})
 
+    def test_no_change_starts_inside_another(self):
+        """The outer one has the write lock, so an inner one with its own connection would wait for it in vain."""
+        changes = {(module, line) for module, _, line in self.code.changes}
+        inside = {used for used, uses in self.code.uses.items() for use in uses
+                  if any((use.module, line) in changes for line in use.guards)}
+        while True:
+            more = {used for used, uses in self.code.uses.items() for use in uses if (use.module, use.function) in inside}
+            if more <= inside:
+                break
+            inside |= more
+        self.assertEqual(inside & {(module, function) for module, function, _ in self.code.changes}, set())
+
     def test_the_writers_of_the_other_moving_tables(self):
         found = collections.defaultdict(set)
         for item in self.code.statements:
@@ -498,6 +510,22 @@ class ContinuityTests(unittest.TestCase):
         streams.linear.command(streams, "linear-poll", [stream, str(ask)], lambda *_, **__: answer)
         self.check()
         self.assertEqual(self.told(key)[-1], ("linear-reply", "Review"))
+
+    def test_a_question_that_is_gone_when_its_reply_comes(self):
+        key, stream = self.add("claude"), self.env.parent["id"]
+        with streams.database() as db:
+            ask = streams.manager_store.open_ask(db, stream, key, "Which one?", [], "")
+            db.execute("INSERT INTO linear_questions (ask,comment,url) VALUES (?,'c','https://linear.example/c')", (ask,))
+        before = self.lines()
+
+        def api(*_, **__):
+            with streams.database() as db:
+                db.execute("DELETE FROM manager_asks WHERE id=?", (ask,))
+            return dict(comment=dict(children=dict(nodes=[dict(user=dict(name="Kim"), body="Keep it")])))
+        streams.linear.command(streams, "linear-poll", [stream, str(ask)], api)
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT reply FROM linear_questions").fetchall(), [(None,)])
+        self.assertEqual(self.lines(), before)
 
     def test_the_managers_own_line_is_part_of_the_hooks(self):
         key = self.add("claude")

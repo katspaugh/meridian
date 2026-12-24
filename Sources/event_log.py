@@ -17,7 +17,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import sqlite3
 import time
 
 VERSION = 2  # 2 adds `noted`: without it an Antigravity or OpenCode line does not say why nothing changed.
@@ -34,7 +33,6 @@ AGY = ("hookEventName", "conversationId", "rootConversationId", "invocationNum",
 
 OPENCODE = ("state", "detail", "failed")
 _current = None  # The entry of the event this process is handling, for the code that decides deep inside it.
-_recording = set()  # The terminals whose rows an Entry or a change around this code compares already.
 
 
 def folder(root):
@@ -114,14 +112,11 @@ class Entry:
         global _current
         self.outer, _current = _current, self
         self.read("before")
-        self.recording = {self.key} - _recording if self.on else set()
-        _recording.update(self.recording)
         return self
 
     def __exit__(self, kind, error, traceback):
         global _current
         _current = self.outer
-        _recording.difference_update(self.recording)
         self.read("after")
         if self.on:
             if kind is not None:
@@ -134,51 +129,47 @@ class Entry:
 @contextlib.contextmanager
 def change(bridge, source, *keys, db=None):
     """A transaction of the writer `source` that may change these terminals' rows without a hook. Yields its
-    connection, a new one or `db`, commits it as `with db` does, and then writes a line for each terminal whose rows
-    differ. Only a write through that connection counts. Keep slow work and the start of any process out of it: what
-    others write meanwhile would look like its own.
+    connection, a new one or `db`, and commits it as `with db` does. Then a line is written for each terminal whose
+    rows differ, unless an Entry around this code is about that terminal: that one's rows hold the change too.
 
-    Inside an Entry or a change of the same terminal nothing is written, because that one's rows hold this change too.
-    The rows are read before the transaction's first write and after its commit, so no lock is held for them."""
+    Both sides are read inside the transaction, which has the write lock from its start, so another process's write is
+    never in this one's line. Keep slow work out of it. Do not start one inside another: only one has the lock."""
     global _current
     db = bridge.database() if db is None else db
-    outer, started, before, written = _current, time.time(), {}, None
-    try:
-        if bridge is not None and os.environ.get("MERIDIAN_EVENT_LOG") != "0":
-            # What the connection wrote and has not committed is not in the database yet, so another one reads.
-            pending = db.in_transaction
-            before = committed(bridge, [key for key in keys if key not in _recording], None if pending else db)
-            written = None if pending else db.total_changes
-    except Exception:
-        before = {}  # Without both sides there is nothing to compare.
-    _recording.update(before)
-    if before:
+    outer, entry, started, before, after = _current, _current, time.time(), {}, {}
+    if bridge is None or os.environ.get("MERIDIAN_EVENT_LOG") == "0":
+        keys = ()
+    while entry is not None:
+        keys, entry = [key for key in keys if key != entry.key or not entry.on], entry.outer
+    if keys:
         _current = None  # What is decided or noted here is not about the event around it.
     try:
         with db:
+            try:
+                if keys and not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
+                started = time.time()
+                before = {key: rows(db, key) for key in keys}
+            except Exception:
+                before = {}  # Without both sides there is nothing to compare.
             yield db
+            try:
+                after = {key: rows(db, key) for key in before}
+            except Exception:
+                after = {}
     finally:
         _current = outer
-        _recording.difference_update(before)
-        try:
-            if before and db.total_changes != written:
-                for key, rows_after in committed(bridge, before, db).items():
-                    if rows_after != before[key]:
-                        activity = rows_after["activity"] or before[key]["activity"] or [None]
-                        write(bridge.ROOT, dict(version=VERSION, time=started, provider="meridian", terminal=key,
-                                                session=activity[0], source=source, event={}, before=before[key],
-                                                after=rows_after, seconds=round(time.time() - started, 3)))
-        except Exception:
-            pass
-
-
-def committed(bridge, keys, db=None):
-    """Each terminal's rows, read through db or, without it, a connection of its own that hardly waits for others."""
-    if db is not None:
-        return {key: rows(db, key) for key in keys}
-    path = (Path(bridge.ROOT) / "activity.sqlite").absolute()
-    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0.1)) as own:
-        return {key: rows(own, key) for key in keys}
+    # Only after the commit, and without the lock. An error in the block or the commit has left already.
+    try:
+        seconds = round(time.time() - started, 3)
+        for key in after:
+            if after[key] != before[key]:
+                activity = after[key]["activity"] or before[key]["activity"] or [None]
+                write(bridge.ROOT, dict(version=VERSION, time=started, provider="meridian", terminal=key,
+                                        session=activity[0], source=source, event={}, before=before[key],
+                                        after=after[key], seconds=seconds))
+    except Exception:
+        pass
 
 
 def decided(state, detail, output=None, by="decision"):

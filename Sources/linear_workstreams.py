@@ -222,7 +222,10 @@ def poll_reply(bridge, db, api, stream, ask):
         return
     answer = nodes[0]
     reply = f"{answer['user']['name']}: {answer['body']}"
-    terminal, summary = db.execute("SELECT terminal,summary FROM manager_asks WHERE id=?", (ask,)).fetchone()
+    asked = db.execute("SELECT terminal,summary FROM manager_asks WHERE id=?", (ask,)).fetchone()
+    if not asked:
+        return
+    terminal, summary = asked
     with event_log.change(bridge, "linear-reply", terminal, db=db):
         # Recheck after the HTTP request. A local dismissal or another poll may have won.
         updated = db.execute("""UPDATE linear_questions SET reply=? WHERE ask=? AND reply IS NULL
@@ -368,6 +371,7 @@ def command(bridge, action, args, api, *, start=False):
             ask_linear(db, api, stream, int(args[1]))
         elif action == "linear-poll":
             poll_reply(bridge, db, api, stream, int(args[1]))
+            db.commit()
             deliver(bridge, db, stream, int(args[1]))
         elif action == "linear-deliver":
             deliver(bridge, db, stream, int(args[1]))

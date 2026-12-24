@@ -155,7 +155,7 @@ def observe_prompts(db, key, path, cache):
         return
 
 
-def observe(client, db, key, previous, cache, capture_handoff=None, turn_started=None, bridge=None):
+def observe(client, db, key, previous, cache, capture_handoff=None, turn_started=None, *, bridge):
     ids = []
     cursor = None
     while True:
@@ -266,7 +266,7 @@ def tui_command(path, previous, prompt, read_only=False):
 
 
 def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=False, prompt=None,
-        turn_started=None, bridge=None):
+        turn_started=None, bridge):
     path = endpoint(directory,key)
     started = time.time()
     path.unlink(missing_ok=True)
@@ -303,7 +303,7 @@ def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=Fal
                 try:
                     with contextlib.closing(Client(path)) as client:
                         while tui.poll() is None:
-                            previous = observe(client,db,key,previous,cache,capture_handoff,turn_started,bridge)
+                            previous = observe(client,db,key,previous,cache,capture_handoff,turn_started,bridge=bridge)
                             time.sleep(1)
                 except (OSError, ValueError, EOFError, struct.error) as error:
                     with event_log.change(bridge, "codex", key, db=db):

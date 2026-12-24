@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -268,11 +269,10 @@ class ChangeTests(EventLogCase):
         self.assertEqual(self.rows()["activity"][2], "Claude is ready for a prompt.")
         self.assertEqual(self.lines(), [])
 
-    def test_a_line_follows_its_commit(self):
+    def test_the_log_is_written_after_the_commit_and_without_the_lock(self):
         written = event_log.write
 
         def check(root, line):
-            # Another connection sees the row and gets the write lock at once: this one holds none any more.
             with contextlib.closing(sqlite3.connect(self.root / "activity.sqlite", timeout=0)) as other:
                 other.execute("BEGIN IMMEDIATE")
                 self.seen = other.execute("SELECT detail FROM activity").fetchone()
@@ -281,18 +281,82 @@ class ChangeTests(EventLogCase):
             self.write("Changed.")
         self.assertEqual((self.seen, len(self.lines())), (("Changed.",), 1))
 
-    def test_no_lock_is_held_while_rows_are_read(self):
-        read, reads = event_log.rows, []
+    def other_process(self, detail):
+        """Another process that changes the terminal's detail as a writer does, waiting for the lock if it must."""
+        return subprocess.Popen([sys.executable, "-c", """if True:
+            import pathlib, sys
+            sys.path.insert(0, sys.argv[1])
+            import event_log, streams
+            streams.ROOT = pathlib.Path(sys.argv[2])
+            print("ready", flush=True)
+            for detail in sys.argv[3].split():
+                with event_log.change(streams, "other", "t-1") as db:
+                    db.execute("UPDATE activity SET detail=? WHERE id='t-1'", (detail,))
+            """, str(Path(event_log.__file__).parent), str(self.root), detail], stdout=subprocess.PIPE, text=True,
+            env=dict(os.environ, MERIDIAN_HOME=str(self.root), HOME=str(self.root)))
 
-        def check(db, *args):
-            with contextlib.closing(sqlite3.connect(self.root / "activity.sqlite", timeout=0)) as other:
-                other.execute("BEGIN IMMEDIATE")
-            reads.append(args)
-            return read(db, *args)
-        with patch.object(event_log, "rows", check):
-            self.write("Changed.")
-        self.assertEqual(reads, [("t-1",)] * 2)
-        self.assertEqual(len(self.lines()), 1)
+    def joined(self, first):
+        """The details in the order they were written, after checking that each line starts where the last one ended."""
+        lines = sorted(self.lines(), key=lambda line: line["time"])
+        for line in lines:
+            self.assertEqual(line["before"], first)
+            first = line["after"]
+        self.assertEqual(self.rows(), first)
+        return [line["after"]["activity"][2] for line in lines]
+
+    def test_another_processs_write_is_in_its_own_line_only(self):
+        first = self.rows()
+        with self.other_process("before") as other:
+            other.communicate()
+        with event_log.change(streams, "writer", "t-1") as db:
+            during = self.other_process("during")
+            self.addCleanup(during.stdout.close)
+            during.stdout.readline()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                during.wait(timeout=0.5)  # It waits for the lock, although nothing is written here yet.
+            db.execute("UPDATE activity SET detail='mine'")
+        self.assertEqual(during.wait(timeout=20), 0)
+        with self.other_process("after") as other:
+            other.communicate()
+        self.assertEqual(self.joined(first), ["before", "mine", "during", "after"])
+
+    def test_writers_at_the_same_time_leave_lines_that_join(self):
+        first = self.rows()
+        names = [[f"{writer}-{number}" for number in range(30)] for writer in "abc"]
+        others = [self.other_process(" ".join(each)) for each in names]
+        for other in others:
+            other.communicate(timeout=60)
+        self.assertEqual(sorted(self.joined(first)), sorted(sum(names, [])))
+
+    def test_a_failed_write_leaves_no_line_while_another_process_writes(self):
+        first = self.rows()
+        with self.assertRaisesRegex(ValueError, "stop"), event_log.change(streams, "writer", "t-1") as db:
+            db.execute("UPDATE activity SET detail='lost'")
+            during = self.other_process("during")
+            self.addCleanup(during.stdout.close)
+            during.stdout.readline()
+            raise ValueError("stop")
+        self.assertEqual(during.wait(timeout=20), 0)
+        self.assertEqual(self.joined(first), ["during"])
+
+    def test_a_failed_commit_leaves_no_line(self):
+        class Full(sqlite3.Connection):
+            def __exit__(self, *_):
+                self.rollback()
+                raise sqlite3.OperationalError("disk is full")
+        with contextlib.closing(sqlite3.connect(self.root / "activity.sqlite", factory=Full)) as db, \
+             self.assertRaisesRegex(sqlite3.OperationalError, "full"):
+            self.write("Lost.", db=db)
+        self.assertEqual(self.lines(), [])
+
+    def test_a_change_inside_a_pending_transaction_commits_it(self):
+        first, db = self.rows(), streams.database()
+        streams.manager_store.set_setting(db, "pending", "1")
+        self.write("Changed.", db=db)
+        self.assertFalse(db.in_transaction)
+        self.assertEqual(self.joined(first), ["Changed."])
+        with streams.database() as other:
+            self.assertEqual(streams.manager_store.setting(other, "pending"), "1")
 
     def test_a_writers_own_connection_is_used_and_committed(self):
         db = streams.database()
@@ -300,21 +364,6 @@ class ChangeTests(EventLogCase):
             self.write("Changed.", db=db)
         self.assertFalse(db.in_transaction)
         self.assertEqual(self.lines()[0]["after"]["activity"][2], "Changed.")
-
-    def test_what_a_connection_had_not_committed_is_part_of_the_change(self):
-        db = streams.database()
-        db.execute("UPDATE activity SET state='Working'")
-        with event_log.change(streams, "writer", "t-1", db=db):
-            pass
-        line, = self.lines()
-        self.assertEqual((line["before"]["activity"][1], line["after"]["activity"][1]), ("Ready", "Working"))
-
-    def test_what_another_process_writes_meanwhile_is_not_its_change(self):
-        with event_log.change(streams, "writer", "t-1") as db:
-            with streams.database() as other:
-                other.execute("UPDATE activity SET state='Working'")
-            db.execute("UPDATE activity SET state='Offline' WHERE state='Ready'")
-        self.assertEqual((self.rows()["activity"][1], self.lines()), ("Working", []))
 
     def test_only_the_terminals_that_changed_get_a_line(self):
         with streams.database() as db:
@@ -355,18 +404,10 @@ class ChangeTests(EventLogCase):
             event_log.decided("Working", "Outer.")
         self.assertEqual([line.get("decision", {}).get("detail") for line in self.lines()], [None, "Outer."])
 
-    def test_a_change_inside_a_change_of_the_same_terminal_is_one_line(self):
-        with event_log.change(streams, "outer", "t-1") as db:
-            self.write("Changed.", db=db)
-        self.assertEqual([line["source"] for line in self.lines()], ["outer"])
-        self.write("Again.")
-        self.assertEqual(self.lines()[1]["before"], self.lines()[0]["after"])
-
     def test_a_failure_to_record_changes_nothing(self):
-        for name in ("rows", "committed"):
-            with patch.object(event_log, name, side_effect=ValueError("broken")):
-                self.write(name)
-            self.assertEqual(self.rows()["activity"][2], name)
+        with patch.object(event_log, "rows", side_effect=ValueError("broken")):
+            self.write("first read")
+        self.assertEqual(self.rows()["activity"][2], "first read")
         read = event_log.rows
         with patch.object(event_log, "rows", side_effect=[read(streams.database(), "t-1"), ValueError("broken")]):
             self.write("second read")

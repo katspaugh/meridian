@@ -5,7 +5,7 @@
 #
 # Usage: scripts/probes/recorded_changes_live.sh     (about a minute; needs the installed Meridian's helpers)
 # Everything runs in a new MERIDIAN_HOME and HOME, so no agent is logged in, and none gets a prompt: Codex shows its login
-# screen, and its observer has no thread to report. It ends only processes of the terminals it opened.
+# screen, and the probe starts an empty thread for its observer to find. It ends only processes it started itself.
 set -u
 source_root=$(cd "$(dirname "$0")/../.." && pwd)
 probe=$(mktemp -d /tmp/recorded-changes.XXXXXX)
@@ -20,7 +20,8 @@ git -C "$probe/work" -c user.email=t@example.invalid -c user.name=T -c commit.gp
 bridge() { /usr/bin/python3 "$probe/bridge/streams.py" "$@"; }
 rows() { /usr/bin/sqlite3 "$MERIDIAN_HOME/activity.sqlite" "$1"; }
 end_agent() { # The agent is the child of the terminal's supervisor, which is the child of its host.
-    for pid in $(pgrep -f "terminal-run $1 "); do
+    # With the probe's own path: another Meridian's terminal can have the same short ID.
+    for pid in $(pgrep -f "$(basename "$probe")/bridge/streams.py terminal-run $1 "); do
         [ "$(ps -o ppid= -p "$pid" | tr -d ' ')" != 1 ] && pgrep -P "$pid" | head -1 | xargs kill
     done
 }
@@ -35,6 +36,13 @@ import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(json.dumps(dict(trustedWorkspaces=[sys.argv[2]])))
+P
+PYTHONPATH=$probe/bridge /usr/bin/python3 - "$stream" "$probe/work" <<'P'
+import sys, time
+import codex_session, streams
+client = codex_session.Client(codex_session.endpoint(streams.terminal_directory(), sys.argv[1]))
+client.call("thread/start", dict(cwd=sys.argv[2]))
+time.sleep(4)
 P
 end_agent "$stream"
 end_agent "${opened[3]}"
@@ -60,7 +68,7 @@ for line in map(json.loads, text.splitlines()):
           f"{'joins' if joins else 'DOES NOT JOIN'}  {sides[1]['activity'][1]}: {sides[1]['activity'][2][:58]}")
 same = all(last.get(row[0], {}).get("activity") == list(row[1:]) for row in db.execute("SELECT * FROM activity"))
 found = {json.loads(line).get("source") for line in text.splitlines()}
-expected = {"open-terminal", "opencode", "agy", "exit-terminal", "vanished"}
+expected = {"open-terminal", "opencode", "codex", "agy", "exit-terminal", "vanished"}
 print("every line joins:", joined, "| the last lines equal the rows:", same, "| the prompt is in the log:", "s3cret" in text,
       "| writers missing:", expected - found or "none")
 sys.exit(not (joined and same and expected <= found and "s3cret" not in text))

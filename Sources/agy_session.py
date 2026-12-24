@@ -370,7 +370,7 @@ def cancellations(log, offset):
     return found, offset + complete
 
 
-def run(key, db, bridge_python, bridge_path, prompt=None, logs=None, bridge=None):
+def run(key, db, bridge_python, bridge_path, prompt=None, logs=None, *, bridge):
     """Start agy for one terminal and correct the state its hooks cannot report."""
     launch = uuid.uuid4().hex
     row = db.execute("SELECT session,transcript FROM activity WHERE id=?", (key,)).fetchone()
@@ -405,7 +405,7 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None, bridge=None
         offset, seen = 0, None
         while agent.poll() is None:
             time.sleep(0.5)
-            offset, seen = watch(db, key, launch, log, offset, seen, bridge)
+            offset, seen = watch(db, key, launch, log, offset, seen, bridge=bridge)
     finally:
         if agent.poll() is None:
             agent.terminate()
@@ -413,7 +413,7 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None, bridge=None
     return agent.returncode
 
 
-def watch(db, key, launch, log, offset, seen, bridge=None):
+def watch(db, key, launch, log, offset, seen, *, bridge):
     """Mark a turn the owner canceled, and show the hooks' state once agy's trust question is answered. Returns the
     log offset and transcript version read so far."""
     # agy writes its log from start-up; until it can be read, the transcript is all there is.
