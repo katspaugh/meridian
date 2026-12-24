@@ -4,7 +4,7 @@ name: Tests
 on:
   pull_request:
   push:
-    branches: [main, meridian/ea15d424822f]
+    branches: [main]
 
 permissions:
   contents: read

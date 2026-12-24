@@ -4,7 +4,8 @@ amount of data, and times both in alternating rounds. About a minute.
 
 Usage: scripts/probes/state_words_list.py SCRATCH_HOME [BEFORE [AFTER]]
 SCRATCH_HOME comes from scratch_home.py and scratch_activity.py --without-pipelines. BEFORE and AFTER are commits
-(default: the merge base with meridian/bd44fea57821, and the working tree). Each version runs on its own copy of
+(default: the merge base with meridian/bd44fea57821, and the working tree), or folders holding streams.py, such as
+the Contents/Resources of a bundle that build.sh made. Each version runs on its own copy of
 SCRATCH_HOME, so the newer one's schema upgrade never reaches the older one's rows. HOME is an empty folder, PATH holds
 only the system folders and a copy of the app's bd, and no GitHub or Linear token is set, so neither version can reach
 GitHub, Linear or a real agent. Prints the differences by path and field name, never their contents, apart from the
@@ -30,6 +31,8 @@ WORDS = None
 def sources(commit, temp):
     if commit is None:
         return REPOSITORY / "Sources"
+    if Path(commit).is_dir():  # A folder with streams.py, such as a built bundle's Contents/Resources.
+        return Path(commit).resolve()
     target = temp / commit
     target.mkdir()
     archive = subprocess.run(["git", "-C", REPOSITORY, "archive", commit, "Sources"], check=True, capture_output=True).stdout
