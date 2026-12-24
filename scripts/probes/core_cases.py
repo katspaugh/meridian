@@ -179,6 +179,9 @@ class Bench:
         line, = self.lines
         if line.get("failed") != (None if case.get("capture") == "failed" and not attempts else fails):
             raise SystemExit(f"{line.get('failed')} in {case}")
+        if outcome:
+            log = bridge.event_log
+            outcome = log.shorten(outcome[0], log.OUTPUT_LIMIT), *outcome[1:]
         if outcome and line["decision"] != dict(zip(("output", "state", "detail"), outcome)):
             raise SystemExit(f"The decision did not reach the line: {case}")
         if captured and line.get("handoff", {}).get("detail") not in (None, captured[1]):
