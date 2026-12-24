@@ -11,7 +11,8 @@ import peer_message
 APPROVAL_TTL = 600
 CONSULTS_PER_HOUR = 30
 TELL_WINDOW = 120
-PEER_WINDOW = 24 * 3600  # How long a sent peer message is recognised when it reaches the agent late.
+PEER_WINDOW = 24 * 3600  # How long a sent message is recognised when it reaches the agent late.
+TYPED_LENGTH = 100  # A shorter tell, such as "Go on.", may be the owner's own words later, so it is not remembered.
 MAX_NUDGES = 3
 
 
@@ -188,6 +189,8 @@ def note_tell(db, terminal, text, now=None):
     terminal_row(db, terminal)
     db.execute("UPDATE manager_terminals SET tell_text=?, tell_time=? WHERE terminal=?",
                (text.strip(), clock(now), terminal))
+    if len(text.strip()) >= TYPED_LENGTH:
+        note_peer(db, terminal, text, now)
 
 
 def terminal_stream(db, terminal):
@@ -215,10 +218,11 @@ def _peers(db, terminal, now):
 
 
 def note_peer(db, terminal, text, now=None):
-    """Remember a peer message sent to this terminal: it may reach the agent long after the tell window, behind a
-    long turn or after other tells, and must not be taken for the owner speaking."""
-    now = clock(now)
-    set_setting(db, "peer_sent:" + terminal, json.dumps((_peers(db, terminal, now) + [[text.strip(), now]])[-10:]))
+    """Remember a peer message or a long tell sent to this terminal: it may reach the agent long after the tell window,
+    behind a long turn or after other tells, and must not be taken for the owner speaking."""
+    now, text = clock(now), text.strip()
+    sent = [entry for entry in _peers(db, terminal, now) if entry[0] != text]
+    set_setting(db, "peer_sent:" + terminal, json.dumps((sent + [[text, now]])[-10:]))
 
 
 def _take_peer(db, terminal, text, now):
@@ -255,8 +259,8 @@ def _from_meridian(db, terminal, prompt, now):
 
 def _sent(db, terminal, prompt, now):
     carried = peer_message.body(prompt)
-    if carried is not None and _take_peer(db, terminal, carried, now):
-        return True  # A peer message Meridian sent, however late it arrived.
+    if _take_peer(db, terminal, (prompt or "") if carried is None else carried, now):
+        return True  # A message Meridian sent, however late it arrived.
     row = db.execute("SELECT tell_text, tell_time, user_prompt_time FROM manager_terminals WHERE terminal=?",
                      (terminal,)).fetchone()
     # A peer message carrying a tell arrives wrapped; only its body is compared, never the sender name.

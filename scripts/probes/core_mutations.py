@@ -18,8 +18,7 @@ M = [(L, 'an event of another process is skipped', 'line.skipped != Some(Skipped
      (C, 'a notification waits for the review', ' || name == "Notification" && reviewing(rows)', ''),
      (C, 'a review is known by its text without a reason', 'REVIEWING.iter().any(|start| shown.starts_with(start))', 'false'),
      (C, 'a reason counts only for its detail', 'Some((detail, why)) if detail == shown', 'Some((_, why))'),
-     (C, 'a finished turn that was not captured writes nothing', 'let Some(handoff) = &line.handoff else { return };',
-      'let handoff = &line.handoff.clone().unwrap_or_default();'),
+     (C, 'a finished turn that was not captured writes nothing', '} else if line.failed.is_some() {', '} else if false {'),
      (C, 'the captured handoff wins', 'state = handoff.state.unwrap_or(state);', ''),
      (C, 'a detail is cut at 2,000 characters', 'first(&detail, 2000)', 'first(&detail, 1999)'),
      (C, 'a reply is kept whole', 'if name != "Stop" {', 'if true {'),
@@ -37,8 +36,7 @@ M = [(L, 'an event of another process is skipped', 'line.skipped != Some(Skipped
      *((L, 'another process, at ' + name, 'if line.skipped != Some(Skipped::Event)', 'if line.skipped != Some(Skipped::Event) '
         f'|| line.event.get("hookEventName").and_then(Value::as_str) == Some("{name}")')
        for name in ('SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop')),
-     (A, 'a finished turn that was not captured writes nothing', 'None => return,',
-      'None => (State::Review, "Antigravity finished its turn.".to_owned()),'),
+     (A, 'a finished turn that was not captured writes nothing', '(State::Review, _) if line.failed.is_some() => return,', ''),
      (A, 'the terminal follows the conversation', 'row.session = Some(session.to_owned());', ''),
      (A, 'the trust question hides every state', 'match line.untrusted', 'match false'),
      (A, 'a held command waits for the owner', 'why.starts_with(KEY_HELD)', 'why.is_empty()'),
@@ -48,7 +46,7 @@ M = [(L, 'an event of another process is skipped', 'line.skipped != Some(Skipped
      (A, 'an error has its reason', '                failed(rows, &detail);', ''),
      (O, 'a report of an earlier process is skipped', ' || line.skipped == Some(Skipped::Turn)', ''),
      (O, 'a report drops the reason', '    rows.reason = None;\n', ''),
-     (O, 'a finished turn that was not captured writes nothing', 'None if state == State::Review => return,', ''),
+     (O, 'a finished turn that was not captured writes nothing', 'None if state == State::Review && line.failed.is_some() => return,', ''),
      (O, 'a failure is what Python counts as true', '.is_some_and(truthy)', '.and_then(Value::as_bool) == Some(true)'),
      (O, 'a failure is an error', '        failed(rows, detail);', ''),
      (O, 'only the four states', 'State::Working | State::NeedsYou | State::Ready | State::Review', '_')]

@@ -276,3 +276,31 @@ fn an_event_python_skipped_leaves_the_state() {
         json!(["s", "Working", "Busy.", "now.jsonl"])
     );
 }
+
+/// Python notes a handoff for every finished turn, so `python.rs` never sees one without.
+#[test]
+fn a_claude_stop_without_a_handoff_shows_the_reply() {
+    let before = rows("Working", "Busy.", json!(null));
+    let stop = |reply| json!({"hook_event_name": "Stop", "last_assistant_message": reply});
+    for (reply, detail) in [
+        ("All done.", "All done."),
+        ("", "Claude finished its turn."),
+    ] {
+        assert_eq!(
+            written(&claude(&before, stop(reply))),
+            json!({"activity": ["s", "Review", detail, null], "reason": null, "tool": null})
+        );
+    }
+}
+
+/// As for Claude.
+#[test]
+fn an_agy_stop_without_a_handoff_says_it_finished() {
+    let before = rows("Working", "Busy.", json!(null));
+    let stop = line("agy", json!({"hookEventName": "Stop"}), json!({}));
+    let detail = "Antigravity finished its turn.";
+    assert_eq!(
+        written(&reduce(&before, &stop)),
+        json!({"activity": ["s", "Review", detail, null], "reason": null, "tool": null})
+    );
+}

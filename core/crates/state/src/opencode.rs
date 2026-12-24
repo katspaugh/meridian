@@ -27,8 +27,8 @@ pub fn follow(rows: &mut Rows, line: &Line) {
             handoff.state.unwrap_or(state),
             handoff.detail.as_deref().unwrap_or_default(),
         ),
-        // Every finished turn is captured first. When that failed, nothing was written.
-        None if state == State::Review => return,
+        // Python captures every finished turn first. When that failed, it wrote nothing.
+        None if state == State::Review && line.failed.is_some() => return,
         None => (state, detail),
     };
     show(rows, state, detail);

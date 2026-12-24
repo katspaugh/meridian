@@ -14,6 +14,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     let maintenance = BeadsMaintenance()
     /// The `watch` process: it pushes the sidebar and the Manager state, so the loop below reads them.
     lazy var feed = SnapshotFeed(store: store, manager: manager)
+    let shadow = CoreShadow()
     /// No bridge call runs until setup passes for this launch.
     let setup = SetupModel()
     /// The workstream terminal on screen; sweeps never type into it while the app is active.
@@ -35,6 +36,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
     func applicationWillTerminate(_ notification: Notification) {
         // Closing its stdin ends watch; a crash closes it too.
         feed.stop()
+        shadow.stop()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -95,6 +97,7 @@ final class AttentionNotifications: NSObject, NSApplicationDelegate, UNUserNotif
 
     private func startPolling() {
         feed.start()
+        shadow.start()
         Task {
             while !Task.isCancelled {
                 for stream in store.rows where stream.state != .done {

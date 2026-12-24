@@ -6,9 +6,13 @@ same input and its answer compared. The lines hold agents' replies, as the activ
 contents, tool results or prompts. They stay in Meridian's own folder, readable by the owner only, and are deleted
 after KEEP_DAYS.
 
-Nothing here may fail or delay a hook: every error is swallowed, and a day's file stops growing at DAY_LIMIT.
+A write to those rows that is not a hook, such as opening a terminal, is recorded by `change`: a line with provider
+"meridian", the writer as `source`, an empty event and the same rows.
+
+Nothing here may fail or delay a hook or a writer: every error is swallowed, and a day's file stops growing at DAY_LIMIT.
 MERIDIAN_EVENT_LOG=0 turns it off.
 """
+import contextlib
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -106,13 +110,13 @@ class Entry:
 
     def __enter__(self):
         global _current
-        _current = self
+        self.outer, _current = _current, self
         self.read("before")
         return self
 
     def __exit__(self, kind, error, traceback):
         global _current
-        _current = None
+        _current = self.outer
         self.read("after")
         if self.on:
             if kind is not None:
@@ -120,6 +124,52 @@ class Entry:
             self.line["seconds"] = round(time.time() - self.line["time"], 3)
             write(self.bridge.ROOT, self.line)
         return False
+
+
+@contextlib.contextmanager
+def change(bridge, source, *keys, db=None):
+    """A transaction of the writer `source` that may change these terminals' rows without a hook. Yields its
+    connection, a new one or `db`, and commits it as `with db` does. Then a line is written for each terminal whose
+    rows differ, unless an Entry around this code is about that terminal: that one's rows hold the change too.
+
+    Both sides are read inside the transaction, which has the write lock from its start, so another process's write is
+    never in this one's line. Keep slow work out of it. Do not start one inside another: only one has the lock."""
+    global _current
+    db = bridge.database() if db is None else db
+    outer, entry, started, before, after = _current, _current, time.time(), {}, {}
+    if bridge is None or os.environ.get("MERIDIAN_EVENT_LOG") == "0":
+        keys = ()
+    while entry is not None:
+        keys, entry = [key for key in keys if key != entry.key or not entry.on], entry.outer
+    if keys:
+        _current = None  # What is decided or noted here is not about the event around it.
+    try:
+        with db:
+            try:
+                if keys and not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
+                started = time.time()
+                before = {key: rows(db, key) for key in keys}
+            except Exception:
+                before = {}  # Without both sides there is nothing to compare.
+            yield db
+            try:
+                after = {key: rows(db, key) for key in before}
+            except Exception:
+                after = {}
+    finally:
+        _current = outer
+    # Only after the commit, and without the lock. An error in the block or the commit has left already.
+    try:
+        seconds = round(time.time() - started, 3)
+        for key in after:
+            if after[key] != before[key]:
+                activity = after[key]["activity"] or before[key]["activity"] or [None]
+                write(bridge.ROOT, dict(version=VERSION, time=started, provider="meridian", terminal=key,
+                                        session=activity[0], source=source, event={}, before=before[key],
+                                        after=after[key], seconds=seconds))
+    except Exception:
+        pass
 
 
 def decided(state, detail, output=None, by="decision"):

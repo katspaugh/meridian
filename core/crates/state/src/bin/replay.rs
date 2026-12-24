@@ -7,12 +7,18 @@
 //! marked "unrecorded": it changed between two events, so something that leaves no line wrote it. Exits with 1 when
 //! there is any, or a line that cannot be read or lacks its rows.
 //!
+//! A change that Meridian recorded itself (provider "meridian") is right by definition and counted apart. Only the rows
+//! it found are compared.
+//!
 //! Events of one terminal can be handled at the same time, such as those of parallel tool calls. Then a line's rows
 //! also hold what the others wrote. A value is explained, and only counted, when the reducer gives it for the event
-//! together with one that ran at the same time, in either order.
+//! together with one or two that ran at the same time, in any order. An event that failed in Python may have written a
+//! part, so what it left counts too.
 
-use meridian_proto::event::CUT;
-use meridian_proto::{Decision, Line, Provider, Rows, Skipped, State};
+use meridian_proto::{Line, Provider};
+use meridian_state::compare::{
+    self, FIELDS, SUBAGENT, Subagent, Texts, name, same, subagent, texts,
+};
 use meridian_state::reduce;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -20,66 +26,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::process::ExitCode;
 
-const FIELDS: [&str; 10] = [
-    "session",
-    "state",
-    "detail",
-    "transcript",
-    "reason",
-    "tool",
-    "subagent role",
-    "subagent state",
-    "subagent path",
-    "subagent result",
-];
-/// The first field of the subagent's row, which only a subagent's lines hold.
-const SUBAGENT: usize = 6;
-/// The first version whose Antigravity and OpenCode lines say why an event was skipped or hidden.
-const NOTED: u32 = 2;
-
-type Texts = [Option<String>; FIELDS.len()];
 type Hashes = [u64; FIELDS.len()];
-
-/// The rows as one text per field. The word before each text tells an empty column from a missing row.
-fn texts(rows: &Rows) -> Texts {
-    let (activity, agent) = (rows.activity.as_ref(), rows.agent.as_ref());
-    let column = |text: &Option<String>| match text {
-        Some(text) => format!("text {text}"),
-        None => "null".to_owned(),
-    };
-    [
-        activity.map(|row| column(&row.session)),
-        activity.map(|row| row.state.word().to_owned()),
-        activity.map(|row| column(&row.detail)),
-        activity.map(|row| column(&row.transcript)),
-        rows.reason
-            .as_ref()
-            .map(|(detail, reason)| format!("{} {detail}", reason.word())),
-        rows.tool
-            .as_ref()
-            .map(|(session, phrase)| format!("{session} {phrase}")),
-        agent.map(|row| column(&row.role)),
-        agent.map(|row| row.state.word().to_owned()),
-        agent.map(|row| column(&row.path)),
-        agent.map(|row| column(&row.result)),
-    ]
-}
-
-/// Whether two texts are the same as far as the event log kept them.
-fn same(one: &Option<String>, other: &Option<String>) -> bool {
-    if one == other {
-        return true;
-    }
-    let (Some(one), Some(other)) = (one, other) else {
-        return false;
-    };
-    match (one.strip_suffix(CUT), other.strip_suffix(CUT)) {
-        (Some(one), Some(other)) => one.starts_with(other) || other.starts_with(one),
-        (Some(cut), None) => other.starts_with(cut),
-        (None, Some(cut)) => one.starts_with(cut),
-        (None, None) => false,
-    }
-}
 
 fn hashes(texts: &Texts) -> Hashes {
     texts.each_ref().map(|text| {
@@ -104,29 +51,10 @@ struct Event {
     text: String,
 }
 
-type Subagent = Option<(Option<String>, String)>;
-
-/// An event read again, to try what it makes of other rows than its own.
-struct Again {
-    line: Line,
-    subagent: Subagent,
-}
-
-impl Again {
-    fn read(event: &Event) -> Again {
-        Again {
-            line: Line::parse(&event.text).expect("it was read before"),
-            subagent: event.subagent.clone(),
-        }
-    }
-
-    /// The rows after this event, where the subagent's row is that of `subagent`.
-    fn make(&self, rows: &Rows, subagent: &Subagent) -> Rows {
-        let mut made = reduce(rows, &self.line);
-        if self.subagent != *subagent {
-            made.agent = rows.agent.clone();
-        }
-        made
+impl Event {
+    /// The line read again, to try what it makes of other rows than its own.
+    fn again(&self) -> Line {
+        Line::parse(&self.text).expect("it was read before")
     }
 }
 
@@ -183,27 +111,23 @@ impl Timeline {
         count.checked_sub(1).map(|last| ended[last])
     }
 
-    /// Which of the fields that differ have a value that one of the events at the same time explains.
-    fn explained_after(&self, index: usize, others: &[usize]) -> Vec<usize> {
-        let event = Again::read(&self.events[index]);
-        let (Some(before), Some(after)) = (&event.line.before, &event.line.after) else {
-            return Vec::new();
-        };
-        let (after, ours) = (texts(after), reduce(before, &event.line));
-        let mut fields = Vec::new();
-        for &other in others {
-            let other = Again::read(&self.events[other]);
-            let last = texts(&other.make(&ours, &event.subagent));
-            let first = texts(&reduce(&other.make(before, &event.subagent), &event.line));
-            let fits = |field: &usize| {
-                same(&after[*field], &last[*field]) || same(&after[*field], &first[*field])
-            };
-            fields.extend(self.events[index].differs.iter().copied().filter(fits));
-        }
-        fields
+    fn read(&self, others: &[usize]) -> Vec<Line> {
+        others
+            .iter()
+            .map(|&other| self.events[other].again())
+            .collect()
     }
 
-    /// The fields this event found changed since `known` ended, and which of them an event at the same time explains.
+    /// Which of the fields that differ have a value that the events at the same time explain.
+    fn explained_after(&self, index: usize, others: &[usize]) -> Vec<usize> {
+        let (event, differs) = (self.events[index].again(), &self.events[index].differs);
+        let (Some(before), Some(after)) = (&event.before, &event.after) else {
+            return Vec::new();
+        };
+        compare::explained(before, &event, true, &self.read(others), after, differs)
+    }
+
+    /// The fields this event found changed since `known` ended, and which of them the events at the same time explain.
     fn changed_since(
         &self,
         index: usize,
@@ -211,77 +135,42 @@ impl Timeline {
         fields: std::ops::Range<usize>,
         others: &[usize],
     ) -> (Vec<usize>, Vec<usize>) {
-        let (event, known) = (&self.events[index], &self.events[known]);
+        let (event, last) = (&self.events[index], known);
+        let known = &self.events[known];
         let changed: Vec<usize> = fields
             .filter(|&field| event.before[field] != known.after[field])
             .collect();
         let mut explained = Vec::new();
         if !changed.is_empty() {
-            let (event, known) = (Again::read(event), Again::read(known));
-            if let (Some(before), Some(known)) = (&event.line.before, &known.line.after) {
-                let before = texts(before);
-                for &other in others {
-                    let made =
-                        texts(&Again::read(&self.events[other]).make(known, &event.subagent));
-                    explained.extend(
-                        changed
-                            .iter()
-                            .copied()
-                            .filter(|&field| same(&before[field], &made[field])),
-                    );
+            let (start, event, known) = (event.start, event.again(), known.again());
+            let (recorded, last_line) = (known.provider == Provider::Meridian, known);
+            if let (Some(before), Some(known)) = (&event.before, &last_line.after) {
+                let mut others = self.read(others);
+                if recorded {
+                    // It holds the rows as it wrote them, not as it ended: one that ended first may have written later.
+                    let mut beside = self.at_the_same_time(last);
+                    beside.retain(|&other| self.events[other].end < start);
+                    let mut beside = self.read(&beside);
+                    beside.retain(|other| {
+                        other.provider != Provider::Meridian || compare::later(other, &last_line)
+                    });
+                    others.extend(beside);
                 }
+                explained = compare::explained(known, &event, false, &others, before, &changed);
             }
         }
         (changed, explained)
     }
 }
 
-/// Whether Python's rows are those of an event that was skipped, hidden by the trust question or sent back by a handoff
-/// rule. A line from before `NOTED` does not say so.
-fn fits_unsaid(line: &Line, before: &Rows, python: &Texts) -> bool {
-    let checking = Decision {
-        state: Some(State::Working),
-        detail: Some("Checking the project's handoff rules.".to_owned()),
-        output: None,
-    };
-    let cases = [
-        (Some(Skipped::Event), false, None),
-        (Some(Skipped::Turn), false, None),
-        (None, true, None),
-        (None, false, Some(&checking)),
-        (None, true, Some(&checking)),
-    ];
-    cases.into_iter().any(|(skipped, untrusted, decision)| {
-        let mut line = line.clone();
-        (line.skipped, line.untrusted) = (skipped, untrusted);
-        if let Some(decision) = decision {
-            if line.handoff.is_some()
-                || line
-                    .event
-                    .get("hookEventName")
-                    .and_then(|name| name.as_str())
-                    != Some("Stop")
-            {
-                return false;
-            }
-            line.decision = Some(decision.clone());
-        }
-        let ours = texts(&reduce(before, &line));
-        python
-            .iter()
-            .zip(&ours)
-            .all(|(python, ours)| same(python, ours))
-    })
-}
-
 #[derive(Default)]
 struct Report {
     counts: BTreeMap<(String, String), usize>,
     compared: usize,
+    /// Changes that Meridian made itself.
+    recorded: usize,
     failed: usize,
     refused: usize,
-    /// Lines of an early version whose rows fit only if the event was skipped or hidden.
-    unsaid: usize,
     together: usize,
     explained: usize,
     unreadable: Vec<(usize, usize)>,
@@ -308,12 +197,7 @@ impl Report {
         let Ok(line) = Line::parse(text) else {
             return self.unreadable.push(place);
         };
-        let field = |name: &str| line.event.get(name).and_then(|value| value.as_str());
-        let name = field("hook_event_name")
-            .or(field("hookEventName"))
-            .or(field("state"))
-            .unwrap_or("?")
-            .to_owned();
+        let name = name(&line).to_owned();
         let provider = serde_json::to_value(line.provider).unwrap_or_default();
         *self
             .counts
@@ -340,20 +224,14 @@ impl Report {
         let mut differs = Vec::new();
         if line.failed.is_some() {
             self.failed += 1;
+        } else if line.provider == Provider::Meridian {
+            self.recorded += 1;
         } else {
             self.compared += 1;
             differs = (0..FIELDS.len())
                 .filter(|&field| !same(&python[field], &ours[field]))
                 .collect();
-            let early = line.version < NOTED && line.provider != Provider::Claude;
-            if early && !differs.is_empty() && fits_unsaid(&line, before, &python) {
-                self.unsaid += 1;
-                differs.clear();
-            }
         }
-        let agent = field("agent_id")
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
         terminals
             .entry(line.terminal.clone())
             .or_default()
@@ -362,7 +240,7 @@ impl Report {
                 name,
                 start: line.time,
                 end: line.time + line.seconds.unwrap_or(0.0),
-                subagent: agent.map(|agent| (line.session.clone(), agent)),
+                subagent: subagent(&line),
                 before: hashes(&texts(before)),
                 after: hashes(&python),
                 differs,
@@ -402,7 +280,7 @@ impl Report {
                 unrecorded.extend(changed);
             }
             if !differs.is_empty() || !unrecorded.is_empty() {
-                let (terminal, name) = (terminal.to_owned(), event.name.clone());
+                let (terminal, name) = (compare::terminal(terminal).to_owned(), event.name.clone());
                 self.differences.insert(
                     event.place,
                     Difference {
@@ -421,13 +299,16 @@ impl Report {
             println!("{count:8} {provider:9} {name}");
         }
         println!(
-            "{} compared, {} failed in Python, {} refused by a gate, {} early ones that fit only if skipped or hidden",
-            self.compared, self.failed, self.refused, self.unsaid
+            "{} compared, {} failed in Python, {} refused by a gate",
+            self.compared, self.failed, self.refused
         );
         println!(
             "{} ran at the same time as another, which explains {} fields",
             self.together, self.explained
         );
+        if self.recorded > 0 {
+            println!("{} recorded changes, not judged", self.recorded);
+        }
         let place = |(file, line): &(usize, usize)| {
             let name = std::path::Path::new(&files[*file])
                 .file_name()

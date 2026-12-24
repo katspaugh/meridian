@@ -49,7 +49,7 @@ def start(bridge, key, guide, prompt):
     env[field] = value
     launch = uuid.uuid4().hex
     owner = bridge.terminal_owner(key)
-    with bridge.database() as db:
+    with event_log.change(bridge, "opencode", key) as db:
         row = db.execute("SELECT session FROM activity WHERE id=?", (key,)).fetchone()
         resume = row and row[0]
         sid = resume or "ses_" + uuid.uuid4().hex
