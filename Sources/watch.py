@@ -81,6 +81,7 @@ class Watch:
             # The blocked tasks' bookkeeping is written through signal_db, which does not see its own commits.
             rows = self.bridge.streams(own=self.signal_db)
         except Exception as error:
+            self.signal_db.rollback()  # Whatever failed, no transaction stays open until the next check.
             return self.error("streams", error)
         try:
             manager = self.bridge.manager.state(self.bridge, rows)

@@ -231,6 +231,26 @@ class WatchTests(Fixture):
             offset, = db.execute("SELECT offset FROM link_index WHERE stream='mx-1'").fetchone()
         self.assertEqual(offset, transcript.stat().st_size)
 
+    def test_a_failed_build_leaves_no_transaction_open(self):
+        transcript = self.root / "work" / "session.jsonl"
+        transcript.write_text("{}\n")
+        with streams.database() as db:
+            db.execute("UPDATE activity SET transcript=? WHERE id='mx-1'", (str(transcript),))
+        watcher, out = self.watcher()
+
+        def broken(db, *args):
+            db.execute("INSERT OR REPLACE INTO manager_settings VALUES ('half-written', '1')")
+            raise ValueError("bad transcript line")
+        with patch.object(streams.links, "backfill", broken):
+            watcher.loop(iterations=1)
+        self.assertEqual([line["type"] for line in self.lines(out)], ["error"])
+        self.assertFalse(watcher.signal_db.in_transaction)
+        other = sqlite3.connect(self.root / "activity.sqlite", timeout=0)
+        self.addCleanup(other.close)
+        other.execute("BEGIN IMMEDIATE")  # Hooks can write at once.
+        other.rollback()
+        self.assertIsNone(other.execute("SELECT value FROM manager_settings WHERE key='half-written'").fetchone())
+
     def test_rows_reach_the_app_as_streams_built_them(self):
         """watch derives the Manager state from the same rows before it sends them; that must not change them."""
         self.issues.append(dict(id="mx-3", title="Sub", status="open", external_ref="https://github.com/o/r/pull/8",

@@ -1467,8 +1467,12 @@ def streams(*, created=None, own=None):
             db.commit()
             # What it finds is in this refresh's rows, so in watch it writes through `own` and wakes nobody.
             scanned = db if own is None else own
-            links.backfill(scanned, key, transcript, folders.get(key))
-            scanned.commit()
+            try:
+                links.backfill(scanned, key, transcript, folders.get(key))
+                scanned.commit()
+            except BaseException:
+                scanned.rollback()  # watch keeps `own` open: never leave it holding the write lock.
+                raise
         if vanished:
             mark_vanished(db, vanished)
             db.commit()
