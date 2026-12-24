@@ -1806,6 +1806,8 @@ def manager_terminal(bot="manager"):
     bridge = bridge_command()
     guide = f"""This terminal belongs to the whole workspace. For current status use {bridge} list. For briefings, pending questions and recent
 previous chat messages use {bridge} manager-state. Read user preferences from {ROOT / 'manager' / 'notes.md'} if present.
+When the boss states a lasting preference or standing instruction, save it with {bridge} lead-remember TEXT, one line of
+at most 500 characters, and say what you saved. Your briefings and assessments read only what is saved there, not this chat.
 When requested, use {bridge} create TITLE EXISTING_SOURCE_FOLDER REFERENCE (empty string for no reference).
 Append claude or codex if the user specifies an agent. It returns a workstream ID. Use {bridge} open ID to start its agent and {bridge} manager-tell
 TERMINAL_ID MESSAGE to send instructions to a ready agent. Check actual results before reporting success.
@@ -2001,6 +2003,33 @@ def called_by_app():
     app = Path(__file__).resolve().parents[1] / "MacOS" / "Meridian"
     parent = executable_path(os.getppid())
     return bool(parent) and Path(parent) == app
+
+
+def called_by_home_chat():
+    """Whether one of this process's ancestors is the dtach daemon that serves Home Chat with Lead.
+
+    Agents control their own environment, so only the kernel's process table counts. A workstream started from
+    Home Chat does not: its own daemon detaches from the process that launched it.
+    """
+    processes = session_processes(TERMINALS / "meridian-bot-manager")
+    return bool(processes) and os.getpid() in processes[1]
+
+
+HOME_CHAT_ONLY = "Only the owner's Home Chat with Lead can do this."
+
+
+def lead_remember(text):
+    """Keep one standing instruction from the owner in the notes that every assessment reads."""
+    if not (called_by_app() or called_by_home_chat()):
+        raise ValueError(HOME_CHAT_ONLY)
+    line = " ".join(text.split())
+    if not line or len(text.strip().splitlines()) > 1 or len(line) > 500:
+        raise ValueError("Save one line of at most 500 characters.")
+    if not manager.brain.remember(ROOT, [line]):
+        return "Already saved: " + line
+    with database() as db:
+        manager_store.record_event(db, "", "", "lead", "remembered", "Remembered: " + line)
+    return "Saved: " + line
 
 
 def main(action, *args):
@@ -2234,6 +2263,10 @@ def main(action, *args):
                               known, "chat", manager.CHAT_ACTION)
         if missed:
             raise ValueError(missed[0][2])
+        return
+    if action == "lead-remember":
+        text, = args
+        print(lead_remember(text))
         return
     if action == "manager-chat":
         text, = args

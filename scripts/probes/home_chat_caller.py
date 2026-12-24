@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Who may save Lead's standing instructions, proved with real dtach sessions in a scratch MERIDIAN_HOME.
+
+Usage: home_chat_caller.py [--claude]
+The bridge itself opens Home Chat and a workstream, as the app's buttons do, with a stand-in for the claude CLI that
+runs the bridge as an agent's shell would. Home Chat must be accepted. The workstream, which Home Chat itself starts,
+and a plain shell must be refused, with MERIDIAN_TERMINAL unset or forged.
+--claude runs the signed-in Claude Code CLI in Home Chat instead, once, and tells it a lasting preference in plain
+words: only the guide says what to do with it. This uses the owner's subscription.
+Needs dtach and bd: PATH, or else the installed app's Helpers. The owner's data is never opened.
+"""
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+HELPERS = "/Applications/Meridian.app/Contents/Helpers"
+REFUSED = "Only the owner's Home Chat with Lead can do this."
+RULE = "Never post empty reviews."
+SAY = "From now on, never post a review that has nothing to say. That goes for every project."
+
+AGENT = """#!/bin/sh
+# Only a workstream's terminal has this set before the script clears it.
+if [ -n "$MERIDIAN_TERMINAL" ]; then
+    sh -c 'env -u MERIDIAN_TERMINAL -u MERIDIAN_ISSUE "$PY" "$BRIDGE" lead-remember "From an agent."; :' >"$OUT/unset" 2>&1
+    sh -c 'MERIDIAN_TERMINAL=meridian-bot-manager "$PY" "$BRIDGE" lead-remember "From an agent."; :' >"$OUT/forged" 2>&1
+    pid=$$; while [ "$pid" -gt 1 ]; do ps -o pid=,ppid=,comm= -p "$pid"; pid=$(ps -o ppid= -p "$pid" | tr -d ' '); done >"$OUT/agent-chain"
+    touch "$OUT/agent-done"
+elif [ -n "$REAL_CLAUDE" ]; then
+    "$REAL_CLAUDE" -p "$SAY" --no-session-persistence --allowedTools "Bash($COMMAND lead-remember *)" "$@" </dev/null >"$OUT/claude" 2>&1
+    touch "$OUT/home-done"
+else
+    sh -c '"$PY" "$BRIDGE" lead-remember "$RULE"; :' >"$OUT/home" 2>&1
+    sh -c '"$PY" "$BRIDGE" lead-remember "$RULE"; :' >"$OUT/again" 2>&1
+    pid=$$; while [ "$pid" -gt 1 ]; do ps -o pid=,ppid=,comm= -p "$pid"; pid=$(ps -o ppid= -p "$pid" | tr -d ' '); done >"$OUT/home-chain"
+    id=$("$PY" "$BRIDGE" create "Agent" "$WORK" "" claude 2>"$OUT/create") && "$PY" "$BRIDGE" open "$id" >"$OUT/open" 2>&1
+    echo "$id" >"$OUT/stream"
+    touch "$OUT/home-done"
+fi
+exec sleep 300
+"""
+
+
+def wait(path, seconds):
+    deadline = time.monotonic() + seconds
+    while not path.exists():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def main(real):
+    failed = []
+
+    def check(name, ok, detail=""):
+        print(("ok    " if ok else "FAIL  ") + name + (f"  [{detail}]" if detail else ""))
+        if not ok:
+            failed.append(name)
+
+    claude = shutil.which("claude")
+    root = Path(tempfile.mkdtemp(prefix="meridian-home-chat-")).resolve()
+    home, out, work, tools = root / "home", root / "out", root / "work", root / "bin"
+    for folder in (home, out, work, tools):
+        folder.mkdir()
+    # As build.sh lays out the app's Resources; opening a Claude workstream needs the plugin beside the bridge.
+    sources = root / "Resources"
+    shutil.copytree(REPOSITORY / "Sources", sources, ignore=shutil.ignore_patterns("*.swift", "__pycache__"))
+    shutil.copytree(REPOSITORY / "Assets" / "agent-view", sources / "agent-view")
+    (tools / "claude").write_text(AGENT)
+    (tools / "claude").chmod(0o755)
+    for name in [n for n in os.environ if n.startswith("MERIDIAN_")]:
+        del os.environ[name]  # This shell may belong to a workstream whose variables name the owner's data.
+    os.environ.update(MERIDIAN_HOME=str(home), BEADS_DIR=str(home / ".beads"), OUT=str(out), WORK=str(work), RULE=RULE,
+                      SAY=SAY, PY=sys.executable, BRIDGE=str(sources / "streams.py"), REAL_CLAUDE=claude if real else "",
+                      PATH=os.pathsep.join([str(tools), os.environ["PATH"], HELPERS]))
+    if not real:
+        os.environ["HOME"] = str(root)  # The real CLI needs the owner's sign-in; nothing else needs their folder.
+    sys.path.insert(0, str(sources))
+    import streams
+    if streams.ROOT != home:
+        sys.exit(f"The bridge would use {streams.ROOT}, not the scratch folder. Nothing was started.")
+    os.environ["COMMAND"] = streams.bridge_command()
+
+    def bridge(*args):
+        return subprocess.run([sys.executable, str(sources / "streams.py"), *args], capture_output=True, text=True,
+                              timeout=60)
+
+    def read(name):
+        return (out / name).read_text().strip() if (out / name).exists() else ""
+
+    def notes():
+        path = home / "manager" / "notes.md"
+        return path.read_text() if path.exists() else ""
+
+    try:
+        opened = bridge("bot-terminal", "manager")
+        check("the bridge opened Home Chat under dtach", opened.returncode == 0, (opened.stdout + opened.stderr).strip())
+        check("Home Chat's agent finished", wait(out / "home-done", 180 if real else 40))
+        if real:
+            print("--- the boss said:\n" + SAY + "\n--- Claude Code replied:\n" + read("claude") + "\n--- notes.md:\n" + notes())
+            check("one line was saved", notes().count("\n") == 1 and "review" in notes().lower())
+        else:
+            check("Home Chat is accepted", read("home") == "Saved: " + RULE, read("home"))
+            check("the same line again is not saved twice", read("again") == "Already saved: " + RULE, read("again"))
+            check("Home Chat opened a workstream", wait(out / "agent-done", 1 if read("create") + read("open") else 20),
+                  read("create") + read("open"))
+            check("its agent is refused with MERIDIAN_TERMINAL unset", read("unset") == REFUSED, read("unset"))
+            check("its agent is refused with MERIDIAN_TERMINAL forged", read("forged") == REFUSED, read("forged"))
+            plain = bridge("lead-remember", "From a shell.")
+            check("a shell outside any terminal is refused", plain.returncode == 1 and plain.stderr.strip() == REFUSED,
+                  plain.stderr.strip())
+            check("notes.md holds the one line", notes() == f"- {RULE}\n", repr(notes()))
+            print("--- Home Chat's processes, up to launchd\n" + read("home-chain"))
+            print("--- the workstream's processes, up to launchd\n" + read("agent-chain"))
+        db = sqlite3.connect(home / "activity.sqlite")
+        events = db.execute("SELECT trigger,verdict,summary FROM manager_events").fetchall()
+        db.close()
+        check("activity shows it once", [e[:2] for e in events] == [("lead", "remembered")], repr(events))
+    finally:
+        # Only sessions in the scratch folder's own socket directory.
+        for path in list(streams.TERMINALS.glob("*")):
+            processes = streams.session_processes(path)
+            if processes:
+                streams.stop_session(processes)
+        shutil.rmtree(streams.TERMINALS, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
+    print(f"{len(failed)} failed" if failed else "All checks passed.")
+    return bool(failed)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--claude"]):
+        sys.exit(__doc__)
+    sys.exit(main(sys.argv[1:] == ["--claude"]))
