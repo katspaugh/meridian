@@ -754,6 +754,10 @@ def sweep(bridge, exclude=None):
                               + "# Your last briefing\n" + (untrusted(briefing) if briefing.strip() else "(none)")
                               + "\n\n# Your ledger\n" + untrusted(ledger) + "\n\n"
                               + overview(bridge, rows) + project_context(bridge, rows), investigate=True, timeout=270, folders=folders)
+    except BaseException:
+        with transaction(bridge) as db:
+            lead.settle(db, looked)  # A consult that raised moves its due rows on as a failed one does.
+        raise
     finally:
         # A failed sweep still waits its interval, so a broken consult is not retried every few seconds.
         mark_swept(bridge, due)

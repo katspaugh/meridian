@@ -52,7 +52,7 @@ def initialize(db):
 def ready(db):
     """Whether the tables exist. An upgrade that has to wait leaves the previous release's database, and hooks and the
     app must go on with it: then there is no ledger, and a question is an ordinary card."""
-    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lead_questions'").fetchone() is not None
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lead_actions'").fetchone() is not None
 
 
 def _subject(row):
@@ -351,26 +351,30 @@ def actions_due(db, now=None):
 
 def finish_action(db, action, after, now=None):
     """Compare what observe() sees now with what it saw before the action. A turn, a commit or a task that changed
-    is movement, and so is an agent at work or asking (Codex reports no turns) and a restarted terminal that is no
-    longer Offline. A Codex turn that ends with no commit and no task changed is not seen."""
+    is movement, and so is an agent at work or asking (Codex reports no turns) and a restarted terminal that is back.
+    A HEAD that git could not read and a terminal that is gone say nothing. A Codex turn that ends with no commit and
+    no task changed is not seen."""
     kind, before, found = db.execute("SELECT kind,before,found FROM lead_actions WHERE id=?", (action,)).fetchone()
     if found:
         return found  # Two sweeps checked it at once; the first one's finding stands.
     before, after = json.loads(before), json.loads(json.dumps(after))
-    moved = any(before.get(name) != after.get(name) for name in ("turns", "head", "tasks")) \
-        or after.get("state") in BUSY or kind == "restart" and before.get("state") == "Offline" != after.get("state")
+    moved = any(before.get(name) != after.get(name) for name in ("turns", "tasks")) \
+        or before.get("head") and after.get("head") and before["head"] != after["head"] \
+        or after.get("state") in BUSY or kind == "restart" and before.get("state") == "Offline" \
+        and after.get("state") not in ("", "Offline")
     found = MOVED if moved else NOTHING_MOVED
     db.execute("UPDATE lead_actions SET after=?,found=? WHERE id=? AND found=''", (json.dumps(after), found, action))
     return found
 
 
-def tried(db, terminal, kind, text):
-    """Whether Lead's last action on this terminal was this one, word for word, and nothing moved."""
-    if not ready(db):
+def tried(db, terminal, kind, text, now=None):
+    """Whether Lead's last action on this terminal, within the hours the ledger shows, was this same tell, word for
+    word, and nothing moved. A restart may always be tried again."""
+    if kind != "tell" or not ready(db):
         return False
-    last = db.execute("SELECT kind,text,found FROM lead_actions WHERE target=? ORDER BY id DESC LIMIT 1",
-                      (terminal,)).fetchone()
-    return bool(last) and last[2] == NOTHING_MOVED and last[0] == kind and " ".join(last[1].split()) == " ".join(
+    last = db.execute("SELECT kind,text,found FROM lead_actions WHERE target=? AND time>? ORDER BY id DESC LIMIT 1",
+                      (terminal, store.clock(now) - ACTIONS_SHOWN)).fetchone()
+    return bool(last) and last[0] == kind and last[2] == NOTHING_MOVED and " ".join(last[1].split()) == " ".join(
         str(text).split())
 
 

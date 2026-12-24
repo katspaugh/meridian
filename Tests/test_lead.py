@@ -469,6 +469,12 @@ class LeadQuestionTests(Fixture):
         self.assertEqual([a[1] for a in self.asks()], ["Which host?"])
         self.assertEqual([e[4] for e in self.waiting()], ["Which database?"])
 
+    def test_stop_review_passes_the_kind_and_pull_request_to_its_question(self):
+        with patch.object(manager.lead, "ask", wraps=lead.ask) as ask:
+            self.assertEqual(self.stop("Approve PR 12?", kind="approve", pull=PULL).state, "Needs you")
+        self.assertEqual(ask.call_args.args[1:5], ("w1", "t1", "approve", PULL))
+        self.assertEqual([(q["kind"], q["pull"]) for q in self.questions()], [("approve", PULL)])
+
     def test_stop_review_with_a_put_off_question_does_not_show_needs_you(self):
         outcome = self.stop()
         self.assertEqual((outcome.state, outcome.detail), ("Needs you", "Which host should it use?"))
@@ -581,8 +587,8 @@ class LeadQuestionTests(Fixture):
     def test_everything_goes_on_while_the_tables_wait_for_an_upgrade(self):
         # activity_schema leaves the previous release's database as it is when it cannot be backed up or locked.
         with self.db() as db:
-            db.execute("DROP TABLE lead_commitments")
-            db.execute("DROP TABLE lead_questions")
+            for table in ("lead_actions", "lead_commitments", "lead_questions"):
+                db.execute("DROP TABLE " + table)
         self.assertEqual(self.stop("Which host?").state, "Needs you")
         result = manager.state(self.bridge)
         self.assertEqual(([a["summary"] for a in result["asks"]], result["commitments"]), (["Which host?"], []))
@@ -865,6 +871,44 @@ class LeadSweepTests(Fixture):
         self.assertEqual(act(self.tell("Run only the payment tests, then report.")), [])
         self.assertEqual(act(dict(terminal="t9", action="restart", message="")), [])
         self.assertEqual(self.bridge.launched, ["t9"])
+
+    def test_a_restart_and_an_old_tell_may_be_tried_again(self):
+        self.rows[0]["terminals"].append(self.terminal("t9", "claude", "Offline"))
+        act = lambda action: manager._act(self.bridge, dict(actions=[action]), {"t1": "w1", "t9": "w1"}, "sweep",
+                                          "Looked.", rows=self.rows)
+        with self.db() as db:
+            lead.finish_action(db, lead.record_action(db, "w1", "t9", "restart", "", "", "", {}), {})
+            lead.finish_action(db, lead.record_action(db, "w1", "t1", "tell", "Run the tests.", "", "", {},
+                                                      now=self.start - lead.ACTIONS_SHOWN - 1), {})
+        self.assertEqual(act(dict(terminal="t9", action="restart", message="")), [])
+        self.assertEqual(self.bridge.launched, ["t9"])
+        self.assertEqual(act(self.tell()), [])
+        self.assertIn("Run the tests.", "".join(map(str, self.typed())))
+
+    def test_an_unreadable_head_or_a_vanished_terminal_is_not_movement(self):
+        before = dict(state="Offline", head="a1", tasks=[], turns=0)
+        for kind, after in (("tell", dict(before, state="Review", head="")),
+                            ("tell", dict(before, state="Review", head="a1")),
+                            ("restart", dict(before, state="", head="")),
+                            ("restart", dict(before, head="b2"))):
+            with self.subTest(kind=kind, after=after), self.db() as db:
+                start = dict(before, head="") if after["head"] == "a1" else before  # Unknown before, known after.
+                action = lead.record_action(db, "w1", "t1", kind, "", "", "", start)
+                self.assertEqual(lead.finish_action(db, action, after),
+                                 lead.MOVED if after["head"] == "b2" else lead.NOTHING_MOVED)
+
+    def test_a_consult_that_raises_moves_due_rows_on_too(self):
+        self.consult.side_effect = RuntimeError("The CLI went away.")
+        with self.at(0), self.assertRaises(RuntimeError):
+            manager.sweep(self.bridge)
+        self.assertEqual({row["checkAt"] for row in self.rows_of().values()}, {self.start + 3600})
+        self.assertIs(self.manager_state(600)["sweepDue"], False)
+
+    def test_a_database_without_lead_actions_has_no_ledger(self):
+        with self.db() as db:
+            db.execute("DROP TABLE lead_actions")
+            self.assertIs(lead.ready(db), False)
+        self.assertIn("sweepDue", self.manager_state(600))
 
     def test_idle_workstream_with_open_tasks_and_no_wait_is_due_now(self):
         reader = sqlite3.connect(self.bridge.path)
