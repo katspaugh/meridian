@@ -53,11 +53,11 @@ def sync(db, rows, now=None):
     import manager_reviews
     now = store.clock(now)
     ledger = _ledger(db)
-    asking = {stream for stream, in db.execute(f"SELECT stream FROM lead_questions WHERE {ENDS_WITH_A_PROMPT}")}
+    asking = {stream for stream, in db.execute("SELECT stream FROM lead_questions WHERE status<>'closed'")}
     for row in rows:
         stream, done = row["id"], row.get("state") == "Done"
         if done and stream in asking:
-            answered(db, stream)
+            _over(db, stream)
         # A question has nothing to finish, and a sub-workstream is covered by its parent's row.
         if row.get("kind") == "question" or row.get("parentStream"):
             continue
@@ -151,7 +151,7 @@ def set_holder(db, stream, holder, now=None):
     if holder == "dropped":
         db.execute("UPDATE lead_commitments SET state='dropped',result=?,updated=? WHERE stream=? AND state<>'dropped'",
                    (DROPPED, now, stream))
-        answered(db, stream)
+        _over(db, stream)
     elif holder == "owner":
         db.execute("UPDATE lead_commitments SET holder='owner',updated=? WHERE stream=? AND holder<>'owner'",
                    (now, stream))
@@ -229,9 +229,15 @@ def _close(db, ask_id):
 
 
 def answered(db, stream):
-    """The owner spoke in this workstream, or it is over."""
+    """The owner spoke in this workstream."""
     for ask_id, in db.execute(f"SELECT ask FROM lead_questions WHERE stream=? AND {ENDS_WITH_A_PROMPT}",
                               (stream,)).fetchall():
+        _close(db, ask_id)
+
+
+def _over(db, stream):
+    """The workstream is done or dropped, so nothing about it may come back."""
+    for ask_id, in db.execute("SELECT ask FROM lead_questions WHERE stream=? AND status<>'closed'", (stream,)).fetchall():
         _close(db, ask_id)
 
 

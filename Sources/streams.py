@@ -2123,6 +2123,8 @@ def main(action, *args):
     if action == "lead-holder":
         if not called_by_app():
             raise ValueError("Only the owner says who holds a commitment, from the Meridian app.")
+        if len(args) != 2:
+            raise ValueError("Usage: lead-holder STREAM lead|owner|dropped")
         stream, holder = args
         with manager.transaction(sys.modules[__name__]) as db:
             manager.lead.set_holder(db, stream, holder)

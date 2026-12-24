@@ -495,8 +495,8 @@ class SweepTests(Fixture):
         self.assertEqual(self.bridge.launched, ["t3"])
         self.run.assert_not_called()
         # The second question of a kind on w2 waits for the first.
-        self.assertEqual([e[:5] for e in self.events()], [("w2", "", "lead", "waiting", "Merge order?"),
-                                                          ("w2", "t3", "sweep", "restart", "Kept things moving.")])
+        self.assertEqual(self.events(), [("w2", "", "lead", "waiting", "Merge order?", {"question": 2}),
+                                         ("w2", "t3", "sweep", "restart", "Kept things moving.", {"message": ""})])
         self.assertEqual(self.query("SELECT stream,terminal,summary,options,recommendation FROM manager_asks "
                                     "WHERE status='open' ORDER BY id"),
                          [("w1", "c1", "Ship to production?", '["Ship", "Wait"]', "Wait"),

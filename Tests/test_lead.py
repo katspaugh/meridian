@@ -539,6 +539,41 @@ class LeadQuestionTests(Fixture):
             lead.sync(db, [dict(self.rows[0], state="Done")], now=NOW)
         self.assertEqual((self.asks("open"), self.questions()), ([], []))
 
+    def test_a_put_off_approval_ends_with_its_workstream(self):
+        for end in (lambda db: lead.set_holder(db, "w1", "dropped", now=NOW),
+                    lambda db: lead.sync(db, [dict(self.rows[0], state="Done")], now=NOW)):
+            with self.db() as db:
+                lead.sync(db, self.rows, now=NOW)
+            self.dismiss(self.ask("Approve it?", kind="approve", pull=PULL))
+            self.observe()
+            with self.db() as db:
+                end(db)
+            self.observe(attention=[REQUESTED])
+            self.assertEqual((self.asks("open"), self.questions()), ([], []))
+            with self.db() as db:
+                lead.set_holder(db, "w1", "lead", now=NOW)
+
+    def test_the_refresh_that_completes_a_workstream_leaves_its_question_out(self):
+        manager.state(self.bridge)
+        self.ask()
+        self.assertEqual(len(manager.state(self.bridge)["asks"]), 1)
+        self.rows[0]["state"] = "Done"
+        result = manager.state(self.bridge)
+        self.assertEqual((result["asks"], [c["state"] for c in result["commitments"]]), ([], ["done"]))
+
+    def test_a_question_is_about_a_pull_request_only(self):
+        issue = "https://linear.app/team/issue/ENG-7"
+        self.rows[0]["links"].append(dict(kind="linear", label="ENG-7", url=issue))
+        self.sweep(dict(summary="Approve it?", kind="approve", pull=PULL), dict(summary="Which host?", pull=issue),
+                   dict(summary="Who pays?", kind="access", pull=PULL + "3"))
+        self.assertEqual({(q["kind"], q["pull"]) for q in self.questions()},
+                         {("approve", PULL), ("other", ""), ("access", "")})
+
+    def test_the_review_request_is_the_one_pull_details_reports(self):
+        pull = json.dumps(dict(url=PULL, state="OPEN", reviewRequests=[dict(login="sam")], author=dict(login="alex")))
+        with patch.object(streams.links, "command_output", side_effect=lambda args, *a, **k: "sam" if args[1] == "api" else pull):
+            self.assertIn(lead.REQUESTED, streams.links.pull_details([PULL])[PULL]["attention"])
+
     def test_questions_close_with_a_workstream_that_has_no_row(self):
         rows = [dict(self.stream("s1"), parentStream="w1"), dict(self.stream("q1"), kind="question")]
         with self.db() as db:
@@ -599,9 +634,17 @@ class LeadBridgeTests(unittest.TestCase):
             self.assertEqual(self.commitment()["state"], "dropped")
             self.main("lead-holder", "mx-1", "lead")
             self.assertEqual([self.commitment()[k] for k in ("state", "holder")], ["open", "lead"])
-            for args in (("mx-1", "boss"), ("mx-9", "lead"), ("mx-1",)):
-                with self.assertRaises(ValueError):
+            for args, why in ((("mx-1", "boss"), "Use lead, owner or dropped"), (("mx-9", "lead"), "no commitment"),
+                              (("mx-1",), "Usage: lead-holder"), (("mx-1", "lead", "x"), "Usage: lead-holder")):
+                with self.assertRaisesRegex(ValueError, why):
                     self.main("lead-holder", *args)
+
+    def test_a_prompt_in_any_terminal_closes_the_question(self):
+        with streams.database() as db:  # The bridge's own schema, which maps a terminal to its workstream.
+            db.execute("INSERT INTO workstream_terminals VALUES ('t9','mx-1','claude','Claude')")
+            lead.ask(db, "mx-1", "", "other", "", "Which host?", [], "")
+            store.note_user_prompt(db, "t9", "Use the EU host.")
+            self.assertEqual(lead.questions(db), [])
 
     def test_pulls_reaches_the_questions(self):
         with streams.database() as db:

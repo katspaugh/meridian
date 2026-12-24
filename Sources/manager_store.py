@@ -230,19 +230,19 @@ def _take_peer(db, terminal, text, now):
     return False
 
 
-NOTICE = re.compile(r"<task-notification>.*?</task-notification>", re.S)
-REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+# Claude Code wraps a long message typed into its terminal like this, and escapes these tags inside it.
+PASTED = re.compile(r'<pasted_content id="([^"]+)">\n(.*?)\n</pasted_content id="\1">', re.S)
+NOTICE = r"<task-notification>.*?</task-notification>"
+REMINDER = r"<system-reminder>.*?</system-reminder>"
 
 
 def own_words(prompt):
     """A prompt without the background-task notices that Claude Code submits as prompts, and without the reminders
-    that plugins add to those. Any other prompt is returned as it is."""
-    rest, notices = NOTICE.subn("", prompt or "")
-    return REMINDER.sub("", rest).strip() if notices else prompt
-
-
-# Claude Code wraps a long message typed into its terminal like this, and escapes these tags inside it.
-PASTED = re.compile(r'<pasted_content id="([^"]+)">\n(.*)\n</pasted_content id="\1">', re.S)
+    that plugins add to those. What a paste quotes stays, and any other prompt is returned as it is."""
+    def without(block, text):
+        return re.sub(PASTED.pattern + "|" + block, lambda found: found[0] if found[1] else "", text, flags=re.S)
+    rest = without(NOTICE, prompt or "")
+    return prompt if rest == (prompt or "") else without(REMINDER, rest).strip()
 
 
 def _from_meridian(db, terminal, prompt, now):

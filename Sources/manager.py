@@ -244,8 +244,8 @@ def status(outcome, subagent):
 
 def linked_pull(ask, row):
     """The pull request a question is about, when the workstream really has it."""
-    pull = ask.get("pull")
-    return pull if any(pull == link.get("url") for link in row.get("links") or []) and pull else ""
+    pulls = [link.get("url") for link in row.get("links") or [] if link.get("kind") == "pr"]
+    return ask.get("pull") if ask.get("pull") and ask.get("pull") in pulls else ""
 
 
 def verdict_outcome(db, key, stream, trigger, verdict, summary, message, reply, tool, tool_input, row):
@@ -466,13 +466,13 @@ def state(bridge):
     folded = substreams.managed(rows)
     due = signature(folded)
     with transaction(bridge) as db:
+        lead.sync(db, rows)  # First, as it closes the questions of completed workstreams.
         result = store.state(db)
         swept, sweep_time, briefed = (store.setting(db, key) for key in
                                       ("sweep_signature", "sweep_time", "briefing_signature"))
         if not due and swept:
             # Nothing is waiting now, so the same wait coming back later is new and due again.
             store.set_setting(db, "sweep_signature", "")
-        lead.sync(db, rows)
         result["commitments"] = lead.recent(db)
         look = bool(lead.due(db))
     active_ids = {r.get('id') for r in rows if r.get('state') != 'Done'}
