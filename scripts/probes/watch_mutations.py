@@ -18,6 +18,12 @@ M = [(W, '                self.seen, self.rebuilt = current, self.monotonic()\n 
       P + 'test_hook_write_appears_within_one_second'),
      (W, 'return beads.signature(self.bridge.ROOT / ".beads"), version, sockets', 'return None, version, sockets',
       P + 'test_beads_write_appears'),
+     (W, '            self.signal_db.commit()\n        except', '            pass\n        except',
+      T + 'test_no_transaction_stays_open_between_checks'),
+     (W, '            version = self.signal_db.execute("PRAGMA data_version").fetchone()[0]',
+      '            version = self.signal_db.execute("PRAGMA data_version").fetchone()[0]\n'
+      '            self.held = self.signal_db.execute("SELECT 1 FROM activity UNION ALL SELECT 1 FROM activity")\n'
+      '            self.held.fetchone()', T + 'test_no_transaction_stays_open_between_checks'),
      (W, 'self.bridge.renew_blockers(self.signal_db, started)\n            self.signal_db.commit()',
       'db = self.bridge.database()\n            self.bridge.renew_blockers(db, started)\n            db.commit()',
       Q + 'test_blockers_stay_fresh_without_changes'),

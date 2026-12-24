@@ -137,6 +137,36 @@ class QuietRefreshTests(Fixture):
 
 
 class WatchTests(Fixture):
+    def test_no_transaction_stays_open_between_checks(self):
+        """activity.sqlite is moving to WAL. A read or write left open in watch between its checks would pin the log:
+        no checkpoint could empty it, and the -wal file would grow for as long as the app runs."""
+        setup = sqlite3.connect(self.root / "activity.sqlite")
+        self.assertEqual(setup.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        setup.close()
+        other = sqlite3.connect(self.root / "activity.sqlite", timeout=0.1, isolation_level=None)
+        self.addCleanup(other.close)
+        wal = self.root / "activity.sqlite-wal"
+        seen = lambda: other.execute("SELECT value FROM manager_settings WHERE key='blockers_seen'").fetchone()
+        clock = Clock()
+        checks = []
+        with patch.object(streams.time, "time", clock.time):
+            watcher, out = self.watcher(clock)
+
+            def between(seconds):
+                clock.sleep(seconds)
+                # Another process writes now and then, and checkpoints the whole log away after every check.
+                if len(checks) % 5 == 0:
+                    other.execute("INSERT OR REPLACE INTO manager_settings VALUES ('elsewhere', ?)", (repr(clock.now),))
+                busy, _, _ = other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                checks.append((busy, wal.stat().st_size, watcher.signal_db.in_transaction))
+            watcher.sleep = between
+            watcher.loop(iterations=1)
+            renewed = seen()
+            watcher.loop(iterations=int(2 * streams.BLOCKERS_RENEW_SECONDS / watch.POLL))
+        self.assertNotEqual(seen(), renewed, "watch renewed blockers_seen meanwhile")
+        self.assertGreater(len(self.snapshots(out)), 0)
+        self.assertEqual(set(checks), {(0, 0, False)}, "(checkpoint busy, -wal bytes, watch in a transaction)")
+
     def test_snapshot_only_when_changed(self):
         watcher, out = self.watcher()
         watcher.loop(iterations=int(3 * watch.REBUILD / watch.POLL))
