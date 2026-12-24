@@ -32,6 +32,17 @@ class ClaudeViewSwitchTests(unittest.TestCase):
         request = json.loads((self.views / "request.json").read_text())
         (self.views / "response.json").write_text(json.dumps({"token": request["token"], "error": error}))
 
+    @patch.object(agent_navigation, "ensure_shortcut", return_value=False)
+    def test_the_shortcut_is_typed_through_either_host(self, shortcut):
+        self.socket.__str__ = Mock(return_value="/sockets/terminal")
+        for found, host in (("/bin/meridian-host", "meridian-host"), (None, "dtach")):
+            with self.subTest(host=host), patch.object(agent_navigation.shutil, "which", return_value=found), \
+                 patch.object(agent_navigation.subprocess, "run", side_effect=lambda *a, **kw: self.reply()) as send:
+                self.assertEqual(self.switch("live"), "shown")
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0], [host, "-p", "/sockets/terminal"])
+                self.assertEqual(send.call_args.kwargs["input"], b"\x18\x19")
+
     @patch.object(agent_navigation, "ensure_shortcut")
     def test_parent_focus_skips_shortcut_after_unanswered_legacy_request(self, shortcut):
         (self.views / "request.json").write_text(json.dumps(

@@ -76,14 +76,21 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             core/target
-          key: cargo-${{ matrix.os }}-${{ hashFiles('core/Cargo.lock', 'core/rust-toolchain.toml') }}
+            build/zig
+          key: cargo-${{ matrix.os }}-${{ hashFiles('core/Cargo.lock', 'core/rust-toolchain.toml', 'scripts/zig.sh') }}
+      - name: Fetch Zig, which builds meridian-host's screen library
+        if: runner.os == 'macOS'
+        run: echo "ZIG=$(scripts/zig.sh)" >> "$GITHUB_ENV"
       - name: Format, lint and test
         working-directory: core
         run: |
           rustup show active-toolchain || rustup toolchain install
+          # meridian-host ships only in the macOS app, and scripts/zig.sh fetches the macOS Zig that builds its screen
+          # library. On Linux only its formatting is checked.
+          if [ "$RUNNER_OS" = macOS ]; then crates=--workspace; else crates="--workspace --exclude meridian-host"; fi
           cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          cargo clippy --locked $crates --all-targets -- -D warnings
+          cargo test --locked $crates
       - name: The generated Swift, Python and JavaScript are current
         working-directory: core
         run: |

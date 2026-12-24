@@ -19,6 +19,7 @@ VERSION = 2  # 2 adds `noted`: without it an Antigravity or OpenCode line does n
 KEEP_DAYS = 14
 DAY_LIMIT = 50_000_000
 TEXT_LIMIT = 4000
+OUTPUT_LIMIT = 100  # For an answer to the agent, which can hold rules or reports. Its state and detail are kept apart.
 # What the reducer and the gates read. A tool's response is left out: only links and pipelines use it.
 CLAUDE = ("hook_event_name", "session_id", "agent_id", "agent_type", "tool_name", "tool_input", "message",
           "notification_type", "error_details", "last_assistant_message", "transcript_path", "agent_transcript_path")
@@ -34,14 +35,14 @@ def folder(root):
     return Path(root) / "events"
 
 
-def shorten(value):
-    """The value with every long text cut to TEXT_LIMIT and marked as cut, so a comparison can leave it out."""
+def shorten(value, limit=TEXT_LIMIT):
+    """The value with every long text cut to the limit and marked as cut, so a comparison can leave it out."""
     if isinstance(value, str):
-        return value if len(value) <= TEXT_LIMIT else value[:TEXT_LIMIT] + "…[cut]"
+        return value if len(value) <= limit else value[:limit] + "…[cut]"
     if isinstance(value, dict):
-        return {str(key): shorten(item) for key, item in value.items()}
+        return {str(key): shorten(item, limit) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [shorten(item) for item in value]
+        return [shorten(item, limit) for item in value]
     return value
 
 
@@ -100,7 +101,7 @@ class Entry:
     def gate(self, output):
         """An owner's gate refused the call and nothing else happens to the event: no rows are read or written."""
         if self.on:
-            self.line["decision"] = shorten(dict(state=None, detail=None, output=output))
+            self.line["decision"] = dict(state=None, detail=None, output=shorten(output, OUTPUT_LIMIT))
             write(self.bridge.ROOT, self.line)
 
     def __enter__(self):
@@ -126,7 +127,8 @@ def decided(state, detail, output=None, by="decision"):
     update, and `handoff` by the capture of a finished turn."""
     if _current is not None and _current.on:
         try:
-            _current.line[by] = shorten(dict(state=state, detail=None if detail is None else str(detail), output=output))
+            _current.line[by] = dict(state=state, detail=None if detail is None else shorten(str(detail)),
+                                     output=shorten(output, OUTPUT_LIMIT))
         except Exception:
             _current.on = False
 

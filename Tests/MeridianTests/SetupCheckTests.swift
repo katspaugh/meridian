@@ -85,9 +85,11 @@ private func report(agent: SetupStatus, github: SetupStatus = .ok(""),
         defer { try? fm.removeItem(at: home) }
         let real = try #require(SetupCheck.locate("opencode", in: SetupCheck.bridgePath(ProcessInfo.processInfo.environment)))
         try fm.createSymbolicLink(atPath: bin.appendingPathComponent("opencode").path, withDestinationPath: real)
+        // Stand-ins: an installed release may predate a helper, and only the agent is under test here.
         for helper in SetupCheck.helperNames {
-            try fm.createSymbolicLink(atPath: bin.appendingPathComponent(helper).path,
-                                      withDestinationPath: "/Applications/Meridian.app/Contents/Helpers/" + helper)
+            let stub = bin.appendingPathComponent(helper)
+            try Data("#!/bin/sh\n".utf8).write(to: stub)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
         }
         let path = SetupCheck.bridgePath(["HOME": home.path]).filter { $0.hasPrefix(home.path) }
         let result = await SetupCheck.run(signIn: false, path: path)

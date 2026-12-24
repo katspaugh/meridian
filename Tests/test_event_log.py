@@ -102,8 +102,19 @@ class EventLogTests(unittest.TestCase):
             out = self.hook("question", hook_event_name="PreToolUse", tool_name="Write", tool_input={"file_path": "/x"})
         self.assertIn("deny", out)
         line, = self.lines()
-        self.assertEqual(line["decision"]["output"], json.loads(out))
+        self.assertEqual(line["decision"]["output"], event_log.shorten(json.loads(out), event_log.OUTPUT_LIMIT))
         self.assertNotIn("before", line)
+
+    def test_only_the_start_of_an_answer_is_kept(self):
+        """An answer can hold the project's rules or another agent's report. The reducer reads how its reason begins."""
+        answer = {"decision": "block", "reason": "r" * 101, "hookSpecificOutput": {"additionalContext": "c" * 5000}}
+        with event_log.Entry(streams, "claude", "t-1", "s", {}, event_log.CLAUDE) as entry:
+            event_log.decided("Working", "d" * 200, answer)
+        entry.gate(answer)
+        for line in self.lines():
+            self.assertEqual(line["decision"]["output"], {"decision": "block", "reason": "r" * 100 + "…[cut]",
+                                                          "hookSpecificOutput": {"additionalContext": "c" * 100 + "…[cut]"}})
+        self.assertEqual(self.lines()[0]["decision"]["detail"], "d" * 200)
 
     def test_only_the_owner_reads_it_and_long_texts_are_cut(self):
         self.hook(hook_event_name="Notification", message="x" * 10_000)
