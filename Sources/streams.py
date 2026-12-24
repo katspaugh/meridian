@@ -1082,8 +1082,10 @@ def _capture_handoff(key, session, detail, current):
         return State.REVIEW, (found[0].strip() or "Answer ready.") if found else detail
     checkpoints.boundary(sys.modules[__name__], key, detail)
     result = workstream_review.capture(sys.modules[__name__], key, session, detail, current)
+    # A refused handoff brings no verdict, so a parent hears the reason now.
+    refused = str(result[1]).startswith(workstream_review.CAPTURE_ERROR)
     try:
-        substreams.turn_ended(sys.modules[__name__], key, str(detail), current)
+        substreams.turn_ended(sys.modules[__name__], key, str(result[1] if refused else detail), current)
     except Exception as error:
         trace.record(f"sub-workstream event failed type={type(error).__name__}")
     return result

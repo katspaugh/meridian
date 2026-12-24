@@ -20,6 +20,7 @@ import workstream_links as links
 import workstream_review
 
 LIMIT = 4
+MERGED_REASON = "Merged into the epic branch"  # The close reason that tells a merged sub-workstream from an abandoned one.
 OWNER_WINDOW = 300
 POLL_INTERVAL = 60
 ASK = "End your turn and write the question as text. Your manager workstream will answer."
@@ -495,7 +496,8 @@ def merge(bridge, parent, stream, checked=""):
     `checked` is the head commit whose changes since the review the parent has read. Nothing reviews those again, so
     without it such a pull request is refused."""
     epic = relation(bridge, parent, stream)[1]
-    meta = issue(bridge, stream)["metadata"]
+    item = issue(bridge, stream)
+    meta = item["metadata"]
     root = meta["worktreeRoot"]
     pull = branch_pull(root, meta["worktreeBranch"])
     if not pull or pull["state"] != "OPEN":
@@ -506,6 +508,12 @@ def merge(bridge, parent, stream, checked=""):
     with bridge.database() as db:
         review = settled_review(db, stream)
         busy = working(bridge, db, stream)
+    if not review and item["status"] == "closed":
+        # Nothing reviews a closed sub-workstream, so waiting would never end.
+        again = (f"Its agent gets one when it hands off again: {command(bridge, 'tell', parent)} {stream} "
+                 "\"Hand off your new work for review.\" If its terminal is closed, start a new sub-workstream."
+                 if item.get("close_reason") == MERGED_REASON else "Start a new sub-workstream for this work.")
+        raise ValueError(f"PR #{number} has no review, because this sub-workstream is closed. {again}")
     if not review:
         raise ValueError(f"PR #{number} has not finished its review. Wait for the sub-workstream's review.")
     if busy:
@@ -549,6 +557,36 @@ def merge(bridge, parent, stream, checked=""):
     with bridge.database() as db:
         manager_store.set_setting(db, "epic_pending:" + parent, "0")
     return "Merged." + (" Epic pull request: " + epic_pr if epic_pr else "")
+
+
+def check_follow_up(bridge, item):
+    """Refuse a handoff from a closed workstream, unless it is a sub-workstream that its merge closed. Its agent can
+    still go on in the same terminal, and that new work gets a review of its own."""
+    with bridge.database() as db:
+        row = link(db, item["id"])
+    if not row:
+        raise ValueError("This workstream is closed. Reopen it, then hand off again.")
+    if item.get("close_reason") != MERGED_REASON:
+        raise ValueError("This sub-workstream is closed, so its new work needs a new sub-workstream.")
+    if issue(bridge, row[0])["status"] == "closed":
+        raise ValueError("The parent workstream is closed, so nobody would merge this. Reopen the parent first.")
+    check_cap(bridge, row[0])
+
+
+def check_unmerged(bridge, item, revision):
+    """Refuse a merged sub-workstream's handoff when its files, the tree `revision`, are what was merged."""
+    meta = item["metadata"]
+    pull = branch_pull(meta["worktreeRoot"], meta["worktreeBranch"])
+    if pull and pull["state"] == "MERGED" and workstream_review.head_tree(bridge, item["id"], pull["headRefOid"]) == revision:
+        raise ValueError("This code is already merged into the epic branch.")
+
+
+def close_again(bridge, stream):
+    """A handoff reopened a merged sub-workstream and then queued no review: leave it as its merge did."""
+    try:
+        bridge.bd("close", stream, "--force", "--reason", MERGED_REASON)
+    except Exception as error:
+        trace(bridge, f"sub-workstream close failed stream={stream} type={type(error).__name__}")
 
 
 def close(bridge, parent, stream, reason):
@@ -893,7 +931,7 @@ def close_merged(bridge, stream, url):
             return
         manager_store.set_setting(db, "review_merge:" + stream, str(time.time()))
     # Open tasks stay open, as with Mark complete; the sub-workstream itself is finished.
-    bridge.bd("close", stream, "--force", "--reason", "Merged into the epic branch")
+    bridge.bd("close", stream, "--force", "--reason", MERGED_REASON)
     with bridge.database() as db:
         once(db, "closed-sub:" + url)
 

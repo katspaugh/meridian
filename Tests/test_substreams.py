@@ -48,6 +48,11 @@ class Beads:
             if "--force" not in args and any(i.get("parent") == args[1] and i["status"] != "closed" for i in self.issues):
                 raise ValueError(f"cannot close {args[1]}: 1 open child issue(s); close children first or use --force to override")
             self.get(args[1])["status"] = "closed"
+            self.get(args[1])["close_reason"] = args[args.index("--reason") + 1] if "--reason" in args else "Closed"
+            return ""
+        if args[0] == "reopen":
+            self.get(args[1])["status"] = "open"
+            self.get(args[1]).pop("close_reason", None)
             return ""
         if args[0] == "list":
             if "--parent" in args:
@@ -777,6 +782,98 @@ class PullTests(PullCase):
         state["pulls"][0].update(state="OPEN", number=13, url="https://github.com/o/r/pull/13")
         self.state.write_text(json.dumps(state))
         with self.assertRaisesRegex(ValueError, "PR #13 has not finished its review"):
+            substreams.merge(streams, self.epic, self.child)
+
+    def merge_first(self):
+        """The sub-workstream's first pull request, reviewed and merged, which closes the sub-workstream."""
+        self.open_pull()
+        self.pass_review()
+        substreams.merge(streams, self.epic, self.child)
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+
+    def new_commit(self):
+        folder = Path(self.child_meta["worktreeRoot"])
+        (folder / "rows.txt").write_text("rows of the follow-up\n")
+        git(folder, "commit", "-qam", "follow-up")
+        git(folder, "push", "-q", "origin", self.child_meta["worktreeBranch"])
+
+    def follow_up(self):
+        self.new_commit()
+        self.open_follow_up()
+
+    def open_follow_up(self):
+        folder = Path(self.child_meta["worktreeRoot"])
+        state = self.gh()
+        state["pulls"].append(dict(state["pulls"][0], number=13, url="https://github.com/o/r/pull/13", state="OPEN",
+                                   headRefOid=git(folder, "rev-parse", "HEAD")))
+        self.state.write_text(json.dumps(state))
+
+    def hand_off(self, reply=None, current=None):
+        """The reply that the sub-workstream's terminal shows after its agent handed off."""
+        real = streams.workstream_review.shutil.which
+        with patch.object(streams.workstream_review.shutil, "which", side_effect=lambda tool, *args, **kwargs:
+                          "/bin/" + tool if tool in ("claude", "codex") else real(tool, *args, **kwargs)):
+            return streams.workstream_review.capture(streams, self.child, "sid-" + self.child, reply or EventTests.LABELED, current)[1]
+
+    def reviews(self):
+        with streams.database() as db:
+            return db.execute("SELECT id FROM workstream_reviews WHERE stream=? AND created>0", (self.child,)).fetchall()
+
+    def test_a_follow_up_of_a_merged_sub_gets_its_review_and_merges(self):
+        self.merge_first()
+        self.new_commit()
+        self.assertEqual(self.hand_off(), "Done.")
+        self.poll()  # The merged pull request is still the branch's newest one, and must not close the sub again.
+        self.assertEqual(self.beads.get(self.child)["status"], "open")
+        (review,), = self.reviews()
+        self.open_follow_up()
+        with self.assertRaisesRegex(ValueError, "PR #13 has not finished its review"):
+            substreams.merge(streams, self.epic, self.child)
+        with streams.database() as db:
+            db.execute("UPDATE workstream_reviewers SET status='Passed' WHERE review=?", (review,))
+        self.poll()
+        self.assertIn("PR #13", self.ready()[-1])
+        self.assertTrue(substreams.merge(streams, self.epic, self.child).startswith("Merged."))
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+
+    def test_merge_of_an_unreviewed_follow_up_says_how_to_get_the_review(self):
+        self.merge_first()
+        self.follow_up()
+        with self.assertRaisesRegex(ValueError, f"PR #13 has no review.*closed.* tell {self.epic} {self.child} "):
+            substreams.merge(streams, self.epic, self.child)
+
+    def test_a_handoff_of_the_merged_code_is_refused(self):
+        self.merge_first()
+        self.assertIn("already merged", self.hand_off())
+        streams.capture_handoff(self.child, "sid-" + self.child, EventTests.LABELED)
+        self.assertRegex(self.events()[-1][1], "^Reviewer could not capture.*already merged")  # The parent hears it at once.
+        self.assertEqual((self.beads.get(self.child)["status"], self.reviews()), ("closed", []))
+
+    def test_a_handoff_refused_late_leaves_the_merged_sub_closed(self):
+        self.merge_first()
+        self.follow_up()
+        five = EventTests.LABELED.replace("-->", "Attachments:\n" + "- rows.txt\n" * 5 + "-->")
+        for refused in (self.hand_off(five), self.hand_off(current=lambda db: False)):
+            self.assertIn("could not capture", refused)
+            self.assertEqual((self.beads.get(self.child)["status"], self.reviews()), ("closed", []))
+        self.assertIn("turn changed", refused)
+        self.assertEqual(self.beads.get(self.child)["close_reason"], substreams.MERGED_REASON)
+        self.assertEqual(self.hand_off(), "Done.")  # The next handoff can still reopen it.
+
+    def test_a_follow_up_is_refused_when_it_may_not_reopen_the_sub(self):
+        self.merge_first()
+        self.follow_up()
+        def refused(reason):
+            self.assertRegex(self.hand_off(), reason)
+            self.assertEqual((self.beads.get(self.child)["status"], self.reviews()), ("closed", []))
+        with patch.object(substreams, "LIMIT", 0):
+            refused("already has 0 active sub-workstreams")
+        self.beads.get(self.epic)["status"] = "closed"
+        refused("parent workstream is closed")
+        self.beads.get(self.epic)["status"] = "open"
+        self.beads.get(self.child)["close_reason"] = "Not needed any more"  # Abandoned, or completed by the owner.
+        refused("needs a new sub-workstream")
+        with self.assertRaisesRegex(ValueError, "PR #13 has no review.*Start a new sub-workstream"):
             substreams.merge(streams, self.epic, self.child)
 
     def test_merge_refuses_wrong_base_and_failing_checks(self):

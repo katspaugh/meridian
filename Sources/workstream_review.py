@@ -376,10 +376,14 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise ValueError(f"Expected a list of {name}.")
     issue, provider = bridge.terminal_issue(owner)
-    if owner.startswith("review-") or provider not in IMPLEMENTERS or issue["status"] == "closed":
-        raise ValueError("Review handoffs belong to an open implementation terminal.")
+    if owner.startswith("review-") or provider not in IMPLEMENTERS:
+        raise ValueError("Review handoffs belong to an implementation terminal.")
     if issue["metadata"].get("kind") == "question":
         raise ValueError("Question workstreams are never reviewed.")
+    closed = issue["status"] == "closed"
+    if closed:
+        import substreams  # It imports this module.
+        substreams.check_follow_up(bridge, issue)
     with bridge.database() as db:
         used = round_used(db, issue["id"])
     if used:
@@ -397,12 +401,14 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
     if len(diff.encode()) > LIMIT:
         raise ValueError(DIFF_TOO_LARGE)
     stream = issue["id"]
+    if closed:
+        substreams.check_unmerged(bridge, issue, revision)
     rules = review_rules(bridge.ROOT, meta)
     implementer_provider, implementer_model = implementer(bridge, owner)
     directory = bridge.ROOT / "review-packets"
     directory.mkdir(mode=0o700, exist_ok=True)
     packet = Path(tempfile.mkdtemp(dir=directory))
-    keep = False
+    keep = reopened = False
     try:
         images = []
         for i, name in enumerate(payload.get("attachments", [])):
@@ -431,6 +437,9 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
                 for chunk in iter(lambda: source.read(1024 * 1024), b""):
                     fingerprint.update(chunk)
         identity = fingerprint.hexdigest()
+        if closed:
+            bridge.bd("reopen", stream)  # Before the review is queued: reviewers skip a closed workstream.
+            reopened = True
         with bridge.database() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT session FROM activity WHERE id=?", (owner,)).fetchone()
@@ -459,6 +468,10 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
                            (key, review, provider, "fable" if provider == "claude" else "Latest Codex"))
         keep = True
         return review
+    except BaseException:
+        if reopened:
+            substreams.close_again(bridge, stream)
+        raise
     finally:
         if not keep:
             shutil.rmtree(packet)
