@@ -116,8 +116,9 @@ def initialize(db):
         if column not in have:
             try:
                 db.execute(f"ALTER TABLE agy_terminals ADD COLUMN {column} {kind}")
-            except sqlite3.OperationalError:
-                pass  # Another bridge added it first.
+            except sqlite3.OperationalError as error:
+                if "duplicate column" not in str(error):
+                    raise  # Only another bridge adding it first is expected.
 
 
 def process_folder(pid):

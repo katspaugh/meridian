@@ -1,5 +1,6 @@
 """Workstream-scoped Claude subagent discovery and transcript display."""
 import json
+import os
 from pathlib import Path
 
 
@@ -29,28 +30,78 @@ def record(db, key, sid, event):
          event.get('last_assistant_message'),name))
 
 
-def discover(db, key, sid, transcript, live):
-    if transcript:
+class Index:
+    """The agents and sessions of every stream, read once for a refresh that discovers many terminals' subagents."""
+    def __init__(self, db):
+        self.agents, self.sessions = {}, {}
+        for stream, session, agent, role, state, path in db.execute(
+                'SELECT stream,session,agent,role,state,path FROM agents ORDER BY rowid'):
+            self.agents.setdefault(stream, []).append((session, agent, role, state, path))
+        for stream, session, transcript in db.execute(
+                'SELECT stream,session,transcript FROM agent_sessions ORDER BY stream,session'):
+            self.sessions.setdefault(stream, {})[session] = transcript
+
+
+# What a subagents folder held, and each agent's .meta.json, by path and the mtime they were read at.
+_folders = {}
+_metas = {}
+
+
+def _listing(directory):
+    try:
+        mtime = directory.stat().st_mtime_ns
+    except OSError:
+        return []
+    cached = _folders.get(directory)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    names = [file.name for file in directory.glob('agent-*')]
+    _folders[directory] = mtime, names
+    return names
+
+
+def _meta(file):
+    try:
+        stat = file.stat()
+        key = stat.st_mtime_ns, stat.st_size
+        cached = _metas.get(file)
+        if cached and cached[0] == key:
+            return cached[1]
+        meta = json.loads(file.read_text())
+    except (OSError, ValueError):
+        return None
+    _metas[file] = key, meta
+    return meta
+
+
+def discover(db, key, sid, transcript, live, index=None):
+    stored = (index.sessions.get(key, {}) if index else
+              dict(db.execute('SELECT session,transcript FROM agent_sessions WHERE stream=? ORDER BY session', (key,))))
+    if transcript and stored.get(sid) != transcript:
         db.execute('INSERT OR IGNORE INTO agent_sessions VALUES (?,?,?)',(key,sid,transcript))
         db.execute('UPDATE agent_sessions SET transcript=? WHERE stream=? AND session=? AND transcript!=?',
                    (transcript,key,sid,transcript))
+        stored = dict(db.execute('SELECT session,transcript FROM agent_sessions WHERE stream=? ORDER BY session',
+                                 (key,)))
+        if index:
+            index.sessions[key] = stored
     records = {}
-    for session, agent, role, state, path in db.execute(
-            'SELECT session,agent,role,state,path FROM agents WHERE stream=? ORDER BY rowid', (key,)):
+    rows = (index.agents.get(key, []) if index else
+            db.execute('SELECT session,agent,role,state,path FROM agents WHERE stream=? ORDER BY rowid', (key,)))
+    for session, agent, role, state, path in rows:
         records[session,agent] = dict(role=role, state=state, path=path)
-    for session, parent in db.execute('SELECT session,transcript FROM agent_sessions WHERE stream=?',(key,)):
+    for session, parent in stored.items():
         directory = Path(parent).with_suffix('') / 'subagents'
-        for file in directory.glob('agent-*'):
-            if not (file.name.endswith('.meta.json') or file.suffix == '.jsonl'):
+        for name in _listing(directory):
+            if not (name.endswith('.meta.json') or name.endswith('.jsonl')):
                 continue
-            agent = file.name[6:].split('.')[0]
+            agent = name[6:].split('.')[0]
             item = records.setdefault((session,agent), {})
-            if file.suffix == '.jsonl':
-                item['path'] = str(file)
+            if name.endswith('.jsonl'):
+                item['path'] = str(directory / name)
                 continue
-            try:
-                meta = json.loads(file.read_text())
-            except (OSError, ValueError):
+            meta = _meta(directory / name)
+            if meta is None:
                 continue
             item['title'] = meta.get('description')
             item['role'] = meta.get('agentType') or item.get('role')
@@ -65,7 +116,7 @@ def discover(db, key, sid, transcript, live):
         state = item.get('state', 'Recorded')
         item['state'] = 'Offline' if state in ('Needs you','Working') and (session != sid or not live) else state
         try:
-            item['revision'] = str(Path(item['path']).stat().st_mtime_ns)
+            item['revision'] = str(os.stat(item['path']).st_mtime_ns)
         except (OSError, TypeError, KeyError):
             item['revision'] = ''
     return list(records.values())

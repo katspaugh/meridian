@@ -574,6 +574,29 @@ class LeadQuestionTests(Fixture):
         with patch.object(streams.links, "command_output", side_effect=lambda args, *a, **k: "sam" if args[1] == "api" else pull):
             self.assertIn(lead.REQUESTED, streams.links.pull_details([PULL])[PULL]["attention"])
 
+    def test_everything_goes_on_while_the_tables_wait_for_an_upgrade(self):
+        # activity_schema leaves the previous release's database as it is when it cannot be backed up or locked.
+        with self.db() as db:
+            db.execute("DROP TABLE lead_commitments")
+            db.execute("DROP TABLE lead_questions")
+        self.assertEqual(self.stop("Which host?").state, "Needs you")
+        result = manager.state(self.bridge)
+        self.assertEqual(([a["summary"] for a in result["asks"]], result["commitments"]), (["Which host?"], []))
+        self.dismiss(result["asks"][0]["id"])
+        self.assertEqual(self.asks("open"), [])
+        for event in (dict(hook_event_name="PostToolUse", tool_name="Read", tool_input={}),
+                      dict(hook_event_name="UserPromptSubmit", prompt="Use the EU host.")):
+            self.ask()
+            manager.review(self.bridge, "t1", "s", event)
+            self.assertEqual(self.asks("open"), [])
+        self.sweep(dict(summary="Which host?"))
+        self.assertEqual(len(self.asks("open")), 1)
+        self.observe(state="MERGED")
+        with self.db() as db:
+            self.assertEqual(lead.update(db, "w1", dict(hold="Wait.")), "Lead has no commitment for this workstream.")
+        with self.db() as db, self.assertRaisesRegex(ValueError, "no commitment"):
+            lead.set_holder(db, "w1", "owner")
+
     def test_questions_close_with_a_workstream_that_has_no_row(self):
         rows = [dict(self.stream("s1"), parentStream="w1"), dict(self.stream("q1"), kind="question")]
         with self.db() as db:

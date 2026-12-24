@@ -16,7 +16,6 @@ MAX_NUDGES = 3
 
 
 def initialize(db):
-    import lead
     import manager_comments
     import manager_reviews
     import retro
@@ -25,7 +24,6 @@ def initialize(db):
     retro.initialize(db)
     manager_comments.initialize(db)
     manager_reviews.initialize(db)
-    lead.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS manager_events (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL,
                stream TEXT, terminal TEXT, trigger TEXT, verdict TEXT, summary TEXT, detail TEXT, seen INTEGER DEFAULT 0)""")
     db.execute("""CREATE TABLE IF NOT EXISTS manager_asks (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL,
@@ -132,8 +130,9 @@ def open_ask(db, stream, terminal, summary, options, recommendation, now=None, *
 
 
 def resolve_asks(db, terminal=None, ask_id=None):
+    import lead
     query, args = "UPDATE manager_asks SET status='resolved' WHERE status='open'", []
-    if ask_id is None:
+    if ask_id is None and lead.ready(db):
         # Lead's own questions outlive what is on a terminal's screen; lead.py decides when they are answered.
         query += " AND id NOT IN (SELECT ask FROM lead_questions)"
     if terminal is not None:
@@ -144,7 +143,8 @@ def resolve_asks(db, terminal=None, ask_id=None):
         row = db.execute("SELECT terminal FROM manager_asks WHERE id=? AND status='open'", (ask_id,)).fetchone()
         if row and row[0]:
             db.execute("UPDATE manager_terminals SET nudges=0 WHERE terminal=?", (row[0],))
-        db.execute("UPDATE lead_questions SET status='closed' WHERE ask=? AND status='open'", (ask_id,))
+        if lead.ready(db):
+            db.execute("UPDATE lead_questions SET status='closed' WHERE ask=? AND status='open'", (ask_id,))
     db.execute(query, args)
 
 

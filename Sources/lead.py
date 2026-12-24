@@ -33,6 +33,12 @@ def initialize(db):
         WHERE status<>'closed'""")
 
 
+def ready(db):
+    """Whether the tables exist. An upgrade that has to wait leaves the previous release's database, and hooks and the
+    app must go on with it: then there is no ledger, and a question is an ordinary card."""
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lead_questions'").fetchone() is not None
+
+
 def _subject(row):
     """The Linear issue a workstream is for, or else its pull request."""
     links = row.get("links") or []
@@ -51,6 +57,8 @@ def sync(db, rows, now=None):
 
     Refreshes overlap and may hold older rows than the ledger, so each write repeats its condition."""
     import manager_reviews
+    if not ready(db):
+        return
     now = store.clock(now)
     ledger = _ledger(db)
     asking = {stream for stream, in db.execute("SELECT stream FROM lead_questions WHERE status<>'closed'")}
@@ -84,6 +92,8 @@ def sync(db, rows, now=None):
 
 
 def commitments(db, state=None):
+    if not ready(db):
+        return []
     query, args = f"SELECT {','.join(COLUMNS)} FROM lead_commitments", ()
     if state is not None:
         query, args = query + " WHERE state=?", (state,)
@@ -124,8 +134,8 @@ def update(db, stream, fields, now=None):
     changes = _changes(fields)
     if isinstance(changes, str):
         return changes
-    row = next((c for c in db.execute(f"SELECT {','.join(COLUMNS)} FROM lead_commitments WHERE stream=?", (stream,))), None)
-    if row is None:
+    row = ready(db) and db.execute(f"SELECT {','.join(COLUMNS)} FROM lead_commitments WHERE stream=?", (stream,)).fetchone()
+    if not row:
         return "Lead has no commitment for this workstream."
     row = dict(zip(COLUMNS, row))
     if row["state"] != "open":
@@ -145,8 +155,8 @@ def update(db, stream, fields, now=None):
 def set_holder(db, stream, holder, now=None):
     """The owner's choice: Lead's, their own, or nobody's. Giving a row back has Lead look at it at once."""
     now = store.clock(now)
-    row = db.execute("SELECT holder,state FROM lead_commitments WHERE stream=?", (stream,)).fetchone()
-    if row is None:
+    row = ready(db) and db.execute("SELECT holder,state FROM lead_commitments WHERE stream=?", (stream,)).fetchone()
+    if not row:
         raise ValueError("Lead has no commitment for this workstream.")
     if holder == "dropped":
         db.execute("UPDATE lead_commitments SET state='dropped',result=?,updated=? WHERE stream=? AND state<>'dropped'",
@@ -166,6 +176,8 @@ def set_holder(db, stream, holder, now=None):
 
 
 def due(db, now=None):
+    if not ready(db):
+        return []
     return [stream for stream, in db.execute("""SELECT stream FROM lead_commitments WHERE state='open' AND holder='lead'
         AND check_at<=? ORDER BY check_at, stream""", (store.clock(now),))]
 
@@ -189,6 +201,8 @@ def ask(db, stream, terminal, kind, pull, text, options, recommendation, now=Non
 
     There is one question per workstream, kind and pull request, so the same subject in other words is the question
     already shown. A question from another terminal is a different one: it waits for the first, and is logged once."""
+    if not ready(db):
+        return store.open_ask(db, stream, terminal, text, options, recommendation, now)
     kind = kind if kind in KINDS else "other"
     if db.execute("SELECT 1 FROM lead_commitments WHERE stream=? AND state='dropped'", (stream,)).fetchone():
         return None
@@ -218,6 +232,8 @@ def waits(db, ask_id, stream, terminal, text, now=None):
 
 def questions(db):
     """Lead's open and put-off questions, oldest first."""
+    if not ready(db):
+        return []
     return [dict(zip(("id", "stream", "kind", "pull", "text", "asked", "status"), row)) for row in db.execute(
         """SELECT q.ask,q.stream,q.kind,q.pull,a.summary,q.asked,q.status FROM lead_questions q
            JOIN manager_asks a ON a.id=q.ask WHERE q.status<>'closed' ORDER BY q.asked, q.ask""")]
@@ -230,6 +246,8 @@ def _close(db, ask_id):
 
 def answered(db, stream):
     """The owner spoke in this workstream."""
+    if not ready(db):
+        return
     for ask_id, in db.execute(f"SELECT ask FROM lead_questions WHERE stream=? AND {ENDS_WITH_A_PROMPT}",
                               (stream,)).fetchall():
         _close(db, ask_id)
@@ -243,7 +261,8 @@ def _over(db, stream):
 
 def put_off(db, ask_id):
     """Seen, not now. A new review request brings an approval back; see also ENDS_WITH_A_PROMPT."""
-    db.execute("UPDATE lead_questions SET status='put_off' WHERE ask=? AND status='open'", (ask_id,))
+    if ready(db):
+        db.execute("UPDATE lead_questions SET status='put_off' WHERE ask=? AND status='open'", (ask_id,))
     store.resolve_asks(db, ask_id=ask_id)
 
 
@@ -252,6 +271,8 @@ def observe_pulls(db, found, now=None):
 
     A pull request that could not be read is not in `found`. One read without knowing who the owner is has no
     `viewerIsAuthor`, and then a missing review request says nothing."""
+    if not ready(db):
+        return
     paused = store.paused(db)
     for ask_id, kind, url, status, before in db.execute(
             "SELECT ask,kind,pull,status,requested FROM lead_questions WHERE status<>'closed' AND pull<>''").fetchall():

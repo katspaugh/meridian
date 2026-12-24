@@ -29,6 +29,7 @@ class Bridge:
             db.execute("CREATE TABLE activity (id TEXT PRIMARY KEY, session TEXT, state TEXT, detail TEXT, transcript TEXT)")
             db.execute("INSERT INTO activity VALUES ('t1','s','Review','Claude finished its turn.',NULL)")
             store.initialize(db)
+            manager.lead.initialize(db)
             store.set_setting(db, "paused", "0")
         db.close()
 
