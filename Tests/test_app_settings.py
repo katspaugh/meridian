@@ -26,9 +26,20 @@ class SettingsTests(Fixture):
         with patch.object(app_settings, 'keychain', return_value=Mock(returncode=0)), patch.dict(app_settings.os.environ, {}, clear=True):
             result = app_settings.state(self.bridge)
         self.assertEqual(set(result), {'paused', 'watchComments', 'watchReviews', 'linearStored', 'linearEnvironment',
-                                       'botAgent', 'agents'})
+                                       'botAgent', 'agents', 'shadow'})
         self.assertTrue(result['linearStored'])
         self.assertFalse(result['linearEnvironment'])
+
+    def test_the_shadow_is_one_line_and_never_an_error(self):
+        # This checkout has no Contents/Helpers/meridian.
+        self.assertEqual(app_settings.shadow(), 'Not running')
+        with patch.object(app_settings.subprocess, 'run', return_value=Mock(returncode=0, stdout='2 days compared, 0 differences\n')):
+            self.assertEqual(app_settings.shadow(), '2 days compared, 0 differences')
+        for broken in (dict(return_value=Mock(returncode=1, stdout='')),
+                       dict(side_effect=app_settings.subprocess.TimeoutExpired('meridian', 5)),
+                       dict(side_effect=PermissionError())):
+            with patch.object(app_settings.subprocess, 'run', **broken):
+                self.assertEqual(app_settings.shadow(), 'Not running')
 
     def agents(self, *tools):
         return patch.object(app_settings.brain.shutil, 'which',

@@ -1,9 +1,9 @@
 #!/bin/sh
-# Fetch the pinned bd, build the pinned dtach and build meridian-host for one architecture.
+# Fetch the pinned bd, build the pinned dtach and build meridian-host and meridian for one architecture.
 # Usage: scripts/helpers.sh ARCH OUTDIR    (ARCH is arm64 or x86_64)
-# Writes OUTDIR/{bd,dtach,meridian-host,beads-LICENSE,dtach-COPYING,dtach-0.9.tar.gz,meridian-host-LICENSES}.
+# Writes OUTDIR/{bd,dtach,meridian-host,meridian,beads-LICENSE,dtach-COPYING,dtach-0.9.tar.gz,meridian-host-LICENSES}.
 # Downloads and builds are cached in build/helpers/ARCH/ and checked again on every run.
-# meridian-host needs Rust (core/rust-toolchain.toml names the version); scripts/zig.sh fetches the Zig it needs.
+# The last two need Rust (core/rust-toolchain.toml names the version); scripts/zig.sh fetches the Zig that meridian-host needs.
 set -eu
 
 BEADS_VERSION=1.3.4
@@ -84,31 +84,32 @@ if [ ! -x "$cache/dtach" ] || [ ! -f "$cache/dtach-COPYING" ] || [ "$cache/$dtac
     rm -rf "$work"
 fi
 
-# meridian-host: rebuilt when anything in core/ or a pin changes.
+# meridian-host and meridian, the core: rebuilt when anything in core/ or a pin changes.
 host_hash=$(cd "$root" && {
     find core -type f ! -path 'core/target/*' | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done
     shasum -a 256 scripts/zig.sh scripts/host_licenses.py
 } | shasum -a 256 | cut -d' ' -f1)
-if [ ! -x "$cache/meridian-host" ] || [ ! -f "$cache/meridian-host-LICENSES" ] \
+if [ ! -x "$cache/meridian-host" ] || [ ! -x "$cache/meridian" ] || [ ! -f "$cache/meridian-host-LICENSES" ] \
     || [ "$(cat "$cache/meridian-host.hash" 2>/dev/null)" != "$host_hash" ]; then
     if ! command -v cargo >/dev/null 2>&1; then
-        [ -x "$HOME/.cargo/bin/cargo" ] || fail "cargo was found neither in PATH nor in ~/.cargo/bin. meridian-host needs Rust: install it from https://rustup.rs"
+        [ -x "$HOME/.cargo/bin/cargo" ] || fail "cargo was found neither in PATH nor in ~/.cargo/bin. Meridian needs Rust: install it from https://rustup.rs"
         PATH=$HOME/.cargo/bin:$PATH
     fi
     zig=$("$root/scripts/zig.sh")
     rm -f "$cache/meridian-host.hash"
-    echo "helpers.sh: building meridian-host for $arch (the first build takes a few minutes)" >&2
+    echo "helpers.sh: building meridian-host and meridian for $arch (the first build takes a few minutes)" >&2
     (cd "$root/core" && ZIG=$zig MACOSX_DEPLOYMENT_TARGET=26.0 \
-        cargo build --release --locked --target "$rust_target" -p meridian-host --bin meridian-host)
-    cp "$root/core/target/$rust_target/release/meridian-host" "$cache/meridian-host"
+        cargo build --release --locked --target "$rust_target" \
+        -p meridian-host --bin meridian-host -p meridian-cli --bin meridian)
+    cp "$root/core/target/$rust_target/release/meridian-host" "$root/core/target/$rust_target/release/meridian" "$cache/"
     (cd "$root/core" && python3 "$root/scripts/host_licenses.py" "$root/core" "$rust_target" "$zig" "$cache/meridian-host-LICENSES")
     echo "$host_hash" > "$cache/meridian-host.hash"
 fi
 
-for tool in bd dtach meridian-host; do
+for tool in bd dtach meridian-host meridian; do
     archs=$(lipo -archs "$cache/$tool")
     [ "$archs" = "$arch" ] || fail "$tool is built for '$archs', not $arch"
 done
 
-cp "$cache/bd" "$cache/dtach" "$cache/meridian-host" "$cache/beads-LICENSE" "$cache/dtach-COPYING" \
+cp "$cache/bd" "$cache/dtach" "$cache/meridian-host" "$cache/meridian" "$cache/beads-LICENSE" "$cache/dtach-COPYING" \
     "$cache/meridian-host-LICENSES" "$cache/$dtach_tarball" "$out/"

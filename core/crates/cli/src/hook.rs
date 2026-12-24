@@ -325,6 +325,7 @@ fn message(
         seconds: None,
         provider: Provider::Claude,
         terminal: key.to_owned(),
+        source: None,
         session: Some(session.to_owned()),
         event: Value::Object(event),
         decision,

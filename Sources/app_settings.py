@@ -20,6 +20,16 @@ def keychain(*args):
     return subprocess.run(['/usr/bin/security', *args], capture_output=True, text=True, timeout=15)
 
 
+def shadow():
+    """What the core's shadow found so far, in one line. Never an error: nothing depends on the shadow yet."""
+    program = Path(__file__).resolve().parent.parent / 'Helpers' / 'meridian'
+    try:
+        done = subprocess.run([str(program), 'shadow-status', '--short'], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'Not running'
+    return done.stdout.strip() if done.returncode == 0 else 'Not running'
+
+
 def state(bridge):
     try:
         stored = keychain('find-generic-password', '-s', SERVICE, '-a', ACCOUNT).returncode == 0
@@ -31,7 +41,8 @@ def state(bridge):
                 watchReviews=soul_bots.watching(bridge, "reviews"),
                 linearEnvironment=bool(os.environ.get('LINEAR_API_KEY')),
                 botAgent=brain.bot_agent(bridge.ROOT),
-                agents=[agent for agent in brain.AGENTS if brain.shutil.which(agent)])
+                agents=[agent for agent in brain.AGENTS if brain.shutil.which(agent)],
+                shadow=shadow())
 
 
 def save_bot_agent(bridge, agent):

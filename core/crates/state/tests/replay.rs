@@ -312,3 +312,142 @@ fn an_unreadable_line_fails_without_its_text() {
         "{out}"
     );
 }
+
+/// A change that Meridian made itself. It has no name in the event, only its writer.
+fn change(time: f64, before: Value, after: Value) -> Value {
+    let mut line = line(time, json!({}), before, after);
+    (line["provider"], line["source"]) = (json!("meridian"), json!("open-terminal"));
+    let line = line.as_object_mut().unwrap();
+    line.retain(|name, _| name != "decision" && name != "session");
+    json!(line)
+}
+
+#[test]
+fn a_recorded_change_is_not_judged_and_explains_what_follows() {
+    let gone = || json!([["s", "Offline", "Ended.", null], null, null]);
+    let mut next = tool(9.0, "a.md", json!(null), "a.md");
+    for side in ["before", "after"] {
+        next[side]["activity"] = gone()[0].clone();
+    }
+    let lines = [
+        prompt(1.0),
+        change(5.0, shown(PROMPT.0, PROMPT.1), gone()),
+        next.clone(),
+    ];
+    let (code, out) = replay("recorded", &lines);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("       1 meridian  open-terminal\n")
+            && out.contains("2 compared, 0 failed")
+            && out.contains("1 recorded changes, not judged\n"),
+        "{out}"
+    );
+    // What it found is compared: something before it left no line.
+    let lines = [prompt(1.0), change(5.0, shown("Ready", PROMPT.1), gone())];
+    let (code, out) = replay("found", &lines);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("found.jsonl:2 t-1 open-terminal: unrecorded state\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_recorded_change_explains_an_event_at_the_same_time() {
+    let both = json!([
+        ["s", "Offline", "Ended.", null],
+        null,
+        ["s", "Reading a.md"]
+    ]);
+    let mut call = tool(5.0, "a.md", json!(null), "a.md");
+    call["after"] = json!({"activity": both[0].clone(), "reason": null, "tool": both[2].clone()});
+    let lines = [
+        change(
+            5.5,
+            shown(PROMPT.0, PROMPT.1),
+            json!([both[0].clone(), null, null]),
+        ),
+        call,
+    ];
+    let (code, out) = replay("beside", &lines);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn a_name_that_may_be_a_text_is_not_printed() {
+    let mut odd = prompt(1.0);
+    odd["event"] = json!({"hook_event_name": "A private text."});
+    odd["terminal"] = json!("a private id");
+    odd["after"]["activity"] = json!(["s", "Review", "Other.", null]);
+    let (code, out) = replay("odd", &[odd]);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("odd.jsonl:1 ? ?: state, detail\n") && !out.contains("private"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_change_beside_a_hook_is_exact_and_the_hook_is_not() {
+    let rows = |state: &str, tool: Value| json!([["s", state, PROMPT.1, null], null, tool]);
+    let phrase = |file: &str| json!(["s", format!("Reading {file}")]);
+    let mut hook = tool(5.0, "a.md", json!(null), "a.md");
+    // The change was written first, the hook wrote and ended before the change did, and nothing came after that for long.
+    let mut first = change(
+        5.0,
+        rows("Working", json!(null)),
+        rows("Offline", json!(null)),
+    );
+    first["seconds"] = json!(5.0);
+    let mut next = tool(3000.0, "b.md", phrase("a.md"), "b.md");
+    let gone = rows("Offline", json!(null))[0].clone();
+    hook["after"]["activity"] = gone.clone();
+    next["before"]["activity"] = gone.clone();
+    next["after"]["activity"] = gone;
+    for lines in [[&hook, &first], [&first, &hook]] {
+        let lines = [&prompt(1.0), lines[0], lines[1], &next].map(Value::clone);
+        let (code, out) = replay("beside-late", &lines);
+        assert_eq!(code, 0, "{out}");
+    }
+    // The hook left a wrong state, and the change of the tool's line found it: one difference, and it is the hook's.
+    let mut wrong = tool(5.0, "a.md", json!(null), "a.md");
+    wrong["after"]["activity"] = rows("Ready", json!(null))[0].clone();
+    let found = change(
+        5.5,
+        rows("Ready", phrase("a.md")),
+        rows("Ready", json!(null)),
+    );
+    let (code, out) = replay("beside-wrong", &[prompt(1.0), found, wrong]);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("beside-wrong.jsonl:3 t-1 PreToolUse: state\n1 differences, 0 unrecorded"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_time_of_changes_gives_their_order() {
+    let changed = |time, seconds: f64, before: &str, after: &str| {
+        let mut line = change(time, shown(before, "Changed."), shown(after, "Changed."));
+        line["seconds"] = json!(seconds);
+        line
+    };
+    let one = changed(5.0, 0.5, "Working", "Review");
+    let two = changed(5.1, 0.1, "Review", "Offline");
+    let next = |state| changed(9.0, 0.1, state, "Ready");
+    for lines in [[&one, &two], [&two, &one]] {
+        let (code, out) = replay(
+            "swapped",
+            &[lines[0].clone(), lines[1].clone(), next("Offline")],
+        );
+        assert_eq!(code, 0, "{out}");
+        // What the first one left was gone.
+        let lines = [lines[0].clone(), lines[1].clone(), next("Working")];
+        let (code, out) = replay("swapped-lost", &lines);
+        assert_eq!(code, 1);
+        assert!(
+            out.contains("swapped-lost.jsonl:3 t-1 open-terminal: unrecorded state\n"),
+            "{out}"
+        );
+    }
+}

@@ -1,4 +1,4 @@
-"""Write the licences of everything built into meridian-host: Ghostty's libghostty-vt and the parts it vendors, Zig's
+"""Write the licences of everything built into meridian-host and meridian: Ghostty's libghostty-vt and the parts it vendors, Zig's
 runtime, and the Rust crates. Usage: host_licenses.py CORE_DIR TARGET ZIG_BINARY OUT_FILE
 
 Run after `cargo build --release --target TARGET` in CORE_DIR, which leaves the libghostty-vt source in its build folder.
@@ -40,7 +40,7 @@ def fail(message):
 
 def main(core, target, zig, out_file):
     core, zig = Path(core), Path(zig)
-    out = ["meridian-host includes the following third-party code.", ""]
+    out = ["meridian-host and meridian include the following third-party code.", ""]
 
     builds = sorted((core / "target" / target / "release" / "build" / "libghostty-vt-sys").glob("*/out/src/libghostty-vt-*"),
                     key=lambda p: p.stat().st_mtime)
@@ -65,16 +65,16 @@ def main(core, target, zig, out_file):
         check=True, capture_output=True, text=True).stdout)
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-    root = next(i for i, p in packages.items() if p["name"] == "meridian-host")
+    ours = {i for i, p in packages.items() if p["source"] is None}
     # Only what is linked into the binary: normal dependencies, not build scripts or tests.
-    seen, todo = set(), [root]
+    seen, todo = set(), [i for i in ours if packages[i]["name"] in ("meridian-host", "meridian-cli")]
     while todo:
         node = nodes[todo.pop()]
         for dep in node["deps"]:
             if any(k["kind"] is None for k in dep["dep_kinds"]) and dep["pkg"] not in seen:
                 seen.add(dep["pkg"])
                 todo.append(dep["pkg"])
-    for pid in sorted(seen, key=lambda i: packages[i]["name"]):
+    for pid in sorted(seen - ours, key=lambda i: packages[i]["name"]):
         p = packages[pid]
         folder = Path(p["manifest_path"]).parent
         files = licence_files(folder)

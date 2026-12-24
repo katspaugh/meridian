@@ -668,6 +668,17 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual((arguments, stdin.encode("latin-1")), (["hook", "t-1", "sid", "mode"], event))
         self.assertEqual(json.loads(output), {"stub": arguments})
 
+    def test_the_shadow_leaves_every_event_to_python(self):
+        shadow = subprocess.Popen([str(self.program), "serve", "--shadow"], env=self.env, stdin=subprocess.PIPE)
+        self.addCleanup(shadow.communicate, timeout=30)  # Closes its stdin, which ends it.
+        self.until(lambda: subprocess.run([str(self.program), "shadow-status", "--short"], env=self.env,
+                                          capture_output=True, text=True).stdout.startswith("0 days"))
+        # A core that does not answer leaves a Notification in the spool, where nobody would read it.
+        for name in ("Notification", "PreToolUse", "PostToolUse", "Stop"):
+            result = self.run_program(call("Read", {}, name), program=self.stubbed)
+            self.assertEqual(json.loads(result.stdout), {"stub": ["hook", "t-1", "sid"]})
+        self.assertEqual((len(self.stub_runs()), self.spooled()), (4, []))
+
     def test_a_stopped_hook_stops_python(self):
         (self.user / "wait").touch()
         process = subprocess.Popen([str(self.stubbed), "hook", "t-1", "sid"], env=self.env, stdin=subprocess.PIPE,

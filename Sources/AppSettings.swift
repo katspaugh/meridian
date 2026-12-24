@@ -4,6 +4,8 @@ private struct AppPreferences: Decodable {
     let linearStored, linearEnvironment: Bool
     let botAgent: String?
     let agents: [String]
+    /// What the core's shadow found so far.
+    let shadow: String?
 }
 
 private let agentNames = ["claude": "Claude Code", "codex": "Codex"]
@@ -16,6 +18,7 @@ struct AppSettingsView: View {
     @State private var linearEnvironment = false
     @State private var botAgent: String?
     @State private var agents: [String] = []
+    @State private var shadow: String?
     @State private var key = ""
     @State private var busy = false
     @State private var loaded = false
@@ -35,6 +38,7 @@ struct AppSettingsView: View {
         linearEnvironment = state.linearEnvironment
         botAgent = state.botAgent
         agents = state.agents
+        shadow = state.shadow
         loaded = true
     }
 
@@ -157,6 +161,9 @@ struct AppSettingsView: View {
                 Text("Uses your GitHub CLI account. Run gh auth login in Terminal to connect it.")
                     .font(.callout).foregroundStyle(.secondary)
                 Button("Test GitHub connection") { perform("test-github") }
+            }
+            if let shadow {
+                Section("Core") { LabeledContent("Shadow comparison", value: shadow) }
             }
             if !message.isEmpty {
                 Text(message).font(.callout).foregroundStyle(failed ? Color.red : Color.secondary)
