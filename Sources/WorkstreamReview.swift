@@ -2,12 +2,16 @@ import SwiftUI
 
 struct WorkstreamReview: Decodable, Identifiable {
     struct Reviewer: Decodable, Identifiable {
-        let terminal, name, model, status, detail: String
+        let terminal, name, model: String
+        let status: ReviewStatus
+        let detail: String
         var id: String { terminal }
     }
 
     let id: Int
-    let revision, rules, status, request, evidence, diff: String
+    let revision, rules: String
+    let status: ReviewStatus
+    let request, evidence, diff: String
     let images: [String]
     let localEvidence: [String]?
     let reviewers: [Reviewer]
@@ -27,7 +31,7 @@ struct ReviewerOverview: View {
                 Button { open(stream) } label: {
                     VStack(alignment: .leading) {
                         Text(stream.title)
-                        Text(stream.reviewHistory[0].status).font(.caption).foregroundStyle(.secondary)
+                        Text(stream.reviewHistory[0].status.word).font(.caption).foregroundStyle(.secondary)
                     }
                 }.buttonStyle(.plain)
             }

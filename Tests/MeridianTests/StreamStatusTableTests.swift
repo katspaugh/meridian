@@ -48,7 +48,7 @@ private func cases() -> [(name: String, stream: Meridian.Stream, pulls: [String:
                     for (taskName, rowTasks) in tasks {
                         for kind in [nil, "question"] as [String?] {
                             let history = review == "none" ? [] : [WorkstreamReview(
-                                id: 1, revision: "", rules: "", status: review, request: "", evidence: "", diff: "", images: [],
+                                id: 1, revision: "", rules: "", status: reviewWord(review), request: "", evidence: "", diff: "", images: [],
                                 localEvidence: nil, reviewers: [])]
                             let links = json == nil ? [] : [WorkstreamLink(kind: "pr", label: "PR", url: url)]
                             let stream = Meridian.Stream(

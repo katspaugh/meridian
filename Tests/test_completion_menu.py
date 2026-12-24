@@ -10,13 +10,14 @@ class CompletionMenuTests(unittest.TestCase):
     def test_completion_preserves_expansion_and_reopening_reveals_active(self):
         source = (Path(__file__).resolve().parents[1] / 'Sources/Meridian.swift').read_text()
         handler = re.search(
-            r'(let reopening = stream.state == "Done".*?)\n            Task \{\n'
+            r'(let reopening = stream.state == \.done.*?)\n            Task \{\n'
             r'(.*?)\n            \}', source, re.S,
         )
         self.assertIsNotNone(handler, 'Could not locate production completion handler')
         harness = r'''
 enum Inbox: CaseIterable { case active, done }
-struct Stream { var state: String; let id = "test"; let projectPath = "/project" }
+enum AgentState { case working, done }
+struct Stream { var state: AgentState; let id = "test"; let projectPath = "/project" }
 final class Store {
     var succeeds = true
     var calls: [[String]] = []
@@ -40,7 +41,7 @@ HANDLER
             let initial = Set(Inbox.allCases.enumerated().compactMap {
                 mask & (1 << $0.offset) == 0 ? nil : $0.element
             })
-            for state in ["Working", "Done"] {
+            for state in [AgentState.working, .done] {
                 for succeeds in [false, true] {
                     for force in [false, true] {
                         let dashboard = Dashboard()
@@ -48,12 +49,12 @@ HANDLER
                         dashboard.store.succeeds = succeeds
                         await dashboard.complete(Stream(state: state), keepTasksOpen: force)
                         var expected = initial
-                        if state == "Done" && succeeds { expected.insert(.active) }
+                        if state == .done && succeeds { expected.insert(.active) }
                         precondition(dashboard.expanded == expected,
                                      "Expansion changed unexpectedly: mask=\(mask), state=\(state), success=\(succeeds)")
-                        precondition(dashboard.collapsedProjects.contains("/project") == !(state == "Done" && succeeds))
-                        let args = [state == "Done" ? "reopen" : "close", "test"]
-                            + (force && state != "Done" ? ["--force"] : [])
+                        precondition(dashboard.collapsedProjects.contains("/project") == !(state == .done && succeeds))
+                        let args = [state == .done ? "reopen" : "close", "test"]
+                            + (force && state != .done ? ["--force"] : [])
                         precondition(dashboard.store.calls == [args])
                     }
                 }
