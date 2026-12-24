@@ -205,8 +205,16 @@ class HostLifecycle:
         self.start('killed')
         result = subprocess.run(['/usr/sbin/lsof', '-t', '-a', '-U', *(f for h in HOSTS for f in ('-c', h)),
                                  str(self.sockets / 'killed')], capture_output=True, text=True)
-        os.kill(int(result.stdout.split()[0]), signal.SIGKILL)
+        host = int(result.stdout.split()[0])
+        program = [int(p) for p in subprocess.run(['/usr/bin/pgrep', '-P', str(host)], capture_output=True,
+                                                  text=True).stdout.split()]
+        os.kill(host, signal.SIGKILL)
         self.wait_for(lambda: not self.listening('killed'))
+        # The old program's supervisor marks its terminal closed as it ends. A new start of the same terminal clears
+        # that mark first, as refresh_terminal does; a session started without it ends at once.
+        self.wait_for(lambda: not any(self.alive(pid) for pid in program))
+        with sqlite3.connect(self.root / 'activity.sqlite') as db:
+            db.execute('DELETE FROM closed_terminals WHERE id=?', ('killed',))
         self.assertTrue((self.sockets / 'killed').is_socket(), 'SIGKILL leaves the socket behind')
         self.assertEqual(self.helper_run('live', 'killed'), b'[]\n')
         self.assertFalse((self.sockets / 'killed').exists())
@@ -214,6 +222,14 @@ class HostLifecycle:
         connection = self.start('killed')
         self.helper_run('type', 'killed', data=b'again\n')
         self.read_until(connection, b'again\r\n')
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
 
     def listening(self, key):
         with socket.socket(socket.AF_UNIX) as probe:
