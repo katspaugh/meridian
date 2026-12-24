@@ -1120,12 +1120,12 @@ def hook(key, sid, mode=""):
             checkpoints.boundary(sys.modules[__name__], key, *([] if name == "UserPromptSubmit" else [str(detail)]))
         with database() as db:
             # A permission prompt's notification follows it within seconds, while the manager may still settle it.
-            held = False
+            on_hold = False
             if name == "Notification":
                 shown = str((db.execute("SELECT detail FROM activity WHERE id=? AND session=?", (key, sid)).fetchone()
                              or [""])[0] or "")
-                held = reviewing(shown, reason(db, key, shown))
-            if not held:
+                on_hold = reviewing(shown, reason(db, key, shown))
+            if not on_hold:
                 written = str(detail) if name == "Stop" else str(detail)[:2000]
                 if db.execute("UPDATE activity SET state=?,detail=?,transcript=COALESCE(?,transcript) WHERE id=? AND session=?",
                               (state, written, event.get("transcript_path"), key, sid)).rowcount:
