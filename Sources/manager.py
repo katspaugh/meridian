@@ -50,22 +50,37 @@ SITUATIONS = {
     "stop": "Claude has ended its turn. Return `stop` to let it stop, `continue` with a `message` telling it what to "
             "do next, or `ask` to hand it to the boss.",
 }
+ASK_KIND = ("Give each question a `kind`: approve, choose, access, do or other, and in `pull` the URL of the pull request "
+            "it is about, if any. A question listed as open or put off is still asked: never ask it again in other words.")
 FIELDS = ("`summary` is one line for the boss's activity log. `message` is what the agent is told. "
           "With `ask`, the `ask` object is what the boss sees: the decision, the real options, and your recommendation "
-          "if you have one. List any product decision you take under `decisions`.")
+          "if you have one. " + ASK_KIND + " List any product decision you take under `decisions`.")
+LEDGER = ("Your ledger holds one commitment per workstream. To change one, name its `stream` and give only the fields "
+          "that change: `outcome` (what done means, in one sentence), `waiting_on` (agent, owner, reviewer, ci, other or "
+          "nobody), `waiting_for` (a short phrase), `next_step` (what you do when the wait ends), `check_minutes` (when "
+          "you look again, at most 10080) and `hold` (why nothing may be merged or pinged yet; empty clears it).")
 ACTIONS = ("`tell` types `message` into a terminal as a prompt; it works only on Claude and Codex terminals that are "
            "idle, Review or Ready. `restart` starts an Offline terminal again; leave its `message` empty.")
 SWEEP = ("# Trigger: sweep\nYou are looking over every workstream for what no hook reports: a Codex terminal that "
          "stopped or asked something, an idle agent whose blocker has since cleared, a stopped terminal with ready "
-         "work. Return `briefing`, a short Markdown summary for the boss across all workstreams, conclusion first: "
-         "what is left, what is blocked, what needs the boss. Use `actions` to keep work moving. " + ACTIONS +
-         " Put anything only the boss can decide under `asks`, naming its workstream and terminal. "
+         "work. Return `briefing`, at most 120 words of Markdown for the boss: what changed since your last briefing, "
+         "then what needs the boss. Use `actions` to keep work moving. " + ACTIONS +
+         " Each action may say in `expect` what it should lead to and in `check_minutes` when to check, 15 by default; "
+         "the app then tells you whether anything moved. When nothing moved, do something different. "
+         "Put anything only the boss can decide under `asks`, naming its workstream and terminal. " + ASK_KIND +
+         " Use `commitments` to keep your ledger true for every workstream you have news of. " + LEDGER +
+         " A row that is due and left out is looked at again in an hour. "
          "`summary` is one line for the boss's activity log.")
+STOP_LEDGER = "Use `commitment` to keep this workstream's row in your ledger true. " + LEDGER
 CHAT = ("# Trigger: chat\nThe boss is writing to you. Answer in `reply`, conclusion first. When the boss asks you to "
         "tell an agent something or to restart a terminal, put it under `actions`. " + ACTIONS +
         " Add any preference or standing instruction the boss states to `remember`. You cannot create workstreams through chat yet. When asked to create one, explain that the boss can use New workstream in the chat header; never claim to have created it.")
 SWEEP_PAUSED = "You are paused: return no actions."
 CHAT_ACTION = "The boss asked for this in chat."
+TURNS = "lead_turns:"  # Finished turns per terminal, for follow-ups.
+OWNER_HOLDS = "the owner has taken this over"
+HANDS_OFF = {"owner": OWNER_HOLDS, "dropped": "the owner dropped this"}  # Where Lead sends nothing.
+TRIED = "already tried, and nothing moved"
 UNREACHABLE = "Meridian could not be reached. Check that Claude Code or Codex is installed and signed in, then try again."
 NUDGE_CAP = ("Meridian nudged this agent three times and it is waiting again. "
              "Have a look at where it is stuck.")
@@ -177,8 +192,10 @@ def review(bridge, key, sid, event):
         return NOTHING
     stream = bridge.terminal_owner(key)
     with transaction(bridge) as db:
-        if store.paused(db):
-            return NOTHING
+        if trigger == "stop":
+            store.set_setting(db, TURNS + key, str(_turns(db, key) + 1))  # Whatever comes of the review.
+        if store.paused(db) or trigger == "stop" and lead.holder(db, stream) in HANDS_OFF:
+            return NOTHING  # A workstream the owner took over or dropped stops as the agent chose.
         approved = trigger in ("permission", "denied") and store.approved(db, key, tool, tool_input)
     if approved:
         if trigger == "permission":
@@ -214,19 +231,30 @@ def review(bridge, key, sid, event):
     decisions = reply.get("decisions")
     decisions = [d for d in decisions if isinstance(d, dict)] if isinstance(decisions, list) else []
     with transaction(bridge) as db:
-        if store.paused(db):
-            return fallback  # Paused while the consult ran.
+        if store.paused(db) or trigger == "stop" and lead.holder(db, stream) in HANDS_OFF:
+            return fallback  # Paused, taken over or dropped while the consult ran.
         asked = lead.questions(db)
         outcome = verdict_outcome(db, key, stream, trigger, verdict, summary, message, reply, tool, tool_input, row)
         if outcome is None:
             return fallback
         if trigger == 'stop':
             accept_messages(db, reply, rows, 'stop', stream)
+            if isinstance(reply.get("commitment"), dict):
+                refused(lead.apply(db, [dict({"stream": stream}, **reply["commitment"])], {stream}))
         # A question the owner has seen already, open or put off, is no news.
         repeated = verdict == "ask" and lead.questions(db) == asked
         if trigger != "stop" or not (verdict == "stop" or repeated) or decisions:
             store.record_event(db, stream, key, trigger, verdict, summary, {"message": message, "decisions": decisions})
     return status(fallback if outcome == NOTHING else outcome, subagent)
+
+
+def _turns(db, terminal):
+    return int(_number(store.setting(db, TURNS + terminal)))
+
+
+def refused(reasons):
+    if reasons:
+        workstream_log.record(f"lead refused updates count={len(reasons)}")
 
 
 def remember(bridge, reply):
@@ -324,7 +352,8 @@ def _context(bridge, key, event, trigger, stream, rows):
     row = next((r for r in rows if r.get("id") == stream), {})
     tool = event.get("tool_name") or ""
     parts = [f"# Trigger: {trigger}\n" + SITUATIONS[trigger].format(tool=tool) + "\n"
-             + f"You may return: {', '.join(brain.VERDICTS[trigger])}.\n" + FIELDS]
+             + f"You may return: {', '.join(brain.VERDICTS[trigger])}.\n" + FIELDS
+             + (" " + STOP_LEDGER if trigger == "stop" else "")]
     workstream = f"# Workstream\nID: {stream}"
     if not row:
         workstream += "\nThis terminal's workstream was not found."
@@ -340,12 +369,15 @@ def _context(bridge, key, event, trigger, stream, rows):
         nudges = store.nudges(db, key)
         events = db.execute("""SELECT trigger,verdict,summary FROM manager_events WHERE stream=?
                                ORDER BY time DESC, id DESC LIMIT 5""", (stream,)).fetchall()
+        ledger = lead.context(db, [stream]) if trigger == "stop" else ""
     boss = "No prompt from the boss recorded." if age is None else f"The boss last prompted this agent {_ago(age)}."
     parts.append("# Who prompted last\n" + boss)
     parts.append(f"# Nudges\nYou have sent this terminal back to work {nudges} time{'' if nudges == 1 else 's'} "
                  "since the boss last prompted it.")
     parts.append("# Your recent actions in this workstream\n"
                  + ("\n".join(f"- {t} → {v}: {s}" for t, v, s in events) or "(none)"))
+    if ledger:
+        parts.append("# Your ledger for this workstream\n" + untrusted(ledger))
     request = [f"{field}: {value if isinstance(value, str) else json.dumps(value)}"
                for field in ("tool_name", "tool_input", "reason", "last_assistant_message", "background_tasks",
                              "session_crons")
@@ -478,7 +510,8 @@ def state(bridge, rows=None):
             # Nothing is waiting now, so the same wait coming back later is new and due again.
             store.set_setting(db, "sweep_signature", "")
         result["commitments"] = lead.recent(db)
-        look = bool(lead.due(db))
+        # A row whose check time passed, or a message whose follow-up is due.
+        look = bool(lead.due(db) or lead.actions_due(db))
     active_ids = {r.get('id') for r in rows if r.get('state') != 'Done'}
     excluded = [m for m in result['messages'] if m['stream'] not in active_ids]
     result['messages'] = [m for m in result['messages'] if m['stream'] in active_ids]
@@ -617,9 +650,11 @@ def _snapshot(bridge):
     return rows, known, folders
 
 
-def _act(bridge, reply, known, trigger, summary, exclude=None, paused=False):
+def _act(bridge, reply, known, trigger, summary, exclude=None, paused=False, rows=()):
     """Applies each valid action, with no lock or transaction held, and logs the ones that took effect.
-    Returns the ones that did not, as (action, terminal, reason)."""
+    Returns the ones that did not, as (action, terminal, reason). A sweep passes its rows, so that each of its
+    messages is recorded with what it should lead to."""
+    rows = {row.get("id"): row for row in rows}
     missed, restarted = [], set()
     for item in reply.get("actions") if isinstance(reply.get("actions"), list) else []:
         if not isinstance(item, dict) or not isinstance(item.get("terminal"), str) \
@@ -634,7 +669,7 @@ def _act(bridge, reply, known, trigger, summary, exclude=None, paused=False):
             reason = "terminal is still starting"
         else:
             try:
-                reason = _act_one(bridge, item, known[terminal], trigger, summary, exclude)
+                reason = _act_one(bridge, item, known[terminal], trigger, summary, exclude, rows.get(known[terminal]))
             except Exception as exc:  # One action that fails must not cost the others.
                 workstream_log.record(f"manager action={action} failed type={type(exc).__name__}")
                 reason = type(exc).__name__
@@ -645,16 +680,23 @@ def _act(bridge, reply, known, trigger, summary, exclude=None, paused=False):
     return missed
 
 
-def _act_one(bridge, item, stream, trigger, summary, exclude):
+def _act_one(bridge, item, stream, trigger, summary, exclude, row=None):
     """Carries out one action; returns why it was not carried out, or None."""
     terminal, action, message = item["terminal"], item["action"], str(item.get("message") or "")
     # Sweep actions count towards the loop guard; what the boss asked for in chat does not.
     guarded = trigger in ("sweep", "comments", "reviews")
+    turns = None
     if guarded:
         with transaction(bridge) as db:
             bot = {"comments": "scout", "reviews": "reviews"}.get(trigger, "manager")
             if store.paused(db, bot, bridge.ROOT):
                 return bot_profiles.ROLES[bot][0] + " is paused"
+            if trigger == "sweep":
+                if lead.holder(db, stream) in HANDS_OFF:
+                    return HANDS_OFF[lead.holder(db, stream)]
+                if lead.tried(db, terminal, action, message):
+                    return TRIED
+                turns = _turns(db, terminal)
             if trigger == "sweep" and store.nudges(db, terminal) >= store.MAX_NUDGES:
                 if not db.execute("SELECT 1 FROM manager_asks WHERE terminal=? AND status='open'",
                                   (terminal,)).fetchone():
@@ -663,6 +705,8 @@ def _act_one(bridge, item, stream, trigger, summary, exclude):
             # Read now, not before the consult: the boss may have switched terminals while it ran.
             if action == "tell" and terminal in (exclude, store.setting(db, "focus")):
                 return "terminal is on screen"
+    # Runs git, so before the transaction below.
+    before = lead.observe(row or {}, terminal, turns) if turns is not None else None
     if action == "tell" and not tell(bridge, terminal, message):
         return "terminal is busy or showing a dialog"
     if action == "restart" and not restart(bridge, terminal):
@@ -670,6 +714,8 @@ def _act_one(bridge, item, stream, trigger, summary, exclude):
     with transaction(bridge) as db:
         if trigger == "sweep":
             store.add_nudge(db, terminal)
+            lead.record_action(db, stream, terminal, action, message, summary, str(item.get("expect") or ""), before,
+                               item.get("check_minutes", lead.FOLLOW_UP_MINUTES))
         elif trigger in ("comments", "reviews") and action == "tell":
             # External feedback is new work, not another attempt to push the same stalled turn.
             store.terminal_row(db, terminal)
@@ -691,17 +737,34 @@ def sweep(bridge, exclude=None):
     rows, known, folders = _snapshot(bridge)
     due, overall = signature(rows), overall_signature(rows)
     mark_swept(bridge, due)  # Before the consult too, so no second sweep starts while this one runs.
+    streams = {row.get("id"): row for row in rows if row.get("state") != "Done"}
+    with transaction(bridge) as db:
+        checks = [(a["id"], a["stream"], a["terminal"], _turns(db, a["terminal"])) for a in lead.actions_due(db)]
+    # What came of earlier messages. observe() runs git, so no transaction is open here.
+    found = [(action, lead.observe(streams.get(stream) or {}, terminal, turns))
+             for action, stream, terminal, turns in checks]
     with transaction(bridge) as db:
         paused = store.paused(db)
+        for action, after in found:
+            lead.finish_action(db, action, after)
+        looked = lead.due(db)
+        ledger, briefing = lead.context(db), store.setting(db, "briefing") or ""
     try:
         reply = brain.consult(bridge.ROOT, "sweep", SWEEP + ("\n" + SWEEP_PAUSED if paused else "") + "\n\n"
+                              + "# Your last briefing\n" + (untrusted(briefing) if briefing.strip() else "(none)")
+                              + "\n\n# Your ledger\n" + untrusted(ledger) + "\n\n"
                               + overview(bridge, rows) + project_context(bridge, rows), investigate=True, timeout=270, folders=folders)
     finally:
         # A failed sweep still waits its interval, so a broken consult is not retried every few seconds.
         mark_swept(bridge, due)
-    if not isinstance(reply, dict) or not isinstance(reply.get("briefing"), str) or not reply["briefing"].strip():
+    valid = isinstance(reply, dict) and isinstance(reply.get("briefing"), str) and reply["briefing"].strip()
+    with transaction(bridge) as db:
+        if valid:
+            refused(lead.apply(db, reply.get("commitments"), set(streams)))
+        # After the reply's own changes: a failed or silent sweep moves its due rows on, and changes nothing else.
+        lead.settle(db, looked)
+    if not valid:
         return
-    streams = {row.get("id"): row for row in rows if row.get("state") != "Done"}
     with transaction(bridge) as db:
         paused = store.paused(db)
         accept_messages(db, reply, rows, "sweep")
@@ -726,7 +789,7 @@ def sweep(bridge, exclude=None):
                 lead.waits(db, question, ask["stream"], terminal, text)
             elif question is not None:
                 shown.add(question)
-    missed = _act(bridge, reply, known, "sweep", str(reply.get("summary") or ""), exclude, paused)
+    missed = _act(bridge, reply, known, "sweep", str(reply.get("summary") or ""), exclude, paused, rows)
     if missed:
         with transaction(bridge) as db:
             store.set_setting(db, "briefing", reply["briefing"].rstrip() + "\n\n" + not_carried_out(missed, rows))
@@ -745,10 +808,11 @@ def chat(bridge, text):
         store.add_chat(db, "user", text)
         history = db.execute("""SELECT role,text FROM manager_chat WHERE role IN ('user','manager')
                                 ORDER BY id DESC LIMIT 20""").fetchall()
+        ledger = lead.context(db)
     answer = None
     try:
         rows, known, folders = _snapshot(bridge)
-        context = (CHAT + "\n\n" + overview(bridge, rows) + "\n# Recent chat\n"
+        context = (CHAT + "\n\n# Your ledger\n" + untrusted(ledger) + "\n\n" + overview(bridge, rows) + "\n# Recent chat\n"
                    + json.dumps(list(reversed(history[1:])), ensure_ascii=False)
                    + "\n# The boss says\n" + text + "\n")
         reply = brain.consult(bridge.ROOT, "chat", context, investigate=True, timeout=270, folders=folders)

@@ -1,8 +1,10 @@
 """What Lead owns: one commitment per workstream, and the rules about it.
 
 The app writes the facts it can check, the model proposes the rest through update(), and the owner decides who
-holds a commitment. manager.py gives the ledger to the model; nothing here calls a model, git or the network."""
+holds a commitment. manager.py gives the ledger to the model; nothing here calls a model or the network, and only
+observe() runs git, so it is called outside any transaction."""
 import json
+import subprocess
 
 import manager_store as store
 from workstream_links import REVIEW_REQUESTED
@@ -14,6 +16,12 @@ COMPLETED = "Workstream completed."
 DROPPED = "Dropped by the owner."
 MAX_CHECK_MINUTES = 7 * 24 * 60
 SWEEP_GAP = 600  # Seconds between sweeps that a check time starts.
+SETTLE = 3600  # A due row the model said nothing about is looked at again after this long.
+FOLLOW_UP_MINUTES = 15
+ACTIONS_SHOWN = 48 * 3600
+MOVED, NOTHING_MOVED = "moved", "nothing moved"
+BUSY = ("Working", "Needs you")
+IDLE = "lead_idle:"  # A setting per workstream: its agents went idle with work left, and Lead was told once.
 RECENT = 7 * 24 * 3600  # How long the app still lists a closed commitment.
 TEXT_LIMIT = 500
 COLUMNS = ("stream", "project", "subject", "outcome", "waiting_on", "waiting_for", "next_step", "check_at", "holder",
@@ -32,6 +40,13 @@ def initialize(db):
         kind TEXT NOT NULL, pull TEXT NOT NULL, asked REAL NOT NULL, status TEXT NOT NULL, requested INTEGER)""")
     db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS lead_questions_once ON lead_questions (stream, kind, pull)
         WHERE status<>'closed'""")
+    # One row per thing Lead does. kind is tell or restart in this release; target is the terminal. key is unique so
+    # that an action outside Meridian, in a later release, is never carried out twice. before and after are what
+    # observe() saw, as JSON; found is empty until the check at check_at, then moved or nothing moved.
+    db.execute("""CREATE TABLE IF NOT EXISTS lead_actions (id INTEGER PRIMARY KEY, stream TEXT NOT NULL,
+        kind TEXT NOT NULL, target TEXT NOT NULL, key TEXT UNIQUE, state TEXT NOT NULL, text TEXT NOT NULL,
+        reason TEXT NOT NULL, expect TEXT NOT NULL, check_at REAL NOT NULL, before TEXT NOT NULL, after TEXT NOT NULL,
+        found TEXT NOT NULL, time REAL NOT NULL)""")
 
 
 def ready(db):
@@ -83,6 +98,7 @@ def sync(db, rows, now=None):
             outcome = REVIEW_OUTCOME if manager_reviews.review_stream(db, stream) else str(row.get("title") or "")
             db.execute("INSERT OR IGNORE INTO lead_commitments VALUES (?,?,?,?,'agent','',?,?,'lead','','open','',?)",
                        (stream, *current, outcome, LOOK, now, now))
+            _idle(db, row, now)
             continue
         if state == "done":
             db.execute("""UPDATE lead_commitments SET state='open',result='',waiting_on='agent',waiting_for='',
@@ -90,6 +106,22 @@ def sync(db, rows, now=None):
         if current != (project, subject):
             db.execute("UPDATE lead_commitments SET project=?,subject=?,updated=? WHERE stream=?",
                        (*current, now, stream))
+        _idle(db, row, now)
+
+
+def _idle(db, row, now):
+    """An idle workstream with open tasks and no wait recorded is due now, once each time its agents go idle: a row
+    that Lead looked at since, or that settle() moved on, stays where it is until the agents work again."""
+    idle = (any(task.get("status") != "closed" for task in row.get("tasks") or [])
+            and not any(terminal.get("state") in BUSY for terminal in row.get("terminals") or []))
+    key = IDLE + row["id"]
+    told = store.setting(db, key) is not None
+    if idle and not told:
+        store.set_setting(db, key, "1")
+        db.execute("""UPDATE lead_commitments SET check_at=?,updated=? WHERE stream=? AND state='open' AND holder='lead'
+                      AND check_at>? AND (waiting_for='' OR waiting_on='nobody')""", (now, now, row["id"], now))
+    elif told and not idle:
+        db.execute("DELETE FROM manager_settings WHERE key=?", (key,))
 
 
 def commitments(db, state=None):
@@ -181,6 +213,165 @@ def due(db, now=None):
         return []
     return [stream for stream, in db.execute("""SELECT stream FROM lead_commitments WHERE state='open' AND holder='lead'
         AND check_at<=? ORDER BY check_at, stream""", (store.clock(now),))]
+
+
+def holder(db, stream):
+    """lead or owner for an open commitment, dropped for one the owner dropped, else None."""
+    row = ready(db) and db.execute("""SELECT CASE state WHEN 'dropped' THEN 'dropped' ELSE holder END
+                                      FROM lead_commitments WHERE stream=? AND state<>'done'""", (stream,)).fetchone()
+    return row[0] if row else None
+
+
+def apply(db, items, allowed, now=None):
+    """Apply the model's proposals for the workstreams in `allowed`, each one whole or not at all. Returns why the
+    others were refused. An empty outcome or wait means the model left it as it was."""
+    refused = []
+    for item in items if isinstance(items, list) else []:
+        stream = item.get("stream") if isinstance(item, dict) else None
+        if not isinstance(stream, str) or stream not in allowed:
+            refused.append(f"{str(stream)[:80]}: not a workstream this reply may update.")
+            continue
+        fields = {name: value for name, value in item.items()
+                  if name != "stream" and not (name in ("outcome", "waiting_on") and value == "")}
+        reason = update(db, stream, fields, now)
+        if reason:
+            refused.append(f"{stream}: {reason}")
+    return refused
+
+
+def settle(db, streams, now=None):
+    """Rows that were due when a sweep began and are due still: the model left them out, or the sweep failed. They
+    are looked at again in an hour, so a silent model does not start a sweep every SWEEP_GAP seconds."""
+    if not ready(db):
+        return
+    now = store.clock(now)
+    for stream in streams:
+        db.execute("""UPDATE lead_commitments SET check_at=?,updated=? WHERE stream=? AND state='open' AND holder='lead'
+                      AND check_at<=?""", (now + SETTLE, now, stream, now))
+
+
+def _age(seconds):
+    minutes = int(abs(seconds) // 60)
+    for size, unit in ((1440, "day"), (60, "hour"), (1, "minute")):
+        if minutes >= size:
+            count = minutes // size
+            return f"{count} {unit}{'' if count == 1 else 's'}"
+    return "less than a minute"
+
+
+def actions(db, since=None, now=None):
+    """Lead's actions since a time, the last 48 hours by default, oldest first."""
+    if not ready(db):
+        return []
+    since = store.clock(now) - ACTIONS_SHOWN if since is None else since
+    names = ("id", "stream", "kind", "terminal", "text", "reason", "expect", "checkAt", "found", "time")
+    return [dict(zip(names, row)) for row in db.execute(
+        """SELECT id,stream,kind,target,text,reason,expect,check_at,found,time FROM lead_actions WHERE time>=?
+           ORDER BY time, id""", (since,))]
+
+
+def context(db, streams=None, now=None):
+    """What the model is told of the ledger: open rows, open and put-off questions, and recent actions with what
+    came of them. Plain text written partly by agents and the model, so the caller marks it untrusted."""
+    now = store.clock(now)
+    wanted = (lambda stream: True) if streams is None else set(streams).__contains__
+    rows = []
+    for c in commitments(db, "open"):
+        if not wanted(c["stream"]):
+            continue
+        lines = [f"- {c['stream']}" + (f" · {c['subject']}" if c["subject"] else ""),
+                 f"  Outcome: {c['outcome']}",
+                 f"  Waiting on {c['waitingOn']}" + (f": {c['waitingFor']}" if c["waitingFor"] else ""),
+                 f"  Next step: {c['nextStep']}",
+                 "  Next look: " + (f"in {_age(c['checkAt'] - now)}" if c["checkAt"] > now else "now")]
+        if c["hold"]:
+            lines.append(f"  Hold: {c['hold']}")
+        if c["holder"] == "owner":
+            lines.append("  The boss has taken this over: report on it, but send nothing to its terminals.")
+        rows.append("\n".join(lines))
+    asked = []
+    for q in questions(db):
+        if wanted(q["stream"]):
+            asked.append(f"- Question {q['id']} · {q['stream']} · {q['kind']}" + (f" · {q['pull']}" if q["pull"] else "")
+                         + f" · first asked {_age(now - q['asked'])} ago"
+                         + (" · the boss put it off" if q["status"] == "put_off" else "") + "\n  " + q["text"])
+    done = []
+    for a in actions(db, now=now):
+        if wanted(a["stream"]):
+            result = a["found"] or (f"checked in {_age(a['checkAt'] - now)}" if a["checkAt"] > now
+                                    else "checked at the next sweep")
+            done.append(f"- {_age(now - a['time'])} ago · {a['stream']} · {a['kind']} {a['terminal']}"
+                        + (f": {a['text']}" if a["text"] else "")
+                        + (f"\n  Expected: {a['expect']}" if a["expect"] else "") + "\n  Result: " + result)
+    sections = (("Your commitments", rows), ("Your questions to the boss, still open or put off", asked),
+                ("Your actions in the last 48 hours", done))
+    return "\n\n".join(f"## {title}\n" + ("\n".join(items) or "(none)") for title, items in sections)
+
+
+# Follow-ups: what each message from Lead should lead to, and whether it did.
+def _head(folder):
+    if not folder:
+        return ""
+    try:
+        git = subprocess.run(["git", "-C", str(folder), "rev-parse", "--verify", "-q", "HEAD"], capture_output=True,
+                             text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return git.stdout.strip() if git.returncode == 0 else ""
+
+
+def observe(row, terminal, turns):
+    """What a follow-up compares, from a streams() row: the terminal's state, the folder's HEAD, the tasks and the
+    finished turns counted for the terminal. Runs git, so never inside a transaction."""
+    state = next((t.get("state") for t in row.get("terminals") or [] if t.get("id") == terminal), "")
+    tasks = sorted([str(task.get("id") or ""), str(task.get("status") or "")] for task in row.get("tasks") or [])
+    return dict(state=str(state or ""), head=_head(row.get("folder")), tasks=tasks, turns=turns)
+
+
+def record_action(db, stream, terminal, kind, text, reason, expect, before, check_minutes=FOLLOW_UP_MINUTES,
+                  now=None):
+    now = store.clock(now)
+    if type(check_minutes) is not int or not 0 < check_minutes <= MAX_CHECK_MINUTES:
+        check_minutes = FOLLOW_UP_MINUTES
+    if not ready(db):
+        return None
+    return db.execute("""INSERT INTO lead_actions (stream,kind,target,key,state,text,reason,expect,check_at,before,after,
+                         found,time) VALUES (?,?,?,NULL,'done',?,?,?,?,?,'','',?)""",
+                      (stream, kind, terminal, text, str(reason or "")[:TEXT_LIMIT], str(expect or "")[:TEXT_LIMIT],
+                       now + check_minutes * 60, json.dumps(before), now)).lastrowid
+
+
+def actions_due(db, now=None):
+    if not ready(db):
+        return []
+    return [dict(zip(("id", "stream", "terminal", "kind"), row)) for row in db.execute(
+        "SELECT id,stream,target,kind FROM lead_actions WHERE found='' AND check_at<=? ORDER BY check_at, id",
+        (store.clock(now),))]
+
+
+def finish_action(db, action, after, now=None):
+    """Compare what observe() sees now with what it saw before the action. A turn, a commit or a task that changed
+    is movement, and so is an agent at work or asking (Codex reports no turns) and a restarted terminal that is no
+    longer Offline. A Codex turn that ends with no commit and no task changed is not seen."""
+    kind, before, found = db.execute("SELECT kind,before,found FROM lead_actions WHERE id=?", (action,)).fetchone()
+    if found:
+        return found  # Two sweeps checked it at once; the first one's finding stands.
+    before, after = json.loads(before), json.loads(json.dumps(after))
+    moved = any(before.get(name) != after.get(name) for name in ("turns", "head", "tasks")) \
+        or after.get("state") in BUSY or kind == "restart" and before.get("state") == "Offline" != after.get("state")
+    found = MOVED if moved else NOTHING_MOVED
+    db.execute("UPDATE lead_actions SET after=?,found=? WHERE id=? AND found=''", (json.dumps(after), found, action))
+    return found
+
+
+def tried(db, terminal, kind, text):
+    """Whether Lead's last action on this terminal was this one, word for word, and nothing moved."""
+    if not ready(db):
+        return False
+    last = db.execute("SELECT kind,text,found FROM lead_actions WHERE target=? ORDER BY id DESC LIMIT 1",
+                      (terminal,)).fetchone()
+    return bool(last) and last[2] == NOTHING_MOVED and last[0] == kind and " ".join(last[1].split()) == " ".join(
+        str(text).split())
 
 
 # Questions. The card itself (text, options, recommendation) stays in manager_asks; lead_questions says which of those

@@ -23,7 +23,7 @@ import activity_schema as schema
 
 VERSION_0 = (Path(__file__).with_name("activity_schema_v0.sql")).read_text()
 # The tables that migrations after version 1 added.
-LATER = ["lead_commitments", "lead_questions"]
+LATER = ["lead_actions", "lead_commitments", "lead_questions"]
 # Columns that earlier releases added to existing tables, newest first within each table.
 ADDED = {"agy_terminals": ["parked", "started", "folder"], "retro_proposals": ["triggers"],
          "workstream_reviews": ["implementer_model", "implementer_provider"]}

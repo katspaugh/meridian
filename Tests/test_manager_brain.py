@@ -332,6 +332,27 @@ class ManagerBrainTests(unittest.TestCase):
         self.assertNotIn("remember", sweep["properties"])
         self.assertNotIn("verdict", sweep["properties"])
 
+    def test_schema_accepts_replies_with_and_without_ledger_fields(self):
+        sweep, stop = brain.schema("sweep"), brain.schema("stop")
+        plain = {"summary": "Looked.", "briefing": "All moving.", "actions": [
+            {"terminal": "t1", "action": "tell", "message": "Run the tests."}],
+            "asks": [{"stream": "w1", "terminal": "", "summary": "Which host?", "options": [], "recommendation": ""}]}
+        ledger = dict(plain, actions=[dict(plain["actions"][0], expect="The tests pass.", check_minutes=20)],
+                      asks=[dict(plain["asks"][0], kind="approve", pull="https://github.com/o/r/pull/12")],
+                      commitments=[{"stream": "w1"}, {"stream": "w2", "outcome": "Checkout is live.", "waiting_on": "ci",
+                                                      "waiting_for": "checks", "next_step": "Merge.", "check_minutes": 30,
+                                                      "hold": ""}])
+        verdict = {"verdict": "stop", "summary": "Done.", "message": ""}
+        for spec, reply in ((sweep, plain), (sweep, ledger), (stop, verdict),
+                            (stop, dict(verdict, commitment={"stream": "w1", "waiting_on": "agent"},
+                                        ask={"summary": "Approve?", "options": [], "recommendation": "", "kind": "approve"})),
+                            (stop, dict(verdict, commitment={"waiting_for": "CI on PR 12"}))):
+            self.assertTrue(brain._matches(reply, spec), reply)
+        for spec, reply in ((sweep, dict(plain, commitments=[{"outcome": "No stream."}])),
+                            (sweep, dict(plain, commitments=[{"stream": "w1", "check_minutes": "20"}])),
+                            (stop, dict(verdict, commitment=[{"stream": "w1"}]))):
+            self.assertFalse(brain._matches(reply, spec), reply)
+
     def test_required_keys_follow_the_trigger(self):
         self.run.return_value = reply({"reply": "Done.", "actions": []})
         self.assertEqual(brain.consult(self.root, "chat", "CONTEXT"), {"reply": "Done.", "actions": []})
