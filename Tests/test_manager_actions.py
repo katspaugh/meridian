@@ -88,6 +88,10 @@ class Fixture(unittest.TestCase):
         config = patch.object(manager.brain, "config", return_value={"watch_comments": False})
         config.start()
         self.addCleanup(config.stop)
+        # subprocess.run is stood in for above, so a follow-up's git look at the folder is too.
+        head = patch.object(manager.lead, "_head", return_value="")
+        self.head = head.start()
+        self.addCleanup(head.stop)
         for p in patches:
             self.addCleanup(p.stop)
 

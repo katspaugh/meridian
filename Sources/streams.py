@@ -1855,6 +1855,9 @@ def manager_terminal(bot="manager"):
 previous chat messages use {bridge} manager-state. Read user preferences from {ROOT / 'manager' / 'notes.md'} if present.
 When the boss states a lasting preference or standing instruction, save it with {bridge} lead-remember TEXT, one line of
 at most 500 characters, and say what you saved. Your briefings and assessments read only what is saved there, not this chat.
+Read lead-commitments before answering about status: {bridge} lead-commitments lists what Lead owns in each workstream,
+its open questions and its recent actions. When the boss changes what a workstream waits for or what done means, use
+{bridge} lead-commitment STREAM JSON with any of outcome, waiting_on, waiting_for, next_step, check_minutes and hold.
 When requested, use {bridge} create TITLE EXISTING_SOURCE_FOLDER REFERENCE (empty string for no reference).
 Append claude or codex if the user specifies an agent. It returns a workstream ID. Use {bridge} open ID to start its agent and {bridge} manager-tell
 TERMINAL_ID MESSAGE to send instructions to a ready agent. Check actual results before reporting success.
@@ -2329,6 +2332,27 @@ def main(action, *args):
     if action == "lead-remember":
         text, = args
         print(lead_remember(text))
+        return
+    if action == "lead-commitments":
+        with database() as db:
+            print(json.dumps(dict(commitments=manager.lead.recent(db), questions=manager.lead.questions(db),
+                                  actions=manager.lead.actions(db)), indent=1))
+        return
+    if action == "lead-commitment":
+        if not (called_by_app() or called_by_home_chat()):
+            raise ValueError(HOME_CHAT_ONLY)
+        if len(args) != 2:
+            raise ValueError("Usage: lead-commitment STREAM JSON")
+        stream, fields = args
+        try:
+            fields = json.loads(fields)
+        except ValueError:
+            raise ValueError("Give the fields as one JSON object.") from None
+        with database() as db:
+            refused = manager.lead.update(db, stream, fields)
+            if refused:
+                raise ValueError(refused)
+            print(json.dumps(next(c for c in manager.lead.commitments(db) if c["stream"] == stream), indent=1))
         return
     if action == "manager-chat":
         text, = args

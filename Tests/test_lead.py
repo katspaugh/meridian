@@ -1,9 +1,12 @@
-"""Lead's ledger: what it owns, and questions asked once. Never starts an agent, a model or gh."""
+"""Lead's ledger: what it owns, questions asked once, and follow-ups. Never starts an agent, a model, git or gh."""
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import re
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -15,6 +18,7 @@ from test_manager_actions import Fixture, streams
 import lead
 import manager
 import manager_store as store
+import test_manager
 
 NOW = 1_000_000.0
 NEXT = "Look over where this stands."
@@ -465,6 +469,12 @@ class LeadQuestionTests(Fixture):
         self.assertEqual([a[1] for a in self.asks()], ["Which host?"])
         self.assertEqual([e[4] for e in self.waiting()], ["Which database?"])
 
+    def test_stop_review_passes_the_kind_and_pull_request_to_its_question(self):
+        with patch.object(manager.lead, "ask", wraps=lead.ask) as ask:
+            self.assertEqual(self.stop("Approve PR 12?", kind="approve", pull=PULL).state, "Needs you")
+        self.assertEqual(ask.call_args.args[1:5], ("w1", "t1", "approve", PULL))
+        self.assertEqual([(q["kind"], q["pull"]) for q in self.questions()], [("approve", PULL)])
+
     def test_stop_review_with_a_put_off_question_does_not_show_needs_you(self):
         outcome = self.stop()
         self.assertEqual((outcome.state, outcome.detail), ("Needs you", "Which host should it use?"))
@@ -577,8 +587,8 @@ class LeadQuestionTests(Fixture):
     def test_everything_goes_on_while_the_tables_wait_for_an_upgrade(self):
         # activity_schema leaves the previous release's database as it is when it cannot be backed up or locked.
         with self.db() as db:
-            db.execute("DROP TABLE lead_commitments")
-            db.execute("DROP TABLE lead_questions")
+            for table in ("lead_actions", "lead_commitments", "lead_questions"):
+                db.execute("DROP TABLE " + table)
         self.assertEqual(self.stop("Which host?").state, "Needs you")
         result = manager.state(self.bridge)
         self.assertEqual(([a["summary"] for a in result["asks"]], result["commitments"]), (["Which host?"], []))
@@ -610,6 +620,360 @@ class LeadQuestionTests(Fixture):
             before = db.total_changes
             lead.sync(db, done, now=NOW)
             self.assertEqual(db.total_changes, before)
+
+
+class LeadSweepTests(Fixture):
+    """The model reads the ledger and updates it, and each of its messages is followed up."""
+
+    def setUp(self):
+        super().setUp()
+        begin = patch.object(manager.workstream_log, "begin")
+        begin.start()
+        self.addCleanup(begin.stop)
+        self.start = time.time()
+        self.rows[0]["links"] = [dict(kind="pr", label="o/r#12", url=PULL)]
+        self.rows.append(self.stream("w2", title="Docs", terminals=[self.terminal("t3", "claude", "Review", "w2")]))
+        self.manager_state()
+
+    @contextlib.contextmanager
+    def at(self, seconds):
+        with patch.object(manager.time, "time", return_value=self.start + seconds):
+            yield
+
+    def manager_state(self, seconds=0):
+        with self.at(seconds):
+            return manager.state(self.bridge)
+
+    def sweep(self, seconds=0, actions=(), **fields):
+        self.consult.return_value = dict(dict(summary="Looked.", briefing="All moving.", actions=list(actions)), **fields)
+        with self.at(seconds):
+            manager.sweep(self.bridge)
+        return self.consult.call_args.args[2]
+
+    def tell(self, message="Run the tests.", terminal="t1", **fields):
+        return dict(dict(terminal=terminal, action="tell", message=message), **fields)
+
+    def rows_of(self):
+        with self.db() as db:
+            return {c["stream"]: c for c in lead.commitments(db)}
+
+    def actions(self):
+        return self.query("SELECT target,kind,text,expect,check_at,found FROM lead_actions ORDER BY id")
+
+    def stop(self, **reply):
+        self.consult.return_value = dict(dict(verdict="stop", summary="Done for now.", message=""), **reply)
+        with self.at(0):
+            manager.review(self.bridge, "t1", "s", dict(hook_event_name="Stop", session_id="s"))
+        return self.consult.call_args.args[2]
+
+    def test_sweep_sees_its_last_briefing_questions_and_actions(self):
+        self.sweep(actions=[self.tell(expect="The tests pass.")], briefing="Payments are wired; docs wait for review.")
+        with self.db() as db:
+            lead.ask(db, "w1", "t1", "approve", PULL, "Approve PR 12 on GitHub?", [], "", now=self.start - 2 * 86400)
+        prompt = self.sweep(901)
+        blocks = re.findall(r"<untrusted>\n(.*?)\n</untrusted>", prompt, re.S)
+        for text in ("Payments are wired; docs wait for review.", "Approve PR 12 on GitHub?",
+                     "· first asked 2 days ago", "tell t1: Run the tests.", "Expected: The tests pass.",
+                     "Outcome: Checkout flow", "Next look: "):
+            self.assertTrue(any(text in block for block in blocks), text)
+        self.assertIn("at most 120 words", prompt)
+        self.assertIn("what changed since your last briefing", prompt)
+        # Home Chat in the app reads the same ledger.
+        self.consult.return_value = dict(reply="All moving.", actions=[])
+        manager.chat(self.bridge, "Where are we?")
+        self.assertIn("Approve PR 12 on GitHub?", self.consult.call_args.args[2])
+
+    def test_sweep_updates_rows_and_ignores_unknown_streams(self):
+        self.rows.append(self.stream("w3", state="Done"))
+        self.sweep(commitments=[
+            dict(stream="w1", outcome="Checkout is live.", waiting_on="reviewer", waiting_for="Sam's review of PR 12",
+                 next_step="Ask Sam again.", check_minutes=240, hold=""),
+            dict(stream="w2", outcome="", waiting_on="", next_step="Merge when green."),
+            dict(stream="ghost", outcome="Anything."), dict(stream="w3", outcome="Reopened."), "nonsense",
+            dict(outcome="No stream.")])
+        rows = self.rows_of()
+        self.assertEqual({k: rows["w1"][k] for k in ("outcome", "waitingOn", "waitingFor", "nextStep", "checkAt")},
+                         dict(outcome="Checkout is live.", waitingOn="reviewer", waitingFor="Sam's review of PR 12",
+                              nextStep="Ask Sam again.", checkAt=self.start + 240 * 60))
+        # Empty text means unchanged, and the row's check comes no sooner than the floor.
+        self.assertEqual((rows["w2"]["outcome"], rows["w2"]["nextStep"], rows["w2"]["checkAt"]),
+                         ("Docs", "Merge when green.", self.start + 900))
+        self.assertEqual(set(rows), {"w1", "w2"})
+
+    def test_a_reply_that_is_not_valid_changes_nothing_but_the_hour(self):
+        update = [dict(stream="w1", outcome="Changed.", check_minutes=30)]
+        for reply in (None, dict(summary="", briefing=" ", actions=[], commitments=update)):
+            with self.subTest(reply=reply is not None):
+                with self.db() as db:
+                    db.execute("UPDATE lead_commitments SET check_at=?", (self.start,))
+                before = self.rows_of()
+                self.consult.return_value = reply
+                with self.at(0):
+                    manager.sweep(self.bridge)
+                after = self.rows_of()
+                for stream in ("w1", "w2"):
+                    self.assertEqual(after[stream]["checkAt"], self.start + 3600)
+                    self.assertEqual(dict(after[stream], checkAt=0, updated=0), dict(before[stream], checkAt=0, updated=0))
+
+    def test_stop_review_updates_only_its_own_row(self):
+        prompt = self.stop(commitment=dict(stream="w2", outcome="Taken over."))
+        self.assertIn("Use `commitment`", prompt)
+        ledger, = re.findall(r"# Your ledger for this workstream\n<untrusted>\n(.*?)\n</untrusted>", prompt, re.S)
+        self.assertIn("- w1 · " + PULL, ledger)
+        self.assertNotIn("w2", ledger)
+        self.assertEqual((self.rows_of()["w2"]["outcome"], self.rows_of()["w1"]["outcome"]), ("Docs", "Checkout flow"))
+        self.stop(commitment=dict(outcome="Checkout is live.", waiting_on="ci", check_minutes=30))
+        row = self.rows_of()["w1"]
+        self.assertEqual((row["outcome"], row["waitingOn"], row["checkAt"]), ("Checkout is live.", "ci", self.start + 1800))
+        self.stop(commitment=dict(stream="w1", waiting_on="boss"))
+        self.assertEqual(self.rows_of()["w1"]["waitingOn"], "ci")
+        # A reply the review cannot act on changes nothing.
+        self.consult.return_value = dict(verdict="continue", summary="More.", message="", commitment=dict(outcome="X."))
+        with self.at(0):
+            manager.review(self.bridge, "t1", "s", dict(hook_event_name="Stop", session_id="s"))
+        self.assertEqual(self.rows_of()["w1"]["outcome"], "Checkout is live.")
+
+    def test_row_left_out_of_the_reply_moves_on_an_hour(self):
+        self.assertTrue(self.manager_state()["sweepDue"])
+        self.sweep(commitments=[dict(stream="w2", waiting_on="agent", check_minutes=20)])
+        rows = self.rows_of()
+        self.assertEqual((rows["w1"]["checkAt"], rows["w2"]["checkAt"]), (self.start + 3600, self.start + 1200))
+        self.assertIs(self.manager_state(1199)["sweepDue"], False)
+        self.assertIs(self.manager_state(1200)["sweepDue"], True)
+        self.sweep(1200)
+        for seconds in (1201, 3599):
+            self.assertIs(self.manager_state(seconds)["sweepDue"], False, seconds)
+        self.assertEqual(self.rows_of()["w2"]["checkAt"], self.start + 1200 + 3600)
+
+    def test_failed_consult_moves_due_rows_on_too(self):
+        self.consult.return_value = None
+        with self.at(0):
+            manager.sweep(self.bridge)
+        self.assertEqual({row["checkAt"] for row in self.rows_of().values()}, {self.start + 3600})
+        for seconds in (600, 3599):
+            self.assertIs(self.manager_state(seconds)["sweepDue"], False, seconds)
+
+    def test_row_held_by_the_owner_is_shown_but_never_acted_on(self):
+        with self.db() as db:
+            lead.set_holder(db, "w1", "owner", now=self.start)
+        missed = manager._act(self.bridge, dict(actions=[self.tell(), self.tell(terminal="t3")]),
+                              {"t1": "w1", "t3": "w2"}, "sweep", "Looked.", rows=self.rows)
+        self.assertEqual(missed, [("tell", "t1", "the owner has taken this over")])
+        self.assertEqual(len(self.typed()), 2)  # Only t3 was told.
+        prompt = self.sweep(actions=[self.tell()])
+        self.assertIn("The boss has taken this over", prompt)
+        self.assertIn("tell claude (the owner has taken this over)", self.setting("briefing"))
+        with self.db() as db:
+            self.assertEqual(lead.due(db, now=self.start + 9999), ["w2"])
+        # What the boss asks for in chat is still done.
+        self.assertEqual(manager._act(self.bridge, dict(actions=[self.tell()]), {"t1": "w1"}, "chat", "Asked."), [])
+        with self.db() as db:
+            lead.set_holder(db, "w2", "dropped", now=self.start)
+        self.assertEqual(manager._act(self.bridge, dict(actions=[self.tell(terminal="t3")]), {"t3": "w2"}, "sweep",
+                                      "Looked.", rows=self.rows), [("tell", "t3", "the owner dropped this")])
+
+    def test_a_stop_review_leaves_a_row_the_owner_took_over_or_dropped_alone(self):
+        self.consult.return_value = dict(verdict="continue", summary="More.", message="Carry on with the tests.")
+        for holder in ("owner", "dropped"):
+            with self.subTest(holder):
+                with self.db() as db:
+                    lead.set_holder(db, "w1", holder, now=self.start)
+                self.consult.reset_mock()
+                outcome = manager.review(self.bridge, "t1", "s", dict(hook_event_name="Stop", session_id="s"))
+                self.assertEqual((outcome, self.consult.called), (manager.NOTHING, False))
+                with self.db() as db:
+                    lead.set_holder(db, "w1", "lead", now=self.start)
+        # Taken over while the consult ran: the agent is not sent back either.
+        def take_over(*args, **kwargs):
+            with self.db() as db:
+                lead.set_holder(db, "w1", "owner", now=self.start)
+            return self.consult.return_value
+        self.consult.side_effect = take_over
+        outcome = manager.review(self.bridge, "t1", "s", dict(hook_event_name="Stop", session_id="s"))
+        self.assertIsNone(outcome.output)
+        with self.db() as db:
+            self.assertEqual(store.nudges(db, "t1"), 0)
+
+    def test_message_that_moved_nothing_is_reported_to_the_next_sweep(self):
+        self.sweep(actions=[self.tell(expect="The tests pass.", check_minutes=20)])
+        self.assertEqual(self.actions(), [("t1", "tell", "Run the tests.", "The tests pass.", self.start + 1200, "")])
+        self.sweep(1199)
+        self.assertEqual(self.actions()[0][-1], "")
+        prompt = self.sweep(1200)
+        self.assertEqual(self.actions()[0][-1], "nothing moved")
+        self.assertIn("Result: nothing moved", prompt)
+        self.assertIn("When nothing moved, do something different.", prompt)
+
+    def test_a_new_commit_a_turn_or_a_closed_task_counts_as_moved(self):
+        self.rows[0]["terminals"].append(self.terminal("c1", "codex", "Review"))
+
+        def turn(terminal):
+            self.consult.return_value = None
+            manager.review(self.bridge, terminal, "s", dict(hook_event_name="Stop", session_id="s"))
+
+        def commit(terminal):
+            self.head.return_value = "b2"
+
+        def close_task(terminal):
+            self.rows[0]["tasks"][0]["status"] = "closed"
+
+        def working(terminal):
+            next(t for t in self.rows[0]["terminals"] if t["id"] == terminal)["state"] = "Working"
+
+        def codex_turn(terminal):
+            working(terminal)
+            self.manager_state(450)
+            next(t for t in self.rows[0]["terminals"] if t["id"] == terminal)["state"] = "Review"
+        # Codex has no Stop hook, so a turn that leaves no commit and no task changed is not seen.
+        for terminal, change, moved in (("t1", turn, True), ("t1", commit, True), ("t1", close_task, True),
+                                        ("t1", working, True), ("t1", None, False), ("c1", commit, True),
+                                        ("c1", working, True), ("c1", codex_turn, False)):
+            with self.subTest(terminal=terminal, change=change.__name__ if change else "nothing"):
+                self.head.return_value = "a1"
+                with self.db() as db:
+                    db.execute("DELETE FROM lead_actions")
+                    db.execute("DELETE FROM manager_terminals")
+                for each in self.rows[0]["terminals"]:
+                    each["state"] = "Review"
+                    self.set_activity(each["id"], "Review")  # The stop review marks it Working while it runs.
+                self.rows[0]["tasks"][0]["status"] = "open"
+                self.sweep(actions=[self.tell(terminal=terminal)])
+                if change:
+                    change(terminal)
+                self.sweep(900)
+                self.assertEqual(self.actions()[0][-1], "moved" if moved else "nothing moved")
+
+    def test_a_restarted_terminal_that_comes_back_counts_as_moved(self):
+        self.rows[1]["terminals"] = [self.terminal("t3", "claude", "Offline", "w2")]
+        self.sweep(actions=[dict(terminal="t3", action="restart", message="")])
+        self.assertEqual(self.bridge.launched, ["t3"])
+        self.rows[1]["terminals"][0]["state"] = "Working"
+        self.sweep(900)
+        self.assertEqual(self.actions()[0][1:], ("restart", "", "", self.start + 900, "moved"))
+
+    def test_action_check_makes_a_sweep_due(self):
+        self.sweep(actions=[self.tell()])
+        self.assertIs(self.manager_state(899)["sweepDue"], False)
+        self.assertIs(self.manager_state(900)["sweepDue"], True)
+        self.sweep(900)
+        self.assertIs(self.manager_state(1500)["sweepDue"], False)
+
+    def test_same_message_after_nothing_moved_is_refused(self):
+        def act(*actions, trigger="sweep"):
+            return manager._act(self.bridge, dict(actions=list(actions)), {"t1": "w1", "t9": "w1"}, trigger, "Looked.",
+                                rows=self.rows)
+        self.rows[0]["terminals"].append(self.terminal("t9", "claude", "Offline"))
+        for terminal in ("t1", "t9"):
+            with self.db() as db:
+                lead.finish_action(db, lead.record_action(db, "w1", terminal, "tell", "Run the tests.", "", "", {}), {})
+        self.assertEqual(act(self.tell("Run  the\ntests.")), [("tell", "t1", "already tried, and nothing moved")])
+        self.assertEqual(act(self.tell(), trigger="chat"), [])  # The boss's own request.
+        self.assertEqual(act(self.tell("Run only the payment tests, then report.")), [])
+        self.assertEqual(act(dict(terminal="t9", action="restart", message="")), [])
+        self.assertEqual(self.bridge.launched, ["t9"])
+
+    def test_a_restart_and_an_old_tell_may_be_tried_again(self):
+        self.rows[0]["terminals"].append(self.terminal("t9", "claude", "Offline"))
+        act = lambda action: manager._act(self.bridge, dict(actions=[action]), {"t1": "w1", "t9": "w1"}, "sweep",
+                                          "Looked.", rows=self.rows)
+        with self.db() as db:
+            lead.finish_action(db, lead.record_action(db, "w1", "t9", "restart", "", "", "", {}), {})
+            lead.finish_action(db, lead.record_action(db, "w1", "t1", "tell", "Run the tests.", "", "", {},
+                                                      now=self.start - lead.ACTIONS_SHOWN - 1), {})
+        self.assertEqual(act(dict(terminal="t9", action="restart", message="")), [])
+        self.assertEqual(self.bridge.launched, ["t9"])
+        self.assertEqual(act(self.tell()), [])
+        self.assertIn("Run the tests.", "".join(map(str, self.typed())))
+
+    def test_an_unreadable_head_or_a_vanished_terminal_is_not_movement(self):
+        before = dict(state="Offline", head="a1", tasks=[], turns=0)
+        for kind, after in (("tell", dict(before, state="Review", head="")),
+                            ("tell", dict(before, state="Review", head="a1")),
+                            ("restart", dict(before, state="", head="")),
+                            ("restart", dict(before, head="b2"))):
+            with self.subTest(kind=kind, after=after), self.db() as db:
+                start = dict(before, head="") if after["head"] == "a1" else before  # Unknown before, known after.
+                action = lead.record_action(db, "w1", "t1", kind, "", "", "", start)
+                self.assertEqual(lead.finish_action(db, action, after),
+                                 lead.MOVED if after["head"] == "b2" else lead.NOTHING_MOVED)
+
+    def test_a_consult_that_raises_moves_due_rows_on_too(self):
+        self.consult.side_effect = RuntimeError("The CLI went away.")
+        with self.at(0), self.assertRaises(RuntimeError):
+            manager.sweep(self.bridge)
+        self.assertEqual({row["checkAt"] for row in self.rows_of().values()}, {self.start + 3600})
+        self.assertIs(self.manager_state(600)["sweepDue"], False)
+
+    def test_a_database_without_lead_actions_has_no_ledger(self):
+        with self.db() as db:
+            db.execute("DROP TABLE lead_actions")
+            self.assertIs(lead.ready(db), False)
+        self.assertIn("sweepDue", self.manager_state(600))
+
+    def test_idle_workstream_with_open_tasks_and_no_wait_is_due_now(self):
+        reader = sqlite3.connect(self.bridge.path)
+        self.addCleanup(reader.close)
+        version = lambda: reader.execute("PRAGMA data_version").fetchone()[0]
+
+        def due(seconds):
+            self.manager_state(seconds)
+            with self.db() as db:
+                return lead.due(db, now=self.start + seconds)
+        terminal = self.rows[0]["terminals"][0]
+        terminal["state"] = "Working"
+        self.sweep(commitments=[dict(stream="w1", waiting_on="agent", check_minutes=600),
+                                dict(stream="w2", waiting_for="Sam's review", check_minutes=600)])
+        self.assertEqual(due(10), [])
+        terminal["state"] = "Review"
+        self.assertEqual(due(20), ["w1"])
+        before = version()
+        self.assertEqual(due(30), ["w1"])
+        self.assertEqual(version(), before)  # Watch builds again and again: nothing more is written.
+        self.sweep(40)  # The model says nothing about it.
+        for seconds in (50, 600, 3600 + 39):
+            self.assertEqual(due(seconds), [], seconds)
+        self.assertEqual(self.rows_of()["w1"]["checkAt"], self.start + 40 + 3600)
+        terminal["state"] = "Working"
+        due(3600 + 39)
+        terminal["state"] = "Ready"
+        self.assertEqual(due(3600 + 39), ["w1"])
+        # A recorded wait, no open task, or a row the owner holds is no idle work for Lead.
+        def idle_again():
+            terminal["state"] = "Working"
+            due(3700)
+            terminal["state"] = "Review"
+            return due(3700)
+        self.sweep(3600 + 40, commitments=[dict(stream="w1", waiting_for="CI on PR 12", check_minutes=600)])
+        self.assertEqual(idle_again(), [])
+        self.sweep(3600 + 50, commitments=[dict(stream="w1", waiting_for="", check_minutes=600)])
+        self.rows[0]["tasks"][0]["status"] = "closed"
+        self.assertEqual(idle_again(), [])
+        self.rows[0]["tasks"][0]["status"] = "open"
+        with self.db() as db:
+            lead.set_holder(db, "w1", "owner", now=self.start + 3600)
+        self.assertEqual(idle_again(), [])
+
+    def test_three_pushes_still_end_in_one_question(self):
+        for push in range(5):
+            self.sweep(900 * push, actions=[self.tell(f"Push number {push}.")])
+        self.assertEqual(len(self.typed()), 2 * store.MAX_NUDGES)
+        cap = self.query("SELECT terminal FROM manager_asks WHERE summary=?", (manager.NUDGE_CAP,))
+        self.assertEqual(cap, [("t1",)])
+        self.assertEqual([found for *_, found in self.actions()], ["nothing moved"] * store.MAX_NUDGES)
+
+    def test_no_git_or_model_call_runs_inside_a_transaction(self):
+        seen, consult = self.isolated()
+        self.consult.side_effect = consult
+
+        def head(folder):
+            seen.append((self.bridge.locked, all(test_manager.Fixture.closed(db) for db in self.bridge.connections)))
+            return ""
+        self.head.side_effect = head
+        self.sweep(actions=[self.tell()])
+        self.sweep(900)
+        self.stop()
+        self.assertGreaterEqual(len(seen), 5)  # Two consults for the sweeps, a git look each way, the stop review.
+        self.assertEqual(set(seen), {(False, True)})
 
 
 class LeadBridgeTests(unittest.TestCase):
@@ -661,6 +1025,73 @@ class LeadBridgeTests(unittest.TestCase):
                               (("mx-1",), "Usage: lead-holder"), (("mx-1", "lead", "x"), "Usage: lead-holder")):
                 with self.assertRaisesRegex(ValueError, why):
                     self.main("lead-holder", *args)
+
+    @contextlib.contextmanager
+    def processes(self, home_chat):
+        """This process under an agent's daemon, or under Home Chat's; only lsof and ps are stood in for."""
+        daemon = 900001 if home_chat else 900002
+        table = [(900001, 1), (900002, 1), (900004, daemon), (os.getpid(), 900004)]
+
+        def run(args, **kwargs):
+            if args[0] == "/usr/sbin/lsof":
+                served = args[-1] == str(streams.TERMINALS / "meridian-bot-manager")
+                return subprocess.CompletedProcess(args, 0, "900001\n" if served else "", "")
+            self.assertEqual(args[0], "/bin/ps")
+            return subprocess.CompletedProcess(args, 0, "".join(f"{pid} {parent}\n" for pid, parent in table), "")
+        cleared = {k: v for k, v in os.environ.items() if not k.startswith("MERIDIAN_")}
+        with patch.object(streams.subprocess, "run", side_effect=run), \
+                patch.dict(os.environ, dict(cleared, MERIDIAN_TERMINAL="meridian-bot-manager"), clear=True):
+            yield
+
+    def test_every_caller_reads_the_ledger(self):
+        self.state()
+        with streams.database() as db:
+            question = lead.ask(db, "mx-1", "", "choose", "", "Which host?", [], "")
+            lead.record_action(db, "mx-1", "t1", "tell", "Run the tests.", "Looked.", "The tests pass.", {})
+        with self.processes(home_chat=False):
+            found = json.loads(self.main("lead-commitments"))
+        self.assertEqual([c["stream"] for c in found["commitments"]], ["mx-1"])
+        self.assertEqual([(q["id"], q["text"]) for q in found["questions"]], [(question, "Which host?")])
+        self.assertEqual([(a["terminal"], a["text"], a["expect"], a["found"]) for a in found["actions"]],
+                         [("t1", "Run the tests.", "The tests pass.", "")])
+
+    def test_an_agent_terminal_cannot_change_a_commitment(self):
+        self.state()
+        before = self.commitment()
+        with self.processes(home_chat=False), self.assertRaises(ValueError) as refusal:
+            self.main("lead-commitment", "mx-1", json.dumps(dict(outcome="Shipped.")))
+        self.assertEqual(str(refusal.exception), streams.HOME_CHAT_ONLY)
+        self.assertEqual(self.commitment(), before)
+
+    def test_home_chat_changes_what_update_allows_and_never_the_holder(self):
+        self.state()
+        with self.processes(home_chat=True):
+            row = json.loads(self.main("lead-commitment", "mx-1", json.dumps(
+                dict(outcome="Checkout is live.", waiting_on="owner", waiting_for="the boss's call on hosting"))))
+            self.assertEqual((row["outcome"], row["waitingOn"], row["holder"]), ("Checkout is live.", "owner", "lead"))
+            for fields, why in ((dict(holder="owner"), "Unknown field: holder"), (dict(state="done"), "Unknown field"),
+                                (dict(stream="mx-2"), "Unknown field"), (dict(waiting_on="boss"), "waiting_on must be"),
+                                ("[1]", "Expected an object"), ("{", "one JSON object")):
+                with self.subTest(fields), self.assertRaisesRegex(ValueError, why):
+                    self.main("lead-commitment", "mx-1", fields if isinstance(fields, str) else json.dumps(fields))
+            with self.assertRaisesRegex(ValueError, "no commitment"):
+                self.main("lead-commitment", "mx-9", "{}")
+            with self.assertRaisesRegex(ValueError, "Usage: lead-commitment"):
+                self.main("lead-commitment", "mx-1")
+        self.assertEqual((self.commitment()["holder"], self.commitment()["outcome"]), ("lead", "Checkout is live."))
+        with patch.object(streams, "called_by_app", return_value=True):
+            self.main("lead-commitment", "mx-1", json.dumps(dict(hold="Release freeze")))
+        self.assertEqual(self.commitment()["hold"], "Release freeze")
+
+    def test_home_chat_guide_names_the_ledger_commands(self):
+        with patch.object(streams.shutil, "which", side_effect=lambda tool: tool), \
+                patch.object(streams, "TERMINALS", streams.ROOT / "sockets"), patch.object(streams, "run") as run:
+            streams.manager_terminal("manager")
+        args = run.call_args.args[0]
+        guide = " ".join(args[args.index("--append-system-prompt") + 1].split())
+        self.assertIn(f"Read lead-commitments before answering about status: {streams.bridge_command()} lead-commitments",
+                      guide)
+        self.assertIn(f"{streams.bridge_command()} lead-commitment STREAM JSON", guide)
 
     def test_a_prompt_in_any_terminal_closes_the_question(self):
         with streams.database() as db:  # The bridge's own schema, which maps a terminal to its workstream.

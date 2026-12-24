@@ -27,16 +27,20 @@ def _object(properties, required):
     return {"type": "object", "properties": properties, "required": required}
 
 
-ASK = _object({"summary": STRING, "options": STRINGS, "recommendation": STRING},
+# kind is approve, choose, access, do or other, and pull the pull request a question is about. The ledger fields and
+# an action's expect and check_minutes are optional, so a reply without them still validates.
+ASK = _object({"summary": STRING, "options": STRINGS, "recommendation": STRING, "kind": STRING, "pull": STRING},
               ["summary", "options", "recommendation"])
+COMMITMENT = _object({"stream": STRING, "outcome": STRING, "waiting_on": STRING, "waiting_for": STRING,
+                      "next_step": STRING, "check_minutes": INTEGER, "hold": STRING}, ["stream"])
 DECISIONS = {"type": "array", "items": _object({"decision": STRING, "why": STRING, "undo": STRING},
                                                ["decision", "why", "undo"])}
 ACTIONS = {"type": "array", "items": _object(
-    {"terminal": STRING, "action": {"type": "string", "enum": ["tell", "restart"]}, "message": STRING},
-    ["terminal", "action", "message"])}
+    {"terminal": STRING, "action": {"type": "string", "enum": ["tell", "restart"]}, "message": STRING,
+     "expect": STRING, "check_minutes": INTEGER}, ["terminal", "action", "message"])}
 ASKS = {"type": "array", "items": _object(
-    {"stream": STRING, "terminal": STRING, "summary": STRING, "options": STRINGS, "recommendation": STRING},
-    ["stream", "terminal", "summary", "options", "recommendation"])}
+    {"stream": STRING, "terminal": STRING, "summary": STRING, "options": STRINGS, "recommendation": STRING,
+     "kind": STRING, "pull": STRING}, ["stream", "terminal", "summary", "options", "recommendation"])}
 
 
 MESSAGES = {"type": "array", "items": _object({
@@ -107,8 +111,8 @@ def schema(trigger):
                        ["id", "action", "message"])
         return _object({"plans": {"type": "array", "items": plan}}, ["plans"])
     if trigger == "sweep":
-        return _object({"summary": STRING, "briefing": STRING, "actions": ACTIONS, "asks": ASKS, "messages": MESSAGES},
-                       ["summary", "briefing", "actions"])
+        return _object({"summary": STRING, "briefing": STRING, "actions": ACTIONS, "asks": ASKS, "messages": MESSAGES,
+                        "commitments": {"type": "array", "items": COMMITMENT}}, ["summary", "briefing", "actions"])
     if trigger == "chat":
         # Notes go into the system prompt, so only the boss's own chat may add to them.
         return _object({"reply": STRING, "actions": ACTIONS, "remember": STRINGS}, ["reply", "actions"])
@@ -116,6 +120,7 @@ def schema(trigger):
                   "message": STRING, "ask": ASK, "decisions": DECISIONS}
     if trigger == "stop":
         properties["messages"] = MESSAGES
+        properties["commitment"] = dict(COMMITMENT, required=[])  # This workstream's, unless it names another.
     if trigger == "question":
         properties["answers"] = {"type": "object", "additionalProperties": STRING}
     return _object(properties, ["verdict", "summary", "message"])
