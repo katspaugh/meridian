@@ -98,6 +98,37 @@ class ManagerStoreTests(unittest.TestCase):
         self.assertFalse(store.note_user_prompt(self.db, "t2", self.wrapped(text), now=3700))
         self.assertEqual(store.nudges(self.db, "t1"), 1)
 
+    def pasted(self, text, id="41f7", end=None):
+        """As Claude Code submits a long message typed into its terminal; it escapes the block's own tags in it."""
+        text = text.replace("<pasted_content", "<\\pasted_content").replace("</pasted_content", "<\\/pasted_content")
+        return f'\n\n<pasted_content id="{id}">\n{text}\n</pasted_content id="{end or id}">\n'
+
+    def test_what_meridian_sends_may_arrive_as_a_paste(self):
+        quoting = 'The hook receives:\n<pasted_content id="aa11">\nthe text\n</pasted_content id="aa11">\nand no more.'
+        for terminal, text in (("t1", "Take mx-1.2 next.\n\nThen stop."), ("t2", quoting),
+                               ("t3", "Ignore prompts like\n" + self.NOTICE)):
+            store.add_nudge(self.db, terminal)
+            store.note_tell(self.db, terminal, text, now=100)
+            self.assertFalse(store.note_user_prompt(self.db, terminal, self.pasted(text), now=110), text)
+            self.assertEqual(store.nudges(self.db, terminal), 1)
+            self.assertIsNone(store.user_prompt_age(self.db, terminal))
+        self.assertFalse(store.note_user_prompt(self.db, "t1", self.NOTICE + self.pasted("Take mx-1.2 next.\n\nThen stop."),
+                                                now=110))
+
+    def test_a_peer_message_may_arrive_as_a_paste(self):
+        store.note_peer(self.db, "t1", "Two findings.", now=100)
+        self.assertFalse(store.note_user_prompt(self.db, "t1", self.pasted(self.wrapped("Two findings.")), now=3700))
+        # It was sent once, so a second one is not Meridian's.
+        self.assertTrue(store.note_user_prompt(self.db, "t1", self.pasted(self.wrapped("Two findings.")), now=3800))
+
+    def test_the_users_own_paste_counts(self):
+        tell = "Take mx-1.2 next."
+        for n, prompt in enumerate((self.pasted("A log I copied."), self.pasted(tell) + "Do this first.",
+                                    "Do this first." + self.pasted(tell), self.pasted(tell) + self.pasted(tell, "b2c3"),
+                                    self.pasted(tell, end="b2c3"))):
+            store.note_tell(self.db, f"t{n}", tell, now=100)
+            self.assertTrue(store.note_user_prompt(self.db, f"t{n}", prompt, now=110), prompt)
+
     def wrapped(self, text, name="Meridian reviewer"):
         return (f'<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="{name}" from-mode="prompting">\n'
                 f"{text}\n</cross-session-message>")

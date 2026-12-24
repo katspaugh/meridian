@@ -407,6 +407,21 @@ class LeadQuestionTests(Fixture):
         self.assertEqual((self.asks("open"), self.questions()), ([], []))
         self.assertEqual(self.query("SELECT text FROM manager_prompts"), [("Use the EU host.",)])
 
+    def test_a_tell_that_arrives_as_a_paste_leaves_the_question_open(self):
+        first, tell = self.ask(), "Take mx-1.2 next.\n\nThen stop."
+        with self.db() as db:
+            store.note_tell(db, "t1", tell)
+
+        def submit(text):
+            prompt = f'\n\n<pasted_content id="41f7">\n{text}\n</pasted_content id="41f7">\n'
+            manager.review(self.bridge, "t1", "s", dict(hook_event_name="UserPromptSubmit", prompt=prompt))
+        submit(tell)
+        self.assertEqual(([a[0] for a in self.asks("open")], self.statuses()), ([first], ["open"]))
+        self.assertEqual(self.query("SELECT text FROM manager_prompts"), [])
+        submit("A log the owner copied.")
+        self.assertEqual((self.asks("open"), self.questions()), ([], []))
+        self.assertEqual(len(self.query("SELECT text FROM manager_prompts")), 1)
+
     def test_owner_prompt_ends_a_put_off_question_unless_it_waits_for_its_pull_request(self):
         about_pull, other = self.ask(kind="approve", pull=PULL), self.ask()
         self.dismiss(about_pull)

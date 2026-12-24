@@ -241,8 +241,19 @@ def own_words(prompt):
     return REMINDER.sub("", rest).strip() if notices else prompt
 
 
+# Claude Code wraps a long message typed into its terminal like this, and escapes these tags inside it.
+PASTED = re.compile(r'<pasted_content id="([^"]+)">\n(.*)\n</pasted_content id="\1">', re.S)
+
+
 def _from_meridian(db, terminal, prompt, now):
-    """Whether Meridian typed or sent this prompt."""
+    """Whether Meridian typed or sent this prompt, also when all of it arrives as one paste."""
+    texts, paste = [prompt], PASTED.fullmatch((prompt or "").strip())
+    if paste:
+        texts += dict.fromkeys((paste[2], re.sub(r"<\\(\\*/?pasted_content)", r"<\1", paste[2])))
+    return any(_sent(db, terminal, text, now) for text in texts)
+
+
+def _sent(db, terminal, prompt, now):
     carried = peer_message.body(prompt)
     if carried is not None and _take_peer(db, terminal, carried, now):
         return True  # A peer message Meridian sent, however late it arrived.
