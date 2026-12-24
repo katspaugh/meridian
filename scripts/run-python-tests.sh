@@ -2,7 +2,13 @@
 # Every Python test file, several at a time, each in its own process. Logs stay in LOGS.
 #   scripts/run-python-tests.sh [LOGS]
 # JOBS sets how many run at once (default 5).
+# One run at a time on this Mac: agents in several worktrees test at once, and together they made it crawl.
 set -u
+if [ -z "${MERIDIAN_TESTS_LOCKED:-}" ]; then
+    lock=/tmp/meridian-python-tests-$(id -u).lock
+    /usr/bin/lockf -s -k -t 0 "$lock" true || echo "Waiting for another test run to finish…"
+    MERIDIAN_TESTS_LOCKED=1 exec /usr/bin/lockf -k "$lock" "$0" "$@"
+fi
 cd "$(dirname "$0")/.." || exit 1
 LOGS=${1:-$(mktemp -d)}
 export LOGS
