@@ -167,7 +167,6 @@ Pull request 3:
 - [x] `settings()` starts `meridian hook` in new sessions. Running sessions keep the Python command, which now sends its event to the core.
 - [x] The commands of `activity_writes.py` go to the core. It is the only place that may still write itself, while Python is the owner. Python that takes a decision (`manager.review`, `capture_handoff`, `scoped_rules`) returns it.
 - [x] The core asks Python for every answer that Rust does not have, and not only when the project has a scoped rule: `substreams.guard` (merges, pushes and bases of a workstream with a parent or sub-workstreams), one-off approvals (`manager_store.approved`), `AskUserQuestion` and `ExitPlanMode`, `PermissionRequest` and `PermissionDenied`, `Stop`, `SessionStart`, `UserPromptSubmit`, and the planned reminder at `PostToolUse`.
-- [ ] Links and pipelines run in Python after the hook has been answered. Not yet: they still run inside the `PostToolUse` hook, which takes as long as before the core. Python has to answer that hook anyway, for the planned reminder.
 - [x] When Python answers instead of a silent core, its event carries the hook's id, so that the spooled one is not applied again.
 - [x] A switch in both directions while hooks are writing loses and repeats nothing.
 - [x] The way back is one button in the settings, “Give agent activity back to Python”: it writes the file `activity-owner` and starts the core again, which empties its spool, makes the switch and ends. The other button lets the core take over again. `scripts/probes/switch_app.py` presses both in a copy of the app while hooks write, by the new command and by that of sessions from before the core, once with a killed core, and quits and starts the app between them.
@@ -176,12 +175,18 @@ Pull request 3:
 - [x] When an event gives its state by itself (`owner::tells`), the core stores both in one transaction before it leaves the event to Python, whose checkpoint and context can take seconds. Python's repetition of that state then changes nothing; what it decides otherwise still does.
 - [x] The agent's context, the prompt's checkpoint and the Manager's note of a prompt ask no bd. They read the list that the app saved (`beads.known`), with a line that says so when it is old or missing, and the metadata that the launch kept (`beads.known_metadata`).
 
+- [x] The core writes the event log while it owns the tables, with the fields, limits and file permissions of Python's (`core/crates/core/src/log.rs`). An event's line is stored with the event in one transaction and goes to the file once it is whole, so each event has exactly one, also a `Notification`, a subagent's event, a refused call, and one whose hook or core is killed. A killed hook's line says `"failed": "Killed"`. `Tests/test_core_log.py` compares the lines with those that Python writes for the same events, and `owner_day.py` checks them for every recorded event.
+- [x] A hook that is killed before its row is written loses no event that it has sent. `scripts/probes/killed_hook.py` shows what a killed hook leaves with the version before the core, which is no line and a tool or state that nothing explains, and with this one. A killed `Stop` leaves the terminal as it was, now with a line: only Python can say from the reply what the end of a turn means.
+
+**The switch is on hold.** One unrecorded change of the comparison is unexplained: a tool row that the event of 2026-12-25, 08:37:57 UTC found and no line gives. A hook killed at that place would leave such a row, but nothing shows that one was. Until it is settled, pull request 3 is not merged and not installed.
+
 ### Task 7: The app reads from the core
 
 Pull request 4. 200 ms cannot be met through `watch.py`, which looks every 0.5 s and then builds every row. So the part of a row that depends on the activity tables moves to the core, and only that part.
 
 - [ ] `SnapshotFeed.swift` connects to the socket. The state, detail, reason, tool line and subagents of a terminal come from the core. The rest of a workstream's row (tasks, reviews, links, pull requests, Manager) still comes from `watch.py`, now a child of the core, until steps 4 and 5 move it; the core merges them and sends one feed.
 - [ ] Shared cases for the part that moves are generated from Python's answers, as `cases.jsonl` is, and fail when either side changes alone.
+- [ ] Links and pipelines run after the hook has been answered. Until then they run inside the `PostToolUse` hook, which takes as long as before the core. Its test: the work still happens when the process dies right after answering.
 - [ ] The app shows the last snapshot while it connects again, and an error only after 10 s.
 - [ ] Measured in an isolated app with real-sized data: hook p95 under 20 ms, state to sidebar p95 under 200 ms, core idle under 0.5 % of one CPU core, at a stated load.
 
