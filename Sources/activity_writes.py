@@ -155,14 +155,14 @@ def reviewing(db, key, session, line, *, bridge):
 
 @command
 def linear_reply(db, key, ask, *, bridge):
-    """The question the agent stopped on was answered on Linear, if it still waits there and the terminal still shows it."""
+    """The question the agent stopped on has its answer from Linear, if the reply is saved and the terminal still shows
+    the question. Repeated, it changes nothing more."""
     with event_log.change(bridge, "linear-reply", key, db=db):
         db.execute(f"""UPDATE activity SET state='{State.REVIEW}',detail='Linear reply received.'
                       WHERE id=? AND state='{State.NEEDS_YOU}'
-                      AND EXISTS (SELECT 1 FROM linear_stopped_questions WHERE ask=?
-                                  AND session=activity.session AND detail=activity.detail)
-                      AND EXISTS (SELECT 1 FROM linear_questions q JOIN manager_asks a ON a.id=q.ask
-                                  WHERE q.ask=? AND q.reply IS NULL AND a.status='open')""", (key, ask, ask))
+                      AND EXISTS (SELECT 1 FROM linear_stopped_questions s JOIN linear_questions q ON q.ask=s.ask
+                                  WHERE s.ask=? AND s.session=activity.session AND s.detail=activity.detail
+                                  AND q.reply IS NOT NULL)""", (key, ask))
 
 
 # MARK: Claude
@@ -308,7 +308,9 @@ def opencode_state(db, key, session, launch, state, detail, failed):
     with db:
         if not opencode_runs(db, key, session, launch):
             return False
-        db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?", (state, str(detail), key, session))
+        if not db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?",
+                          (state, str(detail), key, session)).rowcount:
+            return False  # Replaced since the look, which does not hold the write lock.
         remember_reason(db, key, detail, None)
         if failed:
             record_error(db, key, detail)
@@ -454,7 +456,9 @@ def agy_answered(db, key, *, bridge):
 def agy_canceled(db, key, launch, turns, *, bridge):
     """The owner canceled the turn, unless the process or the turn is another one by now."""
     with event_log.change(bridge, "agy", key, db=db):
-        if agy_turn(db, key, launch, turns) and db.execute(
-                f"UPDATE activity SET state='{State.READY}',detail='Turn interrupted.' WHERE id=? "
-                f"AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')", (key,)).rowcount:
+        # One statement: without an event log nothing holds the write lock before it.
+        if db.execute(f"""UPDATE activity SET state='{State.READY}',detail='Turn interrupted.' WHERE id=?
+                AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')
+                AND EXISTS (SELECT 1 FROM agy_terminals WHERE id=activity.id AND launch=? AND turns=?)""",
+                      (key, launch, turns)).rowcount:
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))

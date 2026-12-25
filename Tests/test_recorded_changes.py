@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -497,6 +498,29 @@ class ContinuityTests(unittest.TestCase):
         canceled = next(line for line in self.lines(key) if line["after"]["activity"][2] == "Turn interrupted.")
         self.assertEqual((canceled["before"]["tool"] is None, canceled["after"]["tool"]), (False, None))
 
+    def test_a_cancel_beside_the_next_turn_leaves_it_working(self):
+        """Without a line to write, nothing takes the write lock before the terminal's row is written."""
+        key, writes = self.add("agy"), streams.activity_writes
+        with streams.database() as db:
+            db.execute("INSERT INTO agy_terminals (id,launch,turns) VALUES (?,'launch',1)", (key,))
+            db.execute("UPDATE activity SET state='Working',detail='Antigravity: List files' WHERE id=?", (key,))
+
+        class Connection(sqlite3.Connection):
+            def execute(self, statement, *values):
+                if statement.startswith("UPDATE activity"):  # The owner's next prompt, right before it.
+                    with streams.database() as other:
+                        other.execute("UPDATE agy_terminals SET turns=2 WHERE id=?", (key,))
+                        other.execute("UPDATE activity SET detail='Antigravity is working on your request.' WHERE id=?",
+                                      (key,))
+                return super().execute(statement, *values)
+        db = sqlite3.connect(self.root / "activity.sqlite", factory=Connection)
+        self.addCleanup(db.close)
+        with patch.dict(os.environ, MERIDIAN_EVENT_LOG="0"):
+            writes.agy_canceled(db, key, "launch", 1, bridge=streams)
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone(),
+                             ("Working", "Antigravity is working on your request."))
+
     def test_a_reviewer_terminal(self):
         stream = self.env.parent["id"]
         with streams.database() as db:
@@ -511,26 +535,92 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(self.told("review-1"), [("review-terminal", "Working")])
         self.assertEqual(len(self.started), 1)
 
-    def test_a_reply_on_linear(self):
+    def question(self):
+        """A Claude terminal whose turn ended on a question that is also on Linear, where it has an answer. Returns the
+        terminal, its question's number and a call of the bridge's Linear command."""
         key, stream = self.add("claude"), self.env.parent["id"]
-        self.main("hook", key, self.lines(key)[-1]["session"], stdin=dict(
-            session_id=self.lines(key)[-1]["session"], hook_event_name="Notification", message="Which one?"))
         sid = self.lines(key)[-1]["session"]
         with streams.database() as db:
             ask = streams.manager_store.open_ask(db, stream, key, "Which one?", [], "")
-            streams.linear.remember_stopped_question(db, key, sid, "Which one?")
             db.execute("INSERT INTO linear_questions (ask,comment,url) VALUES (?,'c','https://linear.example/c')", (ask,))
         answer = dict(comment=dict(children=dict(nodes=[dict(user=dict(name="Kim"), body=self.PRIVATE)])))
-        poll = lambda: streams.linear.command(streams, "linear-poll", [stream, str(ask)], lambda *_, **__: answer)
-        saved = lambda: [row[0] is not None for row in streams.database().execute("SELECT reply FROM linear_questions")]
-        # Killed between the terminal's row and the reply: the next poll saves it.
-        with patch.object(streams.manager_store, "record_event", side_effect=KeyboardInterrupt), \
+        return key, ask, lambda action: streams.linear.command(streams, action, [stream, str(ask)], lambda *_, **__: answer)
+
+    def stop(self, key):
+        asks = streams.manager.Outcome(None, "Needs you", "Which one?")
+        with patch.object(streams.manager, "review", return_value=asks):
+            self.main("hook", key, self.lines(key)[-1]["session"], stdin=dict(
+                session_id=self.lines(key)[-1]["session"], hook_event_name="Stop", last_assistant_message="Which one?"))
+
+    def shown(self, key):
+        """The terminal's state and detail, and whether Linear's reply is saved."""
+        with streams.database() as db:
+            return (*db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone(),
+                    db.execute("SELECT reply FROM linear_questions").fetchone()[0] is not None)
+
+    def test_a_reply_on_linear(self):
+        key, _, linear = self.question()
+        self.stop(key)
+        # Killed between the reply and the terminal's row: the app's next look at the reply writes the row.
+        with patch.object(streams.activity_writes, "linear_reply", side_effect=KeyboardInterrupt), \
                 self.assertRaises(KeyboardInterrupt):
-            poll()
-        self.assertEqual((self.told(key)[-1], saved()), (("linear-reply", "Review"), [False]))
-        poll()
+            linear("linear-poll")
+        self.assertEqual(self.shown(key), ("Needs you", "Which one?", True))
+        linear("linear-deliver")
         self.check()
-        self.assertEqual((self.told(key)[-1], saved()), (("linear-reply", "Review"), [True]))
+        self.assertEqual(self.shown(key), ("Review", "Linear reply received.", True))
+        self.assertEqual(self.told(key)[-1], ("linear-reply", "Review"))
+
+    def test_a_question_dismissed_beside_its_reply(self):
+        """Right before or after the terminal's row is written, the owner dismisses the question."""
+        write = streams.activity_writes.linear_reply
+        for first in (True, False):
+            with self.subTest(dismissed="before the row" if first else "after the row"):
+                key, ask, linear = self.question()
+                self.stop(key)
+
+                def dismiss():
+                    with streams.database() as db:
+                        streams.manager_store.resolve_asks(db, ask_id=ask)
+
+                def beside(*args, **options):
+                    if first:
+                        dismiss()
+                    write(*args, **options)
+                    if not first:
+                        dismiss()
+                with patch.object(streams.activity_writes, "linear_reply", beside):
+                    linear("linear-poll")
+                state, detail, saved = self.shown(key)
+                self.assertEqual(detail == "Linear reply received.", saved, "the terminal and the reply disagree")
+                with streams.database() as db:
+                    db.execute("DELETE FROM linear_questions")
+
+    def test_a_reply_that_comes_while_the_hook_writes_its_question(self):
+        """The poll runs between the hook's note of the question and the terminal's row."""
+        key, _, linear = self.question()
+        write = streams.activity_writes.claude_state
+
+        def between(db, *args, **options):
+            db.commit()  # The command's own first step: the note is another process's to read from here.
+            linear("linear-poll")
+            write(db, *args, **options)
+        with patch.object(streams.activity_writes, "claude_state", between):
+            self.stop(key)
+        self.assertEqual(self.shown(key), ("Review", "Linear reply received.", True))
+        self.check()
+
+    def test_a_late_reply_does_not_settle_a_newer_question(self):
+        """The agent asks again in the same words before the first answer was handed to it."""
+        key, _, linear = self.question()
+        self.stop(key)
+        with patch.object(streams.activity_writes, "linear_reply"):
+            linear("linear-poll")
+        with streams.database() as db:
+            streams.manager_store.open_ask(db, self.env.parent["id"], key, "Which one?", [], "")
+        self.stop(key)
+        linear("linear-deliver")
+        self.assertEqual(self.shown(key), ("Needs you", "Which one?", True))
 
     def test_a_question_that_is_gone_when_its_reply_comes(self):
         key, stream = self.add("claude"), self.env.parent["id"]
