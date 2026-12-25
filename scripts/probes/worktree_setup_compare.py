@@ -9,6 +9,7 @@ core/target. `fuzz` uses a generated virtualenv and folders full of links. Exits
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import time
@@ -32,7 +33,9 @@ def tree(worktree, name):
     for path in [worktree / name, *(worktree / name).rglob("*")]:
         status = path.lstat()
         content = os.readlink(os.fsencode(path)) if path.is_symlink() else path.read_bytes() if path.is_file() else b""
-        found[str(path.relative_to(worktree))] = oct(status.st_mode), content.replace(top, b"<worktree>")
+        # Python drops one of several slashes before the path, Rust none. They lead to the same place.
+        content = re.sub(b"/*" + re.escape(top), b"<worktree>", content)
+        found[str(path.relative_to(worktree))] = oct(status.st_mode), content
         if path.is_symlink() and path == worktree / name:
             break
     return found
@@ -102,7 +105,7 @@ def fuzz(root, seed):
         (root / name).symlink_to(target)
     folders = [donor, root / "alias", root / "inner", root / "other", root / "up/the donor", f"{donor}2",
                str(donor).upper(), "/usr/bin", root, donor / ".venv", root / "up/up/alias"]
-    tails = ["", "/.venv/bin/python", "/src", "/bin/python", "/x y/z", "//src", "/./src", "/../alias/src", "/é"]
+    tails = ["", "/", "//", "/.", "/.venv/bin/python", "/src", "/bin/python", "/x y/z", "//src", "/./src", "/../alias/src", "/é"]
     between = [" ", "\n", '"', "'", ":", ";", ",", ")", "(", "=", "\t", "#!", "\\", "\r", "\0", "\x0b", " -I ", " \n",
                "export PATH=", "VIRTUAL_ENV=", "$", "`", "\x85", "\u2028"]
 

@@ -125,7 +125,9 @@ fn roots<'a>(setup: &Setup, texts: impl Iterator<Item = &'a Vec<u8>>) -> Roots {
     let mut roots = HashMap::from([(bytes(setup.donor), bytes(setup.checkout))]);
     let mut known: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     for spelled in texts.flat_map(|data| paths(data)) {
-        let folders: Vec<_> = Path::new(OsStr::from_bytes(spelled)).ancestors().collect();
+        // Without the slashes or dots around it, which stay in the file: a script may append a name to them.
+        let spelled: PathBuf = Path::new(OsStr::from_bytes(spelled)).components().collect();
+        let folders: Vec<_> = spelled.ancestors().collect();
         for folder in folders.into_iter().rev() {
             let inside = known.entry(folder.to_owned()).or_insert_with(|| {
                 let actual = folder

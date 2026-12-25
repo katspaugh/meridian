@@ -370,6 +370,23 @@ mod clones {
     }
 
     #[test]
+    fn a_slash_after_the_donors_path_in_a_virtualenv_stays() {
+        let repos = Repos::new();
+        repos.commit(".gitignore", ".venv/\n");
+        let text = |root: &Path| {
+            let root = root.display();
+            format!("'{root}/' + 'src'\n\"{root}/.\"\n{root}//\n{root}\n")
+        };
+        write(&repos.donor.join(".venv/bin/tool"), &text(&repos.donor));
+        let checkout = repos.worktree("HEAD");
+        assert_eq!(link(&repos, &checkout).placed, [".venv"]);
+        assert_eq!(
+            fs::read_to_string(checkout.join(".venv/bin/tool")).unwrap(),
+            text(&checkout)
+        );
+    }
+
+    #[test]
     fn links_through_a_linked_folder_never_reach_the_donor() {
         let repos = Repos::new();
         repos.commit(".gitignore", "node_modules/\ntarget/\n.build/\n");

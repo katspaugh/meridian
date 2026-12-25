@@ -355,6 +355,10 @@ class LinkTests(Repos):
                 self.assertEqual(worktree_setup.link_shared(self.checkout, self.root / "wt", notes, clones), [])
                 self.assertIn("could not prepare this worktree's dependencies", notes[0])
                 self.assertIn("could not say how", worktree_setup.guide({"sharedLinks": [".env"]}))
+        slow = subprocess.TimeoutExpired("meridian", 10)
+        with patch.object(core_client.subprocess, "run", side_effect=slow) as run:
+            self.assertIn("could not say how", worktree_setup.guide({"sharedLinks": [".env"]}))
+        self.assertEqual(run.call_args.kwargs["timeout"], 10)
 
     def test_only_node_modules_folders_and_env_files_are_linked(self):
         commit(self.checkout, ".gitignore", "node_modules\n.env\n.env.*\n")
