@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Sends every recorded event through the core as the owner, and compares the rows with those Python left.
+
+Usage: owner_day.py MERIDIAN REPLAY EVENTS…     (both binaries built; EVENTS: private copies of events/*.jsonl)
+
+A running `meridian serve` owns a new database in a temporary home. For each line of the log:
+
+1. the event goes to the core's socket as `meridian hook` sends it;
+2. where the core leaves it to Python, the real `streams._hook` handles it, with the decision, the captured turn and the
+   time that the log recorded in place of asking a model, git, bd or a transcript. What it writes goes to the core;
+3. all rows of the terminal, and of the subagent, are compared with the line's `after`.
+
+The rows a line found (`before`) are the ones of the line that was written before it, except where another process wrote
+in between; those rows are written first, as that process did, and counted by what `replay` says of them. Changes that
+Meridian recorded itself are such writes too, and so are the events of other agents, which owner_replay sends.
+
+Two hooks that ran at the same time each logged what both had written, which no order of the lines gives. Such a
+difference is explained only when another hook of the terminal ran at that time and `replay` explains the line, by
+running the reducer for both. To hide nothing, the rows that the core made are also written as a log of single events,
+and `replay` must find them equal to the reducer's.
+
+Every event is sent as one of this moment, in the order of the log: the core takes an event that is older than what it
+last wrote for the terminal as late. What it does with those is in owner_replay, which keeps the times.
+
+Prints counts, and for a difference the line, the terminal, the event's name and the fields: no text of an event. Exits
+with 1 unless every difference is explained.
+"""
+import collections
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+CUT = "…[cut]"
+FIELDS = dict(activity=("session", "state", "detail", "transcript"), reason=("reason detail", "reason"),
+              tool=("tool session", "tool"), agent=("role", "agent state", "path", "result"))
+
+
+def same(one, other):
+    """Whether two values are the same as far as the event log kept them."""
+    if one == other:
+        return True
+    if not isinstance(one, str) or not isinstance(other, str) or CUT not in (one[-len(CUT):], other[-len(CUT):]):
+        return False
+    one, other = (text[:-len(CUT)] if text.endswith(CUT) else text for text in (one, other))
+    return one.startswith(other) or other.startswith(one)
+
+
+def differing(one, other):
+    found = []
+    for name, columns in FIELDS.items():
+        mine, theirs = one.get(name), other.get(name)
+        if (mine is None) != (theirs is None):
+            found.append(name)
+        elif mine is not None:
+            found += [column for column, a, b in zip(columns, mine, theirs) if not same(a, b)]
+    return found
+
+
+def write(db, line, rows):
+    """Give the terminal these rows, as a process of the previous version does: directly."""
+    key, agent = line["terminal"], line["event"].get("agent_id")
+    with db:
+        for table, column in (("activity", "id"), ("activity_reasons", "id"), ("manager_tools", "terminal")):
+            db.execute(f"DELETE FROM {table} WHERE {column}=?", (key,))
+        if rows.get("activity"):
+            db.execute("INSERT INTO activity VALUES (?,?,?,?,?)", (key, *rows["activity"]))
+        if rows.get("reason"):
+            db.execute("INSERT INTO activity_reasons (id,detail,reason) VALUES (?,?,?)", (key, *rows["reason"]))
+        if rows.get("tool"):
+            db.execute("INSERT INTO manager_tools VALUES (?,?,?,0)", (key, *rows["tool"]))
+        if agent:
+            db.execute("DELETE FROM agents WHERE stream=? AND session=? AND agent=?", (key, line["session"], agent))
+            if rows.get("agent"):
+                role, state, path, result = rows["agent"]
+                db.execute("INSERT INTO agents (stream,session,agent,role,state,path,result) VALUES (?,?,?,?,?,?,?)",
+                           (key, line["session"], agent, role, state, path, result))
+
+
+def judged(replay, files):
+    """The lines whose rows `replay` cannot explain, those it calls unrecorded, and what it says at the end."""
+    said = subprocess.run([replay, *files], capture_output=True, text=True).stdout.splitlines()
+    lines = {True: set(), False: set()}
+    for text in said:
+        if found := re.match(r"(\S+\.jsonl):(\d+) \S+ \S+: (unrecorded )?", text):
+            lines[bool(found[3])].add((found[1], int(found[2])))
+    return lines[False], lines[True], said[-1]
+
+
+def together(files):
+    """The lines during which another hook of the same terminal ran."""
+    spans, found = collections.defaultdict(list), set()
+    for file in files:
+        for number, text in enumerate(open(file), 1):
+            line = json.loads(text)
+            spans[line["terminal"]].append((line["time"], line["time"] + (line.get("seconds") or 0), (Path(file).name, number)))
+    for lines in spans.values():
+        lines.sort()
+        for index, (_, end, place) in enumerate(lines):
+            for start, _, other in lines[index + 1:]:
+                if start > end:
+                    break
+                found |= {place, other}
+    return found
+
+
+def main(meridian, replay, *files):
+    meridian, replay = str(Path(meridian).resolve()), str(Path(replay).resolve())
+    files = [str(Path(file).resolve()) for file in files]
+    counts, left, started = collections.Counter(), [], time.monotonic()
+    unlike, unrecorded, _ = judged(replay, files)
+    beside = together(files)
+    with tempfile.TemporaryDirectory(prefix="owner-day-") as home:
+        os.environ.update(HOME=home, MERIDIAN_HOME=home, MERIDIAN_EVENT_LOG="0")
+        os.environ.pop("MERIDIAN_TERMINAL", None)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Sources"))
+        import activity_writes
+        import core_client
+        import event_log
+        import manager
+        import streams
+        home, silent, seen, last = Path(home), [], set(), {}
+        with contextlib.closing(streams.database()):
+            pass  # Version 3, as Python makes it.
+        core = subprocess.Popen([meridian, "serve"], stdin=subprocess.PIPE)
+        while not (home / "core.sock").exists():
+            assert core.poll() is None, "The core has ended."
+            time.sleep(0.02)
+        line = {}
+
+        def captured(key, sid, detail, *_, **__):
+            found = line.get("handoff") or {}
+            return found.get("state") or "Review", found.get("detail", detail)
+        stands = [patch.object(streams, "capture_handoff", captured), patch.object(streams, "agent_context", lambda *_: ""),
+                  patch.object(streams.checkpoints, "boundary"), patch.object(streams.links, "tool_result"),
+                  patch.object(streams.tracker, "guarded"), patch.object(streams.linear, "remember_stopped_question"),
+                  patch.object(streams.scoped_rules, "claude_output", lambda *args: args[-1]),
+                  patch.object(activity_writes.trace, "record",
+                               lambda text: silent.append(text) if text.startswith("the core did not") else None)]
+        single = home / "single.jsonl"
+        try:
+            with contextlib.closing(streams.database()) as db, open(single, "w") as made:
+                for stand in stands:
+                    stand.start()
+                for file in files:
+                    for number, text in enumerate(open(file), 1):
+                        line.clear()
+                        line.update(json.loads(text))
+                        counts["lines"] += 1
+                        key, event, place = line["terminal"], line["event"], (Path(file).name, number)
+                        about = key, line["session"], event.get("agent_id")
+                        if "before" not in line or line.get("failed"):
+                            counts["without rows, or failed in Python"] += 1
+                            continue
+                        found = event_log.rows(db, *about)
+                        if differing(found, line["before"]):
+                            counts["found rows that another process wrote"] += 1
+                            others = [field for field in differing(found, line["before"]) if field not in FIELDS["agent"] + ("agent",)]
+                            why = ("`replay` calls it unrecorded" if place in unrecorded else
+                                   "the terminal's rows from before the log" if key not in last else
+                                   "the subagent's row from before the log" if not others and about not in seen else
+                                   "Python's rows after an explained difference" if not differing(last[key], dict(line["before"], agent=None)) else
+                                   "another hook ran at the same time" if place in beside else "UNKNOWN")
+                            counts["... " + why] += 1
+                            if why == "UNKNOWN":
+                                left.append(place)
+                                print(f"{place[0]}:{number} {key} found rows that no line explains")
+                            write(db, line, line["before"])
+                        seen.add(about)
+                        last[key] = dict(line["after"], agent=None)
+                        if line["provider"] != "claude":
+                            counts["not a Claude hook, written as it was"] += 1
+                            write(db, line, line["after"])
+                            continue
+                        now = time.time()
+                        name = f"{now:.6f}-{counts['lines']}"
+                        hook = {field: line[field] for field in ("version", "provider", "terminal", "session", "event")}
+                        hook["time"] = now
+                        # A gate's decision is made before the core is asked; of these the log does not tell them apart.
+                        answer = core_client._exchange(home / "core.sock", dict(id=name, hook=hook), time.monotonic() + 10)
+                        if "done" in answer:
+                            counts["settled by the core alone"] += 1
+                        else:
+                            assert answer == {"python": True}, answer
+                            counts["answered by Python, written by the core"] += 1
+                            taken = line.get("decision") or {}
+                            held = manager.Outcome(taken.get("output"), taken.get("state"), taken.get("detail"))
+                            os.environ["MERIDIAN_HOOK"] = f"{name} {now} 1.0"
+                            with activity_writes.handling(key), contextlib.redirect_stdout(None):
+                                streams._hook(key, line["session"], dict(event), held)
+                        db.commit()
+                        rows = event_log.rows(db, *about)
+                        fields = differing(rows, line["after"])
+                        # Alone at its time, so that `replay` explains nothing by another event.
+                        made.write(json.dumps(dict(line, time=counts["lines"], seconds=0, after=rows)) + "\n")
+                        if not fields:
+                            counts["the same rows as Python's"] += 1
+                        elif place in beside and place not in unlike:
+                            counts["other rows, explained by a hook at the same time"] += 1
+                            print(f"{place[0]}:{number} {key} {event['hook_event_name']}: {', '.join(fields)} (explained)")
+                        else:
+                            left.append(place)
+                            print(f"{place[0]}:{number} {key} {event['hook_event_name']}: {', '.join(fields)} NOT EXPLAINED")
+                owner = db.execute("SELECT owner FROM activity_owner").fetchone()[0]
+                turns = db.execute("SELECT count(*), sum(whole=2), sum(whole=1) FROM core_applied").fetchone()
+        finally:
+            for stand in stands:
+                stand.stop()
+            core.stdin.close()
+            core.wait(10)
+        alone, _, _ = judged(replay, [str(single)])
+        spooled = list((home / "spool").glob("*")) if (home / "spool").exists() else []
+    for what, count in sorted(counts.items(), key=lambda item: item[0].startswith("...")):
+        print(f"{count:7} {what}")
+    print(f"owner at the end: {owner}; {turns[0]} ids applied, {turns[1]} events told, {turns[2]} whole; "
+          f"{len(silent)} commands without an answer, {len(spooled)} left in the spool")
+    print(f"{len(alone)} lines whose rows are not the reducer's")
+    print(f"{len(left)} unexplained differences, {time.monotonic() - started:.0f} s")
+    return bool(left or alone or silent or spooled or owner != "core")
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:]))
