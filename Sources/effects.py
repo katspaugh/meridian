@@ -89,7 +89,7 @@ def due(db):
 
 
 def resume(bridge):
-    """Finish what killed processes left, but only look on Linear. It can take minutes, and it may be killed itself."""
+    """Look what became of the actions that killed processes left. It can take minutes, and it may be killed itself."""
     import linear_workstreams
     import manager_comments
     db = bridge.database()

@@ -512,7 +512,8 @@ def find(number):
 code = 0
 if args[:2] == ["pr", "list"]:
     wanted = value("--state", "open").upper()
-    rows = [p for p in reversed(pulls) if p["headRefName"] == value("--head") and wanted in ("ALL", p["state"])]
+    rows = [p for p in reversed(pulls) if p["headRefName"] == value("--head") and wanted in ("ALL", p["state"])
+            and p["baseRefName"] == value("--base", p["baseRefName"])]
     print(json.dumps(rows[:1]))
 elif args[:2] == ["pr", "view"]:
     print(json.dumps({key: find(args[2])[key] for key in value("--json").split(",")}))

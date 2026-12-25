@@ -20,7 +20,8 @@ of them in the first one and after an error: all rows together can be more than 
 The signals are taken before each build. A change that lands during a build shows on the next look, so it leads to
 exactly one more build however many changes came meanwhile.
 
-Every RESUME seconds it also finishes the outside actions that a killed process left, in a thread beside the loop.
+Every RESUME seconds it also looks what became of the outside actions that a killed process left, in a thread beside
+the loop.
 
 It exits when stdin closes or its parent dies, so it never outlives the app. It owns no state and answers no gate:
 killing it at any moment loses nothing.
@@ -140,7 +141,7 @@ class Watch:
         self.exit(0)
 
     def resume(self, now):
-        """Look whether a killed process left an outside action, and finish it without holding up the loop."""
+        """Look whether a killed process left an outside action, and what became of it, without holding up the loop."""
         if self.resumed is not None and now - self.resumed < RESUME or self.resuming and self.resuming.is_alive():
             return
         self.resumed = now

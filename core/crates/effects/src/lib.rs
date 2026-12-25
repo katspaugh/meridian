@@ -257,9 +257,9 @@ impl Effects {
         Ok(json!(changed == 1))
     }
 
-    /// `{linear?}`: finish what killed processes left, and look whether an unfinished effect was resolved outside. What
-    /// a process is still busy with is left alone. On Linear this only looks: posting there again takes the owner's
-    /// click, because an agent could write a row for the app to post with the owner's key.
+    /// `{linear?}`: look what became of the effects that killed processes left, and whether an unfinished one was resolved
+    /// outside. What a process is still busy with is left alone. This never acts. Only the caller knows whether an action
+    /// is still right, such as a merge whose checks have failed since, and posting to Linear takes the owner's click.
     pub fn resume(&self, _: &Value) -> Result<Value> {
         let keys: Vec<String> = self
             .db
@@ -271,7 +271,7 @@ impl Effects {
             .query_map([now() - LOOK_AGAIN], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for key in keys {
-            // One that cannot be finished must not stop the others. Its row says what is wrong.
+            // One that cannot be looked at must not stop the others.
             let _ = self.resume_one(&key);
         }
         Ok(Value::Null)
@@ -296,41 +296,29 @@ impl Effects {
             return Ok(());
         };
         let effect = self.effect(key)?;
-        match effect.state.as_str() {
-            STORED | RUNNING if action.on_linear() => {
-                let words = "Meridian was stopped before it had the answer. Try again.".to_owned();
-                let (state, trouble) = match action.look(self.linear.as_ref(), &claim.file) {
-                    Ok(Some(result)) => return self.done(key, result).map(drop),
-                    Err(trouble) => (UNKNOWN, trouble),
-                    Ok(None) => {
-                        let hidden = action.replaces() && effect.attempts > 0;
-                        let reach = Reach::Refused;
-                        (
-                            if hidden { UNKNOWN } else { FAILED },
-                            Trouble { words, reach },
-                        )
-                    }
-                };
-                self.not_done(key, state, trouble)?;
+        let left = match effect.state.as_str() {
+            STORED | RUNNING => true,
+            FAILED | UNKNOWN if !action.replaces() => false,
+            _ => return Ok(()),
+        };
+        let stopped = "Meridian was stopped before it had the answer. Try again.".to_owned();
+        let (state, result, error) = match action.look(self.linear.as_ref(), &claim.file) {
+            Ok(Some(result)) => (DONE, Some(result.to_string()), None),
+            // Nothing shows whether an attachment is there.
+            Ok(None) if left && action.replaces() && effect.attempts > 0 => {
+                (UNKNOWN, None, Some(stopped))
             }
-            STORED | RUNNING => {
-                self.act(&effect, &action, &claim)?;
-            }
-            FAILED | UNKNOWN => match action.look(self.linear.as_ref(), &claim.file) {
-                Ok(Some(result)) => {
-                    self.done(key, result)?;
-                }
-                // Whatever was under way a minute ago has not arrived.
-                looked => {
-                    self.db.execute(
-                        "UPDATE effects SET state = CASE WHEN ?2 THEN 'failed' ELSE state END, updated = ?3
-                         WHERE key = ?1",
-                        params![key, looked.is_ok(), now()],
-                    )?;
-                }
-            },
-            _ => (),
-        }
+            Ok(None) if left => (FAILED, None, Some(stopped)),
+            // Whatever was under way a minute ago has not arrived.
+            Ok(None) => (FAILED, None, effect.error),
+            Err(trouble) if left => (UNKNOWN, None, Some(trouble.words)),
+            Err(_) => (effect.state.as_str(), None, effect.error),
+        };
+        self.db.execute(
+            "UPDATE effects SET state = ?2, result = ?3, error = ?4, updated = ?5 WHERE key = ?1",
+            params![key, state, result, error, now()],
+        )?;
+        (self.step)();
         Ok(())
     }
 

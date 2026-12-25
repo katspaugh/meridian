@@ -124,7 +124,7 @@ class ResumeTests(test_substreams.PullCase):
             found = effects.shown(streams.ROOT, db)
         return {stream: [action["line"] for action in actions] for stream, actions in found.items()}
 
-    def test_the_watcher_finishes_a_merge_whose_process_was_killed(self):
+    def test_the_watcher_notes_a_merge_whose_process_was_killed(self):
         self.open_pull()
         self.pass_review()
         gh = self.root / "bin/gh"
@@ -148,6 +148,40 @@ class ResumeTests(test_substreams.PullCase):
         watcher.resuming = None
         watcher.resume(watch.RESUME)
         self.assertIsNone(watcher.resuming)
+
+    def die_in(self, command, *, after):
+        """From now on `gh pr command` kills the process that started it, before or after it acts."""
+        gh = self.root / "bin/gh"
+        whole = gh.read_text()
+        self.addCleanup(gh.write_text, whole)
+        point = "save()\nsys.exit(code)" if after else "code = 0\n"
+        kill = f'if args[1] == "{command}":\n    save()\n    os.kill(os.getppid(), 9)\n    sys.exit(1)\n'
+        self.assertEqual(whole.count(point), 1)
+        gh.write_text(whole.replace(point, kill + point))
+        return lambda: gh.write_text(whole)
+
+    def test_a_killed_merge_goes_through_every_check_again(self):
+        self.open_pull()
+        self.pass_review()
+        live = self.die_in("merge", after=False)
+        with self.assertRaises(ValueError):
+            substreams.merge(streams, self.epic, self.child)
+        live()
+        state = self.gh()
+        state["checks"] = {"12": 1}  # CI turned red.
+        self.state.write_text(json.dumps(state))
+        effects.resume(streams)
+        self.assertEqual(self.gh()["pulls"][0]["state"], "OPEN")
+        self.assertEqual(self.shown(), {self.child: [
+            "PR #12 was not merged: Meridian was stopped before it had the answer. Try again."]})
+        with self.assertRaisesRegex(ValueError, "^CI on PR #12 is not green yet."):
+            substreams.merge(streams, self.epic, self.child)
+        self.assertEqual(self.gh()["pulls"][0]["state"], "OPEN")
+        state = self.gh()
+        state["checks"] = {}
+        self.state.write_text(json.dumps(state))
+        self.assertTrue(substreams.merge(streams, self.epic, self.child).startswith("Merged."))
+        self.assertEqual(self.shown(), {})
 
     def test_a_refused_merge_shows_on_the_sub_workstream_until_it_is_merged(self):
         self.open_pull()

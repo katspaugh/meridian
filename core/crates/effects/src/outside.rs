@@ -37,7 +37,7 @@ pub enum Reach {
     Unknown,
 }
 
-/// What is needed to act again after a kill. All of it is in the effect's payload.
+/// What is needed to look or act again after a kill. All of it is in the effect's payload.
 pub enum Action {
     Merge {
         folder: String,
@@ -144,7 +144,7 @@ impl Action {
                 head,
                 base,
             } => {
-                // It may have changed since the caller looked, above all when a killed merge is resumed.
+                // It may have changed since the caller looked.
                 let args = ["pr", "view", number, "--json", "baseRefName"];
                 let refused = |words| Trouble {
                     words,

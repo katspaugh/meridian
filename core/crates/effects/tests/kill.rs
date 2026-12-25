@@ -33,9 +33,15 @@ fn key() -> String {
 /// Kills its caller before or after it acts, and in the first case acts later, when its caller is long dead.
 const GH: &str = r#"#!/bin/sh
 cd "$FAKE" || exit 9
+base= state=open last=
+for arg; do case "$last" in --base) base=$arg;; --state) state=$arg;; esac; last=$arg; done
+if [ -f hold ]; then : > looking; while [ -f hold ]; do sleep 0.02; done; fi
 case "$1 $2" in
 "pr view") printf '{"state":"%s","url":"u","baseRefName":"%s"}' "$(cat state)" "$(cat base)"; exit;;
-"pr list") if [ -f open ]; then echo '[{"url":"u"}]'; else echo '[]'; fi; exit;;
+"pr list") sort -rn pulls | awk -v state="$state" -v base="$base" 'BEGIN { printf "[" }
+    (state == "all" || tolower($2) == state) && (base == "" || $3 == base) {
+        printf "%s{\"number\":%s,\"state\":\"%s\",\"url\":\"u%s\"}", comma, $1, $2, $1; comma = "," }
+    END { print "]" }'; exit;;
 esac
 echo "$2" >> asked
 [ "$MODE" = slow ] && sleep 0.4
@@ -43,7 +49,7 @@ echo "$2" >> asked
 if [ "$MODE" = refuse ]; then echo "Head branch was modified.
 Review and try the merge again." >&2; exit 1; fi
 echo "$2" >> acts
-case "$2" in merge) echo MERGED > state;; close) echo CLOSED > state;; create) echo x > open;; esac
+case "$2" in merge) echo MERGED > state;; close) echo CLOSED > state;; create) echo "$((100 + $(wc -l < pulls))) OPEN $base" >> pulls;; esac
 [ "$MODE" = after ] && kill -9 $PPID && sleep 0.3
 [ "$MODE" = lost ] && { echo "connection reset" >&2; exit 1; }
 echo u
@@ -84,6 +90,8 @@ impl World {
         fs::set_permissions(folder.join("bin/gh"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(folder.join("state"), "OPEN").unwrap();
         fs::write(folder.join("base"), "epic").unwrap();
+        // The pull requests of the branch: number, state and base.
+        fs::write(folder.join("pulls"), "").unwrap();
         // Python creates it.
         let db = Connection::open(folder.join("home/activity.sqlite")).unwrap();
         db.execute_batch("PRAGMA user_version = 3").unwrap();
@@ -411,7 +419,7 @@ fn ask(world: &World, kind: &str) -> Value {
         "github-merge" => json!({"folder": folder, "number": "12", "head": "abc", "base": "epic"}),
         "github-pull-close" => json!({"folder": folder, "number": "12"}),
         "github-pull-create" => {
-            json!({"folder": folder, "branch": "epic", "base": "main", "title": "Title", "body": "Body"})
+            json!({"folder": folder, "branch": "epic", "base": "main", "after": 0, "title": "Title", "body": "Body"})
         }
         "linear-comment" => {
             json!({"id": "chosen", "issueId": "issue", "body": "A \"question\"\\\n- one"})
@@ -432,16 +440,19 @@ fn steps(kind: &str, command: &str, mode: &str) -> u32 {
     steps
 }
 
-/// After a kill: finish it, and ask again as a caller would. It happened once, and both know the result.
-fn once(world: &World, kind: &str, what: &str) {
+/// After a kill, whoever asked asks again, `first` or after `resume` looked. It happened once, and both know the result.
+fn once(world: &World, kind: &str, first: bool, what: &str) {
+    if first {
+        let again = world.command("run", ask(world, kind), 0, "");
+        assert!(again.ok().is_object(), "{what}: {again:?}");
+    }
+    let asked = world.asked(kind);
     let state = world.resumed("").unwrap();
     let there = world.happened(kind) == 1;
     match kind {
-        // `resume` never posts to Linear itself. It says what it found there.
-        "linear-comment" => assert_eq!(state, if there { "done" } else { "failed" }, "{what}"),
         // Nothing shows whether an attachment is there.
         "linear-attachment" => assert!(state == "unknown" || there == (state == "done"), "{what}"),
-        _ => assert_eq!((state.as_str(), there), ("done", true), "{what}"),
+        _ => assert_eq!(state, if there { "done" } else { "failed" }, "{what}"),
     }
     let again = world.command("run", ask(world, kind), 0, "");
     assert!(again.ok().is_object(), "{what}: {again:?}");
@@ -449,6 +460,7 @@ fn once(world: &World, kind: &str, what: &str) {
     // An attachment is replaced by the same one. Everything else is asked for only once.
     if kind != "linear-attachment" {
         assert_eq!(world.asked(kind), 1, "{what}");
+        assert!(!first || asked == 1, "{what}");
     }
 }
 
@@ -462,11 +474,15 @@ fn killed_at_every_step() {
                 continue; // Nothing shows whether it is there, so it stays unknown: see below.
             }
             for at in 1..=steps(kind, "run", mode) {
-                let world = World::new();
-                let end = world.command("run", ask(&world, kind), at, mode);
-                assert_eq!(end, End::Killed);
-                once(&world, kind, &format!("{kind} {mode} killed at step {at}"));
-                kills += 1;
+                for first in [true, false] {
+                    let world = World::new();
+                    let end = world.command("run", ask(&world, kind), at, mode);
+                    assert_eq!(end, End::Killed);
+                    let what =
+                        format!("{kind} {mode} killed at step {at}, asked again first: {first}");
+                    once(&world, kind, first, &what);
+                    kills += 1;
+                }
             }
         }
         println!("{kind}: {kills} kills at its own steps");
@@ -488,6 +504,7 @@ fn killed_at_every_step_and_again_while_resuming() {
                 once(
                     &world,
                     kind,
+                    false,
                     &format!("{kind} killed at step {at}, then at step {resumed}"),
                 );
             }
@@ -499,13 +516,17 @@ fn killed_at_every_step_and_again_while_resuming() {
 #[test]
 fn killed_while_the_other_side_acts() {
     for kind in KINDS {
-        for mode in ["before", "after"] {
+        for (mode, first) in ["before", "after"]
+            .map(|mode| [(mode, true), (mode, false)])
+            .concat()
+        {
             let world = World::new();
             assert_eq!(
                 world.command("run", ask(&world, kind), 0, mode),
                 End::Killed
             );
-            once(&world, kind, &format!("{kind} killed {mode} the action"));
+            let what = format!("{kind} killed {mode} the action, asked again first: {first}");
+            once(&world, kind, first, &what);
         }
     }
 }
@@ -528,18 +549,41 @@ fn a_refused_action_is_never_called_done() {
 }
 
 #[test]
-fn a_killed_merge_is_not_finished_into_another_branch() {
+fn a_merge_into_another_branch_is_refused() {
     let world = World::new();
-    let merge = ask(&world, "github-merge");
-    assert_eq!(world.command("run", merge, 1, ""), End::Killed);
     fs::write(world.folder.join("base"), "main").unwrap();
-    assert_eq!(world.resumed("").as_deref(), Some("failed"));
-    assert_eq!(world.asked("github-merge"), 0);
-    let shown = world.command("unfinished", json!({}), 0, "");
+    let merge = world.command("run", ask(&world, "github-merge"), 0, "");
     assert_eq!(
-        shown.ok()[0]["line"],
-        "PR #12 was not merged: PR #12 targets main, not the epic branch epic. Retarget it first."
+        merge.error(),
+        "PR #12 targets main, not the epic branch epic. Retarget it first."
     );
+    assert_eq!(world.asked("github-merge"), 0);
+}
+
+#[test]
+fn a_killed_action_waits_for_whoever_asked() {
+    // Only the caller knows whether it is still right, such as a merge whose checks have failed since.
+    for kind in KINDS {
+        let world = World::new();
+        let run = ask(&world, kind);
+        assert_eq!(world.command("run", run, 1, ""), End::Killed);
+        assert_eq!(world.resumed("").as_deref(), Some("failed"), "{kind}");
+        assert_eq!(world.asked(kind), 0, "{kind}");
+        let shown = world.command("unfinished", json!({}), 0, "");
+        let line = shown.ok()[0]["line"].as_str().unwrap();
+        let why = ": Meridian was stopped before it had the answer. Try again.";
+        assert!(line.ends_with(why), "{line}");
+    }
+}
+
+#[test]
+fn a_pull_request_that_the_owner_reopened_is_not_closed_again() {
+    let world = World::new();
+    let close = ask(&world, "github-pull-close");
+    assert_eq!(world.command("run", close, 0, "after"), End::Killed);
+    fs::write(world.folder.join("state"), "OPEN").unwrap();
+    assert_eq!(world.resumed("").as_deref(), Some("failed"));
+    assert_eq!(world.happened("github-pull-close"), 1);
 }
 
 #[test]
