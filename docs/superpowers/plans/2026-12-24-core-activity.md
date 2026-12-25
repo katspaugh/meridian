@@ -159,8 +159,8 @@ Pull request 1:
 
 Pull request 2:
 
-- [ ] `meridian serve` as the owner: the commands, an event applied once by its id, the spool read at the start and while it runs, late events, and a kill at each step. Version 4 of the schema only on top of version 3, so that Python's migrations have run.
-- [ ] Tests: an observer of `5ecbd5b` writes while the core does; the previous app version reads and writes a copy of real data after the core.
+- [x] `meridian serve` as the owner: the commands, an event applied once by its id, the spool read at the start and while it runs, late events, and a kill at each step. Version 4 of the schema only on top of version 3, so that Python's migrations have run. The file `activity-owner` in the data folder, `core` or `python`, asks for the switch.
+- [x] Tests: `core_commands.py` generates the commands' cases from Python's, and CI fails when either side changes alone. An observer of `5ecbd5b` writes while the core does, also on a copy of real data (`scripts/probes/previous_version.py`); recorded events go through the owner (`owner_replay`).
 
 Pull request 3:
 

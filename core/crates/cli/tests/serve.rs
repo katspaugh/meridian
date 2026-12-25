@@ -1,4 +1,5 @@
-//! The built `meridian serve --shadow` and `meridian shadow-status`: what they write, whom they answer, when they end.
+//! The built `meridian serve`, as the owner and as a shadow, and `meridian shadow-status`: what they write, whom they
+//! answer, when they end.
 
 #[path = "../../core/tests/common/mod.rs"]
 mod common;
@@ -39,7 +40,11 @@ fn status(home: &Home, args: &str) -> Output {
 }
 
 fn serve(home: &Home, stdin: Stdio) -> Core {
-    let mut command = command(home, "serve --shadow");
+    start(home, "serve --shadow", stdin)
+}
+
+fn start(home: &Home, args: &str, stdin: Stdio) -> Core {
+    let mut command = command(home, args);
     let core = Core(command.stdin(stdin).stderr(Stdio::null()).spawn().unwrap());
     wait(|| UnixStream::connect(home.0.join("core.sock")).is_ok());
     core
@@ -199,6 +204,50 @@ fn it_answers_no_hook_and_refuses_what_it_does_not_know() {
     );
     // The event was not taken: the bridge writes it to the log.
     wait(|| home.status().contains("Events: 1, "));
+}
+
+#[test]
+fn the_owner_stores_events_and_commands() {
+    let home = Home::new();
+    let db = home.bridge();
+    let row =
+        "INSERT INTO activity VALUES ('t-1','s','Ready','Claude is ready for a prompt.',NULL)";
+    db.execute(row, []).unwrap();
+    let _core = start(&home, "serve", Stdio::null());
+    let second = command(&home, "serve").output().unwrap();
+    assert_eq!(second.stderr, b"a core already runs for this home\n");
+    let state = || all(&db, "SELECT state,detail FROM activity")[0].clone();
+    let ask = |request: Value| Client::ask(&home, &request).hear();
+    let hook = |id: &str, name: &str| {
+        let mut line = prompt(0.0);
+        line["time"] = json!(START * 2.0);
+        line["event"] = json!({"hook_event_name": name, "error_details": id});
+        json!({"id": id, "hook": line})
+    };
+    assert_eq!(ask(hook("1", "StopFailure")), json!({"done": null}));
+    assert_eq!(state(), json!(["Needs you", "1"]));
+    // Python answers a prompt, and says with a command what follows from it.
+    assert_eq!(ask(hook("2", "UserPromptSubmit")), json!({"python": true}));
+    assert_eq!(state(), json!(["Needs you", "1"]));
+    let close = json!({"id": "3", "event": "2", "time": 1.0, "command": "close_terminal", "args": {"key": "t-1"}});
+    assert_eq!(ask(close.clone()), json!({"done": true}));
+    assert_eq!(ask(close), json!({"done": true}));
+    let unknown = ask(json!({"command": "forget", "args": {}}));
+    assert!(unknown["error"].is_string(), "{unknown}");
+
+    // A hook that got no answer left its event.
+    fs::create_dir(home.0.join("spool")).unwrap();
+    fs::write(
+        home.0.join("spool/4.json"),
+        hook("4", "StopFailure").to_string(),
+    )
+    .unwrap();
+    wait(|| state() == json!(["Needs you", "4"]));
+    db.execute("UPDATE activity_owner SET owner='python'", [])
+        .unwrap();
+    assert_eq!(ask(hook("5", "StopFailure")), json!({"python": true}));
+    let reopen = json!({"command": "reopen_terminal", "args": {"key": "t-1"}});
+    assert_eq!(ask(reopen), json!({"python": true}));
 }
 
 #[test]
