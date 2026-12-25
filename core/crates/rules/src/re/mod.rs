@@ -109,6 +109,7 @@ mod tests {
             (r"\q", r"bad escape \q at position 0"),
             ("(?<=a+)b", "look-behind requires fixed-width pattern"),
             (r"\", "bad escape (end of pattern) at position 0"),
+            ("(?u)(?a))", "ASCII and UNICODE flags are incompatible"),
             (
                 "(?-x:(?x)a)",
                 "(?x) is for the whole pattern and cannot be inside (?-x:...)",

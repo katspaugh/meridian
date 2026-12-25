@@ -209,15 +209,15 @@ impl Parser<'_> {
         };
         parser.advance()?;
         let items = parser.alternatives(flags & VERBOSE != 0)?;
-        if parser.next.is_some() {
-            return Err(parser.error("unbalanced parenthesis", 0));
-        }
         if parser.flags & ASCII == 0 {
             parser.flags |= UNICODE;
         } else if parser.flags & UNICODE != 0 {
             return Err(Stop::Error(
                 "ASCII and UNICODE flags are incompatible".into(),
             ));
+        }
+        if parser.next.is_some() {
+            return Err(parser.error("unbalanced parenthesis", 0));
         }
         Ok(Parsed {
             items,
