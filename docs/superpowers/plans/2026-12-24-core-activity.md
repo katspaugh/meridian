@@ -129,7 +129,7 @@ pub fn reduce(before: &Rows, line: &Line) -> Rows;
 - [x] One line in Settings: days compared, differences.
 - [x] The real-size probe passes with the shadow running. Commit.
 
-**The shadow days start here.** Before them, `replay` runs over all events recorded so far. The core may take over after two days without an unexplained difference. Any unexplained difference starts the count again, and so does the fix of a mistake in the reducer. Python stays available as the fallback throughout: during these days it alone writes and answers, and after Task 6 the previous app version, which works without the core, can be started again on the same database.
+**The shadow days start here.** Before them, `replay` runs over all events recorded so far. The core may take over after two days without an unexplained difference. Any unexplained difference starts the count again, and so does the fix of a mistake in the reducer. (On 2026-12-25 the owner ended the two days early: the core takes over that day, if the comparison is clean when it does.) Python stays available as the fallback throughout: during these days it alone writes and answers, and after Task 6 the previous app version, which works without the core, can be started again on the same database.
 
 ### Part D in four pull requests
 
