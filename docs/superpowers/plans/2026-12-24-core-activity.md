@@ -164,10 +164,10 @@ Pull request 2:
 
 Pull request 3:
 
-- [ ] `settings()` starts `meridian hook` in new sessions. Running sessions keep the Python command, which now sends its event to the core.
-- [ ] The commands of `activity_writes.py` go to the core. It is the only place that may still write itself, while Python is the owner. Python that takes a decision (`manager.review`, `capture_handoff`, `scoped_rules`) returns it.
-- [ ] The core asks Python for every answer that Rust does not have, and not only when the project has a scoped rule: `substreams.guard` (merges, pushes and bases of a workstream with a parent or sub-workstreams), one-off approvals (`manager_store.approved`), `AskUserQuestion` and `ExitPlanMode`, `PermissionRequest` and `PermissionDenied`, `Stop`, `SessionStart`, `UserPromptSubmit`, and the planned reminder at `PostToolUse`. Links and pipelines run in Python after the hook has been answered.
-- [ ] When Python answers instead of a silent core, its event carries the hook's id, so that the spooled one is not applied again.
+- [x] `settings()` starts `meridian hook` in new sessions. Running sessions keep the Python command, which now sends its event to the core.
+- [x] The commands of `activity_writes.py` go to the core. It is the only place that may still write itself, while Python is the owner. Python that takes a decision (`manager.review`, `capture_handoff`, `scoped_rules`) returns it.
+- [x] The core asks Python for every answer that Rust does not have, and not only when the project has a scoped rule: `substreams.guard` (merges, pushes and bases of a workstream with a parent or sub-workstreams), one-off approvals (`manager_store.approved`), `AskUserQuestion` and `ExitPlanMode`, `PermissionRequest` and `PermissionDenied`, `Stop`, `SessionStart`, `UserPromptSubmit`, and the planned reminder at `PostToolUse`. Links and pipelines run in Python after the hook has been answered.
+- [x] When Python answers instead of a silent core, its event carries the hook's id, so that the spooled one is not applied again.
 - [x] A switch in both directions while hooks are writing loses and repeats nothing.
 - [x] The way back is one button in the settings, “Give agent activity back to Python”: it writes the file `activity-owner` and starts the core again, which empties its spool, makes the switch and ends. The other button lets the core take over again. `scripts/probes/switch_app.py` presses both in a copy of the app while hooks write, once with a killed core.
 - [x] Before the handoff, every event recorded so far goes through the running owner and the bridge's own code (`scripts/probes/owner_day.py`), with no unexplained difference from Python's rows.
