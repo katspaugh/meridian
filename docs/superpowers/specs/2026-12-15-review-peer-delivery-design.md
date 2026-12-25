@@ -61,7 +61,8 @@ message that cannot be confirmed stays pending (the review shows as awaiting del
   session has no unique address or the `claude` CLI is missing, runs no courier and leaves the recorded tell alone.
 - **Late arrival:** every peer message Meridian sends is remembered per terminal for 24 hours. When its exact body
   reaches the agent's UserPromptSubmit hook, however late (behind a long turn, after other tells), it is not taken for
-  the owner speaking; each remembered message is matched once.
+  the owner speaking; each remembered message is matched once. Since 2026-12-25 no message from another Claude
+  session counts as the owner speaking, whoever sent it: Lead's question must not close on it.
 - **Manager context:** the manager's transcript excerpt shows a peer message as one line,
   `Peer message from <name>: <body>`, with the name's and body's line breaks flattened so no part of it reads as the
   user or the agent. Subagent hand-backs, which are also peer rows, stay hidden.
