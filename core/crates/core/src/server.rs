@@ -295,15 +295,17 @@ fn accept(
 
 /// The client's request. `None` when it speaks another version, which it is told.
 fn greet(stream: &UnixStream) -> io::Result<Option<String>> {
-    stream.set_read_timeout(Some(PATIENCE))?;
-    stream.set_write_timeout(Some(PATIENCE))?;
+    // A hook sends its two lines at once, and may have been killed since. Its event has happened all the same. macOS
+    // refuses to set anything on such a stream, which ends by itself.
+    let _ = stream.set_read_timeout(Some(PATIENCE));
+    let _ = stream.set_write_timeout(Some(PATIENCE));
     let mut requests = BufReader::new(stream.take(REQUEST_LIMIT));
     let hello: Value = serde_json::from_str(&read(&mut requests)?)?;
     if hello.get("hello") != Some(&json!(1)) {
         say(stream, json!({"error": "This core speaks version 1."}))?;
         return Ok(None);
     }
-    say(stream, json!({"hello": 1}))?;
+    let _ = say(stream, json!({"hello": 1}));
     read(&mut requests).map(Some)
 }
 

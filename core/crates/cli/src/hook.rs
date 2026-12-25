@@ -15,7 +15,8 @@
 //! settles alone is kept in the spool under the same id, so a core that did take it can tell. Python answers every other
 //! event. It is told the event's id and time and how long it may still wait (`activity_writes.handling`), and what it
 //! wants to write goes to the core or the spool. The event itself is left in the spool too, for the log alone, so that it
-//! has its line there whatever becomes of Python. A call that the gates refuse is sent for the log as well. A tool call for which Python gives no answer waits for the owner.
+//! has its line there whatever becomes of Python. A call that the gates refuse is sent for the log as well. A tool call
+//! for which Python gives no answer waits for the owner.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;

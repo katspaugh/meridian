@@ -271,6 +271,72 @@ class LogTests(LogCase):
         self.assertEqual([line["event"]["hook_event_name"] for line in self.logged(5)],
                          ["Notification", "PreToolUse", "PreToolUse", "UserPromptSubmit", "Stop"])
 
+    # A hook is killed before its row is written.
+
+    KILLED = [(named("UserPromptSubmit", prompt="Go"), ("Working", "Claude is working on your request."), None),
+              (named("StopFailure", error_details="Overloaded."), ("Needs you", "Overloaded."), None),
+              (named("SessionStart", source="compact"), ("Ready", "Claude is ready for a prompt."), None),
+              # What a Stop means only Python can say, from the reply. The terminal stays as it was, as before.
+              (named("Stop", last_assistant_message="Done."), ("Working", "Busy"), ("sid", "Reading a.md"))]
+
+    def left(self, event, state, tool):
+        """The one line and the rows that a killed hook leaves."""
+        line, = self.logged(1)
+        self.assertEqual((line["event"]["hook_event_name"], line["failed"]), (event["hook_event_name"], "Killed"))
+        self.assertNotIn("seconds", line)
+        self.assertEqual((line["before"]["activity"][1:3], line["before"]["tool"]), (["Working", "Busy"], ["sid", "Reading a.md"]))
+        self.assertEqual((line["after"]["activity"][1:3], line["after"]["tool"]), (list(state), tool and list(tool)))
+        self.assertEqual(self.rows("SELECT state,detail FROM activity WHERE id='t-1'"), [state])
+        self.assertEqual(self.rows("SELECT session,phrase FROM manager_tools WHERE terminal='t-1'"), [tool] if tool else [])
+        self.assertEqual((self.spooled(), self.waiting()), ([], 0))
+
+    def busy(self):
+        world = self.world("killed")
+        core = world.serve()
+        world.rows("DELETE FROM manager_tools")
+        world.rows("INSERT INTO manager_tools VALUES ('t-1','sid','Reading a.md',0)")
+        return world, core
+
+    def each_killed(self, kill):
+        """`kill(world, core, event)` for each event in a home of its own, all at the same time."""
+        def run(case):
+            event, state, tool = case
+            world, core = self.busy()
+            kill(world, core, event)
+            world.left(event, state, tool)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for (event, *_), done in zip(self.KILLED, [pool.submit(run, case) for case in self.KILLED]):
+                with self.subTest(event["hook_event_name"]):
+                    done.result()
+
+    def test_a_hook_killed_before_the_core_has_read_its_event(self):
+        def kill(world, core, event):
+            core.send_signal(signal.SIGSTOP)
+            try:
+                process = subprocess.Popen([str(world.program), "hook", "t-1", "sid"], env=world.env,
+                                           stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+                process.stdin.write(json.dumps(event).encode())
+                process.stdin.close()
+                time.sleep(0.3)  # It has sent the event, and waits for the answer.
+                self.assertIsNone(process.poll())
+                process.kill()
+                process.wait(30)
+            finally:
+                core.send_signal(signal.SIGCONT)
+        self.each_killed(kill)
+
+    def test_a_hook_killed_before_python_has_written(self):
+        dying = self.root / "dying"
+        dying.mkdir()
+        (dying / "streams.py").write_text(f"""import os, signal, sys
+sys.path.insert(0, {str(hook.ROOT / "Sources")!r})
+import streams
+streams._hook = lambda *_: os.kill(os.getpid(), signal.SIGKILL)
+streams.main(*sys.argv[1:])
+""")
+        program = self.bundle("dying-app", dying)
+        self.each_killed(lambda world, _, event: self.assertNotEqual(world.run_program(event, program=program).returncode, 0))
+
     # What the log is.
 
     def test_only_the_owner_reads_it_whatever_the_umask_is(self):
