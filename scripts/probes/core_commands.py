@@ -55,7 +55,7 @@ def agy(pid=7, turns=3, parked=None, launch=LAUNCH):
     return dict(provider="agy", agy_terminals=[[KEY, launch, pid, turns, None, 5.0, parked]])
 
 
-def question(session=SESSION, detail="Which?", reply=None, status="open"):
+def question(session=SESSION, detail="Which?", reply="A.", status="resolved"):
     return dict(linear_stopped_questions=[[4, session, detail]],
                 linear_questions=[[4, "comment", None, reply, None, session, 0]],
                 manager_asks=[[4, 1.0, "stream", KEY, "Which?", "[]", None, status]])
@@ -92,7 +92,8 @@ def worlds():
     for parked in ("{", "[1, 2]", "[\"Ready\"]", "null"):
         yield world(State.NEEDS_YOU, TRUST, **agy(parked=parked))
     yield dict(world(**agy()), agy_terminals=[[KEY, LAUNCH, 7, 3, "/x", 5.0, None]])
-    for rows in (question(), question(session="old"), question(detail="Other?"), question(reply="A."), question(status="answered")):
+    for rows in (question(), question(session="old"), question(detail="Other?"), question(reply=None, status="open"),
+                 question(status="open")):
         yield world(State.NEEDS_YOU, "Which?", **rows)
     yield world(State.WORKING, "Which?", **question())
 

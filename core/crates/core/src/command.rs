@@ -422,10 +422,9 @@ impl Command {
                 let shown = w.run(
                     "UPDATE activity SET state='Review',detail='Linear reply received.'
                      WHERE id=?1 AND state='Needs you'
-                       AND EXISTS (SELECT 1 FROM linear_stopped_questions WHERE ask=?2
-                                   AND session=activity.session AND detail=activity.detail)
-                       AND EXISTS (SELECT 1 FROM linear_questions q JOIN manager_asks a ON a.id=q.ask
-                                   WHERE q.ask=?2 AND q.reply IS NULL AND a.status='open')",
+                       AND EXISTS (SELECT 1 FROM linear_stopped_questions s JOIN linear_questions q ON q.ask=s.ask
+                                   WHERE s.ask=?2 AND s.session=activity.session AND s.detail=activity.detail
+                                     AND q.reply IS NOT NULL)",
                     params![key, ask],
                 )?;
                 if shown > 0 {
