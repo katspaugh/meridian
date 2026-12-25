@@ -199,30 +199,68 @@ def git_roots(folder: Path) -> tuple[Path, Path]:
     return folder, folder
 
 
-def _folder_of(meta_or_folder, *names: str) -> Path:
-    chosen = meta_or_folder
-    if isinstance(meta_or_folder, dict):
-        chosen = next((meta_or_folder[name] for name in names if meta_or_folder.get(name)), None)
-        if not chosen:
-            raise ValueError("Missing folder in workstream metadata.")
-    return Path(os.path.realpath(str(chosen)))
+def _chosen(meta_or_folder, names) -> str:
+    if not isinstance(meta_or_folder, dict):
+        return str(meta_or_folder)
+    chosen = next((meta_or_folder[name] for name in names if meta_or_folder.get(name)), None)
+    if not chosen:
+        raise ValueError("Missing folder in workstream metadata.")
+    return str(chosen)
+
+
+BASE = ("repository", "sourceFolder", "folder")
+TREE = ("worktreeRoot", "folder")
 
 
 def repo_base(meta_or_folder) -> Path:
-    return git_roots(_folder_of(meta_or_folder, "repository", "sourceFolder", "folder"))[1]
+    return git_roots(Path(os.path.realpath(_chosen(meta_or_folder, BASE))))[1]
 
 
 def tree_root(meta_or_folder) -> Path:
-    return git_roots(_folder_of(meta_or_folder, "worktreeRoot", "folder"))[0]
+    return git_roots(Path(os.path.realpath(_chosen(meta_or_folder, TREE))))[0]
 
 
 def repo_id(base_path: Path) -> str:
     return hashlib.sha256(os.path.realpath(str(base_path)).encode("utf-8")).hexdigest()[:16]
 
 
+_ids = {}  # folder: (its .git entry, what the folder and that entry looked like, the IDs)
+
+
+def _look(folder: str, marker: str):
+    """What changes when a folder comes or goes, or belongs to another checkout. None in place of what is missing."""
+    seen = []
+    for path in (folder, marker):
+        try:
+            found = os.stat(path)
+            seen.append((found.st_ino, found.st_mtime_ns))
+        except OSError:
+            seen.append(None)
+    return seen
+
+
+def checkout_ids(folder: str) -> tuple[str, str]:
+    """The IDs of a folder's (checkout root, shared repository root).
+
+    Remembered while the folder looks the same: watch asks for every workstream whenever anything changes, and
+    resolving hundreds of folders took over half of that build."""
+    known = _ids.get(folder)
+    if known and _look(folder, known[0]) == known[1]:
+        return known[2]
+    top, base = git_roots(Path(os.path.realpath(folder)))
+    ids, marker = (repo_id(top), repo_id(base)), str(top / ".git")
+    look = _look(folder, marker)
+    if look[0] is None or look[1]:
+        _ids[folder] = marker, look, ids
+    else:  # Outside Git, nothing here would show that a folder above became a repository.
+        _ids.pop(folder, None)
+    return ids
+
+
 def meta_path(root: Path, meta_or_folder) -> Path:
     """The status file of one checkout. Checkouts of a repository share its database, but not their files or counts."""
-    return Path(root) / "code-graphs" / f"{repo_id(repo_base(meta_or_folder))}-{repo_id(tree_root(meta_or_folder))}.meta.json"
+    base, tree = checkout_ids(_chosen(meta_or_folder, BASE))[1], checkout_ids(_chosen(meta_or_folder, TREE))[0]
+    return Path(root) / "code-graphs" / f"{base}-{tree}.meta.json"
 
 
 def db_path(root: Path, rid: str) -> Path:

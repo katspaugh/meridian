@@ -14,8 +14,9 @@ import tempfile
 COURIER = "Meridian reviewer"
 SESSIONS = Path.home() / ".claude" / "sessions"
 TIMEOUT = 60  # Well under manager_store.TELL_WINDOW: the tell is noted before the courier starts.
-WRAPPED = re.compile(r"<cross-session-message\b[^>]*>\n(.*)\n</cross-session-message>", re.S)
-SENDER = re.compile(r'<cross-session-message from="uds:([^"]+)"')
+# Claude Code escapes these tags inside a message, so a second one means that more than one message is here.
+WRAPPED = re.compile(r'<cross-session-message\b(?:"[^"\n]*"|[^"<>\n])*>\n((?:(?!</?cross-session-message\b).)*)\n</cross-session-message>',
+                     re.S)
 
 
 def _alive(pid):
@@ -28,32 +29,20 @@ def _alive(pid):
     return True
 
 
-def _live(sessions):
-    """The registry's entries of the Claude sessions that run now."""
+def address(session, sessions=SESSIONS):
+    """`uds:<socket>` of the one live Claude session registered with this session id, else None."""
+    if not session:
+        return None
+    found = []
     for path in Path(sessions).glob("*.json"):
         try:
             entry = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if isinstance(entry, dict) and entry.get("messagingSocketPath") and _alive(entry.get("pid")):
-            yield entry
-
-
-def address(session, sessions=SESSIONS):
-    """`uds:<socket>` of the one live Claude session registered with this session id, else None."""
-    if not session:
-        return None
-    found = [entry["messagingSocketPath"] for entry in _live(sessions) if entry.get("sessionId") == session]
+        if (isinstance(entry, dict) and entry.get("sessionId") == session and entry.get("messagingSocketPath")
+                and _alive(entry.get("pid"))):
+            found.append(entry["messagingSocketPath"])
     return "uds:" + found[0] if len(found) == 1 else None
-
-
-def sender(prompt, sessions=None):
-    """The session id of the live Claude session that sent a prompt which is exactly one peer message, else None.
-    Claude Code writes the address into the message; the name beside it is the sender's own choice."""
-    match = SENDER.match((prompt or "").strip()) if body(prompt) is not None else None
-    found = [entry.get("sessionId") for entry in _live(sessions or SESSIONS)
-             if entry["messagingSocketPath"] == match.group(1)] if match else []
-    return found[0] if len(found) == 1 else None
 
 
 def body(prompt):

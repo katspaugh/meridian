@@ -19,7 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
+import core_binary
+import core_client
 import handoff
+
+
+def setUpModule():
+    core_binary.build()
 
 
 class HandoffTests(unittest.TestCase):
@@ -687,6 +693,8 @@ class BridgeProcessTests(unittest.TestCase):
         shutil.copytree(REPOSITORY / "Sources", resources, ignore=lambda folder, names: [
             n for n in names if folder == str(REPOSITORY / "Sources") and not n.endswith((".py", ".md", "opencode-plugin"))])
         shutil.copytree(REPOSITORY / "Assets" / "agent-view", resources / "agent-view")
+        (self.root / "Helpers").mkdir()
+        (self.root / "Helpers" / "meridian").symlink_to(core_client.program())
         for folder in ("bin", "user", "project", "seen"):
             (self.root / folder).mkdir()
         for name in streams.AGENTS:
