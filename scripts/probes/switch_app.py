@@ -5,14 +5,19 @@ take it again, while agents' hooks write all the time. No event may be lost or a
 Usage: switch_app.py BUILD_APP     (build.sh's Meridian.app)
 
 The copy has its own bundle ID, HOME and data folder, shows no window and asks for no notifications. Its bridge runs only
-what reads and the settings' own actions. Six made-up Claude terminals each run the copy's hook program, as
-`streams.settings` would have Claude do it, one event after another: a subagent starts and finishes, and now and then
-Claude reports something. Every subagent has a row of its own, so a lost event leaves a row out or unfinished, and one
-applied again would let a finished subagent work. The steps, each with the hooks running:
+what reads, the hooks and the settings' own actions. Six made-up Claude terminals run hooks one event after another: three
+the copy's hook program, as `streams.settings` has Claude do it, and three `streams.py hook`, as sessions do that were
+started before the core. In each round the owner sends a prompt, Claude reads a file, a subagent starts and finishes, and
+Claude asks for something. The prompt and the reading are the events that Python handles too.
+
+After each of them the terminal's row must be the event's before the next one is sent. Every subagent has a row of its
+own, so a lost event leaves a row out or unfinished, and one applied again would let a finished subagent work. At the end
+nothing may have changed the rows any more. The steps, each with the hooks running:
 
 1. the app starts and the core takes the tables over;   2. the button: Python;   3. the button: the core;
 4. the core is killed and the button gives the tables to Python, without a running core;   5. the button: the core;
-6. the button: Python, and the app quits.
+6. the app quits while the core owns the tables, and hooks go on without one;   7. the app starts again;
+8. the button: Python, and the app quits.
 """
 import contextlib
 import json
@@ -46,29 +51,49 @@ def wait(condition, seconds):
 
 class Agent(threading.Thread):
     """A terminal whose hooks run one after the other."""
-    def __init__(self, number, program, env, stop):
+    def __init__(self, number, program, env, stop, path):
         super().__init__()
-        self.key, self.program, self.env, self.stop = f"probe-{number}", program, env, stop
-        self.finished, self.last, self.times, self.errors = [], None, [], []
+        self.key, self.program, self.env, self.stop, self.path = f"probe-{number}", program, env, stop, path
+        self.finished, self.last, self.times, self.errors, self.missing, self.waited = [], None, [], [], [], 0
 
     def hook(self, name, **event):
         started = time.monotonic()
-        done = subprocess.run([self.program, "hook", self.key, "s"], env=self.env, capture_output=True, text=True,
+        done = subprocess.run([*self.program, "hook", self.key, "s"], env=self.env, capture_output=True, text=True,
                               input=json.dumps(dict(event, hook_event_name=name, session_id="s")))
         self.times.append(time.monotonic() - started)
         if done.returncode or done.stderr:
             self.errors.append((name, done.returncode, done.stderr[-300:]))
 
+    def row(self):
+        activity = self.db.execute("SELECT state,detail FROM activity WHERE id=?", (self.key,)).fetchone()
+        tool = self.db.execute("SELECT phrase FROM manager_tools WHERE terminal=?", (self.key,)).fetchone()
+        return (*activity, tool[0] if tool else None)
+
+    def shows(self, what, expected):
+        """The event is in the terminal's rows, at once or, where it had to wait for a core, before anything else is sent."""
+        if not expected(self.row()):
+            self.waited += 1
+            if not wait(lambda: expected(self.row()), 20):
+                self.missing.append((what, self.row()))
+
     def run(self):
+        self.db = sqlite3.connect(self.path, timeout=20)
         n = 0
         while not self.stop.is_set():
             n += 1
             agent = f"a{n}"
+            self.hook("UserPromptSubmit", prompt=f"Question {n}")
+            self.shows("prompt", lambda row: row[0] == "Working" and row[2] is None)
+            self.hook("PreToolUse", tool_name="Read", tool_input=dict(file_path=f"/nowhere/{n}.md"))
+            self.shows("tool", lambda row: row[0] == "Working" and f"{n}.md" in (row[2] or ""))
+            self.hook("PostToolUse", tool_name="Read", tool_input=dict(file_path=f"/nowhere/{n}.md"), tool_response="x")
+            self.shows("result", lambda row: row[0] == "Working")
             self.hook("SubagentStart", agent_id=agent, agent_type="Explore")
             self.hook("SubagentStop", agent_id=agent, agent_type="Explore", last_assistant_message=f"Result {n}")
             self.finished.append(agent)
             self.last = f"Message {n}"
             self.hook("Notification", message=self.last, notification_type="permission_prompt")
+            self.shows("notification", lambda row: row[:2] == ("Needs you", self.last))
 
 
 def main(build):
@@ -98,9 +123,12 @@ def main(build):
                "        db.execute(\"INSERT INTO activity VALUES (?,'s','Working','Busy.',NULL)\", (key,))\n"
         subprocess.run(["/usr/bin/python3", "-c", made, resources], env=dict(env, PYTHONDONTWRITEBYTECODE="1"), check=True)
         log = temp / "log"
-        app = subprocess.Popen([copy / "Contents/MacOS/Meridian", "-didMigrateBrandPreferences", "YES"], stdout=subprocess.DEVNULL,
-                               env=dict(env, DYLD_INSERT_LIBRARIES=str(temp / "probe.dylib"), PROBE_PRESS="|".join(TITLES.values())),
-                               stderr=log.open("w"))
+
+        def launch():
+            return subprocess.Popen([copy / "Contents/MacOS/Meridian", "-didMigrateBrandPreferences", "YES"], stdout=subprocess.DEVNULL,
+                                    env=dict(env, DYLD_INSERT_LIBRARIES=str(temp / "probe.dylib"),
+                                             PROBE_PRESS="|".join(TITLES.values())), stderr=log.open("a"))
+        app = launch()
         db = sqlite3.connect(home / "activity.sqlite", timeout=10)
 
         def owner():
@@ -111,7 +139,8 @@ def main(build):
         def core():
             return subprocess.run(["pgrep", "-P", str(app.pid), "-f", "meridian serve"], capture_output=True, text=True).stdout.strip()
         program = copy / "Contents/Helpers/meridian"
-        agents = [Agent(number, program, env, stop) for number in range(6)]
+        commands = [program], ["/usr/bin/python3", resources / "streams.py"]
+        agents = [Agent(number, commands[number % 2], env, stop, home / "activity.sqlite") for number in range(6)]
         for agent in agents:
             agent.start()
 
@@ -139,6 +168,11 @@ def main(build):
         step("the core is killed and the button gives them back all the same", lambda: owner() == "python")
         press("core")
         step("the button lets the core take them", lambda: owner() == "core" and core())
+        app.send_signal(signal.SIGUSR1)
+        step("the app quits, and hooks go on without a core", lambda: app.poll() is not None, 15)
+        good = good and owner() == "core"
+        app = launch()
+        step("the app starts again with its core", lambda: owner() == "core" and core())
         press("python")
         step("the button gives them back to Python", lambda: owner() == "python")
         app.send_signal(signal.SIGUSR1)
@@ -146,6 +180,7 @@ def main(build):
         stop.set()
         for agent in agents:
             agent.join()
+        time.sleep(3)  # Whatever still wants to write.
         spooled = [path.name for path in (home / "spool").glob("*")] if (home / "spool").exists() else []
         lost = again = wrong = 0
         for agent in agents:
@@ -155,13 +190,18 @@ def main(build):
             again += sum(name in rows and rows[name] != ("Finished", "Result " + name[1:]) for name in agent.finished)
             shown = db.execute("SELECT state,detail FROM activity WHERE id=?", (agent.key,)).fetchone()
             wrong += shown != ("Needs you", agent.last)
-        times = sorted(value for agent in agents for value in agent.times)
+        missing = [entry for agent in agents for entry in agent.missing]
+        for kind, those in (("meridian hook", agents[::2]), ("streams.py hook", agents[1::2])):
+            times = sorted(value for agent in those for value in agent.times)
+            print(f"{kind}: {len(times)} hooks, {sum(len(agent.finished) for agent in those)} rounds; one took "
+                  f"{times[len(times) // 2]:.2f} s, 95 % under {times[len(times) * 95 // 100]:.2f} s, at most {times[-1]:.2f} s")
+            good = good and len(times) > 200
         errors = [error for agent in agents for error in agent.errors]
-        print(f"{len(times)} hooks, {sum(len(agent.finished) for agent in agents)} subagents: {lost} lost, {again} not finished, "
-              f"{wrong} terminals with another state than their last event; {len(spooled)} events left in the spool")
-        print(f"a hook took {times[len(times) // 2]:.2f} s, 95 % under {times[len(times) * 95 // 100]:.2f} s, at most "
-              f"{times[-1]:.2f} s; {len(errors)} ended with an error; load {os.getloadavg()[0]:.0f}", *errors[:3])
-        good = good and len(times) > 500 and not (lost or again or wrong or spooled or errors)
+        print(f"{sum(len(agent.finished) for agent in agents)} subagents: {lost} lost, {again} not finished; "
+              f"{sum(agent.waited for agent in agents)} events had to wait for their row, {len(missing)} never had it", *missing[:3])
+        print(f"{wrong} terminals with another state than their last event; {len(spooled)} events left in the spool; "
+              f"{len(errors)} hooks ended with an error; load {os.getloadavg()[0]:.0f}", *errors[:3])
+        good = good and not (lost or again or wrong or missing or spooled or errors)
         print("PASS" if good else "FAIL")
         return 0 if good else 1
     finally:

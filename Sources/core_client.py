@@ -22,7 +22,7 @@ def program():
     return home / "Helpers/meridian"
 
 
-def call(root, group, command, timeout=60, **arguments):
+def call(root, group, command, /, timeout=60, **arguments):
     """The answer of `meridian call GROUP COMMAND`. Raises ValueError with its message when it fails, and
     subprocess.TimeoutExpired when it does not answer: what it did until then is unknown."""
     try:
