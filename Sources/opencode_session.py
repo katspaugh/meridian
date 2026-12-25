@@ -83,11 +83,11 @@ def rules(bridge, key, sid, launch, message):
         if not running(bridge, db, key, sid, launch):
             return ""
         if message.get("compacted"):
-            scoped_rules.forget(db, key, str(message["compacted"]))
+            scoped_rules.forget(bridge.ROOT, db, key, str(message["compacted"]))
         elif "handoff" in message:
             return scoped_rules.handoff_rules(bridge.ROOT, db, key, sid, message["handoff"], queue=True)
         elif message.get("delivered"):
-            scoped_rules.delivered(db, key, sid)
+            scoped_rules.delivered(bridge.ROOT, key, sid)
         else:
             return scoped_rules.tool_rules(bridge.ROOT, db, key, str(message.get("session") or sid), message.get("input"),
                                            [message.get("cwd")])

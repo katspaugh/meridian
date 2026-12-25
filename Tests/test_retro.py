@@ -1,8 +1,10 @@
 """Retro: blocker history, repeat-finding proposals and owner decisions; never runs a bot agent or writes a repository."""
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import json
 
+import core_binary
+import core_client
 import manager
 import manager_store as store
 import retro
@@ -17,15 +21,23 @@ import workflow_data
 from test_manager_actions import Fixture
 
 REAL_CONSULT = retro.manager_brain.consult  # Fixture replaces it in setUp.
+REAL_RUN = subprocess.run  # And this one, which the calls of the core need.
 
 WEEK = 604800
 FINDING = "CHANGES REQUESTED\nThe migration has no test."
+
+
+def setUpModule():
+    core_binary.build()
 
 
 class RetroFixture(Fixture):
     """A disposable data directory with seeded review rounds; the bot agent is always mocked."""
     def setUp(self):
         super().setUp()
+        core = patch.object(core_client, "subprocess", SimpleNamespace(run=REAL_RUN))
+        core.start()
+        self.addCleanup(core.stop)
         self.project = str((self.root / "repo").resolve())
         self.other = str((self.root / "other").resolve())
         with self.db() as db:

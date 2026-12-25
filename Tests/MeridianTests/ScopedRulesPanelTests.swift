@@ -37,6 +37,17 @@ private func bridge(_ home: URL, _ args: [String], _ input: Data) throws -> Data
     return data
 }
 
+/// The bridge reads rules with the core's program, as built from this checkout.
+private func buildCore() throws {
+    let build = Process()
+    build.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    build.arguments = ["-c", "import sys; sys.path.insert(0, sys.argv[1]); import core_binary; core_binary.build()",
+                       sources.deletingLastPathComponent().appendingPathComponent("Tests").path]
+    try build.run()
+    build.waitUntilExit()
+    try #require(build.terminationStatus == 0)
+}
+
 /// Draws the panel offscreen. MERIDIAN_RENDER_DIR=folder keeps the pictures.
 @MainActor private func render(_ store: WorkflowStore, _ name: String) throws {
     guard let folder = ProcessInfo.processInfo.environment["MERIDIAN_RENDER_DIR"] else { return }
@@ -59,6 +70,7 @@ private func bridge(_ home: URL, _ args: [String], _ input: Data) throws -> Data
 
 /// The panel's own store and drafts against the real Python bridge: load, edit a rule's scope, save a proposal.
 @MainActor @Test func scopesRoundTripThroughTheRealBridge() async throws {
+    try buildCore()
     let home = FileManager.default.temporaryDirectory.appendingPathComponent("scoped-rules-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: home) }

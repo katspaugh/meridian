@@ -9,9 +9,14 @@ from pathlib import Path
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+import core_binary
 import linear_workstreams as linear
 import manager_store
 import workstream_links
+
+
+def setUpModule():
+    core_binary.build()
 
 
 class Workspace:

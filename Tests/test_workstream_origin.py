@@ -10,10 +10,16 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_binary
 import test_workstream_terminals as fixture
 import manager_comments as comments
 import manager_reviews as reviews
 import manager_store as store
+
+
+def setUpModule():
+    core_binary.build()
+
 
 streams = fixture.streams
 

@@ -10,8 +10,14 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_binary
 import test_workstream_terminals as fixture
 import test_manager
+
+
+def setUpModule():
+    core_binary.build()
+
 
 streams = fixture.streams
 MARKER = '<!-- meridian-review {"request":"Answer the question","evidence":"Read the code"} -->'

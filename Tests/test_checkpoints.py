@@ -1,9 +1,12 @@
 """Turn checkpoints: hidden tree snapshots of real Git worktrees, reversible rewind, and forks."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -12,16 +15,28 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 import checkpoints
+import core_binary
 import codex_session
+import core_binary
 import manager_store
 import opencode_session
 import workstream_review
 
+
+def setUpModule():
+    core_binary.build()
+
+
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def git(folder, *args):
@@ -70,10 +85,9 @@ class Case(unittest.TestCase):
         git(self.checkout, "add", ".")
         git(self.checkout, "commit", "-qm", "init")
         self.beads, self.launched = Beads(), []
-        self.live = set()
+        self.live = {}
         for p in (patch.object(streams, "ROOT", self.home), patch.object(streams, "TERMINALS", self.home / "sockets"),
                   patch.object(streams, "bd", side_effect=self.beads),
-                  patch.object(streams, "terminals", side_effect=lambda: set(self.live)),
                   patch.object(streams, "legacy_sessions", return_value=set())):
             p.start()
             self.addCleanup(p.stop)
@@ -111,8 +125,11 @@ class Case(unittest.TestCase):
         with streams.database() as db:
             db.execute("INSERT OR REPLACE INTO workstream_terminals VALUES (?,?,?,?)", (key, self.stream, provider, "T"))
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,'',?)", (key, session, state, transcript))
-        if live:
-            self.live.add(key)
+        if live and key not in self.live:
+            daemon = self.live[key] = socket.socket(socket.AF_UNIX)
+            self.addCleanup(daemon.close)
+            daemon.bind(str(streams.terminal_directory() / key))
+            daemon.listen()
 
 
 class CaptureTests(Case):
@@ -275,6 +292,73 @@ class RewindTests(Case):
         self.rewind(good)
         self.assertEqual((self.work / ".env").read_text(), "KEY=1\n")
 
+    def test_a_link_in_the_place_of_a_folder_comes_back(self):
+        (self.work / "link").symlink_to("sub")
+        good = self.create()["seq"]
+        before = self.files()
+        (self.work / "link").unlink()
+        (self.work / "link").mkdir()
+        (self.work / "link/inner").write_text("inner\n")
+        safety = self.rewind(good)["safety"]
+        self.assertEqual(self.files(), before)
+        self.rewind(safety)
+        self.assertEqual((self.work / "link/inner").read_text(), "inner\n")
+
+    def test_an_ignored_file_in_the_place_of_a_folder_is_saved(self):
+        (self.work / "data").mkdir()
+        (self.work / "data/part.txt").write_text("part\n")
+        good = self.create()["seq"]
+        (self.work / "data/part.txt").unlink()
+        (self.work / "data").rmdir()
+        (self.work / "data").write_text("results\n")
+        (self.work / ".gitignore").write_text("*.log\ndata\n")
+        before = self.files()
+        safety = self.rewind(good)["safety"]
+        self.assertEqual((self.work / "data/part.txt").read_text(), "part\n")
+        self.rewind(safety)
+        self.assertEqual(self.files(), before)
+
+    def folder_of_ignored_files_in_the_place_of_a_file(self):
+        (self.work / "data").write_text("one file\n")
+        good = self.create()["seq"]
+        (self.work / "data").unlink()
+        (self.work / "data/deep").mkdir(parents=True)
+        (self.work / "data/deep/results.txt").write_text("ignored\n")
+        (self.work / "data/link").symlink_to("deep")
+        (self.work / ".gitignore").write_text("*.log\ndata\n")
+        return good, self.files()
+
+    def test_a_folder_of_ignored_files_in_the_place_of_a_file_is_saved(self):
+        good, before = self.folder_of_ignored_files_in_the_place_of_a_file()
+        safety = self.rewind(good)["safety"]
+        self.assertEqual((self.work / "data").read_text(), "one file\n")
+        self.rewind(safety)
+        self.assertEqual(self.files(), before)
+
+    def test_a_repository_inside_that_is_ignored_since_stays(self):
+        inner = self.work / "vendor"
+        inner.mkdir()
+        git(inner, "init", "-q")
+        (inner / "code.txt").write_text("code\n")
+        git(inner, "add", ".")
+        git(inner, "commit", "-qm", "inner")
+        good = self.create()["seq"]
+        (self.work / ".gitignore").write_text("*.log\nvendor\n")
+        (self.work / "a.txt").write_text("bad\n")
+        self.rewind(good)
+        self.assertEqual((self.work / "a.txt").read_text(), "one\n")
+        self.assertEqual((inner / "code.txt").read_text(), "code\n")
+        self.assertEqual(git(inner, "log", "--format=%s"), "inner")
+
+    def test_rewind_refuses_to_replace_a_folder_with_a_repository_in_it(self):
+        good, _ = self.folder_of_ignored_files_in_the_place_of_a_file()
+        git(self.work / "data/deep", "init", "-q")
+        before = self.files()
+        with self.assertRaisesRegex(ValueError, "^The folder data/deep is a Git repository"):
+            self.rewind(good)
+        self.assertEqual(self.files(), before)
+        self.assertEqual([row["seq"] for row in self.rows()], [good])
+
     def test_rewind_refuses_while_an_agent_works(self):
         good = self.create()["seq"]
         (self.work / "a.txt").write_text("in progress\n")
@@ -282,8 +366,28 @@ class RewindTests(Case):
         with self.assertRaisesRegex(ValueError, "still working"):
             self.rewind(good)
         self.assertEqual((self.work / "a.txt").read_text(), "in progress\n")
-        self.live.clear()  # The terminal died without reporting the end of its turn.
+        self.live["term-2"].close()  # The terminal died without reporting the end of its turn.
         self.rewind(good)
+
+    def test_rewind_refuses_when_an_agent_starts_while_it_waits(self):
+        good = self.create()["seq"]
+        (self.work / "a.txt").write_text("in progress\n")
+        asked, call = threading.Event(), checkpoints.core_client.call
+
+        def ask(*args, **arguments):
+            asked.set()
+            return call(*args, **arguments)
+        path = Path(git(self.work, "rev-parse", "--absolute-git-dir")) / "meridian-checkpoints.lock"
+        with ThreadPoolExecutor() as pool, patch.object(checkpoints.core_client, "call", side_effect=ask):
+            with path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                rewind = pool.submit(checkpoints.command, streams, "checkpoint-rewind", [self.stream, str(good)])
+                self.assertTrue(asked.wait(30))
+                self.activity("Working", key="term-2", provider="codex")
+            with self.assertRaisesRegex(ValueError, "still working"):
+                rewind.result(60)
+        self.assertEqual((self.work / "a.txt").read_text(), "in progress\n")
+        self.assertEqual([row["seq"] for row in self.rows()], [good])
 
     def test_rewind_allows_an_interrupted_claude_turn(self):
         # Claude Code runs no hook when the owner presses Esc, so the terminal still says Working.
@@ -309,9 +413,10 @@ class RewindTests(Case):
     def test_nothing_changes_when_the_safety_checkpoint_fails(self):
         good = self.create()["seq"]
         (self.work / "a.txt").write_text("bad\n")
-        with patch.object(checkpoints, "save", side_effect=ValueError("disk full")):
-            with self.assertRaisesRegex(ValueError, "disk full"):
-                self.rewind(good)
+        with streams.database() as db:
+            db.execute("CREATE TRIGGER full BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        with self.assertRaisesRegex(ValueError, "disk full"):
+            self.rewind(good)
         self.assertEqual((self.work / "a.txt").read_text(), "bad\n")
 
 
@@ -421,6 +526,10 @@ class BoundaryTests(Case):
             self.assertEqual(self.rows()[0]["summary"], "Done by " + provider)
             self.assertEqual(len(self.rows()), number + 1)
 
+    def test_half_a_surrogate_pair_in_a_reply_costs_no_checkpoint(self):
+        checkpoints.boundary(streams, self.stream, "Done.\n\ud83d")
+        self.assertEqual([r["summary"] for r in self.rows()], ["Done."])
+
     def test_opencode_prompt_captures_the_owners_edits(self):
         self.activity("Ready", provider="opencode")
         with streams.database() as db:
@@ -475,7 +584,7 @@ class BoundaryTests(Case):
 
     def test_a_failed_capture_never_fails_the_turn(self):
         self.activity("Working")
-        with patch.object(checkpoints, "git", side_effect=subprocess.TimeoutExpired("git", 1)):
+        with patch.object(checkpoints.core_client, "call", side_effect=subprocess.TimeoutExpired("meridian", 1)):
             self.assertEqual(streams.capture_handoff(self.stream, "s", "Done."), ("Review", "Done."))
             self.hook("UserPromptSubmit", prompt="Go")
         self.assertEqual(self.rows(), [])

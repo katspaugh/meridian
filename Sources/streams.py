@@ -1230,12 +1230,13 @@ def agy_event(event, result=...):
             return {}
         if name == "PreInvocation":
             if event.get("invocationNum") != 0:
-                rules = scoped_rules.queued_rules(db, key, conversation)
+                rules = agy_session.queued_rules(ROOT, db, key, conversation)
                 return agy_session.inject(rules) if rules else {}
             manager_store.note_user_prompt(db, key, str(event.get("lastUserInput") or ""))
             first = turns == 0
             marker = agy_session.turn_marker(launch, turns + 1)
-            rules = scoped_rules.queued_rules(db, key, conversation)  # Matched just before a canceled turn ended.
+            db.commit()  # The rules are claimed by another process.
+            rules = agy_session.queued_rules(ROOT, db, key, conversation)  # Matched just before a canceled turn ended.
         elif name != "Stop":
             return {}
     if name == "PreInvocation":

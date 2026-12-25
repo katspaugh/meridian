@@ -293,6 +293,15 @@ def queue_rules(root, db, key, event):
         trace.record(f"scoped rules failed type={type(error).__name__}")
 
 
+def queued_rules(root, db, key, conversation):
+    """What queue_rules remembered. After a failure it is still remembered, and the model call goes on without it."""
+    try:
+        return scoped_rules.queued_rules(root, db, key, conversation)
+    except Exception as error:
+        trace.record(f"scoped rules failed type={type(error).__name__}")
+        return ""
+
+
 def outcome(event, reply):
     """The state and detail an agy Stop leaves the terminal in."""
     reason = str(event.get("terminationReason") or "")

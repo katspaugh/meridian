@@ -20,6 +20,13 @@ import saved_list
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
+import core_binary
+
+
+def setUpModule():
+    core_binary.build()
+
+
 REVIEW = streams.manager.review
 
 
