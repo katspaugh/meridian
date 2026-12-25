@@ -4,8 +4,8 @@ private struct AppPreferences: Decodable {
     let linearStored, linearEnvironment: Bool
     let botAgent: String?
     let agents: [String]
-    /// What the core's shadow found so far.
-    let shadow: String?
+    /// Whether the core runs, in one line.
+    let core: String?
 }
 
 private let agentNames = ["claude": "Claude Code", "codex": "Codex"]
@@ -18,7 +18,7 @@ struct AppSettingsView: View {
     @State private var linearEnvironment = false
     @State private var botAgent: String?
     @State private var agents: [String] = []
-    @State private var shadow: String?
+    @State private var core: String?
     @State private var key = ""
     @State private var busy = false
     @State private var loaded = false
@@ -38,7 +38,7 @@ struct AppSettingsView: View {
         linearEnvironment = state.linearEnvironment
         botAgent = state.botAgent
         agents = state.agents
-        shadow = state.shadow
+        core = state.core
         loaded = true
     }
 
@@ -162,8 +162,8 @@ struct AppSettingsView: View {
                     .font(.callout).foregroundStyle(.secondary)
                 Button("Test GitHub connection") { perform("test-github") }
             }
-            if let shadow {
-                Section("Core") { LabeledContent("Shadow comparison", value: shadow) }
+            if let core {
+                Section("Core") { LabeledContent("Agent activity", value: core) }
             }
             if !message.isEmpty {
                 Text(message).font(.callout).foregroundStyle(failed ? Color.red : Color.secondary)

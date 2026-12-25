@@ -1,5 +1,5 @@
-//! The core, `meridian serve`: the one writer of the tables that say what every terminal is doing, once they are handed
-//! to it. Nothing starts it yet. As a shadow, `--shadow`, it follows the event log that Python writes, decides every
+//! The core, `meridian serve`: the one writer of the tables that say what every terminal is doing. The app starts it, and
+//! while the app is closed `meridian hook` stands in for it, one request at a time. As a shadow, `--shadow`, it follows the event log that Python writes, decides every
 //! terminal's rows itself and reports where they differ; nothing uses those rows, and it writes nothing of Python's.
 
 pub mod command;

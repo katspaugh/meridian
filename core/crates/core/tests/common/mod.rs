@@ -77,7 +77,7 @@ impl Home {
     }
 
     pub fn status(&self) -> String {
-        status::report(&self.0, false).unwrap()
+        status::report(&self.0).unwrap()
     }
 
     pub fn log(&self) -> String {

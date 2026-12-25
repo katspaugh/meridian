@@ -17,18 +17,20 @@
 //! client: {"id":…, "hook":<Line>}
 //! core:   {"done":null}                  the event is stored
 //!         {"python":true}                Python answers it, and sends its commands
-//! client: {"command":"<name>", "args":{…}, "id":…, "event":"<id of the hook>", "time":<its time>}
+//! client: {"command":"<name>", "args":{…}, "id":…, "event":"<id of the hook>", "time":<its time>,
+//!          "at":<when it was made>, "until":<when the caller gives up>}
 //! core:   {"done":<what Python's command returns>}
 //!         {"python":true}                Python owns the tables, and nothing was written
 //! ```
 //!
-//! `id`, `event` and `time` of a command may be missing. Another version, and what is not known or fails, is answered
-//! with `{"error":"…"}`.
+//! Only the first two of a command have to be there. Another version, and what is not known or fails, is answered with
+//! `{"error":"…"}`. The core ends with the app and agents go on, so a client that finds nobody on the socket answers
+//! itself with `once`: `core.lock` makes sure that one process at a time is the core.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -36,6 +38,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, process, thread};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Result;
@@ -47,6 +50,8 @@ use crate::store::HOLD;
 const POLL: Duration = Duration::from_secs(1);
 /// How long a client may take to say what it wants, and to take a message.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How long a new core waits for the one before it to end, which the app starts again only after a minute.
+const SUCCESSION: Duration = Duration::from_secs(5);
 const REQUEST_LIMIT: u64 = 16 * 1024 * 1024;
 /// Messages a follower may be behind before it is dropped. It can connect again.
 const BEHIND: usize = 256;
@@ -55,7 +60,8 @@ type Follower = SyncSender<String>;
 
 /// Follow the event log until the process is ended.
 pub fn shadow(home: &Path) -> Result<()> {
-    let _lock = only_one(home)?;
+    private_files();
+    let _lock = only_one(home, Duration::ZERO)?.ok_or(RUNS)?;
     let mut shadow = Shadow::open(home, meridian_state::VERSION)?;
     let (send, followers) = channel();
     listen(home, move |stream| talk(&stream, &send))?;
@@ -64,7 +70,8 @@ pub fn shadow(home: &Path) -> Result<()> {
 
 /// Write the activity tables until the process is ended. An error when they are Python's.
 pub fn owner(home: &Path) -> Result<()> {
-    let _lock = only_one(home)?;
+    private_files();
+    let _lock = only_one(home, SUCCESSION)?.ok_or(RUNS)?;
     let core = Arc::new(Mutex::new(Owner::open(home, now()?)?));
     let shared = Arc::clone(&core);
     listen(home, move |stream| {
@@ -86,17 +93,45 @@ pub fn owner(home: &Path) -> Result<()> {
     }
 }
 
+/// Answer one request as the core, while none runs. `None` when one does. It makes no switch.
+pub fn once(home: &Path, request: &str) -> Result<Option<Value>> {
+    let Some(_lock) = only_one(home, Duration::ZERO)? else {
+        return Ok(None);
+    };
+    Ok(Some(match Owner::stand_in(home, now()?)? {
+        Some(core) => answer(&Mutex::new(core), request)?,
+        None => json!({"python": true}),
+    }))
+}
+
+/// Whether a core answers on the socket within a second.
+pub fn answers(home: &Path) -> bool {
+    let hello = || -> io::Result<Value> {
+        let mut stream = UnixStream::connect(home.join("core.sock"))?;
+        stream.set_read_timeout(Some(POLL))?;
+        stream.write_all(b"{\"hello\":1}\n")?;
+        Ok(serde_json::from_str(&read(&mut BufReader::new(stream))?)?)
+    };
+    hello().is_ok_and(|answer| answer == json!({"hello": 1}))
+}
+
 fn answer(core: &Mutex<Owner>, request: &str) -> Result<Value> {
     let fields: Value = owner::parse(request)?;
-    let answer = if fields.get("hook").is_some() {
+    let hook = fields.get("hook").is_some();
+    if hook && !owner::settles(&Hook::deserialize(&fields)?.hook) {
+        return Ok(json!({"python": true}));
+    }
+    let mut core = held(core);
+    // What waits there came first.
+    if let Err(error) = core.drain(now()?) {
+        eprintln!("The spool waits: {error}");
+    }
+    let answer = if hook {
         let Hook { id, hook } = serde_json::from_value(fields)?;
-        if !owner::settles(&hook) {
-            return Ok(json!({"python": true}));
-        }
-        held(core).event(&id, &hook, false, now()?)?
+        core.event(&id, &hook, false, now()?)?
     } else {
         let request: Request = serde_json::from_value(fields)?;
-        held(core).request(&request, now()?)?
+        core.request(&request, now()?)?
     };
     Ok(match answer {
         Answer::Done(result) => json!({"done": result}),
@@ -113,19 +148,30 @@ fn now() -> Result<f64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64())
 }
 
-/// The lock of the home's one core, for as long as the file is open. Nobody else may read what this process writes.
-fn only_one(home: &Path) -> Result<File> {
+const RUNS: &str = "a core already runs for this home";
+
+/// Nobody else may read what this process writes.
+fn private_files() {
     // SAFETY: umask only sets a number of this process, which has one thread so far.
     unsafe { libc::umask(0o177) };
+}
+
+/// The lock of the home's one core, for as long as the file is open. `None` when another process keeps it so long.
+fn only_one(home: &Path, wait: Duration) -> Result<Option<File>> {
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
         .open(home.join("core.lock"))?;
-    if lock.try_lock().is_err() {
-        return Err("a core already runs for this home".into());
+    let end = Instant::now() + wait;
+    while lock.try_lock().is_err() {
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
     }
-    Ok(lock)
+    Ok(Some(lock))
 }
 
 /// Answer on the socket from now on, each client in a thread of its own. When stdin is a pipe, its end is the end of the

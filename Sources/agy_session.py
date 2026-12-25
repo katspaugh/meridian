@@ -5,6 +5,7 @@ agy reads hooks only from its customization roots. Meridian adds one entry, "mer
 which passes the bridge and a launch token in the environment.
 """
 from datetime import datetime
+import contextlib
 import hashlib
 import json
 import os
@@ -366,12 +367,15 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None, *, bridge):
     signal.signal(signal.SIGTERM, shutdown)
     trace.record("starting Antigravity CLI")
     agent = subprocess.Popen(args, env=env)
-    activity_writes.agy_pid(db, key, launch, agent.pid)
     try:
+        # What the core or its spool cannot take is no reason to end the agent. The next look finds it again.
+        with contextlib.suppress(OSError, ValueError):
+            activity_writes.agy_pid(db, key, launch, agent.pid)
         offset, seen = 0, None
         while agent.poll() is None:
             time.sleep(0.5)
-            offset, seen = watch(db, key, launch, log, offset, seen, bridge=bridge)
+            with contextlib.suppress(OSError, ValueError):
+                offset, seen = watch(db, key, launch, log, offset, seen, bridge=bridge)
     finally:
         if agent.poll() is None:
             agent.terminate()

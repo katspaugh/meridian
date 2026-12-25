@@ -1,8 +1,9 @@
 import Foundation
 
-/// Keeps the core's shadow running: `meridian serve --shadow`, which decides every terminal's state itself and compares
-/// it with the bridge's. Nothing uses its answers yet, so when it is missing or ends, only its line in Settings says so.
-@MainActor final class CoreShadow {
+/// Keeps the core running: `meridian serve`, the one writer of what every agent terminal is doing. Its first start takes
+/// those tables over from the bridge, unless the file `activity-owner` in the data folder says `python`: then it gives
+/// them back and ends. While it is missing, agents' hooks answer themselves or leave their events for its next start.
+@MainActor final class CoreProcess {
     /// Two starts are at least this far apart, in seconds.
     static let interval: TimeInterval = 60
 
@@ -12,7 +13,7 @@ import Foundation
     private var running: Task<Void, Never>?
 
     /// `run` starts the process and returns when it has ended. Cancelling it ends the process.
-    init(run: @escaping @MainActor () async -> Void = CoreShadow.serve, clock: @escaping () -> Date = Date.init,
+    init(run: @escaping @MainActor () async -> Void = CoreProcess.serve, clock: @escaping () -> Date = Date.init,
          sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.run = run
         self.clock = clock
@@ -37,7 +38,7 @@ import Foundation
     private static func serve() async {
         let process = Process(), input = Pipe()
         process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/meridian")
-        process.arguments = ["serve", "--shadow"]
+        process.arguments = ["serve"]
         process.environment = Bridge.environment(ProcessInfo.processInfo.environment, traced: false)
         process.qualityOfService = .utility
         // It ends when this pipe closes, also after a crash of the app. No other child may hold the pipe open.

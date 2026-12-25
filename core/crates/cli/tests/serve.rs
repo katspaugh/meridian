@@ -1,5 +1,5 @@
-//! The built `meridian serve`, as the owner and as a shadow, and `meridian shadow-status`: what they write, whom they
-//! answer, when they end.
+//! The built `meridian serve`, as the owner and as a shadow, and the two status commands: what they write, whom they
+//! answer, when they end. And `meridian call core request`, which stands in for a core that does not run.
 
 #[path = "../../core/tests/common/mod.rs"]
 mod common;
@@ -33,10 +33,14 @@ fn command(home: &Home, args: &str) -> Command {
     command
 }
 
-fn status(home: &Home, args: &str) -> Output {
-    command(home, &format!("shadow-status {args}"))
-        .output()
-        .unwrap()
+fn status(home: &Home) -> Output {
+    command(home, "shadow-status").output().unwrap()
+}
+
+/// The line in the app's settings.
+fn line(home: &Home) -> String {
+    let done = command(home, "status").output().unwrap();
+    String::from_utf8(done.stdout).unwrap()
 }
 
 fn serve(home: &Home, stdin: Stdio) -> Core {
@@ -130,22 +134,20 @@ fn it_writes_its_own_files_only_and_nobody_else_can_read_them() {
         b"The bridge's."
     );
 
-    let short = String::from_utf8(status(&home, "--short").stdout).unwrap();
-    assert_eq!(short, "1 day compared, 1 difference\n");
+    let found = String::from_utf8(status(&home).stdout).unwrap();
+    assert!(found.starts_with("Running: yes\n"), "{found}");
     drop(core);
     // Reading the status writes nothing, also when nobody else has the database open.
     let before = files(&home);
-    let short = String::from_utf8(status(&home, "--short").stdout).unwrap();
-    assert_eq!(short, "Not running. 1 day compared, 1 difference\n");
-    let long = String::from_utf8(status(&home, "").stdout).unwrap();
-    assert!(long.starts_with("Running: no\n"), "{long}");
+    let found = String::from_utf8(status(&home).stdout).unwrap();
+    assert!(found.starts_with("Running: no\n"), "{found}");
     assert_eq!(files(&home), before);
 }
 
 #[test]
 fn the_status_needs_no_shadow() {
     let home = Home::new();
-    let done = status(&home, "--short");
+    let done = status(&home);
     assert_eq!(
         (done.status.code(), done.stdout),
         (Some(0), b"Not running\n".to_vec())
@@ -221,13 +223,15 @@ fn the_owner_stores_events_and_commands() {
     let hook = |id: &str, name: &str| {
         let mut line = prompt(0.0);
         line["time"] = json!(START * 2.0);
-        line["event"] = json!({"hook_event_name": name, "error_details": id});
+        line["event"] = json!({"hook_event_name": name, "message": id, "notification_type": "permission_prompt"});
         json!({"id": id, "hook": line})
     };
-    assert_eq!(ask(hook("1", "StopFailure")), json!({"done": null}));
+    assert_eq!(ask(hook("1", "Notification")), json!({"done": null}));
     assert_eq!(state(), json!(["Needs you", "1"]));
-    // Python answers a prompt, and says with a command what follows from it.
-    assert_eq!(ask(hook("2", "UserPromptSubmit")), json!({"python": true}));
+    // Python answers a prompt, and says with a command what follows from it. A failure is a checkpoint too.
+    for name in ["UserPromptSubmit", "StopFailure"] {
+        assert_eq!(ask(hook("2", name)), json!({"python": true}));
+    }
     assert_eq!(state(), json!(["Needs you", "1"]));
     let close = json!({"id": "3", "event": "2", "time": 1.0, "command": "close_terminal", "args": {"key": "t-1"}});
     assert_eq!(ask(close.clone()), json!({"done": true}));
@@ -239,15 +243,83 @@ fn the_owner_stores_events_and_commands() {
     fs::create_dir(home.0.join("spool")).unwrap();
     fs::write(
         home.0.join("spool/4.json"),
-        hook("4", "StopFailure").to_string(),
+        hook("4", "Notification").to_string(),
     )
     .unwrap();
     wait(|| state() == json!(["Needs you", "4"]));
     db.execute("UPDATE activity_owner SET owner='python'", [])
         .unwrap();
-    assert_eq!(ask(hook("5", "StopFailure")), json!({"python": true}));
+    assert_eq!(ask(hook("5", "Notification")), json!({"python": true}));
     let reopen = json!({"command": "reopen_terminal", "args": {"key": "t-1"}});
     assert_eq!(ask(reopen), json!({"python": true}));
+}
+
+/// `meridian call core request`, with its exit status.
+fn once(home: &Home, request: &Value) -> (bool, String) {
+    let mut call = command(home, "call core request");
+    call.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = call.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(request.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let done = child.wait_with_output().unwrap();
+    let text = [done.stdout, done.stderr].concat();
+    (
+        done.status.success(),
+        String::from_utf8(text).unwrap().trim_end().into(),
+    )
+}
+
+#[test]
+fn one_request_is_answered_while_no_core_runs() {
+    let home = Home::new();
+    let db = home.bridge();
+    let close = |key: &str| json!({"id": key, "command": "close_terminal", "args": {"key": key}});
+    let closed = || all(&db, "SELECT id FROM closed_terminals ORDER BY id");
+    // It asks for no switch, whatever the file says.
+    assert_eq!(
+        once(&home, &close("1")),
+        (true, r#"{"python":true}"#.into())
+    );
+    assert_eq!(line(&home), "Off. Python writes it.\n");
+    assert!(closed().is_empty());
+
+    drop(start(&home, "serve", Stdio::null()));
+    let done = (true, r#"{"done":true}"#.to_owned());
+    fs::create_dir_all(home.0.join("spool")).unwrap();
+    fs::write(home.0.join("spool/2.json"), close("2").to_string()).unwrap();
+    assert_eq!(line(&home), "Not running, 1 waiting\n");
+    // What waits comes first.
+    assert_eq!(
+        [once(&home, &close("1")), once(&home, &close("1"))],
+        [done.clone(), done]
+    );
+    assert_eq!(closed(), [json!(["1"]), json!(["2"])]);
+    assert_eq!(line(&home), "Not running\n");
+    let mode = fs::metadata(home.0.join("core.lock"))
+        .unwrap()
+        .permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+
+    let _core = start(&home, "serve", Stdio::null());
+    let refused = (false, "a core already runs for this home".to_owned());
+    assert_eq!(once(&home, &close("3")), refused);
+    assert_eq!(line(&home), "Running\n");
+}
+
+#[test]
+fn a_new_core_waits_for_the_one_before_it() {
+    let home = Home::new();
+    home.bridge();
+    let first = serve(&home, Stdio::null());
+    let mut second = command(&home, "serve").spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(second.try_wait().unwrap().is_none());
+    drop(first);
+    let _second = Core(second);
+    wait(|| line(&home) == "Running\n");
 }
 
 #[test]

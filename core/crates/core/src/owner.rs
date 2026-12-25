@@ -2,15 +2,17 @@
 //!
 //! Who writes them is a row of the database, `activity_owner`, which each writer reads in the transaction of its write.
 //! The file `activity-owner` in the data folder, `core` or `python`, only asks for a switch; the core makes it when it
-//! starts. The core keeps no rows: observers that the previous version started write until their terminal ends, so it
-//! reads them again in every transaction.
+//! starts, and without the file it takes the tables over. The core keeps no rows: observers that the previous version
+//! started write until their terminal ends, so it reads them again in every transaction.
 //!
-//! An event is applied once by its id, and an event of a turn that is over changes no state.
+//! An event is applied once by its id, and an event of a turn that is over changes no state. What a client left in the
+//! spool because nobody answered in time is applied before anything that came after it.
 
-use std::fs;
+use std::fs::{self, File, Permissions};
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use meridian_proto::{Activity, Agent, Line, Provider, Reason, Rows, State};
 use meridian_state::{compare, reduce};
@@ -41,6 +43,8 @@ CREATE TABLE core_turns (terminal TEXT PRIMARY KEY, began REAL NOT NULL, shown R
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// How long an id is kept once no event waits in the spool. A hook is over long before.
 const KEEP: f64 = 24.0 * 3600.0;
+/// How long a hook waits for the core, in seconds. What is older when it is read may come after what followed it.
+const PROMPT: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Who {
@@ -65,6 +69,10 @@ pub struct Request {
     pub event: Option<String>,
     /// When that event began, in Unix seconds.
     pub time: Option<f64>,
+    /// When the command was made.
+    pub at: Option<f64>,
+    /// After this the caller has gone on as if nothing was written, so nothing may be.
+    pub until: Option<f64>,
     #[serde(flatten)]
     pub command: Command,
 }
@@ -85,14 +93,14 @@ pub struct Owner {
     pub step: fn(),
 }
 
-/// The owner that the file in the data folder asks for.
-pub fn asked(home: &Path) -> Result<Option<Who>> {
+/// The owner that the file in the data folder asks for: the core, unless it says `python`.
+pub fn asked(home: &Path) -> Result<Who> {
     match fs::read_to_string(home.join("activity-owner")) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Who::Core),
         Err(error) => Err(error.into()),
         Ok(text) => match text.trim() {
-            "core" => Ok(Some(Who::Core)),
-            "python" => Ok(Some(Who::Python)),
+            "core" => Ok(Who::Core),
+            "python" => Ok(Who::Python),
             _ => Err("The file activity-owner says neither core nor python.".into()),
         },
     }
@@ -115,8 +123,30 @@ fn version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
+/// Who owns the tables now, for a reader.
+pub fn current(home: &Path) -> Result<Who> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags(home.join("activity.sqlite"), flags)?;
+    db.busy_timeout(Duration::from_secs(1))?;
+    owner(&db)
+}
+
+/// The spool's folder, which is also its lock: shared for who leaves a file there, once it has seen that the core owns
+/// the tables, and alone for the switch to Python, after which nobody reads the files.
+pub fn spool(home: &Path) -> Result<(PathBuf, File)> {
+    let folder = home.join("spool");
+    match fs::create_dir(&folder) {
+        // Whatever the umask is: `serve` has one for files.
+        Ok(()) => fs::set_permissions(&folder, Permissions::from_mode(0o700))?,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let lock = File::open(&folder)?;
+    Ok((folder, lock))
+}
+
 fn owner(db: &Connection) -> Result<Who> {
-    if version(db)? != SCHEMA_VERSION {
+    if version(db)? < SCHEMA_VERSION {
         return Ok(Who::Python);
     }
     let word: String = db
@@ -171,26 +201,42 @@ impl Owner {
     pub fn open_with(home: &Path, now: f64, step: fn()) -> Result<Owner> {
         let mut db = connect(home)?;
         let asked = asked(home)?;
-        if asked == Some(Who::Core) {
+        if asked == Who::Core {
             switch_in(&mut db, Who::Core, now, step)?;
         }
-        let mut core = Owner {
-            db,
-            spool: home.join("spool"),
-            seen: 0,
-            step,
-        };
-        if owner(&core.db)? == Who::Core {
-            core.drain(now)?;
-            if asked == Some(Who::Python) {
+        let mut core = Owner::of(home, db, step);
+        if asked == Who::Python {
+            if owner(&core.db)? == Who::Core {
+                let (_, lock) = spool(home)?;
+                lock.lock()?;
+                core.drain(now)?;
                 switch_in(&mut core.db, Who::Python, now, step)?;
             }
+            return Err("Python writes the activity tables, as the file activity-owner in the data folder asks.".into());
         }
-        if owner(&core.db)? != Who::Core {
-            return Err("Python writes the activity tables. The file activity-owner in the data folder asks for a switch.".into());
-        }
+        core.drain(now)?;
         core.written_elsewhere()?;
         Ok(core)
+    }
+
+    /// The owner for one request, while no core runs. It switches nothing. `None` when the tables are Python's.
+    pub fn stand_in(home: &Path, now: f64) -> Result<Option<Owner>> {
+        let mut core = Owner::of(home, connect(home)?, || ());
+        if owner(&core.db)? != Who::Core {
+            return Ok(None);
+        }
+        core.drain(now)?;
+        Ok(Some(core))
+    }
+
+    fn of(home: &Path, db: Connection, step: fn()) -> Owner {
+        let spool = home.join("spool");
+        Owner {
+            db,
+            spool,
+            seen: 0,
+            step,
+        }
     }
 
     /// Whether another process has written to the database since the last call.
@@ -203,7 +249,11 @@ impl Owner {
 
     /// Run one of Python's commands.
     pub fn request(&mut self, request: &Request, now: f64) -> Result<Answer> {
-        let step = self.step;
+        self.command(request, false, now)
+    }
+
+    fn command(&mut self, request: &Request, spooled: bool, now: f64) -> Result<Answer> {
+        let (step, started) = (self.step, Instant::now());
         let change = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -218,11 +268,16 @@ impl Owner {
                 &result.unwrap_or("null".into()),
             )?));
         }
+        let waited = started.elapsed().as_secs_f64(); // For the lock.
+        if (request.until).is_some_and(|until| now + waited > until) {
+            return Err("The caller waits no longer.".into());
+        }
         let write = Write {
             change: &change,
             step,
-            now,
+            now: request.at.unwrap_or(now),
             event: request.time,
+            made: request.at.filter(|at| spooled || now - at > PROMPT),
         };
         let result = request.command.run(&write)?;
         if let Some(event) = &request.event {
@@ -257,8 +312,9 @@ impl Owner {
                 step,
                 now,
                 event: Some(line.time),
+                made: Some(line.time).filter(|at| spooled || now - at > PROMPT),
             };
-            follow(&write, line, spooled)?;
+            follow(&write, line)?;
             remember(&write, id, true, None)?;
             change.commit()?;
             step();
@@ -266,7 +322,7 @@ impl Owner {
         Ok(Answer::Done(Value::Null))
     }
 
-    /// Apply what hooks left in the spool, oldest first. A file goes only after its event is stored.
+    /// Apply what was left in the spool, oldest first. A file goes only after its event is stored.
     pub fn drain(&mut self, now: f64) -> Result<()> {
         let entries = match fs::read_dir(&self.spool) {
             Err(error) if error.kind() == ErrorKind::NotFound => return self.forget(now),
@@ -282,8 +338,9 @@ impl Owner {
         files.sort();
         for path in &files {
             let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
-            let applied = match parse::<Hook>(&text) {
-                Ok(Hook { id, hook }) => self.event(&id, &hook, true, now),
+            let applied = match parse::<Spooled>(&text) {
+                Ok(Spooled::Hook(hook)) => self.event(&hook.id, &hook.hook, true, now),
+                Ok(Spooled::Command(request)) => self.command(&request, true, now),
                 Err(error) => Err(error.into()),
             };
             match applied {
@@ -335,6 +392,13 @@ pub struct Hook {
     pub hook: Line,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Spooled {
+    Hook(Box<Hook>),
+    Command(Box<Request>),
+}
+
 /// JSON from Python or an agent, with half a surrogate pair read as U+FFFD.
 pub fn parse<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<T> {
     serde_json::from_str(text).or_else(|error| {
@@ -342,13 +406,13 @@ pub fn parse<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<T
     })
 }
 
-/// Whether the core settles this event alone: nobody has to be asked any more. Python answers every other one and sends
-/// its commands.
+/// Whether the core settles this event alone: nobody has to be asked any more, and nothing but these tables follows from
+/// it. Python answers every other one and sends its commands. A StopFailure is one of those: it is a checkpoint too.
 pub fn settles(line: &Line) -> bool {
     line.provider == Provider::Claude
         && (matches!(
             line.event.get("hook_event_name").and_then(Value::as_str),
-            Some("Notification" | "StopFailure" | "SubagentStart" | "SubagentStop")
+            Some("Notification" | "SubagentStart" | "SubagentStop")
         ) || line
             .decision
             .as_ref()
@@ -391,34 +455,31 @@ impl Turns<'_> {
         Ok(())
     }
 
-    /// Whether a newer turn, or another owner's time, has begun since this event did.
-    pub fn late(&self, key: &str, time: Option<f64>) -> Result<bool> {
-        self.after(key, time, false)
-    }
-
-    fn after(&self, key: &str, time: Option<f64>, shown: bool) -> Result<bool> {
-        let Some(time) = time else {
+    /// Whether a newer turn has begun since the event did. For one that waited, also whether a newer state was written
+    /// since it was made, or the tables were Python's then, whose turns are not known here.
+    pub fn late(&self, key: &str) -> Result<bool> {
+        let Write { event, made, .. } = *self.0;
+        let Some(began) = event.or(made) else {
             return Ok(false);
         };
-        // What began before the switch came through Python, whose turns are not known here.
-        let sql = "SELECT 1 FROM core_turns WHERE terminal=?1 AND (began>?2 OR ?3 AND shown>?2)
-                   UNION ALL SELECT 1 FROM activity_owner WHERE ?3 AND since>?2";
+        let sql = "SELECT 1 FROM core_turns WHERE terminal=?1 AND (began>?2 OR shown>?3)
+                   UNION ALL SELECT 1 FROM activity_owner WHERE since>?3";
         Ok(self
             .0
             .change
             .prepare_cached(sql)?
-            .exists(params![key, time, shown])?)
+            .exists(params![key, began, made])?)
     }
 }
 
 /// Write what the reducer makes of the event.
-fn follow(write: &Write, line: &Line, spooled: bool) -> Result<()> {
+fn follow(write: &Write, line: &Line) -> Result<()> {
     let key = line.terminal.as_str();
     let about = compare::subagent(line);
     let before = rows(write.change, key, about.as_ref())?;
     let mut after = reduce(&before, line);
     let turns = Turns(write);
-    let late = line.provider != Provider::Meridian && turns.after(key, Some(line.time), spooled)?;
+    let late = line.provider != Provider::Meridian && turns.late(key)?;
     if late {
         // A subagent has its own row, which no turn of the terminal replaces.
         after = Rows {

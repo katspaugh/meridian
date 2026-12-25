@@ -3,31 +3,171 @@
     activity, activity_reasons, agent_errors, manager_tools, agents, agent_sessions, codex_children, agy_terminals,
     workstream_terminals, closed_terminals
 
-No other module writes them, which Tests/test_recorded_changes.py checks, so that they can move to the core together
-(docs/superpowers/plans/2026-12-24-core-activity.md, Task 6). They may be read anywhere.
+No other module writes them, which Tests/test_recorded_changes.py checks. They may be read anywhere.
+
+One process owns the tables, and a row of the database says who: the core, `meridian serve`, or Python where no core has
+taken them over. `writing` reads it in the transaction of each write. While the core owns them a command writes nothing
+and is sent to the core, which has the same commands (core/crates/core/src/command.rs) and gives the same answer.
 
 A command is a transaction of its own, because another process cannot share the caller's: what the caller has written on
 the connection is committed first, and a command never writes another table. Where a step also writes other tables, its
 caller says which of the two goes first, and why that is right when the process is killed in between.
 
-The commands with a `bridge` are not part of an agent's event and leave a line of their own in the event log.
+When the core does not answer, nothing is written past it:
+- An agent's hook waits for one second in all, whatever number of commands it has (`handling`), and any other caller ten
+  seconds for each command, as for SQLite's lock.
+- The command is then left in the spool under its id. The core applies it before anything newer, and only once if it had
+  it after all. The caller goes on with the answer that the rows give, so that no agent is ended or kept.
+- A command that adds or opens a terminal fails instead, because the caller would start a program that nobody follows.
+  The core then refuses it if it comes to it later. A look that every refresh repeats is left to the next one.
+
+The commands with a `bridge` are not part of an agent's event and leave a line of their own in the event log, while
+Python owns the tables. The log was made to check the core before it took them over, and the core adds nothing to it.
 """
+import contextlib
 import functools
+import inspect
 import json
+import os
+from pathlib import Path
 import sqlite3
 import time
 
 import activity_schema
+import core_client
 import event_log
 from generated_states import Reason, State
+import workstream_log as trace
+
+HOOK_WAIT, WAIT, REFRESH_WAIT = 1.0, 10.0, 1.0
+_hook = None  # The agent's event that this process handles.
+_count = 0
+
+
+class CoreOwns(Exception):
+    """The command is the core's to run. Nothing was written."""
+
+
+def core_owns(db):
+    try:
+        found = db.execute("SELECT 1 FROM activity_owner WHERE owner='core'").fetchall()
+    except sqlite3.OperationalError as error:
+        if "no such table: activity_owner" not in str(error):
+            raise
+        return False
+    return bool(found)
+
+
+@contextlib.contextmanager
+def writing(db):
+    """The transaction of a command, which has the write lock from its start."""
+    if core_owns(db):  # Looked at first without the lock.
+        raise CoreOwns
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if core_owns(db):
+            raise CoreOwns
+        yield
+
+
+class Event:
+    """The hook's event: its terminal, id and time, and how many seconds it may still wait for the core."""
+    def __init__(self, key, name, began, left):
+        self.key, self.name, self.began, self.left = key, name, began, left
+
+
+@contextlib.contextmanager
+def handling(key):
+    """Around everything a hook of this terminal does. `meridian hook` has sent the event to the core before, and says
+    under which id and what is left of the wait; no program that Python starts may inherit that."""
+    global _hook
+    outer, now = _hook, time.time()
+    given = os.environ.pop("MERIDIAN_HOOK", "").split()
+    try:
+        _hook = Event(key, given[0], float(given[1]), float(given[2]))
+    except (IndexError, ValueError):
+        _hook = Event(key, f"{now:.6f}-{os.getpid()}", now, HOOK_WAIT)
+    try:
+        yield
+    finally:
+        _hook = outer
 
 
 def command(function):
+    parameters = inspect.signature(function)
+
     @functools.wraps(function)
     def run(db, *args, **options):
         db.commit()
-        return function(db, *args, **options)
+        for _ in range(10):
+            try:
+                return function(db, *args, **options)
+            except CoreOwns:
+                pass
+            given = parameters.bind(db, *args, **options)
+            given.apply_defaults()
+            values = {name: value for name, value in given.arguments.items() if name not in ("db", "bridge")}
+            gone = values.pop("gone", None)
+            with gone(values["rows"]) if gone else contextlib.nullcontext() as found:
+                done, answer = _send(db, function.__name__, dict(values, rows=found) if gone else values)
+            if done:
+                return answer
+            # Python owns the tables again.
+        raise ValueError("The owner of the activity tables keeps changing. Try again.")
     return run
+
+
+# Whose caller starts a terminal next, and what every refresh does again.
+STARTS = ("register", "add_terminal", "open_terminal", "open_reviewer")
+REPEATED = ("vanished", "agent_session")
+
+
+def _send(db, name, values):
+    """Whether the core has the command, or will have it, and what it answers."""
+    global _count
+    root, at = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent, time.time()
+    _count += 1
+    if values.get("trusted") is False:
+        event_log.noted(untrusted=True)
+    request = dict(id=f"{at:.6f}-{os.getpid()}-{_count}", command=name, args=_plain(values), at=at)
+    if _hook is not None and values.get("key") == _hook.key:
+        request.update(event=_hook.name, time=_hook.began)
+    wait = min(_hook.left if _hook is not None else WAIT, REFRESH_WAIT if name in REPEATED else WAIT)
+    if name in STARTS + REPEATED:
+        request["until"] = at + wait
+    started = time.monotonic()
+    answer = core_client.ask(root, request, wait) if wait > 0 else None
+    if _hook is not None:
+        _hook.left = 0 if answer is None else max(0, _hook.left - (time.monotonic() - started))
+    if answer is not None and "error" not in answer:
+        return "done" in answer, answer.get("done")
+    trace.record(f"the core did not take {name}" + (": silent" if answer is None else ": error"))
+    if name in STARTS:
+        raise ValueError("Meridian's core does not answer, so the terminal was not started. Try again, or quit Meridian "
+                         "and open it again." if answer is None else str(answer["error"]))
+    if name in REPEATED:
+        return True, None
+    if core_client.spool(root, request, lambda: core_owns(db)):
+        return True, GUESSES[name](db, **values) if name in GUESSES else None
+    # Python owns the tables again, and the core may have had the command before.
+    found = db.execute("SELECT result FROM core_applied WHERE id=?", (request["id"],)).fetchone()
+    return found is not None, json.loads(found[0]) if found and found[0] else None
+
+
+def _plain(values):
+    """The arguments as the core takes them. Of an event only what the event log keeps: a tool's input and result can
+    hold passwords and be of any size, and no row depends on them."""
+    plain = dict(values)
+    for name, value in values.items():
+        if name == "event":
+            plain[name] = event_log.told(value, event_log.CLAUDE + event_log.AGY)
+        elif name in ("keep", "decided", "error", "failed", "trusted"):
+            plain[name] = bool(value)
+        elif name in ("detail", "title", "role", "phrase"):
+            plain[name] = None if value is None else str(value)
+        elif name == "ask":
+            plain[name] = int(value)
+    return plain
 
 
 # MARK: A terminal's state and its reason, for the commands below
@@ -58,15 +198,15 @@ def record_error(db, key, detail):
 def register(db, key, stream, provider, title):
     """Add a terminal, unless it is known."""
     if db.execute("SELECT 1 FROM workstream_terminals WHERE id=?", (key,)).fetchone():
-        return  # Nothing to write, so no wait for the lock: every refresh asks for every workstream.
-    with db:
+        return  # Nothing to write, so no wait for the lock or the core: every refresh asks for every workstream.
+    with writing(db):
         db.execute("INSERT OR IGNORE INTO workstream_terminals VALUES (?,?,?,?)", (key, stream, provider, title))
 
 
 @command
 def add_terminal(db, key, stream, provider, name):
     """Add another terminal to a workstream, titled with its agent's name and, after the first, a number."""
-    with db:
+    with writing(db):
         count = db.execute("SELECT count(*) FROM workstream_terminals WHERE stream=? AND provider=?",
                            (stream, provider)).fetchone()[0]
         db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,?)",
@@ -76,7 +216,7 @@ def add_terminal(db, key, stream, provider, name):
 @command
 def remove_terminal(db, key, *, bridge):
     """Take back a terminal that could not start."""
-    with event_log.change(bridge, "add-terminal", key, db=db):
+    with writing(db), event_log.change(bridge, "add-terminal", key, db=db):
         db.execute("DELETE FROM workstream_terminals WHERE id=?", (key,))
         db.execute("DELETE FROM activity WHERE id=?", (key,))
 
@@ -84,7 +224,7 @@ def remove_terminal(db, key, *, bridge):
 @command
 def open_terminal(db, key, detail, session=None, transcript=None, *, keep=False, bridge):
     """The terminal starts. keep: an agent that has a row already goes on with it."""
-    with event_log.change(bridge, "open-terminal", key, db=db):
+    with writing(db), event_log.change(bridge, "open-terminal", key, db=db):
         row = key, session, State.READY, detail, transcript
         if keep:
             db.execute("INSERT OR IGNORE INTO activity VALUES (?,?,?,?,?)", row)
@@ -95,20 +235,20 @@ def open_terminal(db, key, detail, session=None, transcript=None, *, keep=False,
 @command
 def close_terminal(db, key):
     """Returns whether it was open."""
-    with db:
+    with writing(db):
         return db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,)).rowcount > 0
 
 
 @command
 def reopen_terminal(db, key):
-    with db:
+    with writing(db):
         db.execute("DELETE FROM closed_terminals WHERE id=?", (key,))
 
 
 @command
 def to_shell(db, key, *, bridge):
     """The agent has quit and its shell goes on, unless the terminal is closed. Returns whether it does."""
-    with event_log.change(bridge, "exit-terminal", key, db=db):
+    with writing(db), event_log.change(bridge, "exit-terminal", key, db=db):
         if db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone():
             return False
         db.execute("UPDATE workstream_terminals SET provider='shell',title='Terminal' WHERE id=?", (key,))
@@ -122,9 +262,7 @@ def vanished(db, rows, gone, *, bridge):
     """Mark Working rows Offline whose terminal is neither registered nor running. `rows` holds (terminal, session,
     transcript) as the caller read them: a row or a registration that is new since then stays. `gone` is a context
     manager over the rows that gives those still without a terminal, looked at once the write lock is held."""
-    with event_log.change(bridge, "vanished", *(row[0] for row in rows), db=db):
-        if not db.in_transaction:
-            db.execute("BEGIN IMMEDIATE")
+    with writing(db), event_log.change(bridge, "vanished", *(row[0] for row in rows), db=db):
         with gone(rows) as found:
             for key, session, transcript in found:
                 db.execute(f"""UPDATE activity SET state='{State.OFFLINE}',detail='Terminal is no longer registered.'
@@ -135,7 +273,7 @@ def vanished(db, rows, gone, *, bridge):
 
 @command
 def open_reviewer(db, key, stream, provider, name, *, bridge):
-    with event_log.change(bridge, "review-terminal", key, db=db):
+    with writing(db), event_log.change(bridge, "review-terminal", key, db=db):
         db.execute("INSERT OR IGNORE INTO workstream_terminals VALUES (?,?,?,?)", (key, stream, provider, name))
         db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.WORKING}',?,NULL)",
                    (key, name + " is reviewing."))
@@ -147,7 +285,7 @@ def open_reviewer(db, key, stream, provider, name, *, bridge):
 def reviewing(db, key, session, line, *, bridge):
     """Show that Meridian judges the agent's event, while its hook waits. The line has its own place in the event log,
     although a hook writes it: the hook can run for minutes, and the terminal's other events find this row."""
-    with event_log.change(bridge, "manager", key, db=db, apart=True):
+    with writing(db), event_log.change(bridge, "manager", key, db=db, apart=True):
         if db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?",
                       (State.WORKING, line, key, session)).rowcount:
             remember_reason(db, key, line, Reason.REVIEWING)
@@ -156,7 +294,7 @@ def reviewing(db, key, session, line, *, bridge):
 @command
 def linear_reply(db, key, ask, *, bridge):
     """The question the agent stopped on was answered on Linear, if it still waits there and the terminal still shows it."""
-    with event_log.change(bridge, "linear-reply", key, db=db):
+    with writing(db), event_log.change(bridge, "linear-reply", key, db=db):
         db.execute(f"""UPDATE activity SET state='{State.REVIEW}',detail='Linear reply received.'
                       WHERE id=? AND state='{State.NEEDS_YOU}'
                       AND EXISTS (SELECT 1 FROM linear_stopped_questions WHERE ask=?
@@ -180,10 +318,11 @@ def claude_tool(db, key, session, event, phrase):
     if not db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, session)).fetchone():
         return False
     name = event.get("hook_event_name")
-    with db:
-        if name == "PreToolUse":
+    if name == "PreToolUse":
+        with writing(db):
             db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, time.time()))
-        elif name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") and not event.get("agent_id"):
+    elif name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") and not event.get("agent_id"):
+        with writing(db):
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
     return True
 
@@ -192,7 +331,7 @@ def claude_tool(db, key, session, event, phrase):
 def claude_state(db, key, session, event, state, detail, decided):
     """Write what a hook makes of its terminal. decided: Meridian chose the state, so its text gives the reason."""
     name = event["hook_event_name"]
-    with db:
+    with writing(db):
         # A permission prompt's notification follows it within seconds, while the manager may still settle it.
         if name == "Notification":
             shown = str((db.execute("SELECT detail FROM activity WHERE id=? AND session=?", (key, session)).fetchone()
@@ -224,7 +363,7 @@ def subagent(db, key, session, event):
               'PreToolUse': State.NEEDS_YOU, 'PostToolUse': State.WORKING, 'PostToolUseFailure': State.WORKING}
     if name not in states:
         return
-    with db:
+    with writing(db):
         db.execute(f"""INSERT INTO agents VALUES (?,?,?,?,?,?,?) ON CONFLICT(stream,session,agent)
             DO UPDATE SET role=coalesce(excluded.role,agents.role),
             state=CASE WHEN agents.state='{State.FINISHED}' AND excluded.state!='{State.FINISHED}' AND ?!='SubagentStart'
@@ -237,7 +376,7 @@ def subagent(db, key, session, event):
 @command
 def agent_session(db, key, session, transcript):
     """Keep where a conversation's subagents are found."""
-    with db:
+    with writing(db):
         db.execute('INSERT OR IGNORE INTO agent_sessions VALUES (?,?,?)', (key, session, transcript))
         db.execute('UPDATE agent_sessions SET transcript=? WHERE stream=? AND session=? AND transcript!=?',
                    (transcript, key, session, transcript))
@@ -248,13 +387,13 @@ def agent_session(db, key, session, transcript):
 @command
 def codex_thread(db, key, thread, *, bridge):
     """The conversation the terminal shows."""
-    with event_log.change(bridge, "codex", key, db=db):
+    with writing(db), event_log.change(bridge, "codex", key, db=db):
         db.execute("UPDATE activity SET session=? WHERE id=?", (thread, key))
 
 
 @command
 def codex_state(db, key, thread, state, detail, error, *, bridge):
-    with event_log.change(bridge, "codex", key, db=db):
+    with writing(db), event_log.change(bridge, "codex", key, db=db):
         db.execute("UPDATE activity SET session=?,state=?,detail=? WHERE id=?", (thread, state, detail, key))
         if error:
             record_error(db, key, detail)
@@ -263,25 +402,25 @@ def codex_state(db, key, thread, state, detail, error, *, bridge):
 @command
 def codex_empty(db, key, *, bridge):
     """A new conversation has no turn yet. It cannot be resumed, so it is not kept as the session."""
-    with event_log.change(bridge, "codex", key, db=db):
+    with writing(db), event_log.change(bridge, "codex", key, db=db):
         db.execute(f"UPDATE activity SET state='{State.READY}',detail='Codex is ready for a prompt.' WHERE id=?", (key,))
 
 
 @command
 def codex_waiting(db, key, detail, *, bridge):
-    with event_log.change(bridge, "codex", key, db=db):
+    with writing(db), event_log.change(bridge, "codex", key, db=db):
         db.execute(f"UPDATE activity SET detail=? WHERE id=? AND state='{State.READY}'", (detail, key))
 
 
 @command
 def codex_child(db, key, child, title, role, state):
-    with db:
+    with writing(db):
         db.execute("INSERT OR REPLACE INTO codex_children VALUES (?,?,?,?,?)", (key, child, title, role, state))
 
 
 @command
 def codex_children_gone(db, key, children):
-    with db:
+    with writing(db):
         db.executemany(f"UPDATE codex_children SET state='{State.OFFLINE}' WHERE stream=? AND id=?",
                        [(key, child) for child in children])
 
@@ -298,14 +437,14 @@ def opencode_runs(db, key, session, launch):
 
 @command
 def opencode_started(db, key, session, state, *, bridge):
-    with event_log.change(bridge, "opencode", key, db=db):
+    with writing(db), event_log.change(bridge, "opencode", key, db=db):
         db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,'Opening OpenCode.',NULL)", (key, session, state))
 
 
 @command
 def opencode_state(db, key, session, launch, state, detail, failed):
     """Returns whether the process that reports it is still the terminal's; another one's report changes nothing."""
-    with db:
+    with writing(db):
         if not opencode_runs(db, key, session, launch):
             return False
         db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?", (state, str(detail), key, session))
@@ -351,7 +490,7 @@ def agy_process(db, key, launch, pid):
 
 @command
 def agy_started(db, key, launch, folder, trusted, *, bridge):
-    with event_log.change(bridge, "agy", key, db=db):
+    with writing(db), event_log.change(bridge, "agy", key, db=db):
         db.execute("INSERT OR REPLACE INTO agy_terminals (id,launch,pid,turns,folder,started,parked) "
                    "VALUES (?,?,NULL,0,?,NULL,NULL)", (key, launch, folder))
         _agy_show(db, key, *AGY_READY, trusted)
@@ -359,14 +498,14 @@ def agy_started(db, key, launch, folder, trusted, *, bridge):
 
 @command
 def agy_pid(db, key, launch, pid):
-    with db:
+    with writing(db):
         db.execute("UPDATE agy_terminals SET pid=? WHERE id=? AND launch=?", (pid, key, launch))
 
 
 @command
 def agy_folder(db, key, folder):
     """The folder of a terminal that was started before Meridian recorded it."""
-    with db:
+    with writing(db):
         db.execute("UPDATE agy_terminals SET folder=? WHERE id=? AND folder IS NULL", (folder, key))
 
 
@@ -375,7 +514,7 @@ def agy_event(db, key, launch, pid, event, tool, held, trusted):
     """Follow a hook of the terminal's agy. Returns how many turns had started before it, or None when it is not that
     process's. tool: what a tool call does, in words. held: what the owner is asked when a gate holds the call."""
     conversation, name = event["conversationId"], event.get("hookEventName")
-    with db:
+    with writing(db):
         turns = agy_process(db, key, launch, pid)
         if turns is None:
             return None
@@ -407,7 +546,7 @@ def agy_event(db, key, launch, pid, event, tool, held, trusted):
 @command
 def agy_checking(db, key, launch, turns, state, detail, trusted):
     """The turn goes on: agy is told to check what it wants to hand off."""
-    with db:
+    with writing(db):
         if agy_turn(db, key, launch, turns):
             _agy_show(db, key, state, detail, trusted)
 
@@ -416,7 +555,7 @@ def agy_checking(db, key, launch, turns, state, detail, trusted):
 def agy_stopped(db, key, launch, turns, conversation, state, detail, trusted):
     """Write how a turn ended. Returns False, and changes nothing, when the terminal was relaunched or has started its
     next turn, as it can while a handoff is captured."""
-    with db:
+    with writing(db):
         if not agy_turn(db, key, launch, turns):
             return False
         db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
@@ -429,7 +568,7 @@ def agy_stopped(db, key, launch, turns, conversation, state, detail, trusted):
 @command
 def agy_asks(db, key, state, detail, *, bridge):
     """agy asks whether to trust its folder; the state it had comes back with the answer."""
-    with event_log.change(bridge, "agy", key, db=db):
+    with writing(db), event_log.change(bridge, "agy", key, db=db):
         _agy_show(db, key, state, detail, False)
 
 
@@ -437,7 +576,7 @@ def agy_asks(db, key, state, detail, *, bridge):
 def agy_answered(db, key, *, bridge):
     """The trust question was answered: show what the hooks reported behind it, a first turn still working or one that
     finished. Ready when they reported nothing."""
-    with event_log.change(bridge, "agy", key, db=db):
+    with writing(db), event_log.change(bridge, "agy", key, db=db):
         row = db.execute("SELECT parked FROM agy_terminals WHERE id=?", (key,)).fetchone()
         db.execute("UPDATE agy_terminals SET parked=NULL WHERE id=?", (key,))
         try:
@@ -453,8 +592,25 @@ def agy_answered(db, key, *, bridge):
 @command
 def agy_canceled(db, key, launch, turns, *, bridge):
     """The owner canceled the turn, unless the process or the turn is another one by now."""
-    with event_log.change(bridge, "agy", key, db=db):
+    with writing(db), event_log.change(bridge, "agy", key, db=db):
         if agy_turn(db, key, launch, turns) and db.execute(
                 f"UPDATE activity SET state='{State.READY}',detail='Turn interrupted.' WHERE id=? "
                 f"AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')", (key,)).rowcount:
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
+
+
+# MARK: Without the core
+
+def _closed(db, key):
+    return db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone() is not None
+
+
+# What a command that waits in the spool will most likely answer.
+GUESSES = dict(
+    close_terminal=lambda db, key: not _closed(db, key),
+    to_shell=lambda db, key: not _closed(db, key),
+    claude_tool=lambda db, key, session, **_: db.execute("SELECT 1 FROM activity WHERE id=? AND session=?",
+                                                         (key, session)).fetchone() is not None,
+    opencode_state=lambda db, key, session, launch, **_: opencode_runs(db, key, session, launch),
+    agy_event=lambda db, key, launch, pid, **_: agy_process(db, key, launch, pid),
+    agy_stopped=lambda db, key, launch, turns, **_: agy_turn(db, key, launch, turns))

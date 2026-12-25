@@ -1069,6 +1069,11 @@ def interrupted(signum, frame):
 
 
 def hook(key, sid, mode=""):
+    with activity_writes.handling(key):
+        _judged(key, sid, mode)
+
+
+def _judged(key, sid, mode):
     event = json.load(sys.stdin)
     # The read-only and Linear key gates hold in every session this process starts, including one after /clear.
     try:
@@ -1109,7 +1114,10 @@ def _hook(key, sid, event, held):
             outcome = manager.review(sys.modules[__name__], key, sid, event)
     except Exception as error:
         trace.record(f"manager review failed type={type(error).__name__}")
-        outcome = manager.NOTHING
+        # A call that nobody judged waits for the owner. Claude itself asks them the questions and plans.
+        unjudged = event.get("hook_event_name") == "PreToolUse" and event.get("tool_name") not in manager.REVIEWED_TOOLS
+        outcome = (manager.Outcome(manager.pre_tool("ask", permissionDecisionReason=GATE_FAILED), None, None) if unjudged
+                   else manager.NOTHING)
     event_log.decided(outcome.state, outcome.detail, outcome.output)
     name = event["hook_event_name"]
     tool = event.get("tool_name", "")
@@ -1263,7 +1271,7 @@ def agy_hook():
     if isinstance(event, dict):
         held = agy_gate(event)
         try:
-            with event_log.Entry(sys.modules[__name__], "agy", os.environ.get("MERIDIAN_TERMINAL"),
+            with activity_writes.handling(os.environ.get("MERIDIAN_TERMINAL")), event_log.Entry(sys.modules[__name__], "agy", os.environ.get("MERIDIAN_TERMINAL"),
                                  event.get("conversationId"), event, event_log.AGY):
                 event_log.decided(None, None, held)
                 output = agy_event(event, held)
@@ -1275,7 +1283,11 @@ def agy_hook():
 
 
 def settings(key, sid, question=False):
-    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "hook", key, sid, *(["question"] if question else [])])
+    # The app's own `meridian` runs this file itself where Python has to answer. A checkout has none beside it.
+    helpers = helper_dir()
+    program = ([str(helpers / "meridian")] if helpers and os.access(helpers / "meridian", os.X_OK)
+               else [sys.executable, str(Path(__file__).resolve())])
+    command = shlex.join([*program, "hook", key, sid, *(["question"] if question else [])])
     hooks = {}
     # Hooks the manager may review wait for its consult.
     timeouts = {"PermissionRequest": 180, "PermissionDenied": 180, "PreToolUse": 180, "Stop": 300}
@@ -2456,7 +2468,7 @@ def main(action, *args):
         return
     if action == "opencode-event":
         message = json.load(sys.stdin)
-        with event_log.Entry(sys.modules[__name__], "opencode", *args[:2], message, event_log.OPENCODE):
+        with activity_writes.handling(args[0]), event_log.Entry(sys.modules[__name__], "opencode", *args[:2], message, event_log.OPENCODE):
             opencode_session.event(sys.modules[__name__], *args, message)
         return
     if action == "opencode-rules":

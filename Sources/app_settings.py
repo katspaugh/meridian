@@ -20,11 +20,11 @@ def keychain(*args):
     return subprocess.run(['/usr/bin/security', *args], capture_output=True, text=True, timeout=15)
 
 
-def shadow():
-    """What the core's shadow found so far, in one line. Never an error: nothing depends on the shadow yet."""
+def core():
+    """Whether the core runs and owns what the agents are doing, in one line. Never an error."""
     program = Path(__file__).resolve().parent.parent / 'Helpers' / 'meridian'
     try:
-        done = subprocess.run([str(program), 'shadow-status', '--short'], capture_output=True, text=True, timeout=5)
+        done = subprocess.run([str(program), 'status'], capture_output=True, text=True, timeout=5)
     except (OSError, ValueError, subprocess.TimeoutExpired):  # ValueError: its output is no text.
         return 'Not running'
     return done.stdout.strip() if done.returncode == 0 else 'Not running'
@@ -42,7 +42,7 @@ def state(bridge):
                 linearEnvironment=bool(os.environ.get('LINEAR_API_KEY')),
                 botAgent=brain.bot_agent(bridge.ROOT),
                 agents=[agent for agent in brain.AGENTS if brain.shutil.which(agent)],
-                shadow=shadow())
+                core=core())
 
 
 def save_bot_agent(bridge, agent):

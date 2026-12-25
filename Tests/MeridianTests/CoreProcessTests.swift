@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Meridian
 
-/// A shadow over made-up processes and a clock that only `sleep` and the test move.
+/// A core over made-up processes and a clock that only `sleep` and the test move.
 @MainActor private final class Runs {
     var now = 1_000_000.0
     var starts = [Double]()
@@ -11,7 +11,7 @@ import Testing
     var stopped = false
     init(_ lives: [Double]) { self.lives = lives }
 
-    lazy var shadow = CoreShadow(run: { [unowned self] in
+    lazy var core = CoreProcess(run: { [unowned self] in
         starts.append(now)
         guard !lives.isEmpty else {
             try? await Task.sleep(for: .seconds(600))
@@ -28,14 +28,14 @@ import Testing
     }
 }
 
-@MainActor @Test func theShadowStartsAgainAtMostOnceAMinute() async {
+@MainActor @Test func theCoreStartsAgainAtMostOnceAMinute() async {
     // Missing, ended after ten seconds, and ended after an hour.
     let runs = Runs([0, 10, 3600])
-    runs.shadow.start()
-    runs.shadow.start()
+    runs.core.start()
+    runs.core.start()
     await runs.wait { runs.starts.count == 4 }
     #expect(runs.starts == [0, 60, 120, 3720].map { 1_000_000 + $0 })
-    runs.shadow.stop()
+    runs.core.stop()
     await runs.wait { runs.stopped }
     #expect(runs.stopped)
     #expect(runs.starts.count == 4)

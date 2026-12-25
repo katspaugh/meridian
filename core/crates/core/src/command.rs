@@ -205,6 +205,8 @@ pub(crate) struct Write<'a> {
     pub now: f64,
     /// When the event began that the command is a part of.
     pub event: Option<f64>,
+    /// When this was made, if it waited since: what is newer may have been applied before it.
+    pub made: Option<f64>,
 }
 
 impl Write<'_> {
@@ -266,14 +268,17 @@ impl Write<'_> {
                 params![key, state, detail, session],
             )?;
         }
-        Ok(())
+        self.turns().shown(key, self.now)
     }
 
+    /// Whether the terminal is still in this turn of the agy process. Python could not count the turns that waited with
+    /// this, so then the time says it.
     fn agy_turn(&self, key: &str, launch: &str, turns: i64) -> Result<bool> {
-        self.is(
-            "SELECT 1 FROM agy_terminals WHERE id=?1 AND launch=?2 AND turns=?3",
-            params![key, launch, turns],
-        )
+        let any = self.made.is_some() && self.event.is_some();
+        Ok(self.is(
+            "SELECT 1 FROM agy_terminals WHERE id=?1 AND launch=?2 AND (turns=?3 OR ?4)",
+            params![key, launch, turns, any],
+        )? && !(any && self.turns().late(key)?))
     }
 }
 
@@ -406,7 +411,7 @@ impl Command {
                 )?;
             }
             Reviewing { key, session, line } => {
-                if w.turns().late(key, w.event)? {
+                if w.turns().late(key)? {
                     return Ok(Value::Null);
                 }
                 let shown = w.run(
@@ -543,10 +548,14 @@ impl Command {
                 if !runs {
                     return Ok(json!(false));
                 }
+                if w.turns().late(key)? {
+                    return Ok(json!(true));
+                }
                 w.run(
                     "UPDATE activity SET state=?3,detail=?4 WHERE id=?1 AND session=?2",
                     [key, session, state, detail],
                 )?;
+                w.turns().shown(key, w.now)?;
                 w.remember(key, detail, None)?;
                 if *failed {
                     w.error(key, detail)?;
@@ -601,7 +610,7 @@ impl Command {
                 else {
                     return Ok(Value::Null);
                 };
-                if w.turns().late(key, w.event)? {
+                if w.turns().late(key)? {
                     return Ok(json!(turns));
                 }
                 agy_event(
@@ -696,7 +705,7 @@ fn claude_tool(
     )? {
         return Ok(json!(false));
     }
-    if !w.turns().late(key, w.event)? {
+    if !w.turns().late(key)? {
         match text(event, "hook_event_name").unwrap_or_default() {
             "PreToolUse" => {
                 w.run(
@@ -726,7 +735,7 @@ fn claude_state(
     (state, detail): (&str, &str),
     decided: bool,
 ) -> Result<()> {
-    if w.turns().late(key, w.event)? {
+    if w.turns().late(key)? {
         return Ok(());
     }
     let name = text(event, "hook_event_name").ok_or("The event has no name.")?;
@@ -780,11 +789,10 @@ fn claude_state(
     if name == "StopFailure" {
         w.error(key, written)?;
     }
-    let time = w.event.unwrap_or(w.now);
     if name == "UserPromptSubmit" {
-        w.turns().began(key, time)?;
+        w.turns().began(key, w.event.unwrap_or(w.now))?;
     }
-    w.turns().shown(key, time)
+    w.turns().shown(key, w.now)
 }
 
 fn follow_subagent(w: &Write, key: &str, session: &str, event: &Value) -> Result<()> {
