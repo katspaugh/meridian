@@ -335,7 +335,12 @@ fn a_state_that_nobody_has_to_decide_is_stored_with_its_event_before_python_star
     write["id"] = json!("6-2");
     write["args"]["decided"] = json!(true);
     write["args"]["detail"] = json!("Decided.");
-    assert_eq!(ask(write), json!({"done": null}));
+    assert_eq!(ask(write.clone()), json!({"done": null}));
+    assert_eq!(state(), json!(["Working", "Decided."]));
+    // And the event stays one whose own state is not written again.
+    write["id"] = json!("6-3");
+    write["args"]["decided"] = json!(false);
+    assert_eq!(ask(write.clone()), json!({"done": null}));
     assert_eq!(state(), json!(["Working", "Decided."]));
 }
 

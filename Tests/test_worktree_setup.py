@@ -1269,6 +1269,7 @@ class BridgeTests(Repos):
         return key, json.loads(shown.stdout)[0]["metadata"]
 
     def context(self, key, root):
+        self.bridge("list")  # As the app does every few seconds: the hook reads the list that this saves.
         event = dict(hook_event_name="SessionStart", session_id="s", source="startup", cwd=str(root))
         answer = self.bridge("hook", key, "s", stdin=json.dumps(event)).stdout
         return json.loads(answer)["hookSpecificOutput"]["additionalContext"]
