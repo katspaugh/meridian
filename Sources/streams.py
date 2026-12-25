@@ -1095,6 +1095,10 @@ def _judged(key, sid, mode):
         return
     with event_log.Entry(sys.modules[__name__], "claude", key, sid, event, event_log.CLAUDE):
         _hook(key, sid, event, held)
+    if event.get("hook_event_name") == "Stop":
+        # Outside the event, which did not cause it.
+        with database() as db:
+            linear.answered_meanwhile(sys.modules[__name__], db, key, sid)
 
 
 def _hook(key, sid, event, held):
@@ -1151,6 +1155,7 @@ def _hook(key, sid, event, held):
         with database() as db:
             if name == "Stop" and outcome.state == State.NEEDS_YOU:
                 # Before the state: alone it matches no row, but without it a reply on Linear would not clear the state.
+                # A reply that comes between the two is seen in `hook`.
                 linear.remember_stopped_question(db, key, sid, str(detail))
             activity_writes.claude_state(db, key, sid, event, state, detail, bool(outcome.state))
         if name in ("SessionStart", "UserPromptSubmit"):

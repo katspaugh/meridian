@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -1098,6 +1099,29 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
         self.assertEqual(self.activity(key), ("Working", "OpenCode is working."))
 
+    def test_an_opencode_session_replaced_beside_the_write_keeps_its_reason(self):
+        key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid="ses")
+        writes, runs = streams.activity_writes, streams.activity_writes.opencode_runs
+
+        def another():
+            with streams.database() as other:
+                other.execute("UPDATE activity SET session='new',state='Needs you',detail='Quota gone.' WHERE id=?", (key,))
+                writes.record_error(other, key, "Quota gone.")
+        opens = threading.Thread(target=another)  # Another process opens a new session once this one has looked.
+
+        def replaced(db, *args):
+            found = runs(db, *args)
+            opens.start()
+            opens.join(0.5)
+            return found
+        with streams.database() as db:
+            streams.manager_store.set_setting(db, "opencode_launch:" + key, "launch")
+            with patch.object(writes, "opencode_runs", replaced):
+                written = writes.opencode_state(db, key, "ses", "launch", streams.State.NEEDS_YOU, "Overloaded.", True)
+            opens.join()  # It had to wait for the lock.
+            self.assertEqual(db.execute("SELECT detail FROM agent_errors WHERE id=?", (key,)).fetchone(), ("Quota gone.",))
+        self.assertEqual((written, self.activity(key), self.reason_of(key)), (True, ("Needs you", "Quota gone."), "error"))
+
     def test_a_stale_failure_leaves_the_current_session_alone(self):
         key = self.register(provider="claude", state="Working", sid="new")
         self.run_hook(key, "new", hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
@@ -1906,12 +1930,12 @@ class RefreshLockTests(unittest.TestCase):
             with self.subTest(name):
                 self.activity("term-1")
                 update("transcript=?", str(transcript))
-                real = streams.event_log.change
+                real = streams.activity_writes.vanished
 
                 def late(*args, **options):
                     change()  # After the rows were read, and before the transaction that marks them.
                     return real(*args, **options)
-                with patch.object(streams.event_log, "change", late):
+                with patch.object(streams.activity_writes, "vanished", late):
                     streams.streams()
                 self.assertEqual(self.state("term-1"), "Working")
                 transcript.unlink(missing_ok=True)
