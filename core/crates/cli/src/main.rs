@@ -1,8 +1,7 @@
 use std::process::exit;
 use std::{env, path::Path};
 
-const USAGE: &str =
-    "Use meridian hook KEY SESSION [question], serve --shadow or shadow-status [--short].";
+const USAGE: &str = "Use meridian hook KEY SESSION [question], call GROUP COMMAND, serve --shadow or shadow-status [--short].";
 
 fn main() {
     let mut args = env::args_os().skip(1);
@@ -13,6 +12,7 @@ fn main() {
     let args: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match (command.to_str(), args.as_slice()) {
+        (Some("call"), [group, name]) => at_home(|home| meridian_cli::call::run(home, group, name)),
         (Some("serve"), ["--shadow"]) => at_home(meridian_core::server::shadow),
         // Without it the core would own the tables, which Python still writes.
         (Some("serve"), _) => {

@@ -1,0 +1,35 @@
+//! `meridian call GROUP COMMAND`: the commands that moved out of Python. The arguments are a JSON object on stdin and
+//! the answer is JSON on stdout. A failure is one line on stderr, for the owner, and exit status 1.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use meridian_common::Result;
+use serde_json::{Value, json};
+
+/// A group's commands. `None`: it has no such command.
+type Group = fn(home: &Path, command: &str, input: Value) -> Option<Result<Value>>;
+
+/// One line for each group, in alphabetical order.
+fn group(name: &str) -> Option<Group> {
+    Some(match name {
+        "core" => core,
+        _ => return None,
+    })
+}
+
+pub fn run(home: &Path, name: &str, command: &str) -> Result<()> {
+    let mut stdin = Vec::new();
+    io::stdin().lock().read_to_end(&mut stdin)?;
+    let input = serde_json::from_slice(&stdin)?;
+    let answer = group(name)
+        .and_then(|group| group(home, command, input))
+        .ok_or_else(|| format!("meridian has no command {name} {command}."))??;
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &answer)?;
+    Ok(stdout.write_all(b"\n")?)
+}
+
+fn core(_: &Path, command: &str, _: Value) -> Option<Result<Value>> {
+    (command == "version").then(|| Ok(json!({"call": 1})))
+}

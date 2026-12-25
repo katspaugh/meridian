@@ -13,6 +13,7 @@ name = "meridian"
 path = "src/main.rs"
 
 [dependencies]
+meridian-common = { path = "../common" }
 meridian-core = { path = "../core" }
 meridian-proto = { path = "../proto" }
 rusqlite = { version = "0.44", features = ["bundled"] }
