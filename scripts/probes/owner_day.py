@@ -8,7 +8,9 @@ A running `meridian serve` owns a new database in a temporary home. For each lin
 1. the event goes to the core's socket as `meridian hook` sends it;
 2. where the core leaves it to Python, the real `streams._hook` handles it, with the decision, the captured turn and the
    time that the log recorded in place of asking a model, git, bd or a transcript. What it writes goes to the core;
-3. all rows of the terminal, and of the subagent, are compared with the line's `after`.
+3. all rows of the terminal, and of the subagent, are compared with the line's `after`;
+4. at the end the event log that the core wrote must hold one line for each event sent, in that order, with the event as
+   it was sent, the rows before and after it, and the decision and handoff that Python took.
 
 The rows a line found (`before`) are the ones of the line that was written before it, except where another process wrote
 in between; those rows are written first, as that process did, and counted by what `replay` says of them. Changes that
@@ -117,15 +119,16 @@ def main(meridian, replay, *files):
     unlike, unrecorded, _ = judged(replay, files)
     beside = together(files)
     with tempfile.TemporaryDirectory(prefix="owner-day-") as home:
-        os.environ.update(HOME=home, MERIDIAN_HOME=home, MERIDIAN_EVENT_LOG="0")
-        os.environ.pop("MERIDIAN_TERMINAL", None)
+        os.environ.update(HOME=home, MERIDIAN_HOME=home)
+        for name in ("MERIDIAN_TERMINAL", "MERIDIAN_EVENT_LOG"):
+            os.environ.pop(name, None)
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Sources"))
         import activity_writes
         import core_client
         import event_log
         import manager
         import streams
-        home, silent, seen, last = Path(home), [], set(), {}
+        home, silent, seen, last, sent = Path(home), [], set(), {}, []
         with contextlib.closing(streams.database()):
             pass  # Version 3, as Python makes it.
         core = subprocess.Popen([meridian, "serve"], stdin=subprocess.PIPE)
@@ -172,6 +175,7 @@ def main(meridian, replay, *files):
                                 left.append(place)
                                 print(f"{place[0]}:{number} {key} found rows that no line explains")
                             write(db, line, line["before"])
+                            found = event_log.rows(db, *about)
                         seen.add(about)
                         last[key] = dict(line["after"], agent=None)
                         if line["provider"] != "claude":
@@ -179,9 +183,11 @@ def main(meridian, replay, *files):
                             write(db, line, line["after"])
                             continue
                         now = time.time()
-                        name = f"{now:.6f}-{counts['lines']}"
+                        name = f"{now:.6f}-{os.getpid()}"
                         hook = {field: line[field] for field in ("version", "provider", "terminal", "session", "event")}
                         hook["time"] = now
+                        expected = {field: hook[field] for field in ("version", "provider", "terminal", "session", "event")}
+                        sent.append(((Path(file).name, number), dict(expected, version=event_log.VERSION, before=found)))
                         # A gate's decision is made before the core is asked; of these the log does not tell them apart.
                         answer = core_client._exchange(home / "core.sock", dict(id=name, hook=hook), time.monotonic() + 10)
                         if "done" in answer:
@@ -192,10 +198,13 @@ def main(meridian, replay, *files):
                             taken = line.get("decision") or {}
                             held = manager.Outcome(taken.get("output"), taken.get("state"), taken.get("detail"))
                             os.environ["MERIDIAN_HOOK"] = f"{name} {now} 1.0"
-                            with activity_writes.handling(key), contextlib.redirect_stdout(None):
+                            with activity_writes.handling(key), contextlib.redirect_stdout(None), \
+                                 event_log.Entry(streams, "claude", key, line["session"], dict(event), event_log.CLAUDE) as entry:
                                 streams._hook(key, line["session"], dict(event), held)
+                            sent[-1][1].update({field: entry.line[field] for field in ("decision", "handoff") if field in entry.line})
                         db.commit()
                         rows = event_log.rows(db, *about)
+                        sent[-1][1]["after"] = rows
                         fields = differing(rows, line["after"])
                         # Alone at its time, so that `replay` explains nothing by another event.
                         made.write(json.dumps(dict(line, time=counts["lines"], seconds=0, after=rows)) + "\n")
@@ -214,15 +223,26 @@ def main(meridian, replay, *files):
                 stand.stop()
             core.stdin.close()
             core.wait(10)
+        logged = [json.loads(text) for path in sorted((home / "events").glob("*.jsonl")) for text in open(path)]
+        unlogged = abs(len(logged) - len(sent))
+        for (place, expected), found in zip(sent, logged):
+            # The core settled it, and says that nobody took a decision.
+            expected.setdefault("decision", dict(state=None, detail=None, output=None))
+            took = found.pop("time", None), found.pop("seconds", None)
+            if found != expected or None in took:
+                unlogged += 1
+                fields = sorted(field for field in {*found, *expected} if found.get(field) != expected.get(field))
+                print(f"{place[0]}:{place[1]} {expected['terminal']}: the core's line differs in {', '.join(fields) or 'its time'}")
         alone, _, _ = judged(replay, [str(single)])
         spooled = list((home / "spool").glob("*")) if (home / "spool").exists() else []
     for what, count in sorted(counts.items(), key=lambda item: item[0].startswith("...")):
         print(f"{count:7} {what}")
     print(f"owner at the end: {owner}; {turns[0]} ids applied, {turns[1]} events told, {turns[2]} whole; "
           f"{len(silent)} commands without an answer, {len(spooled)} left in the spool")
+    print(f"{len(logged)} lines in the core's event log for {len(sent)} events sent, {unlogged} missing, too many or different")
     print(f"{len(alone)} lines whose rows are not the reducer's")
     print(f"{len(left)} unexplained differences, {time.monotonic() - started:.0f} s")
-    return bool(left or alone or silent or spooled or owner != "core")
+    return bool(left or alone or unlogged or silent or spooled or owner != "core")
 
 
 if __name__ == "__main__":
