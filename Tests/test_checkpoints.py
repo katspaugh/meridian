@@ -20,11 +20,17 @@ with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 import checkpoints
+import core_binary
 import codex_session
 import core_binary
 import manager_store
 import opencode_session
 import workstream_review
+
+
+def setUpModule():
+    core_binary.build()
+
 
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
 

@@ -20,6 +20,7 @@ with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 import activity_schema as schema
+import activity_writes
 
 VERSION_0 = (Path(__file__).with_name("activity_schema_v0.sql")).read_text()
 # What each version after 1 adds.
@@ -261,7 +262,7 @@ class NewDatabaseTests(Home):
             schema.MIGRATIONS[1](db)
             schema.MIGRATIONS[2](db)
             db.execute("INSERT INTO activity VALUES ('t-1', 's', 'Needs you', 'Allow ls?', NULL)")
-            schema.remember_reason(db, "t-1", "Allow ls?", "permission")
+            activity_writes.remember_reason(db, "t-1", "Allow ls?", "permission")
             # A write that changes neither state nor detail keeps it, as does one to another column.
             db.execute("UPDATE activity SET state='Needs you', detail='Allow ls?', transcript='x' WHERE id='t-1'")
             self.assertEqual(schema.reason(db, "t-1", "Allow ls?"), "permission")
@@ -271,7 +272,7 @@ class NewDatabaseTests(Home):
             self.assertIsNone(schema.reason(db, "t-1", "Allow ls?"))
             # This version writes the row first and the reason after, so its own reason stays.
             db.execute("UPDATE activity SET state='Needs you', detail='Which file?' WHERE id='t-1'")
-            schema.remember_reason(db, "t-1", "Which file?", "question")
+            activity_writes.remember_reason(db, "t-1", "Which file?", "question")
             self.assertEqual(schema.reason(db, "t-1", "Which file?"), "question")
 
     def test_versions_1_and_2_upgrade_and_keep_every_row(self):

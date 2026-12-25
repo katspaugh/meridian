@@ -15,8 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
+import core_binary
 import substreams
 import manager_store
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def git(folder, *args):

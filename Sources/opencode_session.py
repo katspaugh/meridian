@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import uuid
 
+import activity_writes
 import event_log
 from generated_states import State
 import scoped_rules
@@ -49,7 +50,7 @@ def start(bridge, key, guide, prompt):
     env[field] = value
     launch = uuid.uuid4().hex
     owner = bridge.terminal_owner(key)
-    with event_log.change(bridge, "opencode", key) as db:
+    with bridge.database() as db:
         row = db.execute("SELECT session FROM activity WHERE id=?", (key,)).fetchone()
         resume = row and row[0]
         sid = resume or "ses_" + uuid.uuid4().hex
@@ -57,8 +58,8 @@ def start(bridge, key, guide, prompt):
         if send:
             bridge.manager_store.set_setting(db, "opencode_brief:" + key, receipt(sid, prompt))
         bridge.manager_store.set_setting(db, "opencode_launch:" + key, launch)
-        db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,'Opening OpenCode.',NULL)",
-                   (key, sid, State.WORKING if send else State.READY))
+        # After the launch token: until then the earlier process still counts, and never the new one with the old session.
+        activity_writes.opencode_started(db, key, sid, State.WORKING if send else State.READY, bridge=bridge)
         project = bridge.manager_store.setting(db, "project:" + owner, "")
     # The plugin asks the bridge about a tool call only while this file has a scoped rule.
     env["MERIDIAN_OC_RULES"] = str(bridge.manager_store.rules_path(bridge.ROOT, project)) if project else ""
@@ -72,11 +73,7 @@ def start(bridge, key, guide, prompt):
 
 def running(bridge, db, key, sid, launch):
     """Whether this OpenCode process and conversation are still the terminal's."""
-    if bridge.manager_store.setting(db, "opencode_launch:" + key) != launch:
-        return False
-    return db.execute("""SELECT 1 FROM activity a JOIN workstream_terminals t ON a.id=t.id
-        WHERE a.id=? AND a.session=? AND t.provider='opencode'
-        AND NOT EXISTS (SELECT 1 FROM closed_terminals WHERE id=a.id)""", (key, sid)).fetchone()
+    return activity_writes.opencode_runs(db, key, sid, launch)
 
 
 def rules(bridge, key, sid, launch, message):
@@ -115,10 +112,7 @@ def event(bridge, key, sid, launch, message):
             bridge.manager_store.note_user_prompt(db, key, message["prompt"])
         if state == State.REVIEW:
             state, detail = bridge.capture_handoff(key, sid, detail, current=current)
-        if current(db):
-            if bridge.set_state(db, key, state, detail, session=sid) and message.get("failed"):
-                bridge.record_error(db, key, detail)
-        else:
+        if not activity_writes.opencode_state(db, key, sid, launch, state, detail, message.get("failed")):
             event_log.noted(skipped="turn")
     if message.get("prompt"):
         bridge.checkpoints.boundary(bridge, key)

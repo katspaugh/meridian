@@ -1,6 +1,5 @@
 """New worktrees start from the fetched default branch, clone the checkout's ignored dependency and build folders, and
-link its env files."""
-import errno
+link its env files. What a failure, a race or a kill at one certain step leaves is tested in core/crates/worktrees."""
 import json
 import os
 from pathlib import Path
@@ -16,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
+import core_binary
+import core_client
 import worktree_setup
 
 SOURCES = Path(__file__).resolve().parents[1] / "Sources"
@@ -24,6 +25,10 @@ BD = Path("/Applications/Meridian.app/Contents/Helpers/bd")
 if not BD.exists() and shutil.which("bd"):
     BD = Path(shutil.which("bd"))
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def git(folder, *args):
@@ -117,44 +122,12 @@ class BaseTests(Repos):
         self.assertEqual((found, ref), (head, None))
         self.assertIn("default branch", note)
 
-    def test_failed_default_branch_lookup_is_noted_even_when_the_fetch_works(self):
-        tip = self.advance_origin()
-        real = worktree_setup.git
-
-        def slow_ls_remote(folder, *args, timeout=None):
-            if args[0] == "ls-remote":
-                raise subprocess.TimeoutExpired("git ls-remote", timeout)
-            return real(folder, *args, timeout=timeout)
-        with patch.object(worktree_setup, "git", slow_ls_remote):
-            found, ref, note = worktree_setup.base(self.checkout)
-        self.assertEqual((found, ref), (tip, "origin/main"))
-        self.assertIn("Could not ask origin for its default branch", note)
-
-    def test_lookup_and_fetch_share_one_network_budget(self):
-        clock, timeouts, real = [1000.0], {}, worktree_setup.git
-
-        def timed(folder, *args, timeout=None):
-            if timeout is not None:
-                timeouts[args[0]] = timeout
-                clock[0] += 25 if args[0] == "ls-remote" else 0
-            return real(folder, *args, timeout=timeout)
-        with patch.object(worktree_setup, "git", timed), \
-                patch.object(worktree_setup.time, "monotonic", lambda: clock[0]):
-            worktree_setup.fetch_default(self.checkout)
-        self.assertEqual(timeouts, {"ls-remote": 30, "fetch": 5})
-
-
 class RefreshTests(Repos):
     def test_prefetched_base_does_not_touch_the_network(self):
         tip = self.advance_origin()
         worktree_setup.refresh(self.checkout / "apps/web")
-        real = worktree_setup.git
-
-        def offline(folder, *args, **kwargs):
-            self.assertNotIn(args[0], ("fetch", "ls-remote"))
-            return real(folder, *args, **kwargs)
-        with patch.object(worktree_setup, "git", side_effect=offline):
-            self.assertEqual(worktree_setup.base(self.checkout), (tip, "origin/main", None))
+        git(self.checkout, "remote", "set-url", "origin", str(self.root / "missing.git"))
+        self.assertEqual(worktree_setup.base(self.checkout), (tip, "origin/main", None))
         self.assertEqual(worktree_setup._refreshed, {})
 
     def test_old_refresh_is_not_reused(self):
@@ -230,10 +203,6 @@ class RefreshTests(Repos):
         self.assertEqual(events, ["lock", ("refresh", self.checkout), "lock"])
 
 
-def no_clone(source, destination):
-    raise OSError(errno.EXDEV, "Cross-device link", str(destination))
-
-
 def apfs_clones():
     """Whether the temporary folder is on APFS, from the mount table rather than from the code under test, so a
     broken clone fails these tests instead of skipping them."""
@@ -244,14 +213,14 @@ def apfs_clones():
     return any(line.startswith(f"/dev/{kind.stdout.strip()} ") and "(apfs" in line for line in mounts.splitlines())
 
 
-def attach(test, kind):
-    """A new volume with this file system, for the length of the test."""
-    volume, image = test.root / "volume", test.root / "image.sparseimage"
+def attach(root, kind, cleanup):
+    """A new volume with this file system in the folder `root`, until `cleanup` runs."""
+    volume, image = root / "volume", root / "image.sparseimage"
     volume.mkdir()
     subprocess.run(["hdiutil", "create", "-quiet", "-size", "60m", "-type", "SPARSE", "-fs", kind, str(image)],
                    check=True)
     subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(volume), str(image)], check=True)
-    test.addCleanup(subprocess.run, ["hdiutil", "detach", "-quiet", "-force", str(volume)], check=True)
+    cleanup(subprocess.run, ["hdiutil", "detach", "-quiet", "-force", str(volume)], check=True)
     return volume
 
 
@@ -260,9 +229,17 @@ class LinkTests(Repos):
 
     def setUp(self):
         super().setUp()
-        failing = patch.object(worktree_setup, "clone", side_effect=no_clone)
-        failing.start()
-        self.addCleanup(failing.stop)
+        # On another volume than the worktree, so every clone fails.
+        checkout = self.volume / self.id()
+        self.addCleanup(shutil.rmtree, checkout)
+        shutil.copytree(self.checkout, checkout, symlinks=True)
+        self.checkout = checkout
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.volume = attach(Path(temp.name).resolve(), "HFS+", cls.addClassCleanup)
 
     def populate(self):
         for folder in ("node_modules/pkg", "apps/web/node_modules/pkg", "apps/gone/node_modules"):
@@ -331,55 +308,8 @@ class LinkTests(Repos):
         (self.checkout / "apps/web/node_modules").mkdir(parents=True)
         (self.checkout / "node_modules").mkdir()
         path = self.worktree(linked_base)
-        real, created = Path.symlink_to, []
-
-        def record(link, target, target_is_directory=False):
-            created.append(link)
-            return real(link, target, target_is_directory)
-        with patch.object(Path, "symlink_to", record):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules"])
-        self.assertEqual(created, [path / "node_modules"])  # Not even for a moment through apps/web.
+        self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules"])
         self.assertFalse(os.path.lexists(outside / "node_modules"))
-
-    def test_partial_failure_keeps_and_hides_what_was_linked(self):
-        commit(self.checkout, ".gitignore", "node_modules/\n.env\n")
-        (self.checkout / "apps/web/node_modules").mkdir(parents=True)
-        (self.checkout / "node_modules").mkdir()
-        path = self.worktree("HEAD")
-        real, calls = Path.symlink_to, []
-
-        def flaky(link, target, target_is_directory=False):
-            calls.append(link)
-            if len(calls) == 1:
-                raise PermissionError("denied")
-            return real(link, target, target_is_directory)
-        with patch.object(Path, "symlink_to", flaky):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules"])
-        self.assertEqual(git(path, "status", "--porcelain"), "")
-
-    def test_links_on_a_system_without_file_flags(self):
-        self.populate()
-        path, lstat = self.worktree("HEAD"), os.lstat
-
-        class Plain:
-            """A stat result without st_flags, which only BSD systems have."""
-            def __init__(self, result):
-                self.result = result
-
-            def __getattr__(self, name):
-                if name == "st_flags":
-                    raise AttributeError(name)
-                return getattr(self.result, name)
-
-        def partial(source, destination):
-            destination.mkdir()
-            (destination / "a.txt").write_text("partial\n")
-            raise OSError(errno.ENOTSUP, "This system has no clonefile")
-        with patch.object(worktree_setup, "clone", partial), \
-                patch.object(worktree_setup.os, "lstat", lambda *args, **kwargs: Plain(lstat(*args, **kwargs))):
-            self.assertIn("node_modules", worktree_setup.link_shared(self.checkout, path))
-        self.assertTrue((path / "node_modules").is_symlink())
-        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith(".wt")], [])
 
     def test_exclude_patterns_are_literal(self):
         commit(self.checkout, ".gitignore", "node_modules/\n")
@@ -388,18 +318,6 @@ class LinkTests(Repos):
         (self.checkout / "apps/[id]/node_modules").mkdir()
         path = self.worktree("HEAD")
         self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["apps/[id]/node_modules"])
-        self.assertEqual(git(path, "status", "--porcelain"), "")
-
-    def test_missing_exclude_path_removes_the_link_it_cannot_hide(self):
-        commit(self.checkout, ".gitignore", "node_modules/\n")
-        (self.checkout / "apps/web/node_modules").mkdir(parents=True)
-        path = self.worktree("HEAD")
-        real = worktree_setup.output
-        with patch.object(worktree_setup, "output",
-                          side_effect=lambda f, *a: None if "--git-path" in a else real(f, *a)):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
-        self.assertFalse(os.path.lexists(path / "apps/web/node_modules"))
-        self.assertTrue((self.checkout / "apps/web/node_modules").is_dir())
         self.assertEqual(git(path, "status", "--porcelain"), "")
 
     def test_unwritable_exclude_keeps_only_links_git_already_ignores(self):
@@ -427,10 +345,20 @@ class LinkTests(Repos):
         self.assertEqual(git(path, "status", "--porcelain"), "")
         self.assertTrue(exclude.read_bytes().startswith(b"# caf\xe9\n"))
 
-    def test_discovery_failure_never_raises(self):
-        path = self.worktree("HEAD")
-        with patch.object(worktree_setup, "shared_paths", side_effect=UnicodeDecodeError("utf-8", b"", 0, 1, "x")):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
+    def test_failure_never_raises(self):
+        notes, clones = [], {}
+        self.assertEqual(worktree_setup.link_shared(self.root / "missing", self.worktree("HEAD"), notes, clones), [])
+        self.assertEqual((notes, clones), ([], {}))
+        for program in (self.root / "missing", "/usr/bin/false", "/usr/bin/true"):  # The last one answers nothing.
+            notes = []
+            with self.subTest(program=program), patch.object(core_client, "program", return_value=program):
+                self.assertEqual(worktree_setup.link_shared(self.checkout, self.root / "wt", notes, clones), [])
+                self.assertIn("could not prepare this worktree's dependencies", notes[0])
+                self.assertIn("could not say how", worktree_setup.guide({"sharedLinks": [".env"]}))
+        slow = subprocess.TimeoutExpired("meridian", 10)
+        with patch.object(core_client.subprocess, "run", side_effect=slow) as run:
+            self.assertIn("could not say how", worktree_setup.guide({"sharedLinks": [".env"]}))
+        self.assertEqual(run.call_args.kwargs["timeout"], 10)
 
     def test_only_node_modules_folders_and_env_files_are_linked(self):
         commit(self.checkout, ".gitignore", "node_modules\n.env\n.env.*\n")
@@ -439,7 +367,6 @@ class LinkTests(Repos):
         (self.checkout / "apps/web/node_modules").write_text("not a folder\n")
         (self.checkout / "apps/web/.env.local").write_text("SECRET=1\n")
         path = self.worktree("HEAD")
-        self.assertEqual(worktree_setup.shared_paths(self.checkout, path), ["apps/web/.env.local"])
         self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["apps/web/.env.local"])
         self.assertFalse(os.path.lexists(path / ".env"))
         self.assertFalse(os.path.lexists(path / "apps/web/node_modules"))
@@ -472,8 +399,6 @@ class LinkTests(Repos):
         self.assertIn("config/", git(self.checkout, "ls-files", "--others", "--ignored", "--exclude-standard",
                                      "--directory").splitlines())
         path = self.worktree(newer)
-        self.assertEqual(worktree_setup.shared_paths(self.checkout, path), ["config/.env", "config/deps/node_modules"])
-        self.assertEqual(worktree_setup.shared_paths(self.checkout), [])
         self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["config/.env"])
         self.assertEqual(os.readlink(path / "config/.env"), str(self.checkout / "config/.env"))
 
@@ -574,17 +499,6 @@ class CloneTests(Repos):
         self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["target"])
         self.assertEqual(git(path, "status", "--porcelain"), "")
 
-    def test_clone_that_cannot_be_hidden_never_enters_the_worktree(self):
-        older = git(self.checkout, "rev-parse", "HEAD~2")
-        self.populate(["target"])
-        before = self.donor()
-        path = self.worktree(older)
-        with patch.object(worktree_setup, "exclude", side_effect=PermissionError("denied")):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
-        self.assertFalse(os.path.lexists(path / "target"))
-        self.assertEqual(self.donor(), before)
-        self.assertEqual(git(path, "status", "--porcelain"), "")
-
     def test_folder_the_worktree_already_has_is_kept(self):
         self.populate(["target"])
         path = self.worktree("HEAD")
@@ -610,17 +524,9 @@ class CloneTests(Repos):
         (self.checkout / ".venv/.gitignore").write_text("*\n")
         (self.checkout / ".venv/.env").write_text("X=1\n")
         path = self.worktree("HEAD")
-        self.assertEqual(worktree_setup.shared_paths(self.checkout, path), [".venv"])
         self.assertEqual(worktree_setup.link_shared(self.checkout, path), [".venv"])
         self.assertEqual(os.readlink(path / ".venv/.env"), str(self.checkout / ".venv/.env"))
         self.assertEqual(git(path, "status", "--porcelain"), "")
-
-    def test_clone_reports_the_system_error(self):
-        with self.assertRaises(FileNotFoundError):
-            worktree_setup.clone(self.root / "missing", self.root / "copy")
-        (self.root / "there").mkdir()
-        with self.assertRaises(FileExistsError):
-            worktree_setup.clone(self.checkout, self.root / "there")
 
     def test_env_files_inside_a_clone_stay_links(self):
         self.populate(["node_modules"])
@@ -725,91 +631,6 @@ class CloneTests(Repos):
         (path / "node_modules/pkg/.env.example").write_text("KEY=1\n")
         self.assertEqual((self.checkout / "node_modules/pkg/.env.example").read_text(), "KEY=1\n")
 
-    def test_failed_placement_takes_its_exclude_line_back(self):
-        older = git(self.checkout, "rev-parse", "HEAD~2")  # Its .gitignore has no line for target.
-        self.populate(["target"])
-        path = self.worktree(older)
-        info = self.checkout / ".git/info/exclude"
-        info.write_text("/mine")  # Without a newline at the end.
-        with patch.object(worktree_setup, "move", side_effect=FileExistsError("target")):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
-        self.assertEqual(info.read_text(), "/mine")
-        commit(path, "target/own.txt")  # Git would refuse to add an ignored path.
-        (path / "target/new.txt").write_text("mine\n")
-        self.assertEqual(git(path, "status", "--porcelain"), "?? target/new.txt")
-
-    def test_exclude_line_that_was_there_before_survives_a_failed_placement(self):
-        self.populate(["target"])
-        path = self.worktree(git(self.checkout, "rev-parse", "HEAD~2"))
-        info = self.checkout / ".git/info/exclude"
-        info.write_text("/target\n")
-        with patch.object(worktree_setup, "move", side_effect=FileExistsError("target")):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
-        self.assertEqual(info.read_text(), "/target\n")
-
-    def without(self, *names):
-        """Cloning that works except for these folders of the checkout."""
-        real = worktree_setup.clone
-
-        def clone(source, destination):
-            if str(source.relative_to(self.checkout)) in names:
-                no_clone(source, destination)
-            real(source, destination)
-        return patch.object(worktree_setup, "clone", clone)
-
-    def test_links_through_a_linked_folder_never_reach_the_checkout(self):
-        self.populate(["node_modules", "target", ".build"])
-        (self.checkout / "node_modules/web").symlink_to("../apps/web")
-        (self.checkout / "target/web").symlink_to("../node_modules/web")  # Has a counterpart in the worktree.
-        (self.checkout / ".build/deps").symlink_to("../node_modules/pkg")  # Can only be the shared folder.
-        before = self.donor()
-        path = self.worktree("HEAD")
-        with self.without("node_modules"):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules", "target"])
-        self.assertTrue((path / "node_modules").is_symlink())
-        self.assertFalse(os.path.lexists(path / ".build"))
-        (path / "target/web/new.txt").write_text("worktree\n")
-        (path / "target/web/package.json").unlink()
-        self.assertEqual((path / "apps/web/new.txt").read_text(), "worktree\n")
-        self.assertFalse((self.checkout / "apps/web/new.txt").exists())
-        self.assertTrue((self.checkout / "apps/web/package.json").exists())
-        self.assertEqual(self.donor(), before)
-
-    def test_folder_that_falls_back_takes_those_that_lead_through_it_along(self):
-        self.populate(["apps/web/node_modules", "node_modules", "target"])
-        (self.checkout / "node_modules/web").symlink_to("../apps/web/node_modules/pkg")
-        (self.checkout / "target/deps").symlink_to("../node_modules/pkg")
-        path = self.worktree("HEAD")
-        with self.without("apps/web/node_modules"):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["apps/web/node_modules", "node_modules"])
-        self.assertTrue((path / "node_modules").is_symlink())
-
-    def test_paths_that_differ_only_in_case_are_kept_apart(self):
-        volume = attach(self, "Case-sensitive APFS")
-        checkout, path = volume / "checkout", volume / "wt"
-        subprocess.run(["git", "clone", "-q", str(self.checkout), str(checkout)], check=True)
-        for name in ("A", "a"):
-            commit(checkout, f"{name}/package.json", "{}\n")
-            (checkout / name / "node_modules").mkdir()
-            (checkout / name / "node_modules/a.txt").write_text("donor\n")
-        (checkout / "target").mkdir()
-        (checkout / "target/deps").symlink_to("../A/node_modules")
-        git(checkout, "worktree", "add", "-q", "-b", "meridian/t", str(path), "HEAD")
-        real = worktree_setup.clone
-
-        def clone(source, destination):
-            if source == checkout / "A/node_modules":
-                no_clone(source, destination)
-            real(source, destination)
-        with patch.object(worktree_setup, "clone", clone):
-            ready = worktree_setup.link_shared(checkout, path)
-        if (path / "target").exists():
-            (path / "target/deps/new.txt").write_text("worktree\n")
-            (path / "target/deps/a.txt").unlink()
-        self.assertEqual([p.name for p in (checkout / "A/node_modules").iterdir()], ["a.txt"])
-        self.assertEqual(ready, ["A/node_modules", "a/node_modules"])
-        self.assertFalse((path / "a/node_modules").is_symlink())
-
     def test_worktree_remove_deletes_read_only_clones(self):
         self.populate(["target"])
         for name in ("target/pkg", "target"):
@@ -877,68 +698,6 @@ class CloneTests(Repos):
             self.assertTrue((path / "node_modules/pkg" / name).is_symlink())
             self.assertEqual((path / "node_modules/pkg" / name).read_text(), secret)
 
-    def test_failed_clone_never_enters_the_worktree(self):
-        self.populate(["node_modules", "target"])
-        path = self.worktree("HEAD")
-
-        def partial(source, destination):
-            self.assertFalse(destination.is_relative_to(path))
-            (destination / "locked").mkdir(parents=True)
-            (destination / "locked/a.txt").write_text("partial\n")
-            os.chflags(destination / "locked/a.txt", stat.UF_IMMUTABLE)
-            (destination / "locked").chmod(0o555)
-            raise OSError(errno.EIO, "Input/output error")
-        with patch.object(worktree_setup, "clone", partial):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules"])
-        self.assertTrue((path / "node_modules").is_symlink())
-        self.assertFalse(os.path.lexists(path / "target"))
-        self.assertEqual(self.beside(path), [])
-
-    def test_folder_created_meanwhile_is_kept(self):
-        self.populate(["node_modules", "target"])
-        path = self.worktree("HEAD")
-        real = worktree_setup.clone
-
-        def raced(source, destination):
-            real(source, destination)
-            (path / source.name).mkdir()
-            (path / source.name / "own.txt").write_text("mine\n")
-        with patch.object(worktree_setup, "clone", raced):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
-        for name in ("node_modules", "target"):
-            self.assertEqual({p.name: p.read_text() for p in (path / name).iterdir()}, {"own.txt": "mine\n"})
-        self.assertEqual(self.beside(path), [])
-
-    def test_empty_folder_created_meanwhile_is_not_replaced(self):
-        self.populate(["target"])
-        path, real, made = self.worktree("HEAD"), worktree_setup.clone, []
-
-        def raced(source, destination):
-            real(source, destination)
-            (path / "target").mkdir()
-            made.append((path / "target").stat().st_ino)
-        with patch.object(worktree_setup, "clone", raced):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [])
-        self.assertEqual([(path / "target").stat().st_ino], made)
-        self.assertEqual(os.listdir(path / "target"), [])
-
-    def test_without_a_temporary_folder_env_files_are_still_linked(self):
-        self.populate(["node_modules", "target"])
-        (self.checkout / ".env").write_text("SECRET=1\n")
-        path = self.worktree("HEAD")
-        with patch.object(worktree_setup.tempfile, "mkdtemp", side_effect=PermissionError("denied")):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), [".env", "node_modules"])
-        self.assertTrue((path / "node_modules").is_symlink())
-
-    def test_node_modules_is_linked_when_the_temporary_folder_becomes_unusable(self):
-        self.populate(["node_modules"])
-        path, staging = self.worktree("HEAD"), self.root / "staging"
-        staging.mkdir()
-        with patch.object(worktree_setup.tempfile, "mkdtemp", side_effect=[str(staging), PermissionError("denied")]):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path), ["node_modules"])
-        self.assertTrue((path / "node_modules").is_symlink())
-        self.assertFalse(staging.exists())
-
     def test_read_only_clone_is_placed_or_left_out_whole(self):
         older = git(self.checkout, "rev-parse", "HEAD~2")
         self.populate(["target"])
@@ -956,15 +715,6 @@ class CloneTests(Repos):
         self.assertEqual((path / "target").stat().st_mode & 0o777, 0o755)
         self.assertEqual(git(path, "status", "--porcelain"), "")
         self.assertEqual(self.beside(path), [])
-
-    def test_temporary_folder_that_cannot_be_deleted_is_reported_outside_the_worktree(self):
-        self.populate(["target"])
-        path, notes = self.worktree("HEAD"), []
-        with patch.object(worktree_setup, "remove", side_effect=PermissionError("denied")):
-            self.assertEqual(worktree_setup.link_shared(self.checkout, path, notes), ["target"])
-        self.assertEqual(notes, [f"Could not delete Meridian's temporary folder {path.parent / self.beside(path)[0]}. "
-                                 "It is safe to delete."])
-        self.assertEqual(git(path, "status", "--porcelain"), "")
 
     def test_virtualenv_with_commands_outside_it_that_use_the_original_is_left_out(self):
         outside = self.root / "tools"
@@ -1124,35 +874,6 @@ class StreamTests(Repos):
         self.assertEqual((root / "node_modules/own.txt").read_text(), "mine\n")
 
     @unittest.skipUnless(apfs_clones(), "the temporary folder is not on APFS")
-    def test_parent_replaced_after_the_check_never_leads_the_deletion_to_the_checkout(self):
-        names = ["apps/web/node_modules", "node_modules"]
-        for name in names:
-            (self.checkout / name).mkdir(parents=True)
-            (self.checkout / name / "a.txt").write_text("donor\n")
-        real, checked = worktree_setup.identity, []
-
-        def swap(folder):
-            found = real(folder)
-            root = Path(folder).parent
-            if (root / ".git").is_file():  # The check of the worktree's own node_modules, which comes last.
-                checked.append(folder)
-                (root / "apps/web").rename(root / "apps/moved")
-                (root / "apps/web").symlink_to(self.checkout / "apps/web")
-            return found
-
-        def fail(*args):
-            patcher = patch.object(worktree_setup, "identity", swap)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-            raise ValueError("no database")
-        with patch.object(streams, "bd", side_effect=fail), \
-                self.assertRaisesRegex(ValueError, "no database\nWorktree cleanup needs attention"):
-            streams.create_stream("T", str(self.checkout), "")
-        self.assertEqual(len(checked), 1)
-        for name in names:
-            self.assertEqual((self.checkout / name / "a.txt").read_text(), "donor\n")
-
-    @unittest.skipUnless(apfs_clones(), "the temporary folder is not on APFS")
     def test_folder_replaced_right_after_setup_is_never_deleted(self):
         target = self.checkout / "apps/web/node_modules"
         target.mkdir(parents=True)
@@ -1202,9 +923,10 @@ class StreamTests(Repos):
         self.assertEqual((root / "apps/web/node_modules").is_symlink(), not cloned)
 
     def test_stream_records_links_when_cloning_is_unavailable(self):
-        (self.checkout / "node_modules").mkdir()
-        with patch.object(worktree_setup, "clone", side_effect=no_clone):
-            streams.create_stream("T", str(self.checkout), "")
+        checkout = attach(self.root, "HFS+", self.addCleanup) / "checkout"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(checkout)], check=True)
+        (checkout / "node_modules").mkdir()
+        streams.create_stream("T", str(checkout), "")
         meta = self.created[-1]
         self.assertEqual(meta["sharedLinks"], ["node_modules"])
         self.assertNotIn("clonedDirectories", meta)
@@ -1213,7 +935,7 @@ class StreamTests(Repos):
     def test_folder_outside_git_is_edited_in_place(self):
         plain = self.root / "plain"
         (plain / "node_modules").mkdir(parents=True)
-        with patch.object(worktree_setup, "clone") as clone:
+        with patch.object(worktree_setup, "link_shared") as link:
             streams.create_stream("T", str(plain), "")
         meta = self.created[-1]
         self.assertEqual((meta["folder"], meta["sourceFolder"]), (str(plain), str(plain)))
@@ -1221,7 +943,7 @@ class StreamTests(Repos):
         self.assertEqual((plain / "edit.txt").read_text(), "agent\n")
         for name in ("worktreeRoot", "sharedLinks", "clonedDirectories"):
             self.assertNotIn(name, meta)
-        clone.assert_not_called()
+        link.assert_not_called()
         self.assertFalse((self.root / "home/worktrees").exists())
         self.assertEqual(worktree_setup.guide(meta), "")
 
@@ -1316,7 +1038,7 @@ class BridgeTests(Repos):
         self.assertEqual(donor(), before)
 
     def test_checkout_on_a_volume_that_cannot_clone(self):
-        checkout = attach(self, "HFS+") / "checkout"
+        checkout = attach(self.root, "HFS+", self.addCleanup) / "checkout"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(checkout)], check=True)
         self.folders(checkout)
         git(checkout, "push", "-q", "origin", "main")

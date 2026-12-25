@@ -448,6 +448,7 @@ dependencies = [
 name = "meridian-worktrees"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "meridian-common",
  "serde_json",
 ]

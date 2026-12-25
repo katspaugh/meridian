@@ -568,6 +568,46 @@ class CodeGraphTests(unittest.TestCase):
         code_graph.run_warm(self.home, *popen.call_args[0][0][-2:])
         self.assertEqual([code_graph.cached_status(self.home, m)["files"] for m in (main, other)], [1, 2])
 
+    def test_the_status_of_an_unchanged_checkout_is_found_without_resolving_it_again(self):
+        # watch reads one status per workstream, hundreds of them, each time anything changes.
+        self.init_repo()
+        other = self.root / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        linked = self.root / "linked"
+        meta = dict(folder=str(linked), repository=str(self.repo), worktreeRoot=str(linked))
+
+        def resolved():
+            """(status file, folders resolved to find it)"""
+            with patch.object(code_graph, "git_roots", wraps=code_graph.git_roots) as roots:
+                return code_graph.meta_path(self.home, meta), roots.call_count
+
+        def expected():
+            base, tree = code_graph.git_roots(self.repo)[1], code_graph.git_roots(linked)[0]
+            return self.home / "code-graphs" / f"{code_graph.repo_id(base)}-{code_graph.repo_id(tree)}.meta.json"
+
+        self.assertEqual(resolved()[0], expected())  # The worktree does not exist yet.
+        self.assertEqual(resolved()[1], 0)
+        linked.mkdir()
+        self.assertEqual(resolved(), (expected(), 1))
+        self.assertEqual(resolved(), (expected(), 1))  # Outside Git nothing would show a later "git init" above it.
+        linked.rmdir()
+        (self.repo / "a.py").write_text("def one():\n    return 1\n")
+        commit_all(self.repo)
+        git(self.repo, "worktree", "add", "-q", "-b", "linked", str(linked))
+        self.assertEqual(resolved()[0], expected())
+        self.assertEqual(resolved(), (expected(), 0))
+        # The same path taken by a checkout of another repository.
+        meta["repository"] = str(linked)
+        before = resolved()[0]
+        git(self.repo, "worktree", "remove", "--force", str(linked))
+        (other / "b.py").write_text("def two():\n    return 2\n")
+        commit_all(other)
+        git(other, "worktree", "add", "-q", "-b", "linked", str(linked))
+        after = resolved()[0]
+        self.assertNotEqual(after, before)
+        self.assertTrue(after.name.startswith(code_graph.repo_id(other) + "-"))
+
     def test_an_index_with_other_tables_is_built_again(self):
         self.init_repo()
         (self.repo / "a.py").write_text("def one():\n    return 1\n")
