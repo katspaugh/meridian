@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 
+import beads
 from generated_states import State
 import manager_store
 import workstream_review
@@ -192,7 +193,9 @@ def boundary(bridge, terminal, summary=BEFORE_PROMPT):
         with bridge.database() as db:
             if manager_store.is_question(db, stream):
                 return
-        issue = show(bridge, stream)
+        # The agent waits for the checkpoint before its prompt, so that one does not ask bd.
+        issue = (dict(id=stream, metadata=beads.known_metadata(bridge, stream)) if summary == BEFORE_PROMPT
+                 else show(bridge, stream))
         if (issue.get("metadata") or {}).get("worktreeRoot"):
             capture(bridge, issue, summary, timeout=PROMPT_TIMEOUT if summary == BEFORE_PROMPT else TIMEOUT)
     except Exception as error:

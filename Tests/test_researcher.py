@@ -319,7 +319,7 @@ class ReadOnlyLaunchTests(unittest.TestCase):
         self.assertEqual(args[args.index('--disallowedTools') + 1], 'Edit,Write,NotebookEdit,ExitPlanMode')
         # The hook knows it serves a question without a Beads lookup, even after /clear.
         hook = json.loads(args[args.index('--settings') + 1])['hooks']['PreToolUse'][0]['hooks'][0]['command']
-        self.assertTrue(hook.endswith(' question'))
+        self.assertIn(' question ||', hook)
         self.assertEqual(env['GIT_OPTIONAL_LOCKS'], '0')
         self.assertEqual(args[-1], 'Where does the app cache pull requests?')
         with streams.database() as db:

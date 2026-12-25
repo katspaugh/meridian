@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import saved_list
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
@@ -99,6 +101,7 @@ class SubstreamTestCase(unittest.TestCase):
 
     def parent(self, provider="claude"):
         key = streams.create_stream("Epic", str(self.checkout), "", provider)
+        streams.terminal_issue(key)  # As its launch does.
         folder = Path(self.beads.get(key)["metadata"]["folder"])
         (folder / "plan.txt").write_text("plan\n")
         git(folder, "add", "plan.txt")
@@ -273,11 +276,16 @@ class GuideTests(SubstreamTestCase):
         self.beads.get(second)["status"] = "closed"
         with streams.database() as db:
             substreams.queue(db, parent, first, "stopped", "Finished the turn.")
+        saved_list.save(streams)
         text = self.guide(parent, session_start=True)
         self.assertIn(f"{first} [open] First part", text)
         self.assertNotIn("Second part", text)
         self.assertIn("Queued updates: 1", text)
         self.assertNotIn("Queued updates", self.guide(parent))
+        self.assertNotIn("may miss", text)
+        saved_list.change(streams)
+        self.assertIn(f"{first} [open] First part\nThe list may miss the latest changes. Check it with "
+                      + self.command("substreams", parent), self.guide(parent, session_start=True))
 
 
 class EventCase(SubstreamTestCase):

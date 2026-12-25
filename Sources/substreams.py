@@ -162,11 +162,13 @@ def guide(bridge, key, session_start, *, metadata=None):
         return text
     text += duties(bridge, key)
     if session_start:
-        issues = beads.issues(bridge)
-        lines = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children(issues, key) if c["status"] != "closed"]
+        issues, current = beads.known(bridge)
+        lines = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children(issues or [], key) if c["status"] != "closed"]
         with bridge.database() as db:
             count = queued(db, key)
-        text += "\nOpen sub-workstreams:\n" + ("\n".join(lines) or "(none)") + f"\nQueued updates: {count}"
+        text += "\nOpen sub-workstreams:\n" + ("\n".join(lines) or "(none)" if current else "\n".join(
+            [*lines, f"The list may miss the latest changes. Check it with {command(bridge, 'substreams', key)}"]))
+        text += f"\nQueued updates: {count}"
     return text
 
 
@@ -790,12 +792,15 @@ def duties(bridge, key):
 
 
 def offer(bridge, key, refresh=False, *, metadata=None):
-    """Whether this workstream may start sub-workstreams. Cached, so a prompt never has to run bd."""
+    """Whether this workstream may start sub-workstreams. Cached, so a prompt never has to run git. Without the
+    workstream's metadata the answer stays as it was."""
     with bridge.database() as db:
         cached = manager_store.setting(db, "substream_offer:" + key)
     if cached is not None and not refresh:
         return cached == "1"
-    meta = metadata if metadata is not None else issue(bridge, key).get("metadata") or {}
+    meta = metadata if metadata is not None else beads.known_metadata(bridge, key)
+    if meta is None:
+        return cached == "1"
     root = meta.get("worktreeRoot")
     allowed = bool(root and meta.get("worktreeBranch") and not meta.get("parentStream")
                    and links.repository(root, "origin"))

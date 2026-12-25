@@ -561,6 +561,7 @@ def terminal_issue(key, allow_closed=False, *, created=None):
     with database() as db:
         register_original(db, issue)
         provider = registered_provider(db, key, parent, allow_closed)
+        beads.remember_metadata(db, parent, issue["metadata"])
         if created is not None:
             # The first session can start before the sidebar has ever listed this workstream.
             manager_store.set_setting(db, "project:" + parent, manager_store.project_key(issue["metadata"]))
@@ -951,23 +952,25 @@ The user owns completion of the parent. Simple questions can be answered directl
 In these examples, replace bd with the command prefix above."""
     with database() as db:
         guide += workstream_review.guide(db, key)
+    # Nothing here asks bd, which can take many seconds: the agent waits for its context.
     if event == "SessionStart" and metadata is None:
-        try:
-            metadata = json.loads(bd("show", key, "--json"))[0].get("metadata") or {}
-        except (ValueError, IndexError) as error:
-            trace.record(f"worktree guide failed type={type(error).__name__}")
-            metadata = {}
+        metadata = beads.known_metadata(sys.modules[__name__], key)
     guide += substreams.guide(sys.modules[__name__], key, event == "SessionStart", metadata=metadata)
     blockers = []
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
-        children = [] if new_stream else beads.children(sys.modules[__name__], key)
-        current = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"]
-        guide += "\nOpen child tasks at session start:\n" + ("\n".join(current[:40]) or "(none)")
-        guide += worktree_setup.guide(metadata)
+        issues, current = ([], True) if new_stream else beads.known(sys.modules[__name__])
+        children = [i for i in issues or [] if i.get("parent") == key]
+        lines = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"][:40]
+        if issues is None:
+            lines = [f"Meridian has no saved list of the child tasks. Run bd children {key} --json to see them."]
+        elif not current:
+            lines.append(f"The list may miss the latest changes. Check it with bd children {key} --json")
+        guide += "\nOpen child tasks at session start:\n" + ("\n".join(lines) or "(none)")
+        guide += worktree_setup.guide(metadata or {})
         if shutil.which("meridian-graph") or code_graph.find_helper():
             guide += "\n" + CODE_GRAPH_GUIDE
-        blockers = blocked_children(children, children)
+        blockers = blocked_children(children, children) if current else []  # Else a statement about old statuses.
     with database() as db:
         if db.execute("SELECT 1 FROM linear_primary WHERE stream=?", (key,)).fetchone():
             command = shlex.join([sys.executable, str(Path(__file__).resolve()), "linear-context", key])

@@ -82,6 +82,8 @@ class Case(unittest.TestCase):
         self.addCleanup(patch.stopall)
         self.stream = streams.create_stream("Task", str(self.checkout), "", "claude", brief="Fix the bug.")
         self.meta = self.beads.get(self.stream)["metadata"]
+        with streams.database() as db:
+            streams.beads.remember_metadata(db, self.stream, self.meta)  # As its launch does.
         self.work = Path(self.meta["worktreeRoot"])
 
     def bridge(self, *args):

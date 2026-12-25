@@ -169,6 +169,9 @@ Pull request 3:
 - [ ] The core asks Python for every answer that Rust does not have, and not only when the project has a scoped rule: `substreams.guard` (merges, pushes and bases of a workstream with a parent or sub-workstreams), one-off approvals (`manager_store.approved`), `AskUserQuestion` and `ExitPlanMode`, `PermissionRequest` and `PermissionDenied`, `Stop`, `SessionStart`, `UserPromptSubmit`, and the planned reminder at `PostToolUse`. Links and pipelines run in Python after the hook has been answered.
 - [ ] When Python answers instead of a silent core, its event carries the hook's id, so that the spooled one is not applied again.
 - [ ] A switch in both directions while hooks are writing loses and repeats nothing.
+- [x] A hook program that is missing, half written or broken holds the tool call: the command in `settings()` ends with status 2, the only one that Claude Code takes as a refusal. `scripts/probes/hook_gate_live.py` checks it with the real CLI.
+- [x] When an event gives its state by itself (`owner::tells`), the core stores both in one transaction before it leaves the event to Python, whose checkpoint and context can take seconds. Python's repetition of that state then changes nothing; what it decides otherwise still does.
+- [x] The agent's context, the prompt's checkpoint and the Manager's note of a prompt ask no bd. They read the list that the app saved (`beads.known`), with a line that says so when it is old or missing, and the metadata that the launch kept (`beads.known_metadata`).
 
 ### Task 7: The app reads from the core
 
