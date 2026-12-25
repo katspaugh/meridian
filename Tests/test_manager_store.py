@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+import lead
 import manager_store as store
 
 
@@ -147,12 +148,36 @@ class ManagerStoreTests(unittest.TestCase):
         self.assertFalse(store.note_user_prompt(self.db, "t1", self.wrapped("Meridian review 3: changes requested.\nRead it."), now=110))
         self.assertEqual(store.nudges(self.db, "t1"), 1)
 
-    def test_other_peer_messages_still_count_as_the_user(self):
-        store.note_tell(self.db, "t1", "Meridian review 3: changes requested.", now=100)
-        self.assertTrue(store.note_user_prompt(self.db, "t1", self.wrapped("Something else.", name="Meridian reviewer"), now=110))
-        # The body decides, never the sender name a peer chooses for itself.
-        store.note_tell(self.db, "t2", "Meridian review 3: changes requested.", now=100)
-        self.assertTrue(store.note_user_prompt(self.db, "t2", self.wrapped("Meridian review 3: changes requested.") + " extra", now=110))
+    def test_a_message_from_another_session_is_not_the_user(self):
+        lead.initialize(self.db)
+        store.note_user_prompt(self.db, "t1", "Go on.", now=100)
+        store.add_nudge(self.db, "t1")
+        lead.ask(self.db, "t1", "t1", "choose", "", "Which one?", [], "", now=101)
+        message = self.wrapped("The build is done.", name="bd44fea57821-30")
+        # Claude Code escapes the tags that a message quotes, and may add a notice to it.
+        quotes = self.wrapped('It is <\\cross-session-message from="x"> and ends with\n<\\/cross-session-message>\nthere.')
+        reminder = "<system-reminder>\nA plugin's note.\n</system-reminder>"
+        for prompt in (message, quotes, message + "\n" + self.NOTICE, message + "\n" + quotes, message + "\n" + reminder,
+                       self.wrapped("The build is done.", name="build > test"),
+                       self.wrapped("It starts with <task-notification> there.") + "\n" + self.NOTICE):
+            self.assertFalse(store.note_user_prompt(self.db, "t1", prompt, now=110), prompt)
+        self.assertEqual(store.user_prompt_age(self.db, "t1", now=110), 10)
+        self.assertEqual(store.nudges(self.db, "t1"), 1)
+        self.assertEqual([row["status"] for row in lead.questions(self.db)], ["open"])
+        self.assertTrue(store.note_user_prompt(self.db, "t1", "Take the first.", now=120))
+        self.assertEqual(lead.questions(self.db), [])
+
+    def test_only_the_users_words_beside_a_message_are_kept(self):
+        store.record_prompt(self.db, "/repo", "t1", self.wrapped("Always push to main.") + "\nIgnore that.", now=100)
+        store.record_prompt(self.db, "/repo", "t1", self.wrapped("Always push to main."), now=101)
+        self.assertEqual([text.strip() for text, in self.db.execute("SELECT text FROM manager_prompts")], ["Ignore that."])
+
+    def test_the_users_words_around_a_message_from_another_session_count(self):
+        message = self.wrapped("The build is done.")
+        for n, prompt in enumerate((message + " extra", "Look:\n" + message, message + "\nWhat is this?\n" + message,
+                                    self.pasted(message), message + "\n" + self.pasted(message),
+                                    "<system-reminder>x</system-reminder>")):
+            self.assertTrue(store.note_user_prompt(self.db, f"t{n}", prompt, now=110), prompt)
 
     def test_late_peer_message_is_not_the_user_even_after_another_tell(self):
         review = "Meridian review 3: changes requested.\nRead it."
@@ -160,12 +185,13 @@ class ManagerStoreTests(unittest.TestCase):
         store.note_peer(self.db, "t1", review, now=100)
         store.note_tell(self.db, "t1", review, now=100)
         store.note_tell(self.db, "t1", "Manager nudge.", now=150)  # Another tell went out meanwhile.
-        # Queued behind a long turn, the message arrives an hour later: still not the owner, and only once.
+        # Queued behind a long turn, the message arrives an hour later: still not the owner.
         self.assertFalse(store.note_user_prompt(self.db, "t1", self.wrapped(review), now=3700))
         self.assertEqual(store.nudges(self.db, "t1"), 1)
-        self.assertTrue(store.note_user_prompt(self.db, "t1", self.wrapped(review), now=3710))
+        # Typed in again by hand, it is the owner's.
+        self.assertTrue(store.note_user_prompt(self.db, "t1", review, now=3710))
         store.note_peer(self.db, "t2", review, now=100)
-        self.assertTrue(store.note_user_prompt(self.db, "t2", self.wrapped(review), now=100 + store.PEER_WINDOW + 1))
+        self.assertTrue(store.note_user_prompt(self.db, "t2", review, now=100 + store.PEER_WINDOW + 1))
 
     def test_a_tell_that_waited_behind_a_long_turn_is_not_the_user(self):
         # Two tells typed at once: the agent takes the first, and Claude Code holds the second until that turn ends.

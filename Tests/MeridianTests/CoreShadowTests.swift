@@ -11,7 +11,9 @@ import Testing
     var stopped = false
     init(_ lives: [Double]) { self.lives = lives }
 
-    lazy var shadow = CoreShadow(run: { [unowned self] in
+    /// Holds these runs until its task ends: after `stop` the task still asks for the time and sleeps once, which can be
+    /// after the test has returned.
+    func shadow() -> CoreShadow { CoreShadow(run: { [self] in
         starts.append(now)
         guard !lives.isEmpty else {
             try? await Task.sleep(for: .seconds(600))
@@ -19,9 +21,9 @@ import Testing
             return
         }
         now += lives.removeFirst()
-    }, clock: { [unowned self] in Date(timeIntervalSince1970: now) }, sleep: { [unowned self] seconds in
+    }, clock: { [self] in Date(timeIntervalSince1970: now) }, sleep: { [self] seconds in
         await MainActor.run { now += seconds }
-    })
+    }) }
 
     func wait(until done: () -> Bool) async {
         for _ in 0..<2000 where !done() { try? await Task.sleep(for: .milliseconds(5)) }
@@ -30,12 +32,12 @@ import Testing
 
 @MainActor @Test func theShadowStartsAgainAtMostOnceAMinute() async {
     // Missing, ended after ten seconds, and ended after an hour.
-    let runs = Runs([0, 10, 3600])
-    runs.shadow.start()
-    runs.shadow.start()
+    let runs = Runs([0, 10, 3600]), shadow = runs.shadow()
+    shadow.start()
+    shadow.start()
     await runs.wait { runs.starts.count == 4 }
     #expect(runs.starts == [0, 60, 120, 3720].map { 1_000_000 + $0 })
-    runs.shadow.stop()
+    shadow.stop()
     await runs.wait { runs.stopped }
     #expect(runs.stopped)
     #expect(runs.starts.count == 4)
