@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 
+import activity_writes
 from generated_states import State
 
 
@@ -12,24 +13,6 @@ def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS agents
                (stream TEXT, session TEXT, agent TEXT, role TEXT, state TEXT, path TEXT, result TEXT,
                 PRIMARY KEY(stream,session,agent))""")
-
-
-def record(db, key, sid, event):
-    agent = event.get('agent_id')
-    if not agent:
-        return
-    name = event['hook_event_name']
-    states = {'SubagentStart': State.WORKING, 'SubagentStop': State.FINISHED, 'PermissionRequest': State.NEEDS_YOU,
-              'PreToolUse': State.NEEDS_YOU, 'PostToolUse': State.WORKING, 'PostToolUseFailure': State.WORKING}
-    if name not in states:
-        return
-    db.execute(f"""INSERT INTO agents VALUES (?,?,?,?,?,?,?) ON CONFLICT(stream,session,agent)
-        DO UPDATE SET role=coalesce(excluded.role,agents.role),
-        state=CASE WHEN agents.state='{State.FINISHED}' AND excluded.state!='{State.FINISHED}' AND ?!='SubagentStart'
-                   THEN agents.state ELSE excluded.state END,
-        path=coalesce(excluded.path,agents.path),result=coalesce(excluded.result,agents.result)""",
-        (key,sid,agent,event.get('agent_type'),states[name],event.get('agent_transcript_path'),
-         event.get('last_assistant_message'),name))
 
 
 class Index:
@@ -80,9 +63,7 @@ def discover(db, key, sid, transcript, live, index=None):
     stored = (index.sessions.get(key, {}) if index else
               dict(db.execute('SELECT session,transcript FROM agent_sessions WHERE stream=? ORDER BY session', (key,))))
     if transcript and stored.get(sid) != transcript:
-        db.execute('INSERT OR IGNORE INTO agent_sessions VALUES (?,?,?)',(key,sid,transcript))
-        db.execute('UPDATE agent_sessions SET transcript=? WHERE stream=? AND session=? AND transcript!=?',
-                   (transcript,key,sid,transcript))
+        activity_writes.agent_session(db, key, sid, transcript)
         stored = dict(db.execute('SELECT session,transcript FROM agent_sessions WHERE stream=? ORDER BY session',
                                  (key,)))
         if index:

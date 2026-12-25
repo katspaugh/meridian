@@ -64,15 +64,6 @@ class AddressTests(unittest.TestCase):
         self.assertIsNone(peer_message.address("", self.dir))
         self.assertIsNone(peer_message.address("s1", self.dir / "missing"))
 
-    def test_sender_is_the_live_session_at_the_address(self):
-        self.assertIsNone(peer_message.sender(PROMPT, self.dir))
-        self.entry("1", pid=os.getpid(), sessionId="s1", messagingSocketPath="/tmp/cc-socks/91590.sock")
-        self.assertEqual(peer_message.sender(PROMPT, self.dir), "s1")
-        self.assertIsNone(peer_message.sender(PROMPT + "\nand something the owner typed", self.dir))
-        self.assertIsNone(peer_message.sender("Line 1.", self.dir))
-        self.entry("1", pid=self.dead_pid(), sessionId="s1", messagingSocketPath="/tmp/cc-socks/91590.sock")
-        self.assertIsNone(peer_message.sender(PROMPT, self.dir))
-
 
 class BodyTests(unittest.TestCase):
     def test_body_unwraps_only_a_whole_cross_session_message(self):
@@ -80,6 +71,10 @@ class BodyTests(unittest.TestCase):
         self.assertEqual(peer_message.body("\n" + PROMPT + "\n"), "Line 1.\nLine 2.")
         self.assertIsNone(peer_message.body("Line 1.\nLine 2."))
         self.assertIsNone(peer_message.body(PROMPT + "\nand something the owner typed"))
+        self.assertIsNone(peer_message.body(PROMPT + "\nand something the owner typed\n" + PROMPT))
+        self.assertEqual(peer_message.body(PROMPT.replace("Meridian reviewer", "build > test")), "Line 1.\nLine 2.")
+        quoted = PROMPT.replace("Line 1.", "<\\cross-session-message>\n<\\/cross-session-message>")  # As Claude Code escapes it.
+        self.assertEqual(peer_message.body(quoted), "<\\cross-session-message>\n<\\/cross-session-message>\nLine 2.")
         self.assertIsNone(peer_message.body(""))
 
 

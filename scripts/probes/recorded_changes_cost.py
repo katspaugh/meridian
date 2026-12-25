@@ -84,7 +84,9 @@ def worker(sources):
 
         def vanish():
             rows = [(key, "s", None) for key, in gone]
-            if hasattr(event_log, "change"):
+            if hasattr(streams, "activity_writes"):
+                streams.activity_writes.vanished(db, rows, streams.still_gone, bridge=streams)
+            elif hasattr(event_log, "change"):
                 with event_log.change(streams, "vanished", *(key for key, in gone), db=db):
                     streams.mark_vanished(db, rows)
             else:

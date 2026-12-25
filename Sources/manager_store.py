@@ -234,28 +234,34 @@ def _take_peer(db, terminal, text, now):
     return False
 
 
-def from_agent(db, terminal, session):
-    """Whether this is the session of an agent in another of Meridian's terminals."""
-    try:
-        return bool(session) and db.execute("SELECT 1 FROM activity WHERE session=? AND id!=?",
-                                            (session, terminal)).fetchone() is not None
-    except sqlite3.OperationalError:
-        return False  # A store without terminals.
-
-
 # Claude Code wraps a long message typed into its terminal like this, and escapes these tags inside it.
 PASTED = re.compile(r'<pasted_content id="([^"]+)">\n(.*?)\n</pasted_content id="\1">', re.S)
 NOTICE = r"<task-notification>.*?</task-notification>"
 REMINDER = r"<system-reminder>.*?</system-reminder>"
 
 
+def _without(block, text):
+    """The text without what matches block. What a paste quotes stays."""
+    return re.sub(PASTED.pattern + "|" + block, lambda found: found[0] if found[1] else "", text, flags=re.S)
+
+
 def own_words(prompt):
     """A prompt without the background-task notices that Claude Code submits as prompts, and without the reminders
     that plugins add to those. What a paste quotes stays, and any other prompt is returned as it is."""
-    def without(block, text):
-        return re.sub(PASTED.pattern + "|" + block, lambda found: found[0] if found[1] else "", text, flags=re.S)
-    rest = without(NOTICE, prompt or "")
-    return prompt if rest == (prompt or "") else without(REMINDER, rest).strip()
+    rest = _without(NOTICE, prompt or "")
+    return prompt if rest == (prompt or "") else _without(REMINDER, rest).strip()
+
+
+def without_messages(prompt):
+    """A prompt without the messages from other Claude sessions, whoever sent them. Taken out before the notices: a
+    message may quote the start of one."""
+    return _without(peer_message.WRAPPED.pattern, prompt or "")
+
+
+def only_from_sessions(prompt):
+    """Whether a prompt holds messages from other Claude sessions and nothing that was typed."""
+    rest = without_messages(prompt)
+    return rest != (prompt or "") and not _without(REMINDER, _without(NOTICE, rest)).strip()
 
 
 def _from_meridian(db, terminal, prompt, now):
@@ -270,8 +276,6 @@ def _sent(db, terminal, prompt, now):
     carried = peer_message.body(prompt)
     if _take_peer(db, terminal, (prompt or "") if carried is None else carried, now):
         return True  # A message Meridian sent, however late it arrived.
-    if carried is not None and from_agent(db, terminal, peer_message.sender(prompt)):
-        return True  # Such as a parent's agent that writes to its sub-workstream's directly.
     row = db.execute("SELECT tell_text, tell_time, user_prompt_time FROM manager_terminals WHERE terminal=?",
                      (terminal,)).fetchone()
     # A peer message carrying a tell arrives wrapped; only its body is compared, never the sender name.
@@ -288,6 +292,8 @@ def record_user_prompt_time(db, terminal, prompt, now=None):
         return False  # Only a notice that a background task ended.
     # As it came first: what Meridian sends may itself quote a notice.
     if _from_meridian(db, terminal, prompt, now) or words != prompt and _from_meridian(db, terminal, words, now):
+        return False
+    if only_from_sessions(prompt):
         return False
     terminal_row(db, terminal)
     newer = db.execute("UPDATE manager_terminals SET user_prompt_time=? WHERE terminal=? AND (user_prompt_time IS NULL OR user_prompt_time<?)",
@@ -431,7 +437,7 @@ def messages(db, hidden=False):
 
 
 def record_prompt(db, project, terminal, prompt, now=None):
-    prompt = own_words(prompt) if isinstance(prompt, str) else ""
+    prompt = own_words(without_messages(prompt)) if isinstance(prompt, str) else ""
     if not project or not prompt.strip():
         return
     db.execute('INSERT INTO manager_prompts (project,terminal,time,text) VALUES (?,?,?,?)',

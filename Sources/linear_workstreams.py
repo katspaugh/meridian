@@ -14,8 +14,8 @@ from urllib.request import HTTPRedirectHandler, build_opener, Request
 
 from generated_states import State
 import beads
+import activity_writes
 import effects
-import event_log
 import manager_store
 import worktree_setup
 
@@ -205,9 +205,19 @@ def posted(db):
 def remember_stopped_question(db, terminal, session, detail):
     # A Stop hook leaves an idle prompt, whereas a permission or tool hook can
     # leave a native dialog. Both are displayed as "Needs you" in the dashboard.
+    # A conversation waits on one question: a late reply to an earlier one must not settle this one.
+    db.execute("DELETE FROM linear_stopped_questions WHERE session=?", (session,))
     db.execute("""INSERT OR REPLACE INTO linear_stopped_questions
                   SELECT id,?,? FROM manager_asks WHERE terminal=? AND status='open'
                   ORDER BY id DESC LIMIT 1""", (session, detail, terminal))
+
+
+def answered_meanwhile(bridge, db, terminal, session):
+    """A reply saved after remember_stopped_question, but before the terminal showed the question, found nothing to
+    clear there. One of the two, this or `deliver`, sees both."""
+    for ask, in db.execute("""SELECT q.ask FROM linear_stopped_questions s JOIN linear_questions q ON q.ask=s.ask
+                              WHERE s.session=? AND q.reply IS NOT NULL""", (session,)).fetchall():
+        activity_writes.linear_reply(db, terminal, ask, bridge=bridge)
 
 
 def poll_reply(bridge, db, api, stream, ask):
@@ -225,7 +235,8 @@ def poll_reply(bridge, db, api, stream, ask):
     if not asked:
         return
     terminal, summary = asked
-    with event_log.change(bridge, "linear-reply", terminal, db=db):
+    # The reply first, whole. The terminal's row follows in `deliver`, which runs again until the reply is handed over.
+    with db:
         # Recheck after the HTTP request. A local dismissal or another poll may have won.
         updated = db.execute("""UPDATE linear_questions SET reply=? WHERE ask=? AND reply IS NULL
                                 AND EXISTS(SELECT 1 FROM manager_asks WHERE id=? AND status='open')""",
@@ -234,10 +245,6 @@ def poll_reply(bridge, db, api, stream, ask):
             manager_store.record_event(db, stream, terminal, "linear", "reply", summary, {"message": reply})
             # The reply is available to the agent and inspector, including after a restart.
             manager_store.resolve_asks(db, ask_id=int(ask))
-            db.execute(f"""UPDATE activity SET state='{State.REVIEW}',detail='Linear reply received.'
-                          WHERE id=? AND state='{State.NEEDS_YOU}' AND EXISTS (
-                          SELECT 1 FROM linear_stopped_questions WHERE ask=?
-                          AND session=activity.session AND detail=activity.detail)""", (terminal, ask))
             session = db.execute("SELECT session FROM activity WHERE id=?", (terminal,)).fetchone()
             if session and session[0]:
                 db.execute("UPDATE linear_questions SET received=?,session=?,pending=1 WHERE ask=?",
@@ -257,6 +264,9 @@ def deliver(bridge, db, stream, ask):
     if session != expected or (prompted and prompted > received):
         db.execute("UPDATE linear_questions SET pending=0 WHERE ask=?", (ask,))
         return
+    if state == State.NEEDS_YOU:
+        activity_writes.linear_reply(db, terminal, ask, bridge=bridge)
+        state, = db.execute("SELECT state FROM activity WHERE id=?", (terminal,)).fetchone()
     if state not in bridge.manager.TELLABLE or manager_store.paused(db, "scout") or terminal == manager_store.setting(db, "focus"):
         return
     if not db.execute("UPDATE linear_questions SET pending=0 WHERE ask=? AND pending=1", (ask,)).rowcount:

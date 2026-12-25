@@ -11,11 +11,11 @@ import unicodedata
 import uuid
 
 import activity_schema
+import activity_writes
 import agent_navigation
 import bot_profiles
 import effects
-import event_log
-from generated_states import PullAttention, Reason, ReviewStatus, State
+from generated_states import PullAttention, ReviewStatus, State
 import lead
 import manager_brain as brain
 import manager_store as store
@@ -209,7 +209,7 @@ def review(bridge, key, sid, event):
             return status(Outcome(permission({"behavior": "allow"}), State.WORKING, APPROVED), subagent)
         after_approval(bridge, key, "blocked-again", tool, stream)
         return Outcome(RETRY, None, None)
-    with transaction(bridge) as db, event_log.change(bridge, "manager", key, db=db):
+    with transaction(bridge) as db:
         # The boss chose to have the manager review permission prompts only in auto mode.
         if trigger == "permission" and event.get("permission_mode") != "auto":
             return NOTHING
@@ -219,10 +219,7 @@ def review(bridge, key, sid, event):
         if not store.allow_consult(db, key):
             return NOTHING
         if not subagent:
-            line = REVIEWING[trigger].format(tool=tool)
-            if db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?",
-                          (State.WORKING, line, key, sid)).rowcount:
-                activity_schema.remember_reason(db, key, line, Reason.REVIEWING)
+            activity_writes.reviewing(db, key, sid, REVIEWING[trigger].format(tool=tool), bridge=bridge)
     # Only the snapshot is taken under the bridge lock; the consult runs without it.
     with bridge.bridge_lock():
         rows = bridge.streams()

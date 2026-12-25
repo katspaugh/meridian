@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shows that Tests/test_recorded_changes.py notices each recorded change that goes missing.
 
-Usage: scripts/probes/recorded_changes_mutations.py     (about a minute)
+Usage: scripts/probes/recorded_changes_mutations.py     (a few minutes)
 For every use of event_log.change it copies Sources and Tests, puts a plain transaction in that one's place, which
 writes the same rows and commits them, and runs the module. Prints the tests that failed; "missed" fails the probe.
 """
@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PLAIN = '''
 
 @contextlib.contextmanager
-def plain(bridge, source, *keys, db=None):
+def plain(bridge, source, *keys, db=None, apart=False):
     with (bridge.database() if db is None else db) as db:
         yield db
 '''
@@ -45,7 +45,7 @@ def main():
              for number, line in enumerate(path.read_text().splitlines(), 1)
              if "event_log.change(" in line and path.name != "event_log.py"]
     missed = 0
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(2) as pool:
         for (name, line), failed, code in pool.map(run, [(None, 0), *sites]):
             if name is None:
                 print(f"unchanged: {'passes' if not code else 'FAILS ' + ', '.join(failed)}")

@@ -127,10 +127,11 @@ class Entry:
 
 
 @contextlib.contextmanager
-def change(bridge, source, *keys, db=None):
+def change(bridge, source, *keys, db=None, apart=False):
     """A transaction of the writer `source` that may change these terminals' rows without a hook. Yields its
     connection, a new one or `db`, and commits it as `with db` does. Then a line is written for each terminal whose
-    rows differ, unless an Entry around this code is about that terminal: that one's rows hold the change too.
+    rows differ, unless an Entry around this code is about that terminal: that one's rows hold the change too. With
+    `apart` it is written for that terminal as well, because other events find the rows before the Entry ends.
 
     Both sides are read inside the transaction, which has the write lock from its start, so another process's write is
     never in this one's line. Keep slow work out of it. Do not start one inside another: only one has the lock."""
@@ -139,7 +140,7 @@ def change(bridge, source, *keys, db=None):
     outer, entry, started, before, after = _current, _current, time.time(), {}, {}
     if bridge is None or os.environ.get("MERIDIAN_EVENT_LOG") == "0":
         keys = ()
-    while entry is not None:
+    while entry is not None and not apart:
         keys, entry = [key for key in keys if key != entry.key or not entry.on], entry.outer
     if keys:
         _current = None  # What is decided or noted here is not about the event around it.
