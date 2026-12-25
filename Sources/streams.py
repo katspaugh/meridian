@@ -27,6 +27,7 @@ from generated_states import Reason, ReviewStatus, State
 import workstream_log as trace
 import activity_schema
 import beads
+import effects
 import event_log
 import workstream_links as links
 import linear_workstreams as linear
@@ -1626,6 +1627,7 @@ def streams(*, created=None, own=None):
             items = artifacts.setdefault(owners.get(key, key), [])
             if not any(item['url'] == url for item in items):
                 items.append(dict(kind=kind, label=label, url=url))
+    unfinished = effects.shown(ROOT, db)
     children = {}
     for issue in issues:
         if issue.get("parent"):
@@ -1691,7 +1693,7 @@ def streams(*, created=None, own=None):
                          builtAs=issue["metadata"].get("builtAs"),
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),
                          parentStream=meta.get("parentStream"), epicBranch=meta.get("epicBranch"),
-                         queuedUpdates=0, codeGraph=code_graph.cached_status(ROOT, meta)))
+                         queuedUpdates=0, unfinished=unfinished.get(key, []), codeGraph=code_graph.cached_status(ROOT, meta)))
     substreams.annotate(db, rows)
     return rows
 
@@ -2342,6 +2344,11 @@ def main(action, *args):
     if action == "substream-close":
         parent, stream, reason = args
         substreams.close(sys.modules[__name__], parent, stream, reason)
+        return
+    if action == "effect-dismiss":
+        if not called_by_app():
+            raise ValueError("Only the owner dismisses an unfinished action, from the Meridian app.")
+        effects.dismiss(ROOT, *args)
         return
     if action == "substream-tick":
         return substreams.tick(sys.modules[__name__])

@@ -17,6 +17,8 @@ ALLOW_PERMISSION = {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
 
 
 class Bridge:
+    PROVIDERS = {"claude": "Claude", "codex": "Codex"}
+
     def __init__(self, root):
         self.ROOT = root
         self.TERMINALS = root / "sockets"

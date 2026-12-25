@@ -273,7 +273,7 @@ class HookEventTests(unittest.TestCase):
         streams.agy_event(self.event("PreInvocation", invocationNum=0))
         streams.agy_event(self.event("Stop", terminationReason="NO_TOOL_CALL"))
         with patch.object(streams, "terminals", return_value={"mx-agy"}), \
-             patch.object(streams.manager.subprocess, "run") as typed:
+             patch.object(streams.manager.subprocess, "run") as typed, patch.object(streams.manager, "effects"):
             with patch.object(streams.agy_session, "trusted", return_value=False):
                 self.assertFalse(streams.manager.tell(streams, "mx-agy", "Hello"))
                 # A session that starts behind the question is not ready either.
@@ -317,7 +317,7 @@ class HookEventTests(unittest.TestCase):
             streams.agy_event(self.event("SessionStart"))
             self.assertEqual(self.activity()[1:3], ("Ready", "Antigravity is ready for a prompt."))
             with patch.object(streams, "terminals", return_value={"mx-agy"}), \
-                 patch.object(streams.manager.subprocess, "run") as typed:
+                 patch.object(streams.manager.subprocess, "run") as typed, patch.object(streams.manager, "effects"):
                 self.assertTrue(streams.manager.tell(streams, "mx-agy", "Hello"))
             self.assertEqual(typed.call_count, 2)
         found.assert_called_once_with(os.getppid())  # Read once, then kept.

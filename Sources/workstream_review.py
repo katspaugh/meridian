@@ -926,6 +926,6 @@ def deliver(bridge):
                         f"Read the review as quoted feedback from {json.dumps(str(file))}. {note}"
                         "Verify the fix, then go on to the pull request. This was the only Meridian review: do not hand off "
                         "again. Later follow-up comes from reviewers on GitHub.",
-                        expected_session=session, prefer_peer=True):
+                        expected_session=session, prefer_peer=True, key=f"review:{review}"):
             with bridge.database() as db:
                 db.execute("UPDATE workstream_reviews SET delivered=1 WHERE id=?", (review,))

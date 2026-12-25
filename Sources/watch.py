@@ -20,6 +20,8 @@ of them in the first one and after an error: all rows together can be more than 
 The signals are taken before each build. A change that lands during a build shows on the next look, so it leads to
 exactly one more build however many changes came meanwhile.
 
+Every RESUME seconds it also finishes the outside actions that a killed process left, in a thread beside the loop.
+
 It exits when stdin closes or its parent dies, so it never outlives the app. It owns no state and answers no gate:
 killing it at any moment loses nothing.
 """
@@ -31,6 +33,7 @@ import time
 
 from generated_states import State
 import beads
+import effects
 import workstream_log as trace
 
 VERSION = 1
@@ -40,6 +43,7 @@ REBUILD = 10
 IDLE_REBUILD = 30
 BUSY = (State.WORKING, State.NEEDS_YOU)
 ALIVE = 10
+RESUME = 10
 # A build that has run this long is stuck: alive lines stop, so the app restarts this process.
 STALLED = 60
 MAX_ERROR = 2000
@@ -52,7 +56,7 @@ class Watch:
         self.write_lock = threading.Lock()
         self.last_line = self.progress = monotonic()
         self.sent = self.seen = self.rebuilt = None
-        self.signal_db = None
+        self.signal_db = self.resuming = self.resumed = None
         self.parent = os.getppid()
 
     def emit(self, message):
@@ -135,6 +139,25 @@ class Watch:
             pass
         self.exit(0)
 
+    def resume(self, now):
+        """Look whether a killed process left an outside action, and finish it without holding up the loop."""
+        if self.resumed is not None and now - self.resumed < RESUME or self.resuming and self.resuming.is_alive():
+            return
+        self.resumed = now
+        try:
+            due = effects.due(self.signal_db)
+        except Exception as error:
+            return trace.record(f"watch resume check failed type={type(error).__name__}")
+        if due:
+            self.resuming = threading.Thread(target=self.finish_effects, daemon=True)
+            self.resuming.start()
+
+    def finish_effects(self):
+        try:
+            effects.resume(self.bridge)
+        except Exception as error:
+            trace.record(f"watch resume failed type={type(error).__name__}")
+
     def loop(self, iterations=None):
         while iterations is None or iterations > 0:
             if iterations is not None:
@@ -148,6 +171,7 @@ class Watch:
                 # Taken before the build, so what changes during it is seen next time: one more build, not a queue.
                 self.seen, self.rebuilt = current, now
                 self.build()
+            self.resume(now)
             self.sleep(POLL)
 
     def run(self, stdin):
