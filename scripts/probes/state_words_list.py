@@ -57,12 +57,15 @@ rows = [(error, "API Error: 529 Overloaded", "error"), (permission, "Claude need
         (question, "Claude has a question for you", "question")]
 with streams.database() as db:
     for key, detail, why in rows:
-        if hasattr(streams, "set_state"):
+        if hasattr(streams, "activity_writes"):
+            db.execute("UPDATE activity SET state='Needs you',detail=? WHERE id=?", (detail, key))
+            streams.activity_writes.remember_reason(db, key, detail, why)
+        elif hasattr(streams, "set_state"):
             streams.set_state(db, key, streams.State.NEEDS_YOU, detail, why)
         else:
             db.execute("UPDATE activity SET state='Needs you',detail=? WHERE id=?", (detail, key))
         if why == "error":
-            streams.record_error(db, key, detail)
+            getattr(streams, "activity_writes", streams).record_error(db, key, detail)
 """
 # Each column that stores a word, and the generated family it belongs to.
 COLUMNS = {("activity", "state"): "STATES", ("agents", "state"): "STATES", ("codex_children", "state"): "STATES",

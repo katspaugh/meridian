@@ -17,7 +17,8 @@ import tempfile
 import time
 import uuid
 
-import event_log
+import activity_writes
+from activity_writes import TRUST
 from generated_states import State
 import scoped_rules
 import workstream_log as trace
@@ -34,10 +35,6 @@ ENVIRONMENT = ("MERIDIAN_AGY_PYTHON", "MERIDIAN_AGY_BRIDGE", "MERIDIAN_AGY_LAUNC
 TAIL = 512 * 1024
 # A final reply is read whole, however long, up to this size.
 LONGEST = 64 * 1024 * 1024
-
-
-# agy asks once per folder whether to trust it; until then the terminal shows that prompt, not a prompt box.
-TRUST = "Antigravity asks whether to trust this folder. Answer in its terminal."
 
 
 def settings_file():
@@ -144,35 +141,8 @@ def may_type(db, key):
         folder = process_folder(row[1]) if row[1] else None
         if not folder:
             return True  # Nothing to check against, as before folders were recorded.
-        db.execute("UPDATE agy_terminals SET folder=? WHERE id=? AND folder IS NULL", (folder, key))
+        activity_writes.agy_folder(db, key, folder)
     return trusted(folder)
-
-
-READY = (State.READY, "Antigravity is ready for a prompt.")
-
-
-def show(db, key, state, detail, session=None):
-    """Show a hook's state, or, while agy's trust question is open, keep the question showing and remember the
-    state for when it is answered. `session`, when given, limits the change to that conversation."""
-    if not may_type(db, key):
-        event_log.noted(untrusted=True)
-        db.execute("UPDATE agy_terminals SET parked=? WHERE id=?", (json.dumps([state, str(detail)]), key))
-        db.execute(f"UPDATE activity SET state='{State.NEEDS_YOU}',detail=? WHERE id=?", (TRUST, key))
-    elif session is None:
-        db.execute("UPDATE activity SET state=?,detail=? WHERE id=?", (state, str(detail), key))
-    else:
-        db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?", (state, str(detail), key, session))
-
-
-def unpark(db, key):
-    """The state remembered behind the trust question, cleared; Ready when there is none."""
-    row = db.execute("SELECT parked FROM agy_terminals WHERE id=?", (key,)).fetchone()
-    db.execute("UPDATE agy_terminals SET parked=NULL WHERE id=?", (key,))
-    try:
-        state, detail = json.loads(row[0])
-        return (state, detail) if isinstance(state, str) and isinstance(detail, str) else READY
-    except (TypeError, ValueError):
-        return READY
 
 
 def command(conversation=None, prompt=None):
@@ -377,11 +347,8 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None, *, bridge):
     # Resume only a conversation agy saved; a new terminal or a lost transcript starts afresh.
     conversation = row[0] if row and row[0] and row[1] and Path(row[1]).is_file() else None
     folder = os.getcwd()
-    with event_log.change(bridge, "agy", key, db=db):
-        db.execute("INSERT OR REPLACE INTO agy_terminals (id,launch,pid,turns,folder,started,parked) "
-                   "VALUES (?,?,NULL,0,?,NULL,NULL)", (key, launch, folder))
-        # Text typed into the trust prompt would answer it, so the terminal takes no prompts until it is trusted.
-        show(db, key, *READY)
+    # Text typed into the trust prompt would answer it, so the terminal takes no prompts until it is trusted.
+    activity_writes.agy_started(db, key, launch, folder, trusted(folder), bridge=bridge)
     env = dict(os.environ, MERIDIAN_AGY_PYTHON=bridge_python, MERIDIAN_AGY_BRIDGE=bridge_path, MERIDIAN_AGY_LAUNCH=launch)
     args = command(conversation, None if conversation else prompt)
     log = None
@@ -399,8 +366,7 @@ def run(key, db, bridge_python, bridge_path, prompt=None, logs=None, *, bridge):
     signal.signal(signal.SIGTERM, shutdown)
     trace.record("starting Antigravity CLI")
     agent = subprocess.Popen(args, env=env)
-    db.execute("UPDATE agy_terminals SET pid=? WHERE id=? AND launch=?", (agent.pid, key, launch))
-    db.commit()
+    activity_writes.agy_pid(db, key, launch, agent.pid)
     try:
         offset, seen = 0, None
         while agent.poll() is None:
@@ -426,16 +392,11 @@ def watch(db, key, launch, log, offset, seen, *, bridge):
     if state[:4:3] == (State.NEEDS_YOU, TRUST):
         # A resumed conversation runs no SessionStart hook, so the answer is read from agy's settings.
         if may_type(db, key):
-            # What the hooks reported behind the question: a first turn still working, or one that finished.
-            with event_log.change(bridge, "agy", key, db=db):
-                db.execute(f"UPDATE activity SET state=?,detail=? WHERE id=? AND state='{State.NEEDS_YOU}' AND detail=?",
-                           (*unpark(db, key), key, TRUST))
-        db.commit()
+            activity_writes.agy_answered(db, key, bridge=bridge)
         return offset, seen
     if state[0] in (State.READY, State.REVIEW) and not may_type(db, key):
         # The owner removed the folder from agy's trusted list, or no hook has run since agy started.
-        with event_log.change(bridge, "agy", key, db=db):
-            show(db, key, state[0], state[3])
+        activity_writes.agy_asks(db, key, state[0], state[3], bridge=bridge)
         return offset, seen
     try:
         stamp = os.stat(state[1]).st_mtime_ns if state[1] else None
@@ -454,11 +415,5 @@ def watch(db, key, launch, log, offset, seen, *, bridge):
         interrupt = stamp is not None and stamp != seen and canceled_in_turn(state[1], turn_marker(launch, state[4]))
     if interrupt:
         # Only while the same process is still on the same turn.
-        with event_log.change(bridge, "agy", key, db=db):
-            marked = db.execute(f"UPDATE activity SET state='{State.READY}',detail='Turn interrupted.' WHERE id=? "
-                                f"AND state IN ('{State.WORKING}','{State.NEEDS_YOU}') AND EXISTS "
-                                "(SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?)",
-                                (key, key, launch, state[4]))
-            if marked.rowcount:
-                db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
+        activity_writes.agy_canceled(db, key, launch, state[4], bridge=bridge)
     return offset, stamp

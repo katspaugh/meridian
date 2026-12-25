@@ -19,7 +19,7 @@ import uuid
 from generated_states import Reason, ReviewStatus, State
 import bot_profiles
 import code_graph
-import event_log
+import activity_writes
 import manager
 import manager_store
 import workstream_log as trace
@@ -594,8 +594,9 @@ def run_model(provider, model, packet, rules):
 
 
 def finish(db, key, status, detail):
+    # The verdict first: tick fails a reviewer whose terminal is closed and that has none.
     db.execute("UPDATE workstream_reviewers SET status=?,detail=? WHERE terminal=?", (status, detail, key))
-    db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,))
+    activity_writes.close_terminal(db, key)
 
 
 def verdict(detail):
@@ -733,9 +734,9 @@ def tick(bridge):
             if issue["status"] == "closed":
                 finish(db, key, ReviewStatus.FAILED, "Workstream was completed before review finished.")
                 continue
-            with event_log.change(bridge, "review-terminal", key, db=db):
-                db.execute("INSERT OR IGNORE INTO workstream_terminals VALUES (?,?,?,?)", (key, stream, provider, NAMES[provider]))
-                db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.WORKING}',?,NULL)", (key, NAMES[provider] + " is reviewing."))
+            # The terminal first: without its attempt counted, the next tick starts the reviewer again.
+            activity_writes.open_reviewer(db, key, stream, provider, NAMES[provider], bridge=bridge)
+            with db:
                 db.execute(f"UPDATE workstream_reviewers SET status='{ReviewStatus.REVIEWING}',attempts=attempts+1 WHERE terminal=?", (key,))
             try:
                 bridge.run([bridge.session_host(), "-n", str(bridge.TERMINALS / key), "-r", "winch", sys.executable,

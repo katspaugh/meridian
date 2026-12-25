@@ -176,7 +176,10 @@ class Bench:
                 raise
         finally:
             sys.stdin = stdin
-        line, = self.lines
+        # A line of the Manager's own while it reviewed comes first. Its rows are right by definition.
+        *written, line = self.lines
+        if [item["source"] for item in written] not in ([], ["manager"]):
+            raise SystemExit(f"More than one line: {case}")
         if line.get("failed") != (None if case.get("capture") == "failed" and not attempts else fails):
             raise SystemExit(f"{line.get('failed')} in {case}")
         if outcome:

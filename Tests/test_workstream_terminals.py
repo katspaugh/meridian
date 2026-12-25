@@ -993,7 +993,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         """Record a reason as this version does, for the row's detail or for another one."""
         with streams.database() as db:
             shown = db.execute("SELECT detail FROM activity WHERE id=?", (key,)).fetchone()[0]
-            streams.activity_schema.remember_reason(db, key, shown if detail is None else detail, why)
+            streams.activity_writes.remember_reason(db, key, shown if detail is None else detail, why)
 
     def terminal(self, key):
         return next(t for t in streams.streams()[0]["terminals"] if t["id"] == key)
@@ -1029,8 +1029,8 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         terminal = self.terminal(key)
         self.assertEqual((terminal["failed"], terminal.get("reason")), (False, None))
         with streams.database() as db:
-            self.assertIsNone(streams.reason(db, key, "Which file?"))
-            self.assertEqual(streams.reason(db, key, "Claude stopped with an error."), "error")
+            self.assertIsNone(streams.activity_schema.reason(db, key, "Which file?"))
+            self.assertEqual(streams.activity_schema.reason(db, key, "Claude stopped with an error."), "error")
 
     def test_hooks_write_the_reason_with_the_state(self):
         key = self.register(provider="claude", state="Working", sid="sid")
@@ -1049,7 +1049,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
     def reason_of(self, key):
         with streams.database() as db:
             shown = db.execute("SELECT detail FROM activity WHERE id=?", (key,)).fetchone()[0]
-            return streams.reason(db, key, shown)
+            return streams.activity_schema.reason(db, key, shown)
 
     def test_a_reviewing_reason_holds_the_notification(self):
         notify = dict(hook_event_name="Notification", notification_type="permission_prompt",
@@ -1091,17 +1091,36 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.reason(key, Reason.QUESTION)
         self.assertEqual(self.terminal(key)["state"], "Needs you")
 
-    def test_set_state_writes_the_reason_only_with_its_row(self):
+    def test_opencode_writes_the_reason_only_with_its_row(self):
         key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid="ses")
+        write = streams.activity_writes.opencode_state
         with streams.database() as db:
-            self.assertTrue(streams.set_state(db, key, streams.State.NEEDS_YOU, "Allow ls?", streams.Reason.PERMISSION,
-                                              session="ses"))
-            # A write for another session changes neither the row nor its reason.
-            self.assertFalse(streams.set_state(db, key, streams.State.READY, "Ready", session="old"))
-            self.assertEqual(streams.reason(db, key, "Allow ls?"), "permission")
-            self.assertTrue(streams.set_state(db, key, streams.State.WORKING, "OpenCode is working."))
+            streams.manager_store.set_setting(db, "opencode_launch:" + key, "launch")
+            self.assertTrue(write(db, key, "ses", "launch", streams.State.NEEDS_YOU, "Quota gone.", True))
+            # A write for another session or process changes neither the row nor its reason.
+            self.assertFalse(write(db, key, "old", "launch", streams.State.READY, "Ready", False))
+            self.assertFalse(write(db, key, "ses", "earlier", streams.State.READY, "Ready", False))
+            self.assertEqual(streams.activity_schema.reason(db, key, "Quota gone."), "error")
+            self.assertTrue(write(db, key, "ses", "launch", streams.State.WORKING, "OpenCode is working.", False))
             self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
         self.assertEqual(self.activity(key), ("Working", "OpenCode is working."))
+
+    def test_an_opencode_session_replaced_beside_the_write_keeps_its_reason(self):
+        key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid="ses")
+        writes, runs = streams.activity_writes, streams.activity_writes.opencode_runs
+
+        def replaced(db, *args):
+            found = runs(db, *args)
+            with streams.database() as other:  # Another process opens a new session once this one has looked.
+                other.execute("UPDATE activity SET session='new',state='Needs you',detail='Quota gone.' WHERE id=?", (key,))
+                writes.record_error(other, key, "Quota gone.")
+            return found
+        with streams.database() as db:
+            streams.manager_store.set_setting(db, "opencode_launch:" + key, "launch")
+            with patch.object(writes, "opencode_runs", replaced):
+                written = writes.opencode_state(db, key, "ses", "launch", streams.State.NEEDS_YOU, "Overloaded.", True)
+            self.assertEqual(db.execute("SELECT detail FROM agent_errors WHERE id=?", (key,)).fetchone(), ("Quota gone.",))
+        self.assertEqual((written, self.activity(key), self.reason_of(key)), (False, ("Needs you", "Quota gone."), "error"))
 
     def test_a_stale_failure_leaves_the_current_session_alone(self):
         key = self.register(provider="claude", state="Working", sid="new")
@@ -1113,20 +1132,14 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         with streams.database() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM agent_errors WHERE id=?", (key,)).fetchone()[0], 0)
 
-    def test_set_state_for_a_session_matches_a_row_without_one(self):
-        key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid=None)
-        with streams.database() as db:
-            self.assertTrue(streams.set_state(db, key, streams.State.READY, "Ready", session=None))
-        self.assertEqual(self.activity(key), ("Ready", "Ready"))
-
     def test_reasons_wait_for_the_upgrade(self):
         # An upgrade that waits for the lock leaves the database at version 1, without the table: the text decides.
         key = self.register(provider="claude", state="Needs you", detail="Claude stopped with an error.", sid="sid")
         self.live.add(key)
         with streams.database() as db:
             db.execute("DROP TABLE activity_reasons")
-            streams.record_error(db, key, "Claude stopped with an error.")
-            self.assertIsNone(streams.reason(db, key, "Claude stopped with an error."))
+            streams.activity_writes.record_error(db, key, "Claude stopped with an error.")
+            self.assertIsNone(streams.activity_schema.reason(db, key, "Claude stopped with an error."))
             self.assertEqual(streams.activity_schema.reasons(db), {})
         self.assertTrue(self.terminal(key)["failed"])
 
@@ -1252,11 +1265,11 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         key = self.register(provider='claude')
         self.live.add(key)
         with streams.database() as db:
-            streams.subagents.record(db, key, 'extra-session',
+            streams.activity_writes.subagent(db, key, 'extra-session',
                                      dict(agent_id='child', hook_event_name='SubagentStart'))
         self.assertEqual(len(streams.streams()[0]['agents']), 1)
         with streams.database() as db:
-            streams.subagents.record(db, key, 'extra-session',
+            streams.activity_writes.subagent(db, key, 'extra-session',
                                      dict(agent_id='child', hook_event_name='SubagentStop',
                                           last_assistant_message='Done'))
         self.assertEqual(streams.streams()[0]['agents'], [])
