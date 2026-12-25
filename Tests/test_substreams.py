@@ -813,11 +813,15 @@ class PullTests(PullCase):
                                    headRefOid=git(folder, "rev-parse", "HEAD")))
         self.state.write_text(json.dumps(state))
 
+    def reviewers_installed(self):
+        """On CI neither reviewer's program is installed, and a handoff then ends before anything is checked."""
+        real = streams.workstream_review.shutil.which
+        return patch.object(streams.workstream_review.shutil, "which", side_effect=lambda tool, *args, **kwargs:
+                            "/bin/" + tool if tool in ("claude", "codex") else real(tool, *args, **kwargs))
+
     def hand_off(self, reply=None, current=None):
         """The reply that the sub-workstream's terminal shows after its agent handed off."""
-        real = streams.workstream_review.shutil.which
-        with patch.object(streams.workstream_review.shutil, "which", side_effect=lambda tool, *args, **kwargs:
-                          "/bin/" + tool if tool in ("claude", "codex") else real(tool, *args, **kwargs)):
+        with self.reviewers_installed():
             return streams.workstream_review.capture(streams, self.child, "sid-" + self.child, reply or EventTests.LABELED, current)[1]
 
     def reviews(self):
@@ -850,7 +854,8 @@ class PullTests(PullCase):
     def test_a_handoff_of_the_merged_code_is_refused(self):
         self.merge_first()
         self.assertIn("already merged", self.hand_off())
-        streams.capture_handoff(self.child, "sid-" + self.child, EventTests.LABELED)
+        with self.reviewers_installed():
+            streams.capture_handoff(self.child, "sid-" + self.child, EventTests.LABELED)
         self.assertRegex(self.events()[-1][1], "^Reviewer could not capture.*already merged")  # The parent hears it at once.
         self.assertEqual((self.beads.get(self.child)["status"], self.reviews()), ("closed", []))
 
