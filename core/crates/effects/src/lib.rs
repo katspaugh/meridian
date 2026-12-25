@@ -315,8 +315,9 @@ impl Effects {
             Err(_) => (effect.state.as_str(), None, effect.error),
         };
         self.db.execute(
-            "UPDATE effects SET state = ?2, result = ?3, error = ?4, updated = ?5 WHERE key = ?1",
-            params![key, state, result, error, now()],
+            // Not one that the owner dismissed during the look.
+            "UPDATE effects SET state = ?2, result = ?3, error = ?4, updated = ?5 WHERE key = ?1 AND state = ?6",
+            params![key, state, result, error, now(), effect.state],
         )?;
         (self.step)();
         Ok(())

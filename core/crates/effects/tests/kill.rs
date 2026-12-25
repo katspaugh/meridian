@@ -617,6 +617,30 @@ fn a_pull_request_that_the_owner_reopened_is_not_closed_again() {
 }
 
 #[test]
+fn a_dismissal_during_the_look_outside_stays() {
+    for outside in ["OPEN", "MERGED"] {
+        let world = World::new();
+        let merge = ask(&world, "github-merge");
+        world.command("run", merge.clone(), 0, "refuse").error();
+        let db = Connection::open(world.home().join("activity.sqlite")).unwrap();
+        db.execute("UPDATE effects SET updated = 0", []).unwrap();
+        fs::write(world.folder.join("state"), outside).unwrap();
+        fs::write(world.folder.join("hold"), "").unwrap();
+        let resume = world.start("resume", json!({}), 0, "");
+        let start = Instant::now();
+        while !world.folder.join("looking").exists() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let dismissed = world.command("dismiss", merge, 0, "");
+        assert_eq!(dismissed.ok(), &json!(true));
+        fs::remove_file(world.folder.join("hold")).unwrap();
+        End::of(resume).ok();
+        assert_eq!(world.state().as_deref(), Some("dismissed"), "{outside}");
+    }
+}
+
+#[test]
 fn a_message_is_typed_at_most_once() {
     // The next try may come before `resume` or after it.
     let points = 1..=steps("agent-message", "tell", "");
