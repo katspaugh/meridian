@@ -291,6 +291,9 @@ def main():
                     continue
                 counts[name_] += 1
                 matched[name_, str(expected.get("answer")) if name_ == "matches" else "answered" if "answer" in expected else "refused"] += 1
+                fault = "ASCII and UNICODE flags are incompatible"  # Python told this one without the pattern.
+                if expected == dict(error=fault) and str(found.get("error")).endswith(f": {fault}."):
+                    continue
                 if expected != found and not (expected == dict(error=None) and "error" in found):
                     (fixed if name_ == "matches" and newer_agrees(given, found) else wrong).append((expected, found, name_, given))
     print(f"seed {options.seed}: {sum(counts.values())} cases, {late} left out as too slow in Python, {len(wrong)} differences")
