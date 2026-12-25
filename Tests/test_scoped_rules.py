@@ -527,6 +527,22 @@ class AntigravityTests(agy_fixture.HookEventTests):
         self.edit()
         self.assertTrue(HUGE["text"] in self.invoke(1))
 
+    def test_a_failed_lookup_of_waiting_rules_costs_no_model_call_and_no_rule(self):
+        call = scoped_rules.core_client.call
+
+        def broken(root, group, command, **arguments):
+            if command == "queued":
+                raise ValueError("meridian is missing")
+            return call(root, group, command, **arguments)
+        for number in (1, 0):  # In a turn, and at the start of the next.
+            with self.subTest(number):
+                store.save_rules(streams.ROOT, store.project_key(self.parent["metadata"]), [dict(SWIFT, text=f"Rule {number}.")])
+                self.invoke(0)
+                self.edit()
+                with patch.object(scoped_rules.core_client, "call", side_effect=broken):
+                    self.assertNotIn(f"Rule {number}.", self.invoke(number))
+                self.assertIn(f"Rule {number}.", self.invoke(2))
+
     def test_a_failed_rule_lookup_still_captures_the_handoff(self):
         self.invoke(0)
         with patch.object(agy_fixture.agy_session, "last_reply", return_value=ClaudeHookTests.REPLY), \

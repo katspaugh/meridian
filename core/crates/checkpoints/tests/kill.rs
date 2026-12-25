@@ -1,5 +1,6 @@
-//! A rewind is killed before and after every Git command it runs, and in the middle of replacing the files. Each time
-//! the files are either as they were, or a checkpoint in the list holds them all, and the next rewind works.
+//! A rewind is killed before and after every Git command it runs, in the middle of replacing the files, and when the
+//! files are replaced but not yet recorded as the checkpoint they match. Each time the files are either as they were,
+//! or a checkpoint in the list holds them all, and the next rewind works.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -7,6 +8,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, id};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use serde_json::{Value, json};
@@ -17,6 +20,12 @@ n=$(($(cat "$KILL_FOLDER/count") + 1))
 echo $n > "$KILL_FOLDER/count"
 export KILL_PARENT=$PPID
 [ "$KILL_AT" = "$n before" ] && kill -9 $PPID && exit 1
+if [ "$KILL_AT" = "$n locked" ]; then
+    touch "$KILL_FOLDER/last"
+    while [ ! -e "$KILL_FOLDER/locked" ]; do sleep 0.02; done
+    "$REAL_GIT" "$@" && touch "$KILL_FOLDER/replaced"
+    exit
+fi
 [ "$KILL_AT" = "$n after" ] || exec "$REAL_GIT" "$@"
 "$REAL_GIT" "$@" > /dev/null
 kill -9 $PPID
@@ -168,22 +177,26 @@ impl Case {
         self.call("rewind", rewind(&self.work(), seq))
     }
 
-    /// Rewind to the first checkpoint in a process of its own. Returns how many Git commands it ran, or none when it
-    /// was killed.
-    fn killed(&self, at: &str) -> Option<u32> {
+    /// The program that rewinds to the first checkpoint in a process of its own.
+    fn child(&self, at: &str) -> Command {
         fs::write(self.folder.join("count"), "0").unwrap();
         let mut path = self.folder.join("bin").into_os_string();
         path.push(":");
         path.push(env::var_os("PATH").unwrap());
-        let done = Command::new(env::current_exe().unwrap())
+        let mut child = Command::new(env::current_exe().unwrap());
+        child
             .args(["--exact", "child", "--nocapture"])
             .env("PATH", path)
             .env("REAL_GIT", &self.git)
             .env("TMPDIR", self.folder.join("temp"))
             .env("KILL_FOLDER", &self.folder)
-            .env("KILL_AT", at)
-            .output()
-            .unwrap();
+            .env("KILL_AT", at);
+        child
+    }
+
+    /// Run it. Returns how many Git commands it ran, or none when it was killed.
+    fn killed(&self, at: &str) -> Option<u32> {
+        let done = self.child(at).output().unwrap();
         if done.status.success() {
             return Some(
                 fs::read_to_string(self.folder.join("count"))
@@ -200,6 +213,29 @@ impl Case {
             String::from_utf8_lossy(&done.stderr)
         );
         None
+    }
+
+    /// Kill it while it waits to record where the files are now, which is after its last Git command.
+    fn killed_before_the_position(&self, commands: u32) {
+        let wait = |name: &str| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while !self.folder.join(name).exists() {
+                assert!(Instant::now() < end, "{name}");
+                sleep(Duration::from_millis(20));
+            }
+        };
+        let mut child = self.child(&format!("{commands} locked")).spawn().unwrap();
+        wait("last");
+        let db = rusqlite::Connection::open(self.folder.join("activity.sqlite")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        fs::write(self.folder.join("locked"), "").unwrap();
+        wait("replaced");
+        sleep(Duration::from_millis(300)); // Until it waits for the database, for up to 10 seconds.
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let at = "SELECT kind FROM checkpoints JOIN checkpoint_positions USING(stream,seq)";
+        let kind: String = db.query_row(at, [], |row| row.get(0)).unwrap();
+        assert_eq!(kind, "safety", "the files were recorded as replaced");
     }
 
     fn files(&self) -> Files {
@@ -251,10 +287,10 @@ enum Left {
 }
 
 /// Kill a rewind of a copy of `case`, then use the workstream again.
-fn check(case: &Case, at: &str, good: &[Vec<u8>]) -> Left {
+fn check(case: &Case, at: &str, good: &[Vec<u8>], kill: impl Fn(&Case)) -> Left {
     let case = case.copy();
     let before = case.files();
-    assert_eq!(case.killed(at), None, "{at}");
+    kill(&case);
     let same = case.files() == before;
     let list = case.call("history", json!({"stream": "s"}));
     let safety = list
@@ -296,7 +332,8 @@ fn a_killed_rewind_loses_nothing() {
                 let Some(at) = kills.get(number) else {
                     return left;
                 };
-                left.push((number, check(&case, at, &good)));
+                let kill = |case: &Case| assert_eq!(case.killed(at), None, "{at}");
+                left.push((number, check(&case, at, &good, kill)));
             }
         };
         let threads: Vec<_> = (0..4).map(|_| scope.spawn(work)).collect();
@@ -307,6 +344,9 @@ fn a_killed_rewind_loses_nothing() {
     });
     left.sort_by_key(|(number, _)| *number);
     assert_eq!(left.pop().unwrap().1, Left::Changed, "in the middle");
+    let kill = |case: &Case| case.killed_before_the_position(commands);
+    let last = check(&case, "before the position", &good, kill);
+    assert_eq!(last, Left::Changed, "before the position");
     let count = |kind| left.iter().filter(|(_, left)| *left == kind).count();
     let counts = [Left::Unsaved, Left::Saved, Left::Changed].map(count);
     println!(
