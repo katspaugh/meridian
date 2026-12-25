@@ -226,6 +226,7 @@ GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgre
 READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
                     "Answer from what you can read.")
 GATE_FAILED = "Meridian could not check this tool call against its read-only and Linear key guards, so it waits for you."
+HOOK_FAILED = "Meridian could not check this tool call, so it did not run. Its app may be being replaced: try again in a minute."
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
                   "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
@@ -1293,13 +1294,16 @@ def settings(key, sid, question=False):
     program = ([str(helpers / "meridian")] if helpers and os.access(helpers / "meridian", os.X_OK)
                else [sys.executable, str(Path(__file__).resolve())])
     command = shlex.join([*program, "hook", key, sid, *(["question"] if question else [])])
+    # Claude stops a tool call only on status 2 and lets it pass on any other error, such as the shell's own when the
+    # app is just being replaced. The shell takes an empty file for a script that ends well.
+    held = f"[ -s {shlex.quote(program[0])} ] && {command} || {{ echo {shlex.quote(HOOK_FAILED)} >&2; exit 2; }}"
     hooks = {}
     # Hooks the manager may review wait for its consult.
     timeouts = {"PermissionRequest": 180, "PermissionDenied": 180, "PreToolUse": 180, "Stop": 300}
     for event in ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PermissionDenied", "PreToolUse",
                   "Notification", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure",
                   "SubagentStart", "SubagentStop"):
-        item = {"hooks": [{"type": "command", "command": command}]}
+        item = {"hooks": [{"type": "command", "command": held if event == "PreToolUse" else command}]}
         if event in timeouts:
             item["hooks"][0]["timeout"] = timeouts[event]
         if event == "Notification":

@@ -906,6 +906,36 @@ class ProgramTests(unittest.TestCase):
                 program = self.bundle(name + " app", folder)
                 self.assertEqual(self.permission(self.run_program(bash("make"), program=program)), expected)
 
+    def test_a_binary_that_is_gone_or_broken_holds_the_tool_call(self):
+        """The command of settings(), run as Claude Code runs it, while the app is replaced under a running session.
+        Only status 2 stops a call; what the shell ends with for a missing program lets it pass."""
+        with patch.object(streams, "helper_dir", return_value=self.program.parent):
+            hooks = json.loads(streams.settings("t-1", "sid"))["hooks"]
+
+        def run(name):
+            command, = hooks[name][0]["hooks"]
+            return subprocess.run(["/bin/sh", "-c", command["command"]], input=json.dumps(call("Bash", dict(command="ls"), name)).encode(),
+                                  env=self.env, capture_output=True, timeout=60)
+        self.assertIn(str(self.program), hooks["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(run("PreToolUse").returncode, 0)
+        whole = self.program.read_bytes()
+
+        def broken(content, mode=0o755):
+            self.program.unlink()
+            if content is not None:
+                self.program.write_bytes(content)
+                self.program.chmod(mode)
+        for state, change in (("missing", lambda: broken(None)), ("half", lambda: (self.program.touch(), broken(whole[:len(whole) // 2]))),
+                              ("not executable", lambda: broken(whole, 0o644)), ("empty", lambda: broken(b"")),
+                              ("crashes", lambda: broken(b"#!/bin/sh\nkill -9 $$\n"))):
+            with self.subTest(binary=state):
+                change()
+                held = run("PreToolUse")
+                self.assertEqual(held.returncode, 2)
+                self.assertIn(b"Meridian could not check this tool call", held.stderr)
+                # For these a 2 would refuse the owner's prompt, and keep the agent from ending its turn.
+                self.assertNotIn(2, [run(name).returncode for name in ("UserPromptSubmit", "Stop")])
+
     def test_a_guard_that_fails_leaves_the_call_to_the_owner(self):
         """With the real bridge. Without its tables nobody can say whether this merge is a sub-workstream's."""
         self.assertEqual(self.permission(self.run_program(bash("gh pr merge 5"))), None)
