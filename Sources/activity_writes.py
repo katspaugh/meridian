@@ -308,7 +308,9 @@ def opencode_state(db, key, session, launch, state, detail, failed):
     with db:
         if not opencode_runs(db, key, session, launch):
             return False
-        db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?", (state, str(detail), key, session))
+        if not db.execute("UPDATE activity SET state=?,detail=? WHERE id=? AND session=?",
+                          (state, str(detail), key, session)).rowcount:
+            return False  # Replaced since the look, which does not hold the write lock.
         remember_reason(db, key, detail, None)
         if failed:
             record_error(db, key, detail)

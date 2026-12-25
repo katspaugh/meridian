@@ -1098,6 +1098,23 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
         self.assertEqual(self.activity(key), ("Working", "OpenCode is working."))
 
+    def test_an_opencode_session_replaced_beside_the_write_keeps_its_reason(self):
+        key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid="ses")
+        writes, runs = streams.activity_writes, streams.activity_writes.opencode_runs
+
+        def replaced(db, *args):
+            found = runs(db, *args)
+            with streams.database() as other:  # Another process opens a new session once this one has looked.
+                other.execute("UPDATE activity SET session='new',state='Needs you',detail='Quota gone.' WHERE id=?", (key,))
+                writes.record_error(other, key, "Quota gone.")
+            return found
+        with streams.database() as db:
+            streams.manager_store.set_setting(db, "opencode_launch:" + key, "launch")
+            with patch.object(writes, "opencode_runs", replaced):
+                written = writes.opencode_state(db, key, "ses", "launch", streams.State.NEEDS_YOU, "Overloaded.", True)
+            self.assertEqual(db.execute("SELECT detail FROM agent_errors WHERE id=?", (key,)).fetchone(), ("Quota gone.",))
+        self.assertEqual((written, self.activity(key), self.reason_of(key)), (False, ("Needs you", "Quota gone."), "error"))
+
     def test_a_stale_failure_leaves_the_current_session_alone(self):
         key = self.register(provider="claude", state="Working", sid="new")
         self.run_hook(key, "new", hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
