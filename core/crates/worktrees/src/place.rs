@@ -197,9 +197,12 @@ fn exclude(git: &Git, checkout: &Path, name: &str) -> Result<Option<Line>> {
     }))
 }
 
-/// Delete the clones that `link_shared` recorded. Fails before deleting any if something else took one's place, so that
-/// the caller leaves the worktree alone. Each is first moved out of the worktree.
+/// Delete the clones that `link_shared` recorded. Fails before deleting any if one is not a path of the worktree or
+/// something else took its place, so that the caller leaves the worktree alone. Each is first moved out of the worktree.
 pub fn discard(checkout: &Path, clones: &[(PathBuf, Identity)]) -> Result<()> {
+    for (folder, _) in clones {
+        disk::inside(checkout, folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    }
     let present: Vec<_> = clones
         .iter()
         .filter(|(folder, _)| disk::exists(folder))

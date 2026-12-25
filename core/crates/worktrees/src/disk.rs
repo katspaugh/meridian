@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
 use crate::tests::step;
@@ -125,13 +125,23 @@ pub fn truncate(path: &Path, length: u64) -> io::Result<()> {
     OpenOptions::new().write(true).open(path)?.set_len(length)
 }
 
+/// `folder` relative to the worktree that holds it. Refuses any other, also one spelled with `..`, which would lead out
+/// of the folders that `take` holds open.
+pub fn inside<'a>(checkout: &Path, folder: &'a Path) -> io::Result<&'a Path> {
+    let plain = |path: &&Path| {
+        let mut parts = path.components().peekable();
+        parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
+    };
+    let inner = folder.strip_prefix(checkout).ok().filter(plain);
+    inner.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a folder of the worktree"))
+}
+
 /// Rename a folder of the worktree, failing if a link now leads to it: its parents are held open without following
 /// links, so that replacing one meanwhile cannot lead this elsewhere.
 pub fn take(checkout: &Path, folder: &Path, destination: &Path) -> io::Result<()> {
     step("take", folder)?;
-    let outside = || io::Error::new(io::ErrorKind::InvalidInput, "Not a folder of the worktree");
-    let inner = folder.strip_prefix(checkout).map_err(|_| outside())?;
-    let name = c_text(inner.file_name().ok_or_else(outside)?)?;
+    let inner = inside(checkout, folder)?;
+    let name = c_text(inner.file_name().unwrap_or_default())?;
     let mut held = open_folder(libc::AT_FDCWD, checkout.as_os_str())?;
     for part in inner.parent().into_iter().flatten() {
         held = open_folder(held.as_raw_fd(), part)?;

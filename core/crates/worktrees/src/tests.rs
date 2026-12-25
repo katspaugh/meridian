@@ -10,9 +10,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::base::base;
+use crate::disk;
 use crate::donor::shared_paths;
 use crate::git::Git;
-use crate::place::{Prepared, link_shared, literal};
+use crate::place::{Prepared, discard, link_shared, literal};
+use kill::whole;
 use repos::{Repos, git, write};
 
 type Hook = Box<dyn FnMut(&str, &Path) -> io::Result<()>>;
@@ -219,6 +221,35 @@ fn exclude_patterns_are_literal() {
     assert_eq!(literal("a b  "), "/a b\\ \\ ");
 }
 
+// Discarding
+
+#[test]
+fn a_path_that_leads_out_of_the_worktree_is_refused_before_anything_is_moved() {
+    let repos = Repos::new();
+    repos.folders(&["node_modules"]);
+    let checkout = repos.worktree("HEAD");
+    let good = checkout.join("node_modules");
+    write(&good.join("a.txt"), "clone\n");
+    let (donor, worktree) = (whole(&repos.donor), whole(&checkout));
+    for bad in [
+        checkout.join("../donor/node_modules"),
+        checkout.join("node_modules/../../donor/node_modules"),
+        checkout.join("../donor/missing"),
+        repos.donor.join("node_modules"),
+        checkout.clone(),
+    ] {
+        let at = disk::identity(&bad).unwrap_or(disk::identity(&good).unwrap());
+        let clones = [(good.clone(), disk::identity(&good).unwrap()), (bad, at)];
+        let bad = &clones[1].0;
+        let answer = discard(&checkout, &clones);
+        assert!(donor == whole(&repos.donor), "{bad:?}");
+        assert!(worktree == whole(&checkout), "{bad:?}");
+        assert!(repos::beside(&repos.root).is_empty(), "{bad:?}");
+        let error = answer.unwrap_err().to_string();
+        assert!(error.contains("not a folder of the worktree"), "{error}");
+    }
+}
+
 /// Clones, which need APFS.
 #[cfg(target_os = "macos")]
 mod clones {
@@ -226,8 +257,7 @@ mod clones {
     use std::process::Command;
 
     use super::*;
-    use crate::disk::{self, Identity};
-    use crate::place::discard;
+    use crate::disk::Identity;
 
     /// Cloning fails for this folder of the donor, as it does across volumes.
     fn no_clone_of(name: &'static str) {

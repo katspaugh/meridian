@@ -80,7 +80,7 @@ fn run(root: &Path, last: Option<&str>) -> Vec<String> {
 }
 
 /// Everything that can be told apart about a tree, except Git's own folder.
-fn whole(folder: &Path) -> BTreeMap<PathBuf, String> {
+pub fn whole(folder: &Path) -> BTreeMap<PathBuf, String> {
     let (mut found, mut folders) = (BTreeMap::new(), vec![folder.to_owned()]);
     while let Some(folder) = folders.pop() {
         let at = fs::symlink_metadata(&folder).unwrap();
