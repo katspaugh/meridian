@@ -84,7 +84,7 @@ struct MountedTerminalsTests {
 
     @Test func botsFilterExcludesReviewerAndPausedOnDemandBots() {
         let bots = [
-            SoulBot(id: "manager", name: "Manager", description: "", enabled: true, due: false,
+            SoulBot(id: "manager", name: "Lead", description: "", enabled: true, due: false,
                     hasWorker: true, lastActivity: nil, errors: [], streams: []),
             SoulBot(id: "reviewer", name: "Reviewer", description: "", enabled: true, due: false,
                     hasWorker: true, lastActivity: nil, errors: [], streams: []),
@@ -249,7 +249,7 @@ struct MountedTerminalsTests {
             scoutSocket.close()
         }
 
-        let managerBot = SoulBot(id: "manager", name: "Manager", description: "", enabled: true, due: false,
+        let managerBot = SoulBot(id: "manager", name: "Lead", description: "", enabled: true, due: false,
                                  hasWorker: true, lastActivity: nil, errors: [], streams: [])
         let scoutBot = SoulBot(id: "scout", name: "Scout", description: "", enabled: true, due: false,
                                hasWorker: true, lastActivity: nil, errors: [], streams: [])

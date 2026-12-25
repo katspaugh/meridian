@@ -15,6 +15,7 @@ ISSUE = re.compile(r'\b[A-Z][A-Z0-9]{0,15}-[1-9]\d*\b')
 REPO = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 MUTATIONS = {'create', 'edit', 'merge', 'close', 'reopen', 'ready', 'review', 'comment'}
 PASSED = {'SUCCESS', 'NEUTRAL', 'SKIPPED'}
+REVIEW_REQUESTED = 'Review requested from you'  # The app shows it, and lead.py acts on it.
 
 
 GITHUB_ITEM = re.compile(r'https?://github\.com/([\w.-]+)/([\w.-]+)/(pull|issues)/([1-9]\d*)(?:[/?#].*)?', re.I)
@@ -154,7 +155,7 @@ def pull_details(urls, merges=None):
         requests = pull.get('reviewRequests') or []
         reviewers = {r['login'].casefold() for r in requests if r.get('login')}
         if viewer and viewer in reviewers:
-            row.setdefault('attention', []).insert(0, 'Review requested from you')
+            row.setdefault('attention', []).insert(0, REVIEW_REQUESTED)
         author = (pull.get('author') or {}).get('login', '').casefold()
         authored = bool(viewer and author == viewer)
         if viewer and author:

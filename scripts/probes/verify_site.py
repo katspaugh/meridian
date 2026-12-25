@@ -980,7 +980,7 @@ def main():
             (
                 "merged",
                 "Merged Pull Requests",
-                "Counts pull requests you authored and merged. Manager only surfaces a merge-ready card when CI is green, GitHub reports no conflicts, and the PR head matches the reviewed commit.",
+                "Counts pull requests you authored and merged. Lead only surfaces a merge-ready card when CI is green, GitHub reports no conflicts, and nothing is left unpushed.",
                 [
                     ["Merged (example 30d)", "14 PRs"],
                     ["Final merge authority", "Owner only"],
@@ -1205,14 +1205,14 @@ def main():
             client.screenshot(args.screenshots / "03b-desktop-substreams.png")
 
         # Verify ALL 6/6 Bot spotlight tabs (non-default first, switching back to default manager)
-        # followed by ArrowRight directly from Manager -> Scout
+        # followed by ArrowRight directly from Lead -> Scout
         all_bots = (
             ("scout", "Scout", {"github", "linear"}),
             ("reviewer", "Reviewer", {"handoff"}),
             ("buddy", "Review buddy", {"github"}),
             ("retro", "Retro", {"handoff"}),
             ("custom", "Custom bots", {"github", "linear", "handoff"}),
-            ("manager", "Manager", {"github", "linear", "handoff"}),
+            ("manager", "Lead", {"github", "linear", "handoff"}),
         )
         dom_bot_count = client.eval_js("document.querySelectorAll('.bot-pill').length")
         assert dom_bot_count == len(all_bots), f"DOM .bot-pill count {dom_bot_count} != {len(all_bots)}"
@@ -1251,11 +1251,11 @@ def main():
                 every_handoff_hits += assert_qualified_review_handoff("reviewerBotDesc", bot_state["desc"])
                 verified_review_surfaces.append("reviewerBotDesc")
 
-        # Press ArrowRight directly from Manager (currently active & focused) -> Scout
+        # Press ArrowRight directly from Lead (currently active & focused) -> Scout
         client.press_key("ArrowRight", "ArrowRight", 39)
         time.sleep(0.1)
         assert client.eval_js("document.getElementById('bot-title').textContent.trim()") == "Scout", \
-            "Bot ArrowRight directly from Manager did not advance to Scout"
+            "Bot ArrowRight directly from Lead did not advance to Scout"
         if args.screenshots:
             client.eval_js("document.querySelector('#factory .factory-board').scrollIntoView({block: 'center', behavior: 'instant'})")
             time.sleep(0.25)

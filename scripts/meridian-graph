@@ -1,0 +1,20 @@
+#!/usr/bin/python3
+"""Meridian code graph CLI helper. Delegates to Sources/code_graph.py or Contents/Resources/code_graph.py."""
+from pathlib import Path
+import sys
+
+here = Path(__file__).resolve()
+for candidate in (
+    here.parent.parent / "Resources",
+    here.parent.parent / "Sources",
+    here.parent.parent.parent / "Sources",
+    here.parent.parent.parent.parent / "Sources",
+):
+    if (candidate / "code_graph.py").is_file():
+        sys.path.insert(0, str(candidate))
+        break
+else:
+    sys.exit("meridian-graph: code_graph.py not found. Reinstall Meridian.")
+
+import code_graph
+sys.exit(code_graph.cli(sys.argv[1:]))

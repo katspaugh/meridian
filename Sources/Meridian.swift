@@ -52,6 +52,31 @@ struct WorkstreamLink: Decodable, Identifiable {
     var id: URL { url }
 }
 
+struct CodeGraphStatus: Decodable, Equatable {
+    let state: String
+    let files, symbols, edges: Int?
+    let languages: [String: Int]?
+    let updatedAt: Double?
+
+    var summary: String {
+        if state == "indexing" { return "Indexing…" }
+        let files = files ?? 0, symbols = symbols ?? 0
+        return "\(files) \(files == 1 ? "file" : "files") · \(symbols) \(symbols == 1 ? "symbol" : "symbols")"
+    }
+
+    var tooltip: String {
+        let languages = (languages ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: ", ")
+        let updated = updatedAt.map { "Updated " + Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .shortened) }
+        return [languages, updated ?? "", "Click refresh to rebuild the code graph"].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// The answer of a rebuild is newer than the last snapshot, until a snapshot with a later update arrives.
+    static func latest(_ a: CodeGraphStatus?, _ b: CodeGraphStatus?) -> CodeGraphStatus? {
+        guard let a, let b else { return a ?? b }
+        return (a.updatedAt ?? 0) >= (b.updatedAt ?? 0) ? a : b
+    }
+}
+
 struct Stream: Decodable, Identifiable {
     let terminals: [WorkstreamTerminal]
     let agents: [Subagent]
@@ -82,6 +107,8 @@ struct Stream: Decodable, Identifiable {
     var epicBranch: String? = nil
     /// Sub-workstream updates waiting for this workstream's agent.
     var queuedUpdates = 0
+    /// Cached code graph summary from MERIDIAN_HOME/code-graphs.
+    var codeGraph: CodeGraphStatus? = nil
 
     var sidebarProviders: [String] {
         let providers = Set(terminals.filter { $0.live && $0.provider != "shell" }.map(\.provider))
@@ -95,7 +122,7 @@ extension Stream {
         case primary, linearQuestions, lastUserMessage, reviewHistory, kind, fromQuestion, builtAs
         case terminals, agents, tasks, links, pipeline, documents, provider, session, terminalSocket
         case sourceFolder, worktreeBranch, live, nativeView, id, title, folder, reference, state, detail, created
-        case parentStream, epicBranch, queuedUpdates
+        case parentStream, epicBranch, queuedUpdates, codeGraph
     }
 
     /// A pipeline or document list the app cannot read is dropped, so it never fails the stream or the list.
@@ -131,6 +158,7 @@ extension Stream {
         parentStream = try container.decodeIfPresent(String.self, forKey: .parentStream)
         epicBranch = try container.decodeIfPresent(String.self, forKey: .epicBranch)
         queuedUpdates = try container.decodeIfPresent(Int.self, forKey: .queuedUpdates) ?? 0
+        codeGraph = (try? container.decodeIfPresent(CodeGraphStatus.self, forKey: .codeGraph)) ?? nil
     }
 }
 
@@ -1489,7 +1517,7 @@ struct TerminalCommands: Commands {
             Button("New Question") { newQuestion?() }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(newQuestion == nil)
-            Button("Manager Home Chat") { openManagerChat?() }
+            Button("Lead Home Chat") { openManagerChat?() }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(openManagerChat == nil)
             Button(closeTitle ?? "Close Terminal") { closeTerminal?() }

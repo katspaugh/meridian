@@ -12,7 +12,7 @@ import uuid
 import manager_store
 
 ROLES = {
-    "manager": ("Manager", "Coordinate workstreams, prepare briefings and help agents with decisions."),
+    "manager": ("Lead", "Coordinate workstreams, prepare briefings and help agents with decisions."),
     "scout": ("Scout", "Watch GitHub and Linear for actionable feedback and route it to the right workstream."),
     "reviewer": ("Reviewer", "Review implementation handoffs with Fable and Codex, whichever is installed, in separate workstream terminals."),
     "reviews": ("Review buddy", "Track direct PR review requests and the workstreams carrying out those reviews."),

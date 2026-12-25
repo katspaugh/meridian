@@ -1010,7 +1010,7 @@ class PullTests(PullCase):
             self.assertIsNone(self.guard(self.epic, "gh pr merge 40 --squash"))
 
     def merge_message(self, url, head=""):
-        """A Merge button for the epic PR, as Meridian Manager posts it when its checks pass."""
+        """A Merge button for the epic PR, as Meridian Lead posts it when its checks pass."""
         self.live.add(self.epic)
         self.set_state(self.epic, "Ready")
         with streams.database() as db:
@@ -1128,7 +1128,7 @@ class RowTests(EventCase):
             substreams.queue(db, self.epic, self.child, "stopped", "Another.")
         rows = self.rows()
         self.assertEqual(rows[self.epic]["queuedUpdates"], 2)
-        self.assertEqual(rows[self.epic]["detail"], "2 updates for the manager")
+        self.assertEqual(rows[self.epic]["detail"], "2 updates for the parent")
 
     def test_managed_folds_children_and_links(self):
         with streams.database() as db:

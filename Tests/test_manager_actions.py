@@ -88,6 +88,10 @@ class Fixture(unittest.TestCase):
         config = patch.object(manager.brain, "config", return_value={"watch_comments": False})
         config.start()
         self.addCleanup(config.stop)
+        # subprocess.run is stood in for above, so a follow-up's git look at the folder is too.
+        head = patch.object(manager.lead, "_head", return_value="")
+        self.head = head.start()
+        self.addCleanup(head.stop)
         for p in patches:
             self.addCleanup(p.stop)
 
@@ -503,11 +507,13 @@ class SweepTests(Fixture):
         manager.sweep(self.bridge)
         self.assertEqual(self.bridge.launched, ["t3"])
         self.run.assert_not_called()
-        self.assertEqual(self.events(), [("w2", "t3", "sweep", "restart", "Kept things moving.", {"message": ""})])
+        # The second question of a kind on w2 waits for the first.
+        self.assertEqual(self.events(), [("w2", "", "lead", "waiting", "Merge order?", {"question": 2}),
+                                         ("w2", "t3", "sweep", "restart", "Kept things moving.", {"message": ""})])
         self.assertEqual(self.query("SELECT stream,terminal,summary,options,recommendation FROM manager_asks "
                                     "WHERE status='open' ORDER BY id"),
                          [("w1", "c1", "Ship to production?", '["Ship", "Wait"]', "Wait"),
-                          ("w2", "t3", "Which docs host?", "[]", ""), ("w2", "", "Merge order?", "[]", "")])
+                          ("w2", "t3", "Which docs host?", "[]", "")])
         self.remember.assert_not_called()
         self.assertEqual(self.setting("briefing"), "Two streams moving.\n\nNot carried out: tell t4 (unknown terminal)")
 
@@ -871,7 +877,7 @@ class BridgeActionTests(unittest.TestCase):
 
     def test_state_has_every_key_the_app_decodes(self):
         self.assertEqual(set(self.state()), {"bots", "paused", "briefing", "briefingTime", "briefingStale", "sweepDue", "commentErrors",
-                                             "asks", "events", "chat", "unseen", "messages", "unread"})
+                                             "asks", "events", "chat", "unseen", "messages", "unread", "commitments"})
 
     def test_dismiss_resolves_one_ask_and_seen_marks_events(self):
         with streams.database() as db:

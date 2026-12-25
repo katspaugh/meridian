@@ -20,7 +20,7 @@ struct ManagerAsk: Identifiable { let bot = "manager"; let stream = "w1"; let op
 struct StatusDot: View { let color: Color; var size: CGFloat = 7; var body: some View { Circle().fill(color).frame(width: size, height: size) } }
 struct LinearQuestionAction: View { let stream: Stream; let ask: ManagerAsk; var body: some View { EmptyView() } }
 struct Bot { let id: String; let name: String }
-struct State { let bots = [Bot(id: "manager", name: "Manager")]; var messages = [ManagerMessage]() }
+struct State { let bots = [Bot(id: "manager", name: "Lead")]; var messages = [ManagerMessage]() }
 @MainActor final class ManagerStore: ObservableObject {
     @Published var state: State? = State()
     @Published var focusedAsk: Int?

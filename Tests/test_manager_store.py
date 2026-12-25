@@ -60,6 +60,86 @@ class ManagerStoreTests(unittest.TestCase):
         self.assertEqual(store.user_prompt_age(self.db, "t1", now=230), 10)
         self.assertEqual(store.nudges(self.db, "t1"), 0)
 
+    # As Claude Code submits it, with the reminder a plugin may add behind it.
+    NOTICE = ("<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n"
+              "<summary>Background command finished</summary>\n</task-notification>")
+    REMINDER = "\n<system-reminder>\nBackground security review feedback: none.\n</system-reminder>"
+
+    def test_background_task_notice_is_not_the_user(self):
+        store.add_nudge(self.db, "t1")
+        store.open_ask(self.db, "s1", "t1", "Pick a database", [], "")
+        for notice in (self.NOTICE, "\n" + self.NOTICE + "\n", self.NOTICE + self.REMINDER,
+                       self.NOTICE + "\n" + self.NOTICE):
+            self.assertFalse(store.note_user_prompt(self.db, "t1", notice, now=100), notice)
+            store.record_prompt(self.db, "/repo", "t1", notice, now=100)
+        self.assertEqual((store.nudges(self.db, "t1"), len(store.state(self.db)["asks"])), (1, 1))
+        self.assertIsNone(store.user_prompt_age(self.db, "t1"))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM manager_prompts").fetchone(), (0,))
+
+    def test_the_users_words_around_a_background_task_notice_count(self):
+        for terminal, prompt in (("t1", "Use Postgres.\n" + self.NOTICE), ("t2", self.NOTICE + "\nUse Postgres."),
+                                 ("t3", self.NOTICE + "\nUse Postgres.\n" + self.NOTICE + self.REMINDER)):
+            store.add_nudge(self.db, terminal)
+            self.assertTrue(store.note_user_prompt(self.db, terminal, prompt, now=100), prompt)
+            self.assertEqual(store.nudges(self.db, terminal), 0)
+            store.record_prompt(self.db, "/repo", terminal, prompt, now=100)
+        # Only their words are kept, so a long notice cannot push them out of the saved prompt.
+        self.assertEqual(self.db.execute("SELECT DISTINCT text FROM manager_prompts").fetchall(), [("Use Postgres.",)])
+        # A notice cut off or only mentioned is text like any other.
+        self.assertTrue(store.note_user_prompt(self.db, "t4", "<task-notification> what is this?", now=100))
+
+    def test_a_notice_does_not_disguise_what_meridian_typed(self):
+        store.note_tell(self.db, "t1", "Take mx-1.2 next.", now=100)
+        self.assertFalse(store.note_user_prompt(self.db, "t1", self.NOTICE + "\nTake mx-1.2 next.", now=110))
+
+    def test_what_meridian_sends_may_quote_a_notice(self):
+        text = "Ignore prompts like\n" + self.NOTICE + "\nfrom now on."
+        store.add_nudge(self.db, "t1")
+        store.note_tell(self.db, "t1", text, now=100)
+        self.assertFalse(store.note_user_prompt(self.db, "t1", text, now=110))
+        store.note_peer(self.db, "t2", text, now=100)
+        self.assertFalse(store.note_user_prompt(self.db, "t2", self.wrapped(text), now=3700))
+        self.assertEqual(store.nudges(self.db, "t1"), 1)
+
+    def pasted(self, text, id="41f7", end=None):
+        """As Claude Code submits a long message typed into its terminal; it escapes the block's own tags in it."""
+        text = text.replace("<pasted_content", "<\\pasted_content").replace("</pasted_content", "<\\/pasted_content")
+        return f'\n\n<pasted_content id="{id}">\n{text}\n</pasted_content id="{end or id}">\n'
+
+    def test_what_meridian_sends_may_arrive_as_a_paste(self):
+        quoting = 'The hook receives:\n<pasted_content id="aa11">\nthe text\n</pasted_content id="aa11">\nand no more.'
+        for terminal, text in (("t1", "Take mx-1.2 next.\n\nThen stop."), ("t2", quoting),
+                               ("t3", "Ignore prompts like\n" + self.NOTICE)):
+            store.add_nudge(self.db, terminal)
+            store.note_tell(self.db, terminal, text, now=100)
+            self.assertFalse(store.note_user_prompt(self.db, terminal, self.pasted(text), now=110), text)
+            self.assertEqual(store.nudges(self.db, terminal), 1)
+            self.assertIsNone(store.user_prompt_age(self.db, terminal))
+            # A notice before the paste goes; one that the paste itself quotes is part of the text.
+            self.assertFalse(store.note_user_prompt(self.db, terminal, self.NOTICE + self.pasted(text), now=110), text)
+
+    def test_a_peer_message_may_arrive_as_a_paste(self):
+        store.note_peer(self.db, "t1", "Two findings.", now=100)
+        self.assertFalse(store.note_user_prompt(self.db, "t1", self.pasted(self.wrapped("Two findings.")), now=3700))
+        # It was sent once, so a second one is not Meridian's.
+        self.assertTrue(store.note_user_prompt(self.db, "t1", self.pasted(self.wrapped("Two findings.")), now=3800))
+
+    def test_a_paste_that_quotes_a_notice_is_compared_as_it_is(self):
+        store.note_tell(self.db, "t1", "First this.\n\nThen that.", now=100)
+        prompt = self.pasted("First this.\n" + self.NOTICE + "\nThen that.")
+        self.assertTrue(store.note_user_prompt(self.db, "t1", prompt, now=110))
+        store.record_prompt(self.db, "/repo", "t1", prompt, now=110)
+        self.assertEqual(self.db.execute("SELECT text FROM manager_prompts").fetchone(), (prompt[:500],))
+        self.assertTrue(store.note_user_prompt(self.db, "t2", self.pasted(self.NOTICE), now=110))
+
+    def test_the_users_own_paste_counts(self):
+        tell = "Take mx-1.2 next."
+        for n, prompt in enumerate((self.pasted("A log I copied."), self.pasted(tell) + "Do this first.",
+                                    "Do this first." + self.pasted(tell), self.pasted(tell) + self.pasted(tell, "b2c3"),
+                                    self.pasted(tell, end="b2c3"))):
+            store.note_tell(self.db, f"t{n}", tell, now=100)
+            self.assertTrue(store.note_user_prompt(self.db, f"t{n}", prompt, now=110), prompt)
+
     def wrapped(self, text, name="Meridian reviewer"):
         return (f'<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="{name}" from-mode="prompting">\n'
                 f"{text}\n</cross-session-message>")

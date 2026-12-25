@@ -29,6 +29,16 @@ class BotTests(Fixture):
                 bot_profiles.save(self.bridge, payload)
         self.assertEqual(len(bot_profiles.catalog(self.root)), 6)
 
+    def test_built_in_lead_coexists_with_a_saved_bot_of_the_same_name(self):
+        saved = "custom-" + "a" * 32
+        folder = self.root / "manager"
+        folder.mkdir(exist_ok=True)
+        (folder / "bots.json").write_text(json.dumps({saved: {"name": "Lead", "prompt": "Mine.", "frequency": "onDemand"},
+                                                      "manager": {"name": "Manager", "prompt": "Edited."}}))
+        names = {key: profile["name"] for key, profile in bot_profiles.catalog(self.root).items()}
+        self.assertEqual((names["manager"], names[saved]), ("Lead", "Lead"))
+        self.assertEqual(bot_profiles.save(self.bridge, {"prompt": "Still mine."}, saved)["name"], "Lead")
+
     def test_daily_schedule_persists_and_runs_once_when_due(self):
         profile = bot_profiles.save(self.bridge, dict(name="Mobile", prompt="Check mobile usage.", frequency="daily"))
         bot = profile["id"]

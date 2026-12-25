@@ -626,11 +626,11 @@ def guard(bridge, key, stream, sub, event):
             base = pull_base(tokens)
             if base:
                 bases.append(base)
-            # Pressing Meridian Manager's buttons, such as Merge, is the owner's alone.
+            # Pressing Meridian Lead's buttons, such as Merge, is the owner's alone.
             clicking = clicking or (any(Path(t).name == "streams.py" for t in tokens) and "manager-message" in tokens)
     reason = None
     if clicking:
-        reason = "Only the owner presses Meridian Manager's buttons."
+        reason = "Only the owner presses Meridian Lead's buttons."
     if reason is None and merges:
         if sub:
             reason = "Sub-workstreams do not merge pull requests. Your manager workstream merges them."
@@ -639,8 +639,8 @@ def guard(bridge, key, stream, sub, event):
                          for url in reoffer(bridge, stream, merging, event.get("cwd"), repo)]
             reason = (f"Merge sub-workstream pull requests with {command(bridge, 'substream-merge', stream)} SUB. "
                       "Any other pull request, such as the epic pull request, is merged only after the owner "
-                      "presses Merge on it in Meridian Manager."
-                      + (" Meridian Manager offers it to the owner again while its checks are green."
+                      "presses Merge on it in Meridian Lead."
+                      + (" Meridian Lead offers it to the owner again while its checks are green."
                          if reoffered else ""))
     if reason is None and sub:
         epic = sub[1]
@@ -674,7 +674,7 @@ def hook_outcome(bridge, key, sid, event):
     if sub:
         if name == "PreToolUse" and tool == "AskUserQuestion":
             return manager.Outcome(manager.pre_tool("deny", permissionDecisionReason=ASK), State.WORKING,
-                                   "Claude is writing its question for the manager.")
+                                   "Claude is writing its question for the parent.")
         if name == "Stop":
             return manager.NOTHING  # Its parent reviews its stops, not the global manager.
         return None
@@ -712,7 +712,7 @@ def annotate(db, rows):
             row["detail"] = f"Waiting on {working} sub-workstream" + ("" if working == 1 else "s")
         if row["queuedUpdates"]:
             n = row["queuedUpdates"]
-            row["detail"] = f"{n} update{'' if n == 1 else 's'} for the manager"
+            row["detail"] = f"{n} update{'' if n == 1 else 's'} for the parent"
 
 
 def managed(rows):
@@ -1150,7 +1150,7 @@ def target(url, merging, cwd, repo):
 
 
 def reoffer(bridge, stream, merging, cwd, repo):
-    """After a denied merge, let Meridian Manager post the Merge button again for the parent's pull request.
+    """After a denied merge, let Meridian Lead post the Merge button again for the parent's pull request.
 
     The button appears once per pull request head, so a lost or expired approval would otherwise be final."""
     with bridge.database() as db:
@@ -1169,7 +1169,7 @@ def approved(bridge, key, merging, cwd, repo=None):
     The approval stays until it expires, so a merge that gh refuses, such as one with conflicts, can be retried.
     It names one pull request, which merges only once.
 
-    Meridian Manager posts the Merge button for pull requests linked to the parent, and leaves out any that a
+    Meridian Lead posts the Merge button for pull requests linked to the parent, and leaves out any that a
     sub-workstream has linked."""
     with bridge.database() as db:
         stored = manager_store.setting(db, "merge_approval:" + key)

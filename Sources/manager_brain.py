@@ -1,4 +1,5 @@
 """Asks the bot agent (Claude Code or Codex), run headless without tools, for a structured verdict. Any failure yields None."""
+import fcntl
 import json
 import os
 import re
@@ -26,16 +27,20 @@ def _object(properties, required):
     return {"type": "object", "properties": properties, "required": required}
 
 
-ASK = _object({"summary": STRING, "options": STRINGS, "recommendation": STRING},
+# kind is approve, choose, access, do or other, and pull the pull request a question is about. The ledger fields and
+# an action's expect and check_minutes are optional, so a reply without them still validates.
+ASK = _object({"summary": STRING, "options": STRINGS, "recommendation": STRING, "kind": STRING, "pull": STRING},
               ["summary", "options", "recommendation"])
+COMMITMENT = _object({"stream": STRING, "outcome": STRING, "waiting_on": STRING, "waiting_for": STRING,
+                      "next_step": STRING, "check_minutes": INTEGER, "hold": STRING}, ["stream"])
 DECISIONS = {"type": "array", "items": _object({"decision": STRING, "why": STRING, "undo": STRING},
                                                ["decision", "why", "undo"])}
 ACTIONS = {"type": "array", "items": _object(
-    {"terminal": STRING, "action": {"type": "string", "enum": ["tell", "restart"]}, "message": STRING},
-    ["terminal", "action", "message"])}
+    {"terminal": STRING, "action": {"type": "string", "enum": ["tell", "restart"]}, "message": STRING,
+     "expect": STRING, "check_minutes": INTEGER}, ["terminal", "action", "message"])}
 ASKS = {"type": "array", "items": _object(
-    {"stream": STRING, "terminal": STRING, "summary": STRING, "options": STRINGS, "recommendation": STRING},
-    ["stream", "terminal", "summary", "options", "recommendation"])}
+    {"stream": STRING, "terminal": STRING, "summary": STRING, "options": STRINGS, "recommendation": STRING,
+     "kind": STRING, "pull": STRING}, ["stream", "terminal", "summary", "options", "recommendation"])}
 
 
 MESSAGES = {"type": "array", "items": _object({
@@ -68,14 +73,28 @@ def notes(root):
         return ""
 
 
+def note_line(text):
+    """A note as one line without its bullet, which the file adds."""
+    return re.sub(r"^[-*] ", "", " ".join(str(text).split()))
+
+
 def remember(root, items):
-    lines = [" ".join(str(item).split()) for item in items]
-    lines = [f"- {line}\n" for line in lines if line]
-    if not lines:
-        return
+    """Add each item to the notes as one line, unless it is there already. Returns the lines added."""
+    lines = [note_line(item) for item in items]
+    if not any(lines):
+        return []
     _manager(root).mkdir(parents=True, exist_ok=True)
-    with open(_manager(root) / "notes.md", "a", encoding="utf-8") as f:
-        f.write("".join(lines))
+    with open(_manager(root) / "notes.md", "a+", encoding="utf-8", errors="replace") as f:
+        # Home Chat and a chat reply may save at the same moment.
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        current = f.read()
+        # The owner may edit the file by hand, with other bullets or without a final newline.
+        known = {note_line(line) for line in current.splitlines()}
+        added = [line for line in dict.fromkeys(lines) if line and line not in known]
+        if added:
+            f.write(("\n" if current and not current.endswith("\n") else "") + "".join(f"- {line}\n" for line in added))
+    return added
 
 
 def schema(trigger):
@@ -92,8 +111,8 @@ def schema(trigger):
                        ["id", "action", "message"])
         return _object({"plans": {"type": "array", "items": plan}}, ["plans"])
     if trigger == "sweep":
-        return _object({"summary": STRING, "briefing": STRING, "actions": ACTIONS, "asks": ASKS, "messages": MESSAGES},
-                       ["summary", "briefing", "actions"])
+        return _object({"summary": STRING, "briefing": STRING, "actions": ACTIONS, "asks": ASKS, "messages": MESSAGES,
+                        "commitments": {"type": "array", "items": COMMITMENT}}, ["summary", "briefing", "actions"])
     if trigger == "chat":
         # Notes go into the system prompt, so only the boss's own chat may add to them.
         return _object({"reply": STRING, "actions": ACTIONS, "remember": STRINGS}, ["reply", "actions"])
@@ -101,6 +120,7 @@ def schema(trigger):
                   "message": STRING, "ask": ASK, "decisions": DECISIONS}
     if trigger == "stop":
         properties["messages"] = MESSAGES
+        properties["commitment"] = dict(COMMITMENT, required=[])  # This workstream's, unless it names another.
     if trigger == "question":
         properties["answers"] = {"type": "object", "additionalProperties": STRING}
     return _object(properties, ["verdict", "summary", "message"])

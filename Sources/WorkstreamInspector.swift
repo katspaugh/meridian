@@ -35,6 +35,9 @@ struct WorkstreamInspector: View {
     @State private var issueRefreshing = false
     @State private var diffLoading = false
     @State private var diffError = ""
+    @State private var graphRebuilding: Set<String> = []
+    @State private var rebuiltGraphs: [String: CodeGraphStatus] = [:]
+    @State private var graphErrors: [String: String] = [:]
 
     @State private var confirmingCompletion = false
     @State private var showingAllChanges = false
@@ -133,6 +136,30 @@ struct WorkstreamInspector: View {
                                 .textSelection(.enabled)
                         }
                     }
+                    if let graph = CodeGraphStatus.latest(rebuiltGraphs[stream.id], stream.codeGraph),
+                       graph.state == "indexing" || (graph.files ?? 0) > 0 {
+                        GridRow {
+                            Text("Code graph").foregroundStyle(.secondary)
+                            HStack(spacing: 5) {
+                                Text(graphRebuilding.contains(stream.id) ? "Indexing…" : graph.summary)
+                                    .lineLimit(1)
+                                Button { Task { await rebuildGraph(stream.id) } } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                                .disabled(graphRebuilding.contains(stream.id))
+                                .accessibilityLabel("Rebuild code graph")
+                            }
+                            .help(graph.tooltip)
+                        }
+                        if let error = graphErrors[stream.id] {
+                            GridRow {
+                                Text("")
+                                Text("Could not rebuild the code graph. " + error).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                     if stream.isQuestion {
                         GridRow {
                             Text("Kind").foregroundStyle(.secondary)
@@ -182,7 +209,7 @@ struct WorkstreamInspector: View {
                 }
                 if stream.queuedUpdates > 0 {
                     HStack {
-                        Text("\(stream.queuedUpdates) \(stream.queuedUpdates == 1 ? "update" : "updates") for the manager")
+                        Text("\(stream.queuedUpdates) \(stream.queuedUpdates == 1 ? "update" : "updates") for the parent")
                         Spacer(minLength: 4)
                         Button("Deliver") { deliverUpdates() }.disabled(busy)
                             .help("Type the waiting sub-workstream updates into this workstream's agent now")
@@ -253,6 +280,17 @@ struct WorkstreamInspector: View {
         diffLoading = true
         defer { diffLoading = false }
         diffError = await CurrentDiff.show(stream.id) ?? ""
+    }
+
+    /// The Inspector may show another workstream by the time the answer comes, so everything is kept by workstream.
+    private func rebuildGraph(_ id: String) async {
+        guard !graphRebuilding.contains(id) else { return }
+        graphRebuilding.insert(id)
+        defer { graphRebuilding.remove(id) }
+        do {
+            rebuiltGraphs[id] = try JSONDecoder().decode(CodeGraphStatus.self, from: await Bridge.run(["graph-rebuild", id]))
+            graphErrors[id] = nil
+        } catch { graphErrors[id] = error.localizedDescription }
     }
 
     private func refreshIssue() async {

@@ -11,7 +11,10 @@ struct SoulBot: Decodable, Identifiable {
     let errors, streams: [String]
 }
 
-struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale, sweepDue: Bool; let briefing: String; let briefingTime: Double?; let asks: [ManagerAsk]; let events: [ManagerEvent]; let chat: [ManagerChatMessage]; let unseen: Int; let messages: [ManagerMessage]; let unread: Int; let commentErrors: [String]? }
+struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale, sweepDue: Bool; let briefing: String; let briefingTime: Double?; let asks: [ManagerAsk]; let events: [ManagerEvent]; let chat: [ManagerChatMessage]; let unseen: Int; let messages: [ManagerMessage]; let unread: Int; let commentErrors: [String]?
+    /// Lead's ledger. Nil from a bridge that has none yet; the panel then shows question cards.
+    var commitments: [LeadCommitment]? = nil
+}
 
 @MainActor final class ManagerStore: ObservableObject {
     @Published var state: ManagerState?
@@ -94,6 +97,16 @@ struct ManagerState: Decodable { let bots: [SoulBot]; let paused, briefingStale,
         } catch { failures[bot] = error.localizedDescription }
         await refresh()
     }
+
+    /// Takes a commitment from Lead, gives it back or drops it.
+    func setHolder(_ holder: LeadHolder, for stream: String) async {
+        do {
+            _ = try await run(["lead-holder", stream, holder.rawValue])
+            failures["manager"] = nil
+        } catch { failures["manager"] = error.localizedDescription }
+        await refresh()
+    }
+
     func markSeen(_ bot: String, events: [ManagerEvent]) async {
         let ids = events.filter { $0.bot == bot && !$0.seen }.map { String($0.id) }
         if !ids.isEmpty { await perform(["manager-seen"] + ids) }

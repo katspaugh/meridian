@@ -179,7 +179,7 @@
     merged: {
       kicker: 'DONE · OWNER MERGED',
       title: 'Merged Pull Requests',
-      desc: 'Counts pull requests you authored and merged. Manager only surfaces a merge-ready card when CI is green, GitHub reports no conflicts, and nothing is left unpushed.',
+      desc: 'Counts pull requests you authored and merged. Lead only surfaces a merge-ready card when CI is green, GitHub reports no conflicts, and nothing is left unpushed.',
       metrics: [
         ['Merged (example 30d)', '14 PRs'],
         ['Final merge authority', 'Owner only'],
@@ -288,8 +288,8 @@
   const BOTS = {
     manager: {
       badge: 'HOME CHAT · ⇧⌘M',
-      title: 'Manager',
-      desc: 'Briefs you across every active workstream, surfaces blockers and decisions in the From Manager card, and nudges you to merge only when CI is green, no conflicts exist, and nothing is left unpushed.',
+      title: 'Lead',
+      desc: 'Briefs you across every active workstream, surfaces blockers and decisions in the From Lead card, and nudges you to merge only when CI is green, no conflicts exist, and nothing is left unpushed.',
       sources: ['github', 'linear', 'handoff'],
       lines: [
         '<span class="t-ok">✓</span> PR #421 · checks 6/6 · dual review passed',

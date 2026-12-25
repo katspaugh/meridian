@@ -20,7 +20,7 @@ import sqlite3
 from generated_states import Reason
 import workstream_log as trace
 
-LATEST = 2
+LATEST = 3
 PAGES = 1024  # Pages copied per backup step.
 
 
@@ -211,7 +211,13 @@ def version_2(db):
                (Reason.ERROR,))
 
 
-MIGRATIONS = {1: version_1, 2: version_2}
+def version_3(db):
+    """Lead's commitments, its questions, and what came of its messages."""
+    import lead
+    lead.initialize(db)
+
+
+MIGRATIONS = {1: version_1, 2: version_2, 3: version_3}
 
 
 def missing(error):

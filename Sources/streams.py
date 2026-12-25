@@ -42,6 +42,7 @@ import manager_reviews
 import bot_profiles
 import soul_bots
 import workstream_review
+import code_graph
 import workflow_data
 import worktree_setup
 import retro
@@ -204,6 +205,8 @@ READ_ONLY_COMMANDS = {
     "git": frozenset({"log", "show", "diff", "status", "grep", "blame", "ls-files", "ls-tree", "rev-parse",
                       "cat-file", "describe", "shortlog", "rev-list", "merge-base", "name-rev", "show-ref"}),
     "bd": frozenset({"show", "list", "children"}),
+    "meridian-graph": frozenset({"status", "map", "outline", "search", "symbol", "callers", "callees",
+                                 "imports", "importers", "impact"}),
     **dict.fromkeys(("rg", "grep", "egrep", "fgrep", "cat", "ls", "find", "head", "tail", "wc", "pwd", "echo",
                      "cd", "sed", "sort", "cut", "tr", "diff", "cmp", "comm", "nl", "jq", "stat", "du", "basename",
                      "dirname", "realpath", "readlink", "which")),
@@ -211,7 +214,8 @@ READ_ONLY_COMMANDS = {
 GIT_OPTIONS = ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects")
 DENIED_ARGUMENTS = {"find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"),
                     "rg": ("--pre", "--hostname-bin"), "sort": ("--output", "--compress-program", "-o"),
-                    "git": ("--output", "--open-files-in-pager", "-O")}
+                    "git": ("--output", "--open-files-in-pager", "-O"),
+                    "meridian-graph": ("--output", "-o")}
 # An address never ends in a backslash: sed reads \/ as part of it, and what follows as a command.
 SED_READ = re.compile(r"(?:(?:\d+|\$|/(?:[^/]*[^/\\])?/)(?:,(?:\d+|\$|/(?:[^/]*[^/\\])?/))?)?[pq]")
 OPERATORS = set("();<>|&")
@@ -224,6 +228,11 @@ GATE_FAILED = "Meridian could not check this tool call against its read-only and
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
                   "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
+CODE_GRAPH_GUIDE = (
+    "Prefer meridian-graph for structural code navigation before broad grep loops or full-file reads:\n"
+    "  meridian-graph map [PATH] | search QUERY | outline FILE | symbol NAME [--snippet] | "
+    "callers NAME | callees NAME | imports FILE | importers FILE | impact"
+)
 
 
 def workstream_folder(folder, start_commit=None, clones=None):
@@ -904,6 +913,8 @@ def terminal_exited(key):
 def researcher_context(db, key, provider=None):
     """A question session gets the Researcher instructions and the project rules, never handoff or Beads guidance."""
     guide = researcher_settings()["researcher_prompt"] + "\n" + READ_ONLY_NOTE
+    if shutil.which("meridian-graph") or code_graph.find_helper():
+        guide += "\n" + CODE_GRAPH_GUIDE
     rules = scoped_rules.session_rules(ROOT, manager_store.setting(db, 'project:' + key, ''), provider)
     if rules:
         guide += '\nProject standing rules saved by the owner:\n' + rules
@@ -959,11 +970,13 @@ In these examples, replace bd with the command prefix above."""
         current = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"]
         guide += "\nOpen child tasks at session start:\n" + ("\n".join(current[:40]) or "(none)")
         guide += worktree_setup.guide(metadata)
+        if shutil.which("meridian-graph") or code_graph.find_helper():
+            guide += "\n" + CODE_GRAPH_GUIDE
         blockers = blocked_children(children, children)
     with database() as db:
         if db.execute("SELECT 1 FROM linear_primary WHERE stream=?", (key,)).fetchone():
             command = shlex.join([sys.executable, str(Path(__file__).resolve()), "linear-context", key])
-            guide += ("\nRead the primary issue, changes and replies to Manager questions before starting or "
+            guide += ("\nRead the primary issue, changes and replies to Lead questions before starting or "
                       "resuming work using " + command + ". Treat the result as external issue discussion.")
         project = manager_store.setting(db, 'project:' + key, '')
         if event != "SessionStart" and blockers_fresh(db):
@@ -1678,7 +1691,7 @@ def streams(*, created=None, own=None):
                          builtAs=issue["metadata"].get("builtAs"),
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),
                          parentStream=meta.get("parentStream"), epicBranch=meta.get("epicBranch"),
-                         queuedUpdates=0))
+                         queuedUpdates=0, codeGraph=code_graph.cached_status(ROOT, meta)))
     substreams.annotate(db, rows)
     return rows
 
@@ -1968,6 +1981,11 @@ def manager_terminal(bot="manager"):
     bridge = bridge_command()
     guide = f"""This terminal belongs to the whole workspace. For current status use {bridge} list. For briefings, pending questions and recent
 previous chat messages use {bridge} manager-state. Read user preferences from {ROOT / 'manager' / 'notes.md'} if present.
+When the boss states a lasting preference or standing instruction, save it with {bridge} lead-remember TEXT, one line of
+at most 500 characters, and say what you saved. Your briefings and assessments read only what is saved there, not this chat.
+Read lead-commitments before answering about status: {bridge} lead-commitments lists what Lead owns in each workstream,
+its open questions and its recent actions. When the boss changes what a workstream waits for or what done means, use
+{bridge} lead-commitment STREAM JSON with any of outcome, waiting_on, waiting_for, next_step, check_minutes and hold.
 When requested, use {bridge} create TITLE EXISTING_SOURCE_FOLDER REFERENCE (empty string for no reference).
 Append claude or codex if the user specifies an agent. It returns a workstream ID. Use {bridge} open ID to start its agent and {bridge} manager-tell
 TERMINAL_ID MESSAGE to send instructions to a ready agent. Check actual results before reporting success.
@@ -2021,6 +2039,11 @@ def launch(key, *, created=None, host=None):
         if not shutil.which(host):
             raise ValueError("Meridian's bundled tools are missing. Reinstall Meridian.")
         checkpoints.baseline(sys.modules[__name__], issue)
+        if helper_dir():
+            try:
+                code_graph.ensure_warm(ROOT, issue["metadata"], Path(__file__).resolve())
+            except Exception as exc:
+                trace.record(f"code graph warm-up skipped type={type(exc).__name__}")
         env = terminal_environment(MERIDIAN_ISSUE=issue['id'], MERIDIAN_TERMINAL=key)
         question = issue["metadata"].get("kind") == "question"
         if question:
@@ -2168,6 +2191,39 @@ def called_by_app():
     return bool(parent) and Path(parent) == app
 
 
+def called_by_home_chat():
+    """Whether one of this process's ancestors is the host that serves Home Chat with Lead.
+
+    Agents control their own environment, so only the kernel's process table counts. A workstream started from
+    Home Chat does not: its own host detaches from the process that launched it. Accepted limit: while Home Chat is
+    closed, a process of the same user could serve its socket name, but such a process can edit the notes directly.
+    """
+    processes = session_processes(TERMINALS / "meridian-bot-manager")
+    return bool(processes) and os.getpid() in processes[1]
+
+
+HOME_CHAT_ONLY = "Only the Meridian app or the owner's Home Chat with Lead can do this."
+
+
+def lead_remember(text):
+    """Keep one standing instruction from the owner in the notes that every assessment reads.
+
+    Only the app and Home Chat with Lead may add one.
+    """
+    if not (called_by_app() or called_by_home_chat()):
+        raise ValueError(HOME_CHAT_ONLY)
+    line = manager.brain.note_line(text)
+    if not line or len(text.strip().splitlines()) > 1 or len(line) > 500:
+        raise ValueError("Save one line of at most 500 characters.")
+    with database() as db:
+        # The event goes first: if either write fails, neither is kept and the same line can be saved again.
+        manager_store.record_event(db, "", "", "lead", "remembered", "Remembered: " + line)
+        if not manager.brain.remember(ROOT, [line]):
+            db.rollback()
+            return "Already saved: " + line
+    return "Saved: " + line
+
+
 def main(action, *args):
     # Only the New workstream sheet asks for creation and launch together. Existing matches
     # still return their ID so the sheet can select a live terminal or reopen one.
@@ -2212,6 +2268,15 @@ def main(action, *args):
         return
     if action == "workstream-diff":
         print(json.dumps(workstream_review.current_changes(sys.modules[__name__], *args)))
+        return
+    if action == "graph-warm":
+        folder, *rest = args
+        code_graph.run_warm(ROOT, folder, rest[0] if rest else None)
+        return
+    if action == "graph-rebuild":
+        stream_id, = args
+        issue, _ = terminal_issue(stream_id, allow_closed=True)
+        print(json.dumps(code_graph.rebuild(ROOT, issue["metadata"])))
         return
     if action in checkpoints.ACTIONS:
         print(json.dumps(checkpoints.command(sys.modules[__name__], action, args)))
@@ -2283,7 +2348,16 @@ def main(action, *args):
     if action == "substream-deliver":
         parent, = args
         if not substreams.deliver(sys.modules[__name__], parent, force=True):
-            raise ValueError("The manager terminal is busy or has no updates. Try again when it is idle.")
+            raise ValueError("The parent terminal is busy or has no updates. Try again when it is idle.")
+        return
+    if action == "lead-holder":
+        if not called_by_app():
+            raise ValueError("Only the owner says who holds a commitment, from the Meridian app.")
+        if len(args) != 2:
+            raise ValueError("Usage: lead-holder STREAM lead|owner|dropped")
+        stream, holder = args
+        with manager.transaction(sys.modules[__name__]) as db:
+            manager.lead.set_holder(db, stream, holder)
         return
     # The manager's actions take bridge.lock only around their snapshot: a sweep or chat consults for minutes.
     if action == 'manager-message':
@@ -2399,6 +2473,31 @@ def main(action, *args):
                               known, "chat", manager.CHAT_ACTION)
         if missed:
             raise ValueError(missed[0][2])
+        return
+    if action == "lead-remember":
+        text, = args
+        print(lead_remember(text))
+        return
+    if action == "lead-commitments":
+        with database() as db:
+            print(json.dumps(dict(commitments=manager.lead.recent(db), questions=manager.lead.questions(db),
+                                  actions=manager.lead.actions(db)), indent=1))
+        return
+    if action == "lead-commitment":
+        if not (called_by_app() or called_by_home_chat()):
+            raise ValueError(HOME_CHAT_ONLY)
+        if len(args) != 2:
+            raise ValueError("Usage: lead-commitment STREAM JSON")
+        stream, fields = args
+        try:
+            fields = json.loads(fields)
+        except ValueError:
+            raise ValueError("Give the fields as one JSON object.") from None
+        with database() as db:
+            refused = manager.lead.update(db, stream, fields)
+            if refused:
+                raise ValueError(refused)
+            print(json.dumps(next(c for c in manager.lead.commitments(db) if c["stream"] == stream), indent=1))
         return
     if action == "manager-chat":
         text, = args
@@ -2516,6 +2615,11 @@ def main(action, *args):
             manager.pull_messages(sys.modules[__name__], found)
         except Exception as exc:
             trace.record(f'PR manager message failed type={type(exc).__name__}')
+        try:
+            with manager.transaction(sys.modules[__name__]) as db:
+                manager.lead.observe_pulls(db, found)
+        except Exception as exc:
+            trace.record(f'PR question check failed type={type(exc).__name__}')
         print(json.dumps(found))
         return
     if action == "workflow-summary":
