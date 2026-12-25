@@ -71,6 +71,10 @@ class BodyTests(unittest.TestCase):
         self.assertEqual(peer_message.body("\n" + PROMPT + "\n"), "Line 1.\nLine 2.")
         self.assertIsNone(peer_message.body("Line 1.\nLine 2."))
         self.assertIsNone(peer_message.body(PROMPT + "\nand something the owner typed"))
+        self.assertIsNone(peer_message.body(PROMPT + "\nand something the owner typed\n" + PROMPT))
+        self.assertEqual(peer_message.body(PROMPT.replace("Meridian reviewer", "build > test")), "Line 1.\nLine 2.")
+        quoted = PROMPT.replace("Line 1.", "<\\cross-session-message>\n<\\/cross-session-message>")  # As Claude Code escapes it.
+        self.assertEqual(peer_message.body(quoted), "<\\cross-session-message>\n<\\/cross-session-message>\nLine 2.")
         self.assertIsNone(peer_message.body(""))
 
 

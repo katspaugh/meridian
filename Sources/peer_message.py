@@ -14,7 +14,9 @@ import tempfile
 COURIER = "Meridian reviewer"
 SESSIONS = Path.home() / ".claude" / "sessions"
 TIMEOUT = 60  # Well under manager_store.TELL_WINDOW: the tell is noted before the courier starts.
-WRAPPED = re.compile(r"<cross-session-message\b[^>]*>\n(.*)\n</cross-session-message>", re.S)
+# Claude Code escapes these tags inside a message, so a second one means that more than one message is here.
+WRAPPED = re.compile(r'<cross-session-message\b(?:"[^"\n]*"|[^"<>\n])*>\n((?:(?!</?cross-session-message\b).)*)\n</cross-session-message>',
+                     re.S)
 
 
 def _alive(pid):

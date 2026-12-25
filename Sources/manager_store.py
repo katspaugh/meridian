@@ -240,13 +240,28 @@ NOTICE = r"<task-notification>.*?</task-notification>"
 REMINDER = r"<system-reminder>.*?</system-reminder>"
 
 
+def _without(block, text):
+    """The text without what matches block. What a paste quotes stays."""
+    return re.sub(PASTED.pattern + "|" + block, lambda found: found[0] if found[1] else "", text, flags=re.S)
+
+
 def own_words(prompt):
     """A prompt without the background-task notices that Claude Code submits as prompts, and without the reminders
     that plugins add to those. What a paste quotes stays, and any other prompt is returned as it is."""
-    def without(block, text):
-        return re.sub(PASTED.pattern + "|" + block, lambda found: found[0] if found[1] else "", text, flags=re.S)
-    rest = without(NOTICE, prompt or "")
-    return prompt if rest == (prompt or "") else without(REMINDER, rest).strip()
+    rest = _without(NOTICE, prompt or "")
+    return prompt if rest == (prompt or "") else _without(REMINDER, rest).strip()
+
+
+def without_messages(prompt):
+    """A prompt without the messages from other Claude sessions, whoever sent them. Taken out before the notices: a
+    message may quote the start of one."""
+    return _without(peer_message.WRAPPED.pattern, prompt or "")
+
+
+def only_from_sessions(prompt):
+    """Whether a prompt holds messages from other Claude sessions and nothing that was typed."""
+    rest = without_messages(prompt)
+    return rest != (prompt or "") and not _without(REMINDER, _without(NOTICE, rest)).strip()
 
 
 def _from_meridian(db, terminal, prompt, now):
@@ -277,6 +292,8 @@ def record_user_prompt_time(db, terminal, prompt, now=None):
         return False  # Only a notice that a background task ended.
     # As it came first: what Meridian sends may itself quote a notice.
     if _from_meridian(db, terminal, prompt, now) or words != prompt and _from_meridian(db, terminal, words, now):
+        return False
+    if only_from_sessions(prompt):
         return False
     terminal_row(db, terminal)
     newer = db.execute("UPDATE manager_terminals SET user_prompt_time=? WHERE terminal=? AND (user_prompt_time IS NULL OR user_prompt_time<?)",
@@ -420,7 +437,7 @@ def messages(db, hidden=False):
 
 
 def record_prompt(db, project, terminal, prompt, now=None):
-    prompt = own_words(prompt) if isinstance(prompt, str) else ""
+    prompt = own_words(without_messages(prompt)) if isinstance(prompt, str) else ""
     if not project or not prompt.strip():
         return
     db.execute('INSERT INTO manager_prompts (project,terminal,time,text) VALUES (?,?,?,?)',
