@@ -6,6 +6,7 @@ mod repos;
 use std::cell::RefCell;
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -212,7 +213,52 @@ fn a_path_that_cannot_be_hidden_never_enters_the_worktree() {
         let done = link_shared(&repos.git_that(script), &repos.donor, &checkout);
         assert!(done.placed.is_empty());
         assert_eq!(repos.excluded(), "");
+        assert_eq!(git(&checkout, &["status", "--porcelain"]), "");
     }
+}
+
+#[test]
+fn half_a_clone_never_enters_the_worktree() {
+    let repos = Repos::new();
+    repos.commit(".gitignore", "node_modules/\ntarget/\n");
+    repos.folders(&["node_modules", "target"]);
+    let donor = whole(&repos.donor);
+    let checkout = repos.worktree("HEAD");
+    let beside = repos.root.clone();
+    hook(move |operation, path| {
+        if operation != "clone" {
+            return Ok(());
+        }
+        // What a clone left when it failed: files in read-only folders, and locked where the system can lock them.
+        let staging = repos::beside(&beside).pop().unwrap();
+        let mut copies: Vec<_> = fs::read_dir(staging)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        copies.retain(|copy| fs::read_dir(copy).unwrap().count() == 0);
+        let folder = copies
+            .pop()
+            .unwrap()
+            .join(path.file_name().unwrap())
+            .join("locked");
+        write(&folder.join("a.txt"), "partial\n");
+        #[cfg(target_os = "macos")]
+        assert!(
+            std::process::Command::new("chflags")
+                .arg("uchg")
+                .arg(folder.join("a.txt"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    });
+    assert_eq!(link(&repos, &checkout).placed, ["node_modules"]);
+    assert!(checkout.join("node_modules").is_symlink());
+    assert!(!disk::exists(&checkout.join("target")));
+    assert!(repos::beside(&repos.root).is_empty());
+    assert!(donor == whole(&repos.donor));
 }
 
 #[test]
@@ -253,7 +299,7 @@ fn a_path_that_leads_out_of_the_worktree_is_refused_before_anything_is_moved() {
 /// Clones, which need APFS.
 #[cfg(target_os = "macos")]
 mod clones {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     use std::process::Command;
 
     use super::*;
@@ -287,6 +333,25 @@ mod clones {
     }
 
     #[test]
+    fn a_clone_that_cannot_be_hidden_never_enters_the_worktree() {
+        let repos = Repos::new();
+        git(&repos.donor, &["branch", "older"]);
+        repos.commit(".gitignore", "target/\n");
+        repos.folders(&["target"]);
+        let donor = whole(&repos.donor);
+        let checkout = repos.worktree("older");
+        hook(|operation, _| match operation {
+            "append" => Err(denied()),
+            "move" => panic!("moved before Git ignores it"),
+            _ => Ok(()),
+        });
+        assert!(link(&repos, &checkout).placed.is_empty());
+        assert!(!disk::exists(&checkout.join("target")));
+        assert_eq!(git(&checkout, &["status", "--porcelain"]), "");
+        assert!(donor == whole(&repos.donor));
+    }
+
+    #[test]
     fn a_failed_placement_takes_its_exclude_line_back() {
         for before in ["/mine", "/target\n"] {
             let repos = Repos::new();
@@ -312,6 +377,7 @@ mod clones {
         symlink("../apps/web", repos.donor.join("node_modules/web")).unwrap();
         symlink("../node_modules/web", repos.donor.join("target/web")).unwrap(); // Has a counterpart in the worktree.
         symlink("../node_modules/pkg", repos.donor.join(".build/deps")).unwrap(); // Can only be the shared folder.
+        let donor = whole(&repos.donor);
         let checkout = repos.worktree("HEAD");
         no_clone_of("node_modules");
         assert_eq!(link(&repos, &checkout).placed, ["node_modules", "target"]);
@@ -324,10 +390,7 @@ mod clones {
             checkout.join("apps/web")
         );
         assert!(!disk::exists(&checkout.join(".build")));
-        assert_eq!(
-            target(&repos.donor.join("target/web")),
-            Path::new("../node_modules/web")
-        );
+        assert!(donor == whole(&repos.donor));
     }
 
     #[test]
@@ -417,47 +480,6 @@ mod clones {
     }
 
     #[test]
-    fn half_a_clone_never_enters_the_worktree() {
-        let repos = Repos::new();
-        repos.commit(".gitignore", "node_modules/\ntarget/\n");
-        repos.folders(&["node_modules", "target"]);
-        let checkout = repos.worktree("HEAD");
-        let beside = repos.root.clone();
-        hook(move |operation, path| {
-            if operation != "clone" {
-                return Ok(());
-            }
-            // What clonefile left when it failed: locked files in read-only folders.
-            let staging = repos::beside(&beside).pop().unwrap();
-            let mut copies: Vec<_> = fs::read_dir(staging)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect();
-            copies.retain(|copy| fs::read_dir(copy).unwrap().count() == 0);
-            let locked = copies
-                .pop()
-                .unwrap()
-                .join(path.file_name().unwrap())
-                .join("locked");
-            write(&locked.join("a.txt"), "partial\n");
-            assert!(
-                Command::new("chflags")
-                    .arg("uchg")
-                    .arg(locked.join("a.txt"))
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
-            Err(io::Error::from_raw_os_error(libc::EIO))
-        });
-        assert_eq!(link(&repos, &checkout).placed, ["node_modules"]);
-        assert!(checkout.join("node_modules").is_symlink());
-        assert!(!disk::exists(&checkout.join("target")));
-        assert!(repos::beside(&repos.root).is_empty());
-    }
-
-    #[test]
     fn a_folder_that_somebody_created_meanwhile_is_kept() {
         // One is there before the check just before the move, the other only after it.
         for (moment, own) in [
@@ -467,26 +489,32 @@ mod clones {
             ("move", false),
         ] {
             let repos = Repos::new();
-            repos.commit(".gitignore", "target/\n");
-            repos.folders(&["target"]);
+            repos.commit(".gitignore", "node_modules/\ntarget/\n");
+            repos.folders(&["node_modules", "target"]);
             let checkout = repos.worktree("HEAD");
-            let end = checkout.join("target");
-            let made = end.clone();
-            hook(move |operation, _| {
+            let theirs = repos.root.join("theirs");
+            for name in ["node_modules", "target"] {
+                fs::create_dir_all(theirs.join(name)).unwrap();
+                if own {
+                    write(&theirs.join(name).join("own.txt"), "mine\n");
+                }
+            }
+            let made = ["node_modules", "target"].map(|name| whole(&theirs.join(name)));
+            let (from, to) = (theirs.clone(), checkout.clone());
+            hook(move |operation, path| {
                 if operation == moment {
-                    fs::create_dir(&made)?;
-                    if own {
-                        write(&made.join("own.txt"), "mine\n");
-                    }
+                    let name = path.file_name().unwrap();
+                    fs::rename(from.join(name), to.join(name))?;
                 }
                 Ok(())
             });
             assert!(link(&repos, &checkout).placed.is_empty(), "{moment} {own}");
-            let left: Vec<_> = fs::read_dir(&end)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect();
-            assert_eq!(left.len(), usize::from(own), "{moment}: {left:?}");
+            // The same folders, by inode, with the same content.
+            for name in ["node_modules", "target"] {
+                fs::rename(checkout.join(name), theirs.join(name)).unwrap();
+            }
+            let kept = ["node_modules", "target"].map(|name| whole(&theirs.join(name)));
+            assert!(made == kept, "{moment} {own}: {made:?} {kept:?}");
             assert!(repos::beside(&repos.root).is_empty());
         }
     }
