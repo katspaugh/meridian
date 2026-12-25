@@ -83,17 +83,20 @@ class StorageTests(unittest.TestCase):
                     dict(text="x", paths="Sources"), scoped("x", paths=["a"], phase="handoff"), scoped("x", paths=["a\nb"])):
             with self.assertRaises(ValueError, msg=str(bad)):
                 store.save_rules(self.root, self.project, [bad])
+        with self.assertRaisesRegex(ValueError, r"The command pattern \(\?-x:\(\?x\)\) is not a valid regular expression: "):
+            store.save_rules(self.root, self.project, [scoped("x", commands=["(?-x:(?x))"])])
         self.assertFalse(store.rules_path(self.root, self.project).exists())
 
     def test_an_unreadable_scope_keeps_the_rule_always_on(self):
         # A hand edit that breaks the scope must not make the rule disappear.
+        store.save_rules(self.root, self.project, [SWIFT])
+        path = store.rules_path(self.root, self.project)
+        others = path.read_text()
         for header in ("<!-- meridian-scope: {oops -->", '<!-- meridian-scope: {"commands":["("]} -->',
-                       '<!-- meridian-scope: [] -->'):
+                       '<!-- meridian-scope: {"commands":["(?-x:(?x))"]} -->', '<!-- meridian-scope: [] -->'):
             block = header + "\n\nStill applies."
-            path = store.rules_path(self.root, self.project)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("\n## Standing rule\n\n" + block + "\n")
-            self.assertEqual(self.rules(), [block])
+            path.write_text(others + "\n## Standing rule\n\n" + block + "\n")
+            self.assertEqual(self.rules(), [SWIFT, block])
             self.assertIn("Still applies.", scoped_rules.session_rules(self.root, self.project, "claude"))
 
     def test_only_agents_with_hooks_start_without_the_scoped_rules(self):

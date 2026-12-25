@@ -110,6 +110,10 @@ mod tests {
             ("(?<=a+)b", "look-behind requires fixed-width pattern"),
             (r"\", "bad escape (end of pattern) at position 0"),
             (
+                "(?-x:(?x)a)",
+                "(?x) is for the whole pattern and cannot be inside (?-x:...)",
+            ),
+            (
                 r"\N{EM DASH}",
                 r"character names such as \N{EM DASH} are not supported, use \uXXXX at position 0",
             ),

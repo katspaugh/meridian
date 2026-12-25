@@ -118,7 +118,8 @@ pub fn parse(pattern: &[char], flags: u8) -> std::result::Result<Parsed, String>
     };
     read.map_err(|stop| match stop {
         Stop::Error(message) => message,
-        Stop::Verbose => unreachable!("it is on"),
+        // Python fails with an error of its own here.
+        Stop::Verbose => "(?x) is for the whole pattern and cannot be inside (?-x:...)".to_owned(),
     })
 }
 

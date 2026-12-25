@@ -17,6 +17,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import sre_parse
 import subprocess
 import sys
 import tempfile
@@ -63,9 +64,11 @@ def pattern(r, depth=0, groups=None):
             part = "[" + r.choice(["", "", "^", "]", "^]"]) + items + "]"
         elif depth < 3:
             before = len(groups)
-            choice = r.choice(["(", "(", "(?:", "(?=", "(?!", "(?<=", "(?<!", "(?i:", "(?-i:", "(?s:", "(?m:", "(?a:", "(?x: ",
+            choice = r.choice(["(", "(", "(?:", "(?=", "(?!", "(?<=", "(?<!", "(?i:", "(?-i:", "(?-x:", "(?s:", "(?m:", "(?a:", "(?x: ",
                                "(?P<n%d>" % r.randint(0, 9), "(?(1)" if groups else "(", "(?#"])
             inner = pattern(r, depth + 1, groups)
+            if r.random() < .04:  # For the whole pattern, or refused where a group turned it off.
+                inner = r.choice(["(?i)", "(?x)"]) + inner
             if choice == "(?#":
                 inner = "note"
             elif r.random() < .4:
@@ -195,8 +198,8 @@ def answer(run):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return dict(answer=run())
-    except (OverflowError, RuntimeError):
-        return dict(error=None)  # Refused with an error of Python's own that says little. Rust names the group or number.
+    except (OverflowError, RuntimeError, sre_parse.Verbose):
+        return dict(error=None)  # Refused with an error of Python's own that says little. Rust says what is wrong.
     except ValueError as error:
         words = str(error)
         # Python shows a group name that cannot be printed with escapes, and Rust as it is.
