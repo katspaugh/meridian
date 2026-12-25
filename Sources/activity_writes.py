@@ -155,14 +155,14 @@ def reviewing(db, key, session, line, *, bridge):
 
 @command
 def linear_reply(db, key, ask, *, bridge):
-    """The question the agent stopped on was answered on Linear, if it still waits there and the terminal still shows it."""
+    """The question the agent stopped on has its answer from Linear, if the reply is saved and the terminal still shows
+    the question. Repeated, it changes nothing more."""
     with event_log.change(bridge, "linear-reply", key, db=db):
         db.execute(f"""UPDATE activity SET state='{State.REVIEW}',detail='Linear reply received.'
                       WHERE id=? AND state='{State.NEEDS_YOU}'
-                      AND EXISTS (SELECT 1 FROM linear_stopped_questions WHERE ask=?
-                                  AND session=activity.session AND detail=activity.detail)
-                      AND EXISTS (SELECT 1 FROM linear_questions q JOIN manager_asks a ON a.id=q.ask
-                                  WHERE q.ask=? AND q.reply IS NULL AND a.status='open')""", (key, ask, ask))
+                      AND EXISTS (SELECT 1 FROM linear_stopped_questions s JOIN linear_questions q ON q.ask=s.ask
+                                  WHERE s.ask=? AND s.session=activity.session AND s.detail=activity.detail
+                                  AND q.reply IS NOT NULL)""", (key, ask))
 
 
 # MARK: Claude
