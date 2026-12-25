@@ -338,10 +338,13 @@ def deliver(bridge, parent, force=False):
     delivered = False
     for terminal, rows, text in batches:
         events = [i for i, _, _ in rows]
-        if manager.tell(bridge, terminal, text, key=f"substream-events:{events[0]}", events=events):
+        key = f"substream-events:{events[0]}"
+        if manager.tell(bridge, terminal, text, key=key, events=events):
             delivered = True
             with bridge.database() as db:
-                db.executemany("UPDATE substream_events SET delivered=? WHERE id=?", [(time.time(), i) for i, _, _ in rows])
+                # Another process may have typed this one, before the later events were there.
+                typed = effects.message(db, key)["events"]
+                db.executemany("UPDATE substream_events SET delivered=? WHERE id=?", [(time.time(), i) for i in typed])
     return delivered
 
 

@@ -16,6 +16,7 @@ with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 import core_binary
+import effects
 import substreams
 import manager_store
 
@@ -306,6 +307,9 @@ class EventCase(SubstreamTestCase):
     def tell(self, bridge, terminal, text, user_initiated=False, expected_session=None, **about):
         if not self.idle:
             return False
+        if about:
+            effects.begin(bridge, stream=terminal, agent="Claude", lock="lock", **about)
+            effects.finish(bridge, about["key"], "done")
         self.told.append((terminal, text))
         self.initiated.append(user_initiated)
         return True

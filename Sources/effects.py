@@ -57,6 +57,12 @@ def messages(db, prefix):
         db, "SELECT state,payload FROM effects WHERE key>=? AND key<?", prefix, prefix + "\U0010ffff")]
 
 
+def message(db, key):
+    """What `begin` was told when the message `key` was typed."""
+    (payload,), = rows(db, "SELECT payload FROM effects WHERE key=?", "agent-message:" + key)
+    return json.loads(payload)
+
+
 def shown(root, db):
     """What failed or may have been done, as one plain line each, by workstream."""
     result = {}

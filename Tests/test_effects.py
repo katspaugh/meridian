@@ -1,4 +1,5 @@
 """Outside actions around their real program: typed messages whose sender is killed, and what the owner sees of them."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -71,6 +72,14 @@ class TypedMessageTests(test_substreams.SubstreamTestCase):
                                        TYPED=str(self.typed), KILL=kill))
         self.assertEqual(done.returncode, -9 if kill not in ("", "fail") else 0, done.stderr)
 
+    @contextlib.contextmanager
+    def agents(self):
+        """Every agent is open for this process too."""
+        with patch.dict(os.environ, PATH=self.path, TYPED=str(self.typed), KILL=""), \
+                patch.object(streams, "TERMINALS", self.root / "sockets"), \
+                patch.object(streams, "terminals", lambda: {self.epic, self.child}):
+            yield
+
     def pastes(self):
         return self.typed.read_text().count("\x1b[200~") if self.typed.exists() else 0
 
@@ -104,6 +113,39 @@ class TypedMessageTests(test_substreams.SubstreamTestCase):
         substreams.send(streams, self.epic, self.child, "The next one")
         self.tick()
         self.assertEqual((self.pastes(), self.waiting("substream_messages")), (1, 0))
+
+    def test_an_update_that_another_process_did_not_type_stays_queued(self):
+        with streams.database() as db:
+            for text in ("First update.", "Second update."):
+                substreams.queue(db, self.epic, self.child, "stopped", text)
+            first, = db.execute("SELECT min(id) FROM substream_events").fetchone()
+        real = streams.manager.tell
+
+        def tell(bridge, terminal, text, **about):
+            # Another process read the queue before the second update came, and types now.
+            self.assertTrue(real(bridge, terminal, "First update.", key=about["key"], events=[first]))
+            return real(bridge, terminal, text, **about)
+        with self.agents(), patch.object(streams.manager, "tell", tell):
+            substreams.deliver(streams, self.epic)
+        self.assertEqual(self.waiting("substream_events"), 1)
+        self.tick()
+        typed = self.typed.read_text()
+        self.assertEqual([typed.count(text) for text in ("First update.", "Second update.")], [1, 1])
+        self.assertEqual(self.waiting("substream_events"), 0)
+
+    def test_the_watcher_leaves_a_message_alone_while_it_is_typed(self):
+        states, sleep = [], time.sleep
+
+        def between(seconds):
+            if seconds != 0.3:
+                return sleep(seconds)
+            effects.resume(streams)  # After the paste, before its Enter.
+            with streams.database() as db:
+                states.append(db.execute("SELECT state FROM effects").fetchone()[0])
+        with self.agents(), patch.object(time, "sleep", between):
+            self.assertTrue(streams.manager.tell(streams, self.child, "Go on.", key="test:1"))
+        self.assertEqual(states, ["running"])
+        self.assertEqual(self.lines(self.child), [])
 
     def test_updates_whose_sender_is_killed_are_typed_once_and_later_ones_still_arrive(self):
         with streams.database() as db:
