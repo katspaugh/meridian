@@ -32,8 +32,9 @@ const SCHEMA_VERSION: i64 = 4;
 const SCHEMA: &str = "
 CREATE TABLE activity_owner (one INTEGER PRIMARY KEY CHECK (one=1), owner TEXT NOT NULL CHECK (owner IN ('python','core')),
     since REAL NOT NULL);
--- The events and commands that were applied. whole: by the core alone, so that none of Python's commands for it may
--- follow. Else it is an event that Python handles, and result is null; or a command, with its answer.
+-- The events and commands that were applied. whole: 1, by the core alone, so that none of Python's commands for it may
+-- follow; 2, what the event says by itself, so that only what Python decides may follow. Else 0: an event that Python
+-- handles, and result is null; or a command, with its answer.
 CREATE TABLE core_applied (id TEXT PRIMARY KEY, time REAL NOT NULL, whole INTEGER NOT NULL, result TEXT) WITHOUT ROWID;
 CREATE INDEX core_applied_time ON core_applied (time);
 -- When each terminal's turn began, and when the event did that last wrote its state.
@@ -281,22 +282,28 @@ impl Owner {
         };
         let result = request.command.run(&write)?;
         if let Some(event) = &request.event {
-            if applied(&change, event)?.is_some_and(|(whole, _)| whole) {
-                // The core had the event after all and only answered late. The caller still needs the answer.
-                return Ok(Answer::Done(result)); // Dropped, so rolled back.
+            let written = match applied(&change, event)? {
+                // The core had the event after all and only answered late.
+                Some((WHOLE, _)) => true,
+                // Again it could replace what another event has shown since.
+                Some((TOLD, _)) => request.command.repeats_the_event(),
+                _ => false,
+            };
+            if written {
+                return Ok(Answer::Done(result)); // The caller needs it. The rest is dropped, so rolled back.
             }
-            remember(&write, event, false, None)?;
+            remember(&write, event, PYTHONS, None)?;
         }
         if let Some(id) = &request.id {
-            remember(&write, id, false, Some(&result))?;
+            remember(&write, id, PYTHONS, Some(&result))?;
         }
         change.commit()?;
         step();
         Ok(Answer::Done(result))
     }
 
-    /// Apply a hook's event whole, unless it was applied before, by the core or by Python. `spooled`: it waited in the
-    /// spool, so that events after it may have come first.
+    /// Apply what a hook's event says, unless it was applied before, by the core or by Python. `spooled`: it waited in
+    /// the spool, so that events after it may have come first, and Python did not run for it.
     pub fn event(&mut self, id: &str, line: &Line, spooled: bool, now: f64) -> Result<Answer> {
         let step = self.step;
         let change = self
@@ -315,7 +322,8 @@ impl Owner {
                 made: Some(line.time).filter(|at| spooled || now - at > PROMPT),
             };
             follow(&write, line)?;
-            remember(&write, id, true, None)?;
+            let told = !spooled && !settles(line);
+            remember(&write, id, if told { TOLD } else { WHOLE }, None)?;
             change.commit()?;
             step();
         }
@@ -419,14 +427,37 @@ pub fn settles(line: &Line) -> bool {
             .is_some_and(|gate| gate.output.is_some()))
 }
 
-fn applied(change: &Transaction, id: &str) -> Result<Option<(bool, Option<String>)>> {
+/// Whether the event gives its state by itself, although Python has more to do for it, such as a checkpoint or the
+/// agent's context. That can take seconds or fail, so the core writes the state first, with the event. The others wait
+/// for a decision: until it is taken the terminal shows none, or the owner would be called for nothing.
+pub fn tells(line: &Line) -> bool {
+    let word = |name: &str| line.event.get(name).and_then(Value::as_str);
+    line.provider == Provider::Claude
+        && word("agent_id").is_none()
+        && match word("hook_event_name") {
+            Some("SessionStart" | "UserPromptSubmit" | "StopFailure") => true,
+            Some("PostToolUse" | "PostToolUseFailure") => true,
+            // Only the line about the tool.
+            Some("PreToolUse") => {
+                !matches!(word("tool_name"), Some("AskUserQuestion" | "ExitPlanMode"))
+            }
+            _ => false,
+        }
+}
+
+/// `core_applied.whole`.
+const PYTHONS: i64 = 0;
+const WHOLE: i64 = 1;
+const TOLD: i64 = 2;
+
+fn applied(change: &Transaction, id: &str) -> Result<Option<(i64, Option<String>)>> {
     Ok(change
         .prepare_cached("SELECT whole,result FROM core_applied WHERE id=?1")?
         .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?)
 }
 
-fn remember(write: &Write, id: &str, whole: bool, result: Option<&Value>) -> Result<()> {
+fn remember(write: &Write, id: &str, whole: i64, result: Option<&Value>) -> Result<()> {
     write.run(
         "INSERT OR IGNORE INTO core_applied VALUES (?1,?2,?3,?4)",
         params![id, write.now, whole, result.map(Value::to_string)],

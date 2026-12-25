@@ -16,7 +16,8 @@
 //! ```text
 //! client: {"id":…, "hook":<Line>}
 //! core:   {"done":null}                  the event is stored
-//!         {"python":true}                Python answers it, and sends its commands
+//!         {"python":true}                Python answers it, and sends its commands; the state that the event gives by
+//!                                        itself is stored with it (`owner::tells`)
 //! client: {"command":"<name>", "args":{…}, "id":…, "event":"<id of the hook>", "time":<its time>,
 //!          "at":<when it was made>, "until":<when the caller gives up>}
 //! core:   {"done":<what Python's command returns>}
@@ -118,8 +119,19 @@ pub fn answers(home: &Path) -> bool {
 fn answer(core: &Mutex<Owner>, request: &str) -> Result<Value> {
     let fields: Value = owner::parse(request)?;
     let hook = fields.get("hook").is_some();
-    if hook && !owner::settles(&Hook::deserialize(&fields)?.hook) {
-        return Ok(json!({"python": true}));
+    if hook {
+        let Hook { id, hook } = Hook::deserialize(&fields)?;
+        if !owner::settles(&hook) {
+            if owner::tells(&hook) {
+                let mut core = held(core);
+                let told =
+                    (core.drain(now()?)).and_then(|()| core.event(&id, &hook, false, now()?));
+                if let Err(error) = told {
+                    eprintln!("Python writes the event: {error}");
+                }
+            }
+            return Ok(json!({"python": true}));
+        }
     }
     let mut core = held(core);
     // What waits there came first.

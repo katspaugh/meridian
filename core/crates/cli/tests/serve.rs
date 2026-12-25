@@ -228,10 +228,8 @@ fn the_owner_stores_events_and_commands() {
     };
     assert_eq!(ask(hook("1", "Notification")), json!({"done": null}));
     assert_eq!(state(), json!(["Needs you", "1"]));
-    // Python answers a prompt, and says with a command what follows from it. A failure is a checkpoint too.
-    for name in ["UserPromptSubmit", "StopFailure"] {
-        assert_eq!(ask(hook("2", name)), json!({"python": true}));
-    }
+    // What a finished turn means is Python's to decide, and it says so with a command.
+    assert_eq!(ask(hook("2", "Stop")), json!({"python": true}));
     assert_eq!(state(), json!(["Needs you", "1"]));
     let close = json!({"id": "3", "event": "2", "time": 1.0, "command": "close_terminal", "args": {"key": "t-1"}});
     assert_eq!(ask(close.clone()), json!({"done": true}));
@@ -252,6 +250,93 @@ fn the_owner_stores_events_and_commands() {
     assert_eq!(ask(hook("5", "Notification")), json!({"python": true}));
     let reopen = json!({"command": "reopen_terminal", "args": {"key": "t-1"}});
     assert_eq!(ask(reopen), json!({"python": true}));
+}
+
+#[test]
+fn a_state_that_nobody_has_to_decide_is_stored_with_its_event_before_python_starts() {
+    let home = Home::new();
+    let db = home.bridge();
+    db.execute(
+        "INSERT INTO activity VALUES ('t-1','s','Ready','Ready.',NULL)",
+        [],
+    )
+    .unwrap();
+    let _core = start(&home, "serve", Stdio::null());
+    let ask = |request: Value| Client::ask(&home, &request).hear();
+    let state = || all(&db, "SELECT state,detail FROM activity")[0].clone();
+    let send = |id: &str, event: Value| {
+        let mut line = prompt(0.0);
+        (line["time"], line["event"]) = (json!(START * 2.0), event);
+        ask(json!({"id": id, "hook": line}))
+    };
+    let continuing = json!(["Working", "Claude is continuing."]);
+    let failed = "Claude is continuing after a tool error.";
+    let called = json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "a.md"}});
+    for (id, event, expected) in [
+        (
+            "1",
+            json!({"hook_event_name": "SessionStart"}),
+            json!(READY),
+        ),
+        (
+            "2",
+            json!({"hook_event_name": "UserPromptSubmit"}),
+            json!(WORKING),
+        ),
+        ("3", called, json!(WORKING)),
+        (
+            "4",
+            json!({"hook_event_name": "PostToolUseFailure"}),
+            json!(["Working", failed]),
+        ),
+        (
+            "5",
+            json!({"hook_event_name": "StopFailure", "error_details": "Overloaded."}),
+            json!(["Needs you", "Overloaded."]),
+        ),
+        (
+            "6",
+            json!({"hook_event_name": "PostToolUse"}),
+            continuing.clone(),
+        ),
+    ] {
+        assert_eq!(send(id, event), json!({"python": true}));
+        assert_eq!(state(), expected, "event {id}");
+        let applied = format!("SELECT count(*) FROM core_applied WHERE id='{id}'");
+        assert_eq!(all(&db, &applied), [json!([1])], "event {id}");
+        if id == "3" {
+            let tool = all(&db, "SELECT phrase FROM manager_tools");
+            assert_eq!(tool, [json!(["Reading a.md"])]);
+        }
+    }
+    // These wait for a decision: the terminal shows none before it.
+    for (id, name, tool) in [
+        ("7", "PermissionRequest", "Bash"),
+        ("8", "PreToolUse", "ExitPlanMode"),
+        ("9", "Stop", ""),
+        ("10", "PermissionDenied", "Bash"),
+    ] {
+        assert_eq!(
+            send(id, json!({"hook_event_name": name, "tool_name": tool})),
+            json!({"python": true})
+        );
+        assert_eq!(state(), continuing);
+    }
+
+    // Python repeats the state at its end. By then the terminal may show something newer, which stays.
+    let notice = json!({"hook_event_name": "Notification", "message": "Permission?", "notification_type": "permission_prompt"});
+    assert_eq!(send("11", notice), json!({"done": null}));
+    let mut write = json!({"id": "6-1", "event": "6", "time": START * 2.0, "command": "claude_state", "args": {
+        "key": "t-1", "session": "s", "event": {"hook_event_name": "PostToolUse"}, "state": "Working",
+        "detail": "Claude is continuing.", "decided": false}});
+    assert_eq!(ask(write.clone()), json!({"done": null}));
+    assert_eq!(state(), json!(["Needs you", "Permission?"]));
+    // What Python decides itself is written.
+    write["id"] = json!("6-2");
+    write["args"]["decided"] = json!(true);
+    write["args"]["detail"] = json!("Decided.");
+    assert_eq!(ask(write), json!({"done": null}));
+    assert_eq!(state(), json!(["Working", "Decided."]));
 }
 
 /// `meridian call core request`, with its exit status.

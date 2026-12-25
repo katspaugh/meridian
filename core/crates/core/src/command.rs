@@ -308,6 +308,14 @@ fn subagent(event: &Value) -> Option<&str> {
 }
 
 impl Command {
+    /// Whether this only writes what the hook's event says by itself (`owner::tells`).
+    pub(crate) fn repeats_the_event(&self) -> bool {
+        matches!(
+            self,
+            Command::ClaudeTool { .. } | Command::ClaudeState { decided: false, .. }
+        )
+    }
+
     /// The answer is what Python's command returns.
     pub(crate) fn run(&self, w: &Write) -> Result<Value> {
         use Command::*;
