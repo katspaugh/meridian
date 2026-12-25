@@ -296,8 +296,9 @@ class TellTests(Fixture):
         self.assertFalse(manager.tell(self.bridge, "t1", "Go on.", key="message:1"))
         self.run.side_effect = [None, subprocess.CalledProcessError(1, "dtach")]
         self.assertFalse(manager.tell(self.bridge, "t1", "Go on."))
-        # Nothing was typed, which only a message that is tried again keeps, and then the text without its Enter.
-        self.assertEqual([c.args[2] for c in self.effects.finish.call_args_list], ["dismissed", "dismissed", "failed", "unknown"])
+        # A program that failed may have typed a part. One that did not start typed nothing, which only a message that is
+        # tried again keeps. The last one typed the text without its Enter.
+        self.assertEqual([c.args[2] for c in self.effects.finish.call_args_list], ["unknown", "dismissed", "failed", "unknown"])
 
     def test_a_hung_dtach_times_out_as_a_refused_tell(self):
         self.run.side_effect = subprocess.TimeoutExpired("dtach", 10)

@@ -646,10 +646,10 @@ def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_pe
         time.sleep(0.3)
         subprocess.run(command, input=b"\r", check=True, timeout=10)
         ended = "done"
-    except subprocess.TimeoutExpired:
-        pass
-    except (OSError, subprocess.SubprocessError):
-        ended = "unknown" if typed else untyped
+    except subprocess.SubprocessError:
+        pass  # It may have failed after a part of the text arrived.
+    except OSError:
+        ended = "unknown" if typed else untyped  # It did not start.
     finally:
         effects.finish(bridge, key, ended)
     return ended == "done"

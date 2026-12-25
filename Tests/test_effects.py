@@ -21,10 +21,11 @@ def setUpModule():
 
 
 HOST = """#!/bin/sh
-# A terminal: it keeps what is typed, and can kill whoever types.
+# A terminal: it keeps what is typed, and can kill whoever types, or fail after a part of the text arrived.
 input=$(cat; echo .)
 [ "$KILL" = before ] && kill -9 $PPID
 printf '%s\\n' "$input" >> "$TYPED"
+[ "$KILL" = fail ] && exit 1
 case "$KILL,$input" in paste,*200~*|enter,?.) kill -9 $PPID;; esac
 """
 # What the app starts every few seconds, on a home whose agents are all open.
@@ -68,7 +69,7 @@ class TypedMessageTests(test_substreams.SubstreamTestCase):
                                f"{self.epic} {self.child}"], capture_output=True, text=True,
                               env=dict(os.environ, MERIDIAN_HOME=str(self.root / "home"), HOME=str(self.root), PATH=self.path,
                                        TYPED=str(self.typed), KILL=kill))
-        self.assertEqual(done.returncode, -9 if kill else 0, done.stderr)
+        self.assertEqual(done.returncode, -9 if kill not in ("", "fail") else 0, done.stderr)
 
     def pastes(self):
         return self.typed.read_text().count("\x1b[200~") if self.typed.exists() else 0
@@ -82,7 +83,7 @@ class TypedMessageTests(test_substreams.SubstreamTestCase):
 
     def test_a_message_whose_sender_is_killed_is_typed_once(self):
         line = "A message may not have reached Claude. Meridian does not send it again: look in its terminal."
-        for number, kill in enumerate(("before", "paste", "enter", "typed")):
+        for number, kill in enumerate(("before", "paste", "enter", "typed", "fail")):
             with self.subTest(kill=kill):
                 self.typed.unlink(missing_ok=True)
                 substreams.send(streams, self.epic, self.child, f"Message {number}")  # No terminal is open here.
