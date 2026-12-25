@@ -10,9 +10,8 @@ import struct
 import subprocess
 import time
 
-import activity_schema
-import event_log
-from generated_states import Reason, State
+import activity_writes
+from generated_states import State
 import manager_store
 import pipeline_tracker as tracker
 import workstream_log as trace
@@ -191,8 +190,7 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
                     raise
                 # A brand new, empty thread cannot be resumed after exit.
                 if not parent:
-                    with event_log.change(bridge, "codex", key, db=db):
-                        db.execute(f"UPDATE activity SET state='{State.READY}',detail='Codex is ready for a prompt.' WHERE id=?", (key,))
+                    activity_writes.codex_empty(db, key, bridge=bridge)
                 seen.add(identity)
                 continue
             summary = next(iter(page["data"]), {})
@@ -208,23 +206,19 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
             receipt = cache.get(("handoff", identity))
             if new_turn and identity in seen:
                 # The provider thread ID also identifies the implementation session in the handoff.
-                with event_log.change(bridge, "codex", key, db=db):
-                    db.execute("UPDATE activity SET session=? WHERE id=?", (identity, key))
+                activity_writes.codex_thread(db, key, identity, bridge=bridge)
                 receipt = (latest["id"], capture_handoff(key, identity, detail))
                 cache[("handoff", identity)] = receipt
             if receipt and receipt[0] == latest["id"]:
                 state, detail = receipt[1]
         if parent:
             title = thread.get("agentNickname") or thread.get("name") or thread.get("preview") or "Codex subagent"
-            db.execute("INSERT OR REPLACE INTO codex_children VALUES (?,?,?,?,?)",
-                       (key,identity,title,thread.get("agentRole") or "Subagent",State.FINISHED if state==State.REVIEW else state))
+            activity_writes.codex_child(db, key, identity, title, thread.get("agentRole") or "Subagent",
+                                        State.FINISHED if state == State.REVIEW else state)
         else:
             previous = identity
-            with event_log.change(bridge, "codex", key, db=db):
-                db.execute("UPDATE activity SET session=?,state=?,detail=? WHERE id=?", (identity,state,detail,key))
-                if state == State.NEEDS_YOU and not thread["status"].get("activeFlags") and failed(thread, latest):
-                    db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
-                    activity_schema.remember_reason(db, key, detail, Reason.ERROR)
+            error = state == State.NEEDS_YOU and not thread["status"].get("activeFlags") and failed(thread, latest)
+            activity_writes.codex_state(db, key, identity, state, detail, error, bridge=bridge)
         if new_turn and latest:
             for item in latest["items"]:
                 if item["type"] == "agentMessage":
@@ -238,9 +232,10 @@ def observe(client, db, key, previous, cache, capture_handoff=None, turn_started
                                         item.get("aggregatedOutput") or "", time.time())
         db.commit()
         seen.add(identity)
-    for child, in db.execute(f"SELECT id FROM codex_children WHERE stream=? AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')", (key,)).fetchall():
-        if child not in ids:
-            db.execute(f"UPDATE codex_children SET state='{State.OFFLINE}' WHERE stream=? AND id=?", (key,child))
+    active = db.execute(f"SELECT id FROM codex_children WHERE stream=? AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')", (key,))
+    gone = [child for child, in active.fetchall() if child not in ids]
+    if gone:
+        activity_writes.codex_children_gone(db, key, gone)
     db.commit()
     return previous
 
@@ -306,9 +301,7 @@ def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=Fal
                             previous = observe(client,db,key,previous,cache,capture_handoff,turn_started,bridge=bridge)
                             time.sleep(1)
                 except (OSError, ValueError, EOFError, struct.error) as error:
-                    with event_log.change(bridge, "codex", key, db=db):
-                        db.execute(f"UPDATE activity SET detail=? WHERE id=? AND state='{State.READY}'",
-                                   ("Waiting for Codex session: "+str(error),key))
+                    activity_writes.codex_waiting(db, key, "Waiting for Codex session: " + str(error), bridge=bridge)
                     time.sleep(.5)
         finally:
             if tui.poll() is None:

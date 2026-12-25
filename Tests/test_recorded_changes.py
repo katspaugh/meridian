@@ -22,19 +22,11 @@ agy_session, codex_session, event_log = streams.agy_session, streams.codex_sessi
 SOURCES = Path(__file__).resolve().parents[1] / "Sources"
 
 RECORDED = ("activity", "activity_reasons", "manager_tools", "agents")
-# The other tables that move to the core. Their rows are in no line, so a new writer is only noticed here.
-LISTED = {
-    "agent_errors": {"streams.record_error", "codex_session.observe"},
-    "agent_sessions": {"subagents.discover"},
-    "codex_children": {"codex_session.observe"},
-    "agy_terminals": {"streams.agy_event", "agy_session.may_type", "agy_session.show", "agy_session.unpark",
-                      "agy_session.run"},
-    "workstream_terminals": {"streams.register_original", "streams.add_terminal", "streams.use_shell",
-                             "workstream_review.tick"},
-    "closed_terminals": {"streams.mark_terminal_closed", "streams.refresh_terminal", "workstream_review.finish"},
-}
+# The tables that move to the core together: all of them are written in one module.
+MOVING = (*RECORDED, "agent_errors", "agent_sessions", "codex_children", "agy_terminals", "workstream_terminals",
+          "closed_terminals")
 # The migration fills the new table of reasons in the transaction that creates it, so nobody has read it before.
-UNRECORDED = {"activity_schema.version_2"}
+MIGRATION = {"activity_schema.version_2"}
 # Attributes of a value the scan cannot follow that have a writer's name and are something else, by function.
 NAMESAKES = {("substreams", "trace", "record")}  # The app's log.
 VERB = r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)"
@@ -130,7 +122,7 @@ class Code:
 
     def unrecorded(self, without=None):
         return [f"{item.table}: " + " > ".join(way) for item in self.statements
-                if item.table in RECORDED and f"{item.module}.{item.function}" not in UNRECORDED
+                if item.table in RECORDED and f"{item.module}.{item.function}" not in MIGRATION
                 for way in [self.exposed(item, without)] if way]
 
 
@@ -149,15 +141,15 @@ class WriterTests(unittest.TestCase):
         for module, function, line in self.code.changes:
             with self.subTest(f"{module}.{function}:{line}"):
                 found = self.code.unrecorded(without=(module, line))
-                if (module, function) == ("manager", "review"):
-                    self.assertEqual(found, [])  # Only a hook calls it, whose Entry holds the change today.
+                if function == "reviewing":
+                    self.assertEqual(found, [])  # Only a hook calls it. That it has its own line is tested below.
                 else:
                     self.assertTrue(found)
-        self.assertEqual({(module, function) for module, function, _ in self.code.changes},
-                         {("streams", "add_terminal"), ("streams", "use_shell"), ("streams", "streams"),
-                          ("streams", "launch"), ("opencode_session", "start"), ("workstream_review", "tick"),
-                          ("manager", "review"), ("linear_workstreams", "poll_reply"), ("agy_session", "run"),
-                          ("agy_session", "watch"), ("codex_session", "observe"), ("codex_session", "run")})
+        self.assertEqual({(module, function) for module, function, _ in self.code.changes}, {
+            ("activity_writes", name) for name in (
+                "remove_terminal", "open_terminal", "to_shell", "vanished", "open_reviewer", "reviewing", "linear_reply",
+                "codex_thread", "codex_state", "codex_empty", "codex_waiting", "opencode_started", "agy_started", "agy_asks",
+                "agy_answered", "agy_canceled")})
 
     def test_no_change_starts_inside_another(self):
         """The outer one has the write lock, so an inner one with its own connection would wait for it in vain."""
@@ -171,12 +163,34 @@ class WriterTests(unittest.TestCase):
             inside |= more
         self.assertEqual(inside & {(module, function) for module, function, _ in self.code.changes}, set())
 
-    def test_the_writers_of_the_other_moving_tables(self):
-        found = collections.defaultdict(set)
-        for item in self.code.statements:
-            if item.table in LISTED:
-                found[item.table].add(f"{item.module}.{item.function}")
-        self.assertEqual(dict(found), LISTED)
+    def test_one_module_writes_the_moving_tables(self):
+        found = [f"{item.module}.{item.function}:{item.line}: {item.table}" for item in self.code.statements
+                 if item.table in MOVING and item.module != "activity_writes"
+                 and f"{item.module}.{item.function}" not in MIGRATION]
+        self.assertEqual(found, [], "make it a command of activity_writes:\n" + "\n".join(found))
+        written = {item.table for item in self.code.statements if item.module == "activity_writes"}
+        self.assertEqual(written - {"set"}, set(MOVING))  # And nothing else. "set" is from DO UPDATE SET.
+
+    def test_every_command_is_a_transaction_of_its_own(self):
+        """A function that writes is a command, or a part of commands that no other module uses."""
+        tree = self.code.trees["activity_writes"]
+        commands = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and any(getattr(item, "id", "") == "command" for item in node.decorator_list)}
+        parts = {item.function for item in self.code.statements if item.module == "activity_writes"} - commands
+        self.assertEqual(parts, {"remember_reason", "record_error", "_agy_show"})
+        for part in parts:
+            users = {(use.module, use.function) for use in self.code.uses["activity_writes", part]}
+            self.assertEqual(users - {("activity_writes", name) for name in commands | parts}, set(), part)
+        nested = {(use.function, name) for name in commands for use in self.code.uses["activity_writes", name]
+                  if use.module == "activity_writes"}
+        self.assertEqual(nested, set())  # A command commits what was written before it.
+        for node in tree.body:
+            if getattr(node, "name", None) in commands:
+                opened = [item for item in ast.walk(node) if isinstance(item, ast.With)]
+                outside = [f"{node.name}:{item.lineno}" for item in ast.walk(node) if isinstance(item, ast.Constant)
+                           and isinstance(item.value, str) and WRITE.search(item.value) and item.value != ast.get_docstring(node, False)
+                           and not any(block.lineno <= item.lineno <= block.end_lineno for block in opened)]
+                self.assertEqual(outside, [])
 
     def test_the_scan_finds_each_kind_of_writer(self):
         code = Code({
@@ -507,9 +521,16 @@ class ContinuityTests(unittest.TestCase):
             streams.linear.remember_stopped_question(db, key, sid, "Which one?")
             db.execute("INSERT INTO linear_questions (ask,comment,url) VALUES (?,'c','https://linear.example/c')", (ask,))
         answer = dict(comment=dict(children=dict(nodes=[dict(user=dict(name="Kim"), body=self.PRIVATE)])))
-        streams.linear.command(streams, "linear-poll", [stream, str(ask)], lambda *_, **__: answer)
+        poll = lambda: streams.linear.command(streams, "linear-poll", [stream, str(ask)], lambda *_, **__: answer)
+        saved = lambda: [row[0] is not None for row in streams.database().execute("SELECT reply FROM linear_questions")]
+        # Killed between the terminal's row and the reply: the next poll saves it.
+        with patch.object(streams.manager_store, "record_event", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            poll()
+        self.assertEqual((self.told(key)[-1], saved()), (("linear-reply", "Review"), [False]))
+        poll()
         self.check()
-        self.assertEqual(self.told(key)[-1], ("linear-reply", "Review"))
+        self.assertEqual((self.told(key)[-1], saved()), (("linear-reply", "Review"), [True]))
 
     def test_a_question_that_is_gone_when_its_reply_comes(self):
         key, stream = self.add("claude"), self.env.parent["id"]
@@ -527,22 +548,33 @@ class ContinuityTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT reply FROM linear_questions").fetchall(), [(None,)])
         self.assertEqual(self.lines(), before)
 
-    def test_the_managers_own_line_is_part_of_the_hooks(self):
+    def test_the_managers_own_line_is_an_event_of_its_own(self):
+        """The hook goes on for as long as the Manager thinks, and the prompt's notification finds the line meanwhile."""
         key = self.add("claude")
         sid = self.lines(key)[-1]["session"]
         with streams.database() as db:
             streams.manager_store.set_setting(db, "paused", "0")
-        seen = []
+
+        def send(name, **event):
+            event.update(session_id=sid, hook_event_name=name)
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), contextlib.redirect_stdout(io.StringIO()):
+                streams.main("hook", key, sid)
 
         def consult(*_, **__):
-            with streams.database() as db:
-                seen.append(event_log.rows(db, key)["reason"][1])
+            send("Notification", notification_type="permission_prompt", message="Claude needs your permission.")
         with patch.object(streams.manager, "review", fixture.REVIEW), \
              patch.object(streams.manager.brain, "consult", consult):
-            self.main("hook", key, sid, stdin=dict(session_id=sid, hook_event_name="PermissionRequest", tool_name="Bash",
-                                                   permission_mode="auto", tool_input=dict(command=self.PRIVATE)))
-        self.assertEqual(seen, ["reviewing"])
-        self.assertEqual(self.told(key), [("open-terminal", "Ready"), ("claude event", "Needs you")])
+            send("PermissionRequest", tool_name="Bash", permission_mode="auto", tool_input=dict(command=self.PRIVATE))
+        opened, line, notification, request = self.lines(key)
+        self.assertEqual((line["provider"], line["source"], line["event"], line["session"]), ("meridian", "manager", {}, sid))
+        self.assertEqual(line["before"], opened["after"])
+        self.assertEqual((line["after"]["activity"][1], line["after"]["reason"][1]), ("Working", "reviewing"))
+        # It waits, on rows that only the line before it explains.
+        self.assertEqual((notification["before"], notification["after"]), (line["after"], line["after"]))
+        # The hook's own line still holds both of its sides.
+        self.assertEqual((request["before"], request["after"]["activity"][1]), (opened["after"], "Needs you"))
+        self.assertLess(request["time"], line["time"])
+        self.assertNotIn(self.PRIVATE, json.dumps(self.lines()))
 
 
 if __name__ == "__main__":

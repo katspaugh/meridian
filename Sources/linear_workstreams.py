@@ -12,9 +12,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
-from generated_states import State
 import beads
-import event_log
+import activity_writes
 import manager_store
 import worktree_setup
 
@@ -226,7 +225,9 @@ def poll_reply(bridge, db, api, stream, ask):
     if not asked:
         return
     terminal, summary = asked
-    with event_log.change(bridge, "linear-reply", terminal, db=db):
+    # The terminal first: until the reply is saved, the next poll finds it again.
+    activity_writes.linear_reply(db, terminal, ask, bridge=bridge)
+    with db:
         # Recheck after the HTTP request. A local dismissal or another poll may have won.
         updated = db.execute("""UPDATE linear_questions SET reply=? WHERE ask=? AND reply IS NULL
                                 AND EXISTS(SELECT 1 FROM manager_asks WHERE id=? AND status='open')""",
@@ -235,10 +236,6 @@ def poll_reply(bridge, db, api, stream, ask):
             manager_store.record_event(db, stream, terminal, "linear", "reply", summary, {"message": reply})
             # The reply is available to the agent and inspector, including after a restart.
             manager_store.resolve_asks(db, ask_id=int(ask))
-            db.execute(f"""UPDATE activity SET state='{State.REVIEW}',detail='Linear reply received.'
-                          WHERE id=? AND state='{State.NEEDS_YOU}' AND EXISTS (
-                          SELECT 1 FROM linear_stopped_questions WHERE ask=?
-                          AND session=activity.session AND detail=activity.detail)""", (terminal, ask))
             session = db.execute("SELECT session FROM activity WHERE id=?", (terminal,)).fetchone()
             if session and session[0]:
                 db.execute("UPDATE linear_questions SET received=?,session=?,pending=1 WHERE ask=?",
