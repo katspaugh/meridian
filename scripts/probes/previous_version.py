@@ -109,6 +109,8 @@ class Core:
             client.sendall(b'{"hello":1}\n' + json.dumps(request).encode() + b"\n")
             with client.makefile() as lines:
                 hello, answer = json.loads(lines.readline()), json.loads(lines.readline())
+        if hello == {"hello": 1} and answer == {"python": True} and "hook" in request:
+            return None  # It has stored the event with its state; only what Python adds is missing.
         if hello != {"hello": 1} or "done" not in answer:
             raise RuntimeError(f"The core answered {answer} to {request.get('command', 'an event')}.")
         return answer["done"]
