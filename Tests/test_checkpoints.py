@@ -296,6 +296,20 @@ class RewindTests(Case):
         self.rewind(safety)
         self.assertEqual((self.work / "link/inner").read_text(), "inner\n")
 
+    def test_an_ignored_file_in_the_place_of_a_folder_is_saved(self):
+        (self.work / "data").mkdir()
+        (self.work / "data/part.txt").write_text("part\n")
+        good = self.create()["seq"]
+        (self.work / "data/part.txt").unlink()
+        (self.work / "data").rmdir()
+        (self.work / "data").write_text("results\n")
+        (self.work / ".gitignore").write_text("*.log\ndata\n")
+        before = self.files()
+        safety = self.rewind(good)["safety"]
+        self.assertEqual((self.work / "data/part.txt").read_text(), "part\n")
+        self.rewind(safety)
+        self.assertEqual(self.files(), before)
+
     def test_rewind_refuses_while_an_agent_works(self):
         good = self.create()["seq"]
         (self.work / "a.txt").write_text("in progress\n")

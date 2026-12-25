@@ -1,6 +1,6 @@
 //! Git as Meridian runs it on the owner's repository, and the files of a worktree as a tree.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::os::unix::ffi::OsStrExt;
@@ -184,7 +184,7 @@ impl Files<'_> {
         self.worktree.git(args).index(&self.index)
     }
 
-    /// Add the ignored files that `target` would replace, so that they are saved first.
+    /// Add the ignored files that `target` would replace, with a file or a folder, so that they are saved first.
     pub fn include_ignored(&mut self, target: &str) -> Result<()> {
         let listed = self.git(&["ls-files", "-z"]).bytes()?;
         let known: HashSet<&[u8]> = names(&listed).collect();
@@ -203,7 +203,15 @@ impl Files<'_> {
                     .canonicalize()
                     .is_ok_and(|real| real == folder(&root.join(name)))
         };
-        let found: Vec<&[u8]> = names(&wanted)
+        // Each file and the folders it is in: an ignored file can be in the place of either.
+        let places: BTreeSet<&[u8]> = names(&wanted)
+            .flat_map(|name| {
+                let ends = (0..=name.len()).filter(|&at| name.get(at).is_none_or(|&c| c == b'/'));
+                ends.map(move |end| &name[..end])
+            })
+            .collect();
+        let found: Vec<&[u8]> = places
+            .into_iter()
             .filter(|name| !known.contains(name))
             .filter(there)
             .collect();
@@ -233,14 +241,16 @@ impl Files<'_> {
             .worktree
             .git(&[&changes[..], &[current, target]].concat())
             .bytes()?;
-        // Git refuses to look through a link that took the place of a folder, and nothing can be put back there.
-        let linked = |name: &&[u8]| {
+        // Nothing can be put back below a link or a file that took the place of a folder, and Git refuses to look
+        // through the link.
+        let covered = |name: &&[u8]| {
             let folders = Path::new(OsStr::from_bytes(name)).ancestors().skip(1);
             folders
                 .filter(|folder| *folder != Path::new(""))
-                .any(|folder| self.worktree.root.join(folder).is_symlink())
+                .map(|folder| self.worktree.root.join(folder))
+                .any(|folder| folder.is_symlink() || folder.is_file())
         };
-        let removed: Vec<&[u8]> = names(&removed).filter(|name| !linked(name)).collect();
+        let removed: Vec<&[u8]> = names(&removed).filter(|name| !covered(name)).collect();
         if removed.is_empty() {
             return Ok(());
         }

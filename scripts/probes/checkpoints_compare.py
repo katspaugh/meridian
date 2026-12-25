@@ -95,7 +95,7 @@ def main(options):
         spec.loader.exec_module(old)
         versions = {"old": old, "new": new}
         streams.TERMINALS = temp / "terminals"
-        counts = dict(rounds=0, checkpoints=0, old_rewinds=0, new_rewinds=0, refused=0, old_failures_at_links=0)
+        counts = dict(rounds=0, checkpoints=0, old_rewinds=0, new_rewinds=0, refused=0, old_failures_at_links=0, lost_by_the_old=0)
         end = time.monotonic() + options.seconds
         while time.monotonic() < end:
             stream = f"s{counts['rounds']}"
@@ -146,6 +146,13 @@ def main(options):
                         return versions[name].rewind(streams, stream, seq), files(work)
                     except ValueError as error:  # Git refuses, for example, to replace a folder of ignored files.
                         return str(error).replace(str(work), ""), files(work)
+                ref = f"refs/meridian/checkpoints/{stream}/{seq}"
+                tracked = git(work, "ls-tree", "-r", "-z", "--name-only", ref).split("\0")
+                folders = {str(parent) for path in tracked for parent in Path(path).parents}
+                if any(ignored(work, n) for n in folders & set(before)):
+                    # The old version lost an ignored file in the place of a folder, so only the new one is looked at.
+                    name = other = "new"
+                    counts["lost_by_the_old"] += 1
                 aside = rewind(other, seq, side / "home", side / "work")
                 done = rewind(name, seq, home, work)
                 if any("is beyond a symbolic link" in str(result) for result, _ in (aside, done)):
@@ -162,8 +169,7 @@ def main(options):
                     counts["refused"] += 1
                     continue
                 wrong = [n for n, content in saved[seq].items() if done[1].get(n) != content]
-                tracked = git(work, "ls-tree", "-r", "-z", "--name-only", f"refs/meridian/checkpoints/{stream}/{seq}")
-                if set(wrong) & set(tracked.split("\0")):
+                if set(wrong) & set(tracked):
                     sys.exit(f"{stream}: {name} did not bring back {wrong} of {seq}")
                 # The other version undoes it. Files that are ignored again may stay beside those that were there.
                 undone, after = rewind(other, done[0]["safety"], home, work)
