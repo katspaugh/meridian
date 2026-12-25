@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -496,6 +497,29 @@ class ContinuityTests(unittest.TestCase):
             ("agy", "Ready"), (event, "Working"), ("vanished", "Offline")])
         canceled = next(line for line in self.lines(key) if line["after"]["activity"][2] == "Turn interrupted.")
         self.assertEqual((canceled["before"]["tool"] is None, canceled["after"]["tool"]), (False, None))
+
+    def test_a_cancel_beside_the_next_turn_leaves_it_working(self):
+        """Without a line to write, nothing takes the write lock before the terminal's row is written."""
+        key, writes = self.add("agy"), streams.activity_writes
+        with streams.database() as db:
+            db.execute("INSERT INTO agy_terminals (id,launch,turns) VALUES (?,'launch',1)", (key,))
+            db.execute("UPDATE activity SET state='Working',detail='Antigravity: List files' WHERE id=?", (key,))
+
+        class Connection(sqlite3.Connection):
+            def execute(self, statement, *values):
+                if statement.startswith("UPDATE activity"):  # The owner's next prompt, right before it.
+                    with streams.database() as other:
+                        other.execute("UPDATE agy_terminals SET turns=2 WHERE id=?", (key,))
+                        other.execute("UPDATE activity SET detail='Antigravity is working on your request.' WHERE id=?",
+                                      (key,))
+                return super().execute(statement, *values)
+        db = sqlite3.connect(self.root / "activity.sqlite", factory=Connection)
+        self.addCleanup(db.close)
+        with patch.dict(os.environ, MERIDIAN_EVENT_LOG="0"):
+            writes.agy_canceled(db, key, "launch", 1, bridge=streams)
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone(),
+                             ("Working", "Antigravity is working on your request."))
 
     def test_a_reviewer_terminal(self):
         stream = self.env.parent["id"]

@@ -456,7 +456,9 @@ def agy_answered(db, key, *, bridge):
 def agy_canceled(db, key, launch, turns, *, bridge):
     """The owner canceled the turn, unless the process or the turn is another one by now."""
     with event_log.change(bridge, "agy", key, db=db):
-        if agy_turn(db, key, launch, turns) and db.execute(
-                f"UPDATE activity SET state='{State.READY}',detail='Turn interrupted.' WHERE id=? "
-                f"AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')", (key,)).rowcount:
+        # One statement: without an event log nothing holds the write lock before it.
+        if db.execute(f"""UPDATE activity SET state='{State.READY}',detail='Turn interrupted.' WHERE id=?
+                AND state IN ('{State.WORKING}','{State.NEEDS_YOU}')
+                AND EXISTS (SELECT 1 FROM agy_terminals WHERE id=activity.id AND launch=? AND turns=?)""",
+                      (key, launch, turns)).rowcount:
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
