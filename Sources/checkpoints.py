@@ -1,7 +1,7 @@
 """Turn checkpoints: snapshots of a workstream's files, rewind, and forks.
 
-The work is in Rust, `core/crates/checkpoints`. This module finds the workstream and its live terminals for it, and
-starts the workstream of a fork.
+The work is in Rust, `core/crates/checkpoints`. This module finds the workstream for it, and starts the workstream of
+a fork.
 """
 import json
 
@@ -67,10 +67,7 @@ def history(bridge, stream):
 
 
 def rewind(bridge, stream, seq):
-    issue = show(bridge, stream)
-    with bridge.bridge_lock():
-        live = bridge.terminals()
-    return ask(bridge, "rewind", issue=issue, seq=seq, live=sorted(live))
+    return ask(bridge, "rewind", issue=show(bridge, stream), seq=seq, terminals=str(bridge.terminal_directory()))
 
 
 def apply(bridge, stream, seq, root):

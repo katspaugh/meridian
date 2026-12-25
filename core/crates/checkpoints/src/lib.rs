@@ -9,7 +9,8 @@
 //! remove.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -270,14 +271,25 @@ fn entry(line: &[u8]) -> Option<Value> {
     })
 }
 
-/// Whether an agent works in the workstream now. `live`: the terminals that run.
-fn working(home: &Path, stream: &str, live: &Value) -> Result<bool> {
-    let live: Vec<&str> = live
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
+/// Whether a daemon listens on a terminal's socket. A killed one leaves its socket behind.
+fn live(socket: &Path) -> Result<bool> {
+    match UnixStream::connect(socket) {
+        Ok(_) => Ok(true),
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => Ok(false),
+            _ => Err(format!("{}: {error}", socket.display()).into()),
+        },
+    }
+}
+
+/// Whether an agent works in the workstream now. `terminals`: the folder with the sockets of those that run.
+fn working(home: &Path, stream: &str, terminals: &Path) -> Result<bool> {
+    // Whoever starts a terminal holds this lock until its socket answers.
+    let lock = File::options()
+        .append(true)
+        .create(true)
+        .open(home.join("bridge.lock"))?;
+    lock.lock()?;
     let db = database(home)?;
     let mut query = db.prepare(
         "SELECT t.id,t.provider,a.transcript FROM workstream_terminals t JOIN activity a ON a.id=t.id
@@ -297,14 +309,14 @@ fn working(home: &Path, stream: &str, live: &Value) -> Result<bool> {
             provider == "claude"
                 && transcript.is_some_and(|path| interrupted(Path::new(path)).unwrap_or(false))
         };
-        if live.contains(&terminal.as_str()) && !stopped() {
+        if live(&terminals.join(&terminal))? && !stopped() {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// `{issue, seq, live}`: change the workstream's files back to a checkpoint.
+/// `{issue, seq, terminals}`: change the workstream's files back to a checkpoint.
 fn rewind(home: &Path, input: &Value) -> Result<Value> {
     let issue = &input["issue"];
     let stream = text(issue, "id");
@@ -314,7 +326,8 @@ fn rewind(home: &Path, input: &Value) -> Result<Value> {
     let worktree = worktree(&issue["metadata"]["worktreeRoot"], STEP_LIMIT)?;
     let _lock = worktree.lock()?;
     let target = existing(&database(home)?, stream, &input["seq"])?;
-    if working(home, stream, &input["live"])? {
+    // Only now: an agent can have started while this waited for the worktree's lock.
+    if working(home, stream, Path::new(text(input, "terminals")))? {
         return Err("An agent is still working in this workstream. Wait for it or interrupt it, then rewind.".into());
     }
     let mut files = worktree.files()?;

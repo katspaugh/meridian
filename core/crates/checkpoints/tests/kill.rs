@@ -227,7 +227,8 @@ fn new_folder() -> PathBuf {
 }
 
 fn rewind(work: &Path, seq: i64) -> Value {
-    json!({"issue": {"id": "s", "status": "open", "metadata": {"worktreeRoot": work}}, "seq": seq, "live": []})
+    json!({"issue": {"id": "s", "status": "open", "metadata": {"worktreeRoot": work}}, "seq": seq,
+           "terminals": work.with_file_name("terminals")})
 }
 
 /// Not a test of its own: the process that is killed.

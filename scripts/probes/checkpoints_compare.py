@@ -94,7 +94,7 @@ def main(options):
         old = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(old)
         versions = {"old": old, "new": new}
-        streams.terminals = set
+        streams.TERMINALS = temp / "terminals"
         counts = dict(rounds=0, checkpoints=0, old_rewinds=0, new_rewinds=0, refused=0, old_failures_at_links=0)
         end = time.monotonic() + options.seconds
         while time.monotonic() < end:

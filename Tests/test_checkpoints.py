@@ -1,9 +1,12 @@
 """Turn checkpoints: hidden tree snapshots of real Git worktrees, reversible rewind, and forks."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -76,10 +79,9 @@ class Case(unittest.TestCase):
         git(self.checkout, "add", ".")
         git(self.checkout, "commit", "-qm", "init")
         self.beads, self.launched = Beads(), []
-        self.live = set()
+        self.live = {}
         for p in (patch.object(streams, "ROOT", self.home), patch.object(streams, "TERMINALS", self.home / "sockets"),
                   patch.object(streams, "bd", side_effect=self.beads),
-                  patch.object(streams, "terminals", side_effect=lambda: set(self.live)),
                   patch.object(streams, "legacy_sessions", return_value=set())):
             p.start()
             self.addCleanup(p.stop)
@@ -115,8 +117,11 @@ class Case(unittest.TestCase):
         with streams.database() as db:
             db.execute("INSERT OR REPLACE INTO workstream_terminals VALUES (?,?,?,?)", (key, self.stream, provider, "T"))
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,'',?)", (key, session, state, transcript))
-        if live:
-            self.live.add(key)
+        if live and key not in self.live:
+            daemon = self.live[key] = socket.socket(socket.AF_UNIX)
+            self.addCleanup(daemon.close)
+            daemon.bind(str(streams.terminal_directory() / key))
+            daemon.listen()
 
 
 class CaptureTests(Case):
@@ -298,8 +303,28 @@ class RewindTests(Case):
         with self.assertRaisesRegex(ValueError, "still working"):
             self.rewind(good)
         self.assertEqual((self.work / "a.txt").read_text(), "in progress\n")
-        self.live.clear()  # The terminal died without reporting the end of its turn.
+        self.live["term-2"].close()  # The terminal died without reporting the end of its turn.
         self.rewind(good)
+
+    def test_rewind_refuses_when_an_agent_starts_while_it_waits(self):
+        good = self.create()["seq"]
+        (self.work / "a.txt").write_text("in progress\n")
+        asked, call = threading.Event(), checkpoints.core_client.call
+
+        def ask(*args, **arguments):
+            asked.set()
+            return call(*args, **arguments)
+        path = Path(git(self.work, "rev-parse", "--absolute-git-dir")) / "meridian-checkpoints.lock"
+        with ThreadPoolExecutor() as pool, patch.object(checkpoints.core_client, "call", side_effect=ask):
+            with path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                rewind = pool.submit(checkpoints.command, streams, "checkpoint-rewind", [self.stream, str(good)])
+                self.assertTrue(asked.wait(30))
+                self.activity("Working", key="term-2", provider="codex")
+            with self.assertRaisesRegex(ValueError, "still working"):
+                rewind.result(60)
+        self.assertEqual((self.work / "a.txt").read_text(), "in progress\n")
+        self.assertEqual([row["seq"] for row in self.rows()], [good])
 
     def test_rewind_allows_an_interrupted_claude_turn(self):
         # Claude Code runs no hook when the owner presses Esc, so the terminal still says Working.
