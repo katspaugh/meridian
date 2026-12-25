@@ -7,4 +7,8 @@ description = "Checkpoints of a worktree: capture, history, rewind and fork."
 
 [dependencies]
 meridian-common = { path = "../common" }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1"
+
+[dev-dependencies]
+libc = "0.2"

@@ -1281,10 +1281,12 @@ def agy_event(event, result=...):
                      "Approve or reject the agent's command; Meridian could not check it.")
                 return result
             show(State.WORKING, "Antigravity: " + agy_session.tool_phrase(event))
+            db.commit()  # The rules are claimed by another process.
             agy_session.queue_rules(ROOT, db, key, event)
             return {}
         if name == "PostToolUse":
             show(State.WORKING, "Antigravity is continuing.")
+            db.commit()
             agy_session.queue_rules(ROOT, db, key, event)
             return {}
         if name == "PreInvocation":
@@ -1293,7 +1295,8 @@ def agy_event(event, result=...):
                 if db.execute(f"SELECT 1 FROM activity WHERE id=? AND state='{State.NEEDS_YOU}' AND detail<>?",
                               (key, agy_session.TRUST)).fetchone():
                     show(State.WORKING, "Antigravity is continuing.")
-                rules = scoped_rules.queued_rules(db, key, conversation)
+                db.commit()
+                rules = agy_session.queued_rules(ROOT, db, key, conversation)
                 return agy_session.inject(rules) if rules else {}
             # The start of a turn: the owner's prompt, or a message Meridian typed for them.
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
@@ -1302,7 +1305,8 @@ def agy_event(event, result=...):
             db.execute("UPDATE agy_terminals SET turns=turns+1,started=? WHERE id=?", (time.time(), key))
             first = turns == 0
             marker = agy_session.turn_marker(launch, turns + 1)
-            rules = scoped_rules.queued_rules(db, key, conversation)  # Matched just before a canceled turn ended.
+            db.commit()
+            rules = agy_session.queued_rules(ROOT, db, key, conversation)  # Matched just before a canceled turn ended.
         elif name != "Stop":
             return {}
     if name == "PreInvocation":

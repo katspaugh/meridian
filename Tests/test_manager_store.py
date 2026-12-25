@@ -8,7 +8,13 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_binary
 import manager_store as store
+
+
+def setUpModule():
+    core_binary.build()
 
 
 class ManagerStoreTests(unittest.TestCase):

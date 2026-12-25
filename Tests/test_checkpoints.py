@@ -12,16 +12,22 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 import checkpoints
 import codex_session
+import core_binary
 import manager_store
 import opencode_session
 import workstream_review
 
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def git(folder, *args):
@@ -273,6 +279,18 @@ class RewindTests(Case):
         self.rewind(good)
         self.assertEqual((self.work / ".env").read_text(), "KEY=1\n")
 
+    def test_a_link_in_the_place_of_a_folder_comes_back(self):
+        (self.work / "link").symlink_to("sub")
+        good = self.create()["seq"]
+        before = self.files()
+        (self.work / "link").unlink()
+        (self.work / "link").mkdir()
+        (self.work / "link/inner").write_text("inner\n")
+        safety = self.rewind(good)["safety"]
+        self.assertEqual(self.files(), before)
+        self.rewind(safety)
+        self.assertEqual((self.work / "link/inner").read_text(), "inner\n")
+
     def test_rewind_refuses_while_an_agent_works(self):
         good = self.create()["seq"]
         (self.work / "a.txt").write_text("in progress\n")
@@ -307,9 +325,10 @@ class RewindTests(Case):
     def test_nothing_changes_when_the_safety_checkpoint_fails(self):
         good = self.create()["seq"]
         (self.work / "a.txt").write_text("bad\n")
-        with patch.object(checkpoints, "save", side_effect=ValueError("disk full")):
-            with self.assertRaisesRegex(ValueError, "disk full"):
-                self.rewind(good)
+        with streams.database() as db:
+            db.execute("CREATE TRIGGER full BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        with self.assertRaisesRegex(ValueError, "disk full"):
+            self.rewind(good)
         self.assertEqual((self.work / "a.txt").read_text(), "bad\n")
 
 
@@ -410,6 +429,10 @@ class BoundaryTests(Case):
             self.assertEqual(self.rows()[0]["summary"], "Done by " + provider)
             self.assertEqual(len(self.rows()), number + 1)
 
+    def test_half_a_surrogate_pair_in_a_reply_costs_no_checkpoint(self):
+        checkpoints.boundary(streams, self.stream, "Done.\n\ud83d")
+        self.assertEqual([r["summary"] for r in self.rows()], ["Done."])
+
     def test_opencode_prompt_captures_the_owners_edits(self):
         self.activity("Ready", provider="opencode")
         with streams.database() as db:
@@ -464,7 +487,7 @@ class BoundaryTests(Case):
 
     def test_a_failed_capture_never_fails_the_turn(self):
         self.activity("Working")
-        with patch.object(checkpoints, "git", side_effect=subprocess.TimeoutExpired("git", 1)):
+        with patch.object(checkpoints.core_client, "call", side_effect=subprocess.TimeoutExpired("meridian", 1)):
             self.assertEqual(streams.capture_handoff(self.stream, "s", "Done."), ("Review", "Done."))
             self.hook("UserPromptSubmit", prompt="Go")
         self.assertEqual(self.rows(), [])

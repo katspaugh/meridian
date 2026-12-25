@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_binary
 import manager_store as store
 import scoped_rules
 import test_agy_session as agy_fixture
@@ -19,6 +20,10 @@ import test_workstream_terminals as fixture
 
 streams = fixture.streams
 OPENCODE = shutil.which("opencode")
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def scoped(text, paths=(), commands=(), phase="tool"):
@@ -205,8 +210,6 @@ class MatchTests(unittest.TestCase):
     def test_a_pattern_that_cannot_be_read_never_hides_the_other_rules(self):
         self.assertFalse(self.path("a[]b", "Sources/App.swift"))
         self.assertTrue(self.path("a[]b", "a[]b"))
-        with patch.object(scoped_rules, "triggered", side_effect=IndexError):
-            self.assertFalse(self.path("*.swift", "App.swift"))
 
     def test_brace_groups_that_multiply_stay_cheap(self):
         glob = "{a,b,c,d,e,f,g,h}" * 12  # 8^12 alternatives.
@@ -219,35 +222,6 @@ class MatchTests(unittest.TestCase):
         start = time.monotonic()
         self.assertFalse(self.path("**a" * 30 + "x", "a" * 3000))
         self.assertLess(time.monotonic() - start, 5)
-
-
-class ClaimTests(unittest.TestCase):
-    def setUp(self):
-        self.db = sqlite3.connect(":memory:")
-        self.addCleanup(self.db.close)
-        scoped_rules.initialize(self.db)
-
-    def claim(self, rules, terminal="t", session="s"):
-        return [r["text"] for r in scoped_rules.claim(self.db, terminal, session, rules)]
-
-    def test_each_rule_is_claimed_once_per_session(self):
-        self.assertEqual(self.claim([SWIFT, PUSH]), [SWIFT["text"], PUSH["text"]])
-        self.assertEqual(self.claim([SWIFT, HANDOFF]), [HANDOFF["text"]])
-        self.assertEqual(self.claim([SWIFT], session="other"), [SWIFT["text"]])
-        self.assertEqual(self.claim([SWIFT], terminal="t2"), [SWIFT["text"]])
-        self.assertEqual(self.claim([dict(SWIFT, text="Edited.")]), ["Edited."])
-
-    def test_forgetting_a_session_covers_its_subagents_only(self):
-        for session in ("s", "s:agent", "s2"):
-            self.claim([SWIFT], session=session)
-        scoped_rules.forget(self.db, "t", "s")
-        self.assertEqual([bool(self.claim([SWIFT], session=s)) for s in ("s", "s:agent", "s2")], [True, True, False])
-
-    def test_rules_beyond_one_message_wait_for_the_next_match(self):
-        big = [scoped(letter * 5000) for letter in "ab"]
-        self.assertEqual(self.claim(big), ["a" * 5000])
-        self.assertEqual(self.claim(big), ["b" * 5000])
-        self.assertEqual(self.claim(big), [])
 
 
 # As many and as long triggers as a rule may have, and a text longer than one message.
@@ -348,8 +322,40 @@ class ClaudeHookTests(HookCase):
     def test_a_failure_never_costs_the_answer(self):
         allow = streams.manager.Outcome(streams.manager.pre_tool("allow"), None, None)
         with patch.object(streams.substreams, "hook_outcome", return_value=allow), \
-                patch.object(scoped_rules, "claim", side_effect=sqlite3.OperationalError("locked")):
+                patch.object(scoped_rules.core_client, "call", side_effect=ValueError("database is locked")) as call:
             self.assertEqual(self.edit(), allow.output["hookSpecificOutput"])
+        call.assert_called_once()
+
+    def test_a_project_without_scoped_rules_starts_no_process(self):
+        store.save_rules(self.root, self.project, ["Global rule."])
+        with patch.object(scoped_rules.core_client, "call") as call:
+            self.edit()
+            self.edit(name="PostToolUse")
+            self.hook("Stop", last_assistant_message="Ready.\n<!-- meridian-review\nRequest: x\n-->")
+            text = self.hook("UserPromptSubmit", prompt="Go")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Global rule.", text)
+        self.assertEqual([c for c in call.call_args_list if c[0][1] == "rules"], [])
+
+    def test_how_many_calls_a_hook_makes_in_a_project_with_rules(self):
+        calls, call = [], scoped_rules.core_client.call
+
+        def count(root, group, command, **options):
+            calls.append(command)
+            return call(root, group, command, **options)
+        swift = dict(file_path=str(self.folder / "Sources/App.swift"))
+        handoff = "Ready.\n<!-- meridian-review\nRequest: x\n-->"
+        with patch.object(scoped_rules.core_client, "call", side_effect=count):
+            for expected, name, event in (
+                    (["tool"], "PreToolUse", dict(tool_name="Edit", tool_input=swift)),
+                    (["tool"], "PostToolUse", dict(tool_name="Edit", tool_input=swift)),
+                    (["handoff"], "Stop", dict(last_assistant_message=handoff)),
+                    (["document"], "UserPromptSubmit", dict(prompt="Go")),
+                    # The rules file for the agent, and after compaction the rules it no longer has.
+                    (["document", "forget"], "SessionStart", dict(source="compact")),
+                    (["document"], "SessionStart", dict(source="resume"))):
+                calls.clear()
+                self.hook(name, **event)
+                self.assertEqual([c for c in calls if c != "capture"], expected, name)
 
     def test_another_session_gets_nothing(self):
         out = self.env.run_hook(self.key, "sid", hook_event_name="PreToolUse", session_id="someone-else", tool_name="Edit",
