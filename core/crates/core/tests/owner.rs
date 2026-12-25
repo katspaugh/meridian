@@ -226,6 +226,61 @@ fn a_late_event_changes_no_state() {
 }
 
 #[test]
+fn a_late_command_changes_no_state() {
+    let home = Home::new();
+    let db = opened(&home);
+    db.execute_batch(
+        "INSERT INTO workstream_terminals VALUES ('t-1','t-1','agy','A');
+         INSERT INTO agy_terminals (id,launch,pid,turns) VALUES ('t-1','L',7,3);",
+    )
+    .unwrap();
+    let mut core = home.owner();
+    let turn = json!({"conversationId": "s", "hookEventName": "PreInvocation", "invocationNum": 0});
+    let commands = [
+        (
+            "reviewing",
+            json!({"session": "s", "line": "Meridian is reviewing a command."}),
+            json!(null),
+        ),
+        (
+            "claude_tool",
+            json!({"session": "s", "event": {"hook_event_name": "PreToolUse"}, "phrase": "Reading a.md"}),
+            json!(true),
+        ),
+        (
+            "agy_event",
+            json!({"launch": "L", "pid": 7, "event": turn, "tool": null, "held": null, "trusted": true}),
+            json!(3),
+        ),
+    ];
+    let content = || {
+        [
+            "activity",
+            "activity_reasons",
+            "manager_tools",
+            "agy_terminals",
+        ]
+        .map(|table| all(&db, &format!("SELECT * FROM {table}")))
+    };
+    event(&mut core, "1", &prompt(10.0));
+    let before = content();
+    for (at, late) in [(5.0, true), (11.0, false)] {
+        for (name, args, answer) in &commands {
+            let mut args = args.clone();
+            args["key"] = json!("t-1");
+            let mut request = command(name, args);
+            request.time = Some(START + at);
+            let done = core.request(&request, START + 12.0).unwrap();
+            assert_eq!(done, Answer::Done(answer.clone()), "{name}");
+            assert_eq!(content() == before, late, "{name} at {at}");
+            if !late {
+                break; // The first of this turn shows that the time makes the difference.
+            }
+        }
+    }
+}
+
+#[test]
 fn the_spool_is_read_at_the_start_and_later_in_the_order_of_time() {
     let home = Home::new();
     let db = opened(&home);

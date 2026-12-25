@@ -236,18 +236,81 @@ fn the_owner_stores_events_and_commands() {
     assert!(unknown["error"].is_string(), "{unknown}");
 
     // A hook that got no answer left its event.
-    fs::create_dir(home.0.join("spool")).unwrap();
-    fs::write(
-        home.0.join("spool/4.json"),
-        hook("4", "StopFailure").to_string(),
-    )
-    .unwrap();
+    leave(&home, "4", &hook("4", "StopFailure").to_string());
     wait(|| state() == json!(["Needs you", "4"]));
     db.execute("UPDATE activity_owner SET owner='python'", [])
         .unwrap();
     assert_eq!(ask(hook("5", "StopFailure")), json!({"python": true}));
     let reopen = json!({"command": "reopen_terminal", "args": {"key": "t-1"}});
     assert_eq!(ask(reopen), json!({"python": true}));
+}
+
+/// Leave a file in the spool. The core never sees half of it.
+fn leave(home: &Home, id: &str, text: &str) {
+    let folder = home.0.join("spool");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(format!("{id}.partial")), text).unwrap();
+    let done = folder.join(format!("{id}.json"));
+    fs::rename(folder.join(format!("{id}.partial")), done).unwrap();
+}
+
+/// The built `meridian hook`, as Claude runs it for terminal t-1. A checkout has no bridge beside the program.
+fn hook(home: &Home, error: &str) -> Output {
+    let mut hook = command(home, "hook t-1 s");
+    hook.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = hook.stderr(Stdio::piped()).spawn().unwrap();
+    let event =
+        json!({"session_id": "s", "hook_event_name": "StopFailure", "error_details": error});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(event.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn the_owner_takes_what_the_real_hook_sends_and_leaves() {
+    let home = Home::new();
+    let db = home.bridge();
+    let row = "INSERT INTO activity VALUES ('t-1','s','Ready','Ready.',NULL)";
+    db.execute(row, []).unwrap();
+    let state = || all(&db, "SELECT state,detail FROM activity")[0].clone();
+    let applied = || all(&db, "SELECT count(*) FROM core_applied")[0].clone();
+    let quiet = |done: Output| {
+        let said = [done.stdout, done.stderr].concat();
+        assert_eq!(
+            (done.status.code(), String::from_utf8(said).unwrap()),
+            (Some(0), String::new())
+        );
+    };
+    let core = start(&home, "serve", Stdio::null());
+    quiet(hook(&home, "Over the socket."));
+    assert_eq!(state(), json!(["Needs you", "Over the socket."]));
+    drop(core);
+
+    // Without a core each leaves a file. The names give the order, whatever order the folder has.
+    for text in ["First.", "Second.", "The last."] {
+        quiet(hook(&home, text));
+    }
+    assert_eq!(state(), json!(["Needs you", "Over the socket."]));
+    assert_eq!(fs::read_dir(home.0.join("spool")).unwrap().count(), 3);
+    let _core = start(&home, "serve", Stdio::null());
+    wait(|| fs::read_dir(home.0.join("spool")).unwrap().count() == 0);
+    assert_eq!(state(), json!(["Needs you", "The last."]));
+    assert_eq!(applied(), json!([4]));
+}
+
+#[test]
+fn the_owner_says_which_file_it_sets_aside() {
+    let home = Home::new();
+    home.bridge();
+    leave(&home, "1", "{");
+    let mut serve = command(&home, "serve");
+    let mut core = Core(serve.stderr(Stdio::piped()).spawn().unwrap());
+    let mut said = String::new();
+    let mut lines = BufReader::new(core.0.stderr.take().unwrap());
+    lines.read_line(&mut said).unwrap();
+    assert!(said.contains("1.unreadable: EOF while parsing"), "{said:?}");
+    assert!(home.0.join("spool/1.unreadable").exists());
 }
 
 #[test]

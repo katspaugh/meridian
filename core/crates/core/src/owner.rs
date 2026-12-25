@@ -291,7 +291,11 @@ impl Owner {
                 Ok(Answer::Done(_)) => fs::remove_file(path)?,
                 Err(error) if of_sqlite(&*error) => return Err(error), // Such as a full disk. Tried again.
                 // Kept for a look, and out of the way of the others.
-                Err(_) => fs::rename(path, path.with_extension("unreadable"))?,
+                Err(error) => {
+                    let aside = path.with_extension("unreadable");
+                    fs::rename(path, &aside)?;
+                    eprintln!("Not applied, and kept as {}: {error}", aside.display());
+                }
             }
             (self.step)();
         }

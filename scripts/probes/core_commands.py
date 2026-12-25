@@ -24,7 +24,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ROOT / "core/crates/core/tests/commands.jsonl"
 KEY, SESSION, LAUNCH, NOW = "t-1", "s", "launch", 1000.0
-LONG = "Ünïcode 🙂 \"\\\n\x7f" * 140  # Longer than a detail may be.
+LONG = "Ünïcode 🙂 \"\\\n\x7f" * 150  # 2,100 characters: longer than a detail may be.
 
 sys.path.insert(0, str(ROOT / "Sources"))
 sys.dont_write_bytecode = True
