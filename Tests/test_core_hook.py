@@ -875,9 +875,12 @@ streams.main(*sys.argv[1:])
     def test_without_a_core_python_answers_every_other_event(self):
         names = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse",
                  "PostToolUseFailure", "Stop", "NoSuchEvent"]
-        for name in names:
-            self.run_program(call("Read", {}, name), program=self.stubbed)
-        self.assertEqual([json.loads(run[2])["hook_event_name"] for run in self.stub_runs()], names)
+        for owned in (False, True):  # Whoever owns the tables.
+            if owned:
+                self.owned()
+            for name in names:
+                self.run_program(call("Read", {}, name), program=self.stubbed)
+        self.assertEqual([json.loads(run[2])["hook_event_name"] for run in self.stub_runs()], names * 2)
         self.assertEqual(self.spooled(), [])
 
     def test_python_never_answers_the_events_of_the_spool(self):

@@ -8,6 +8,7 @@ use meridian_core::owner::{Answer, Request};
 use rusqlite::Connection;
 use rusqlite::types::Value as Column;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 
 /// The clock of the cases.
 const NOW: f64 = 1000.0;
@@ -105,6 +106,30 @@ fn every_command_does_what_pythons_does() {
     });
     println!("{runs} runs");
     assert!(runs > 10_000, "{runs}");
+}
+
+/// Python's commands without a case stop `core_commands.py`; here are those that only the core has. `log_event` is one: it
+/// changes none of Python's tables, and `Tests/test_core_log.py` compares what it writes.
+#[test]
+fn the_core_has_no_command_that_python_lacks() {
+    let unknown = json!({"command": "?", "args": {}});
+    let error = serde_json::from_value::<Request>(unknown).unwrap_err();
+    // "unknown variant `?`, expected one of `register`, …"
+    let error = error.to_string();
+    let (_, names) = error.split_once("expected one of ").unwrap();
+    let mine: BTreeSet<&str> = names
+        .split(", ")
+        .map(|name| name.trim_matches('`'))
+        .collect();
+    let cases: Vec<Value> = CASES
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let pythons: BTreeSet<&str> = (cases.iter())
+        .filter_map(|line| line["command"].as_str())
+        .chain(["log_event"])
+        .collect();
+    assert_eq!(mine, pythons);
 }
 
 #[test]

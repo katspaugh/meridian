@@ -230,6 +230,82 @@ fn a_late_event_changes_no_state() {
 }
 
 #[test]
+fn a_late_command_changes_no_state() {
+    let home = Home::new();
+    let db = opened(&home);
+    db.execute_batch(
+        "INSERT INTO workstream_terminals VALUES ('t-1','t-1','agy','A');
+         INSERT INTO agy_terminals (id,launch,pid,turns) VALUES ('t-1','L',7,3);",
+    )
+    .unwrap();
+    let mut core = home.owner();
+    let turn = json!({"conversationId": "s", "hookEventName": "PreInvocation", "invocationNum": 0});
+    let commands = [
+        (
+            "reviewing",
+            json!({"session": "s", "line": "Meridian is reviewing a command."}),
+            json!(null),
+        ),
+        (
+            "claude_tool",
+            json!({"session": "s", "event": {"hook_event_name": "PreToolUse"}, "phrase": "Reading a.md"}),
+            json!(true),
+        ),
+        (
+            "agy_event",
+            json!({"launch": "L", "pid": 7, "event": turn, "tool": null, "held": null, "trusted": true}),
+            json!(3),
+        ),
+    ];
+    let content = || {
+        [
+            "activity",
+            "activity_reasons",
+            "manager_tools",
+            "agy_terminals",
+        ]
+        .map(|table| all(&db, &format!("SELECT * FROM {table}")))
+    };
+    event(&mut core, "1", &prompt(10.0));
+    let before = content();
+    for (at, late) in [(5.0, true), (11.0, false)] {
+        for (name, args, answer) in &commands {
+            let mut args = args.clone();
+            args["key"] = json!("t-1");
+            let mut request = command(name, args);
+            request.time = Some(START + at);
+            let done = core.request(&request, START + 12.0).unwrap();
+            assert_eq!(done, Answer::Done(answer.clone()), "{name}");
+            assert_eq!(content() == before, late, "{name} at {at}");
+            if !late {
+                break; // The first of this turn shows that the time makes the difference.
+            }
+        }
+    }
+}
+
+#[test]
+fn a_report_of_opencode_that_waited_does_not_replace_a_newer_one() {
+    let home = Home::new();
+    let db = opened(&home);
+    db.execute_batch(
+        "UPDATE activity SET session='s' WHERE id='t-1';
+         INSERT INTO workstream_terminals VALUES ('t-1','t-1','opencode','O');
+         INSERT INTO manager_settings VALUES ('opencode_launch:t-1','L');",
+    )
+    .unwrap();
+    let mut core = home.owner();
+    let report = |detail: &str| json!({"key": "t-1", "session": "s", "launch": "L", "state": "Working", "detail": detail, "failed": false});
+    core.request(&command("opencode_state", report("Newer.")), START + 10.0)
+        .unwrap();
+    for (id, at, shown) in [("1", 5.0, "Newer."), ("2", 11.0, "The last.")] {
+        spool_command(&home, id, at, "opencode_state", report("The last."));
+        core.drain(START + 12.0).unwrap();
+        assert_eq!(state(&db), json!(["Working", shown]), "made at {at}");
+    }
+}
+
+#[test]
 fn the_spool_is_read_at_the_start_and_later_in_the_order_of_time() {
     let home = Home::new();
     let db = opened(&home);
