@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -121,11 +122,18 @@ class LogTests(LogCase):
             for key, event in SESSION:
                 run(world)(event, key)
             return world.logged(LINES), world
-        ways = {"the hook program and a core": (with_core, lambda world: world.run_program),
+
+        def pythons(world, run):
+            for key, event in SESSION:
+                run(world)(event, key)
+            world.until(lambda: len(world.lines()) >= LINES)  # A held call is recorded after the answer.
+            return world.lines(), world
+        ways = {"the hook program while Python owns the tables": (pythons, lambda world: world.run_program),
+                "the hook program and a core": (with_core, lambda world: world.run_program),
                 "sessions from before the core": (with_core, lambda world: world.run_python),
                 "no core runs": (alone, lambda world: world.run_program),
                 "no core runs, sessions from before it": (alone, lambda world: world.run_python)}
-        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
             expected = pool.submit(self.expected)
             runs = {name: pool.submit(way, self.world(name), run) for name, (way, run) in ways.items()}
             expected = expected.result()
@@ -134,7 +142,10 @@ class LogTests(LogCase):
                 found, world = run.result()
                 with self.subTest(name):
                     self.assertEqual([plain(line) for line in found], expected)
-                    self.assertEqual(world.waiting(), 0)
+                    if ways[name][0] is pythons:
+                        self.assertEqual(world.rows("SELECT name FROM sqlite_master WHERE name LIKE 'core%'"), [])
+                    else:
+                        self.assertEqual(world.waiting(), 0)
                     self.assertNotIn("private", "".join(
                         path.read_text() for path in (world.home / "events").iterdir()).replace("/private/var", ""))
 
@@ -225,6 +236,32 @@ class LogTests(LogCase):
             "add-terminal"})
         self.assertEqual([plain(line) for line in core.logged(len(expected))], expected)
 
+    def test_a_change_inside_a_hook_is_in_the_line_of_its_event(self):
+        """Except the line about a review, which the terminal's other events find meanwhile."""
+        writes, stop = streams.activity_writes, named("Stop", last_assistant_message="Done.")
+
+        def run(world):
+            with patch.object(streams, "ROOT", world.home), patch.dict(os.environ, HOME=str(world.user)), \
+                 contextlib.closing(streams.database()) as db, writes.handling("t-1"):
+                with db:
+                    db.execute("INSERT INTO linear_questions (ask,comment,reply) VALUES (7,'c','Yes.')")
+                    db.execute("INSERT INTO linear_stopped_questions VALUES (7,'sid','Which?')")
+                with event_log.Entry(streams, "claude", "t-1", "sid", stop, event_log.CLAUDE):
+                    writes.reviewing(db, "t-1", "sid", "Meridian is reviewing.", bridge=streams)
+                    writes.claude_state(db, "t-1", "sid", stop, "Needs you", "Which?", True)
+                    writes.opencode_started(db, "t-1", "sid", "Working", bridge=streams)
+                    writes.opencode_started(db, "t-2", "s", "Working", bridge=streams)
+                    writes.claude_state(db, "t-1", "sid", stop, "Needs you", "Which?", True)
+                writes.linear_reply(db, "t-1", 7, bridge=streams)  # The hook goes on, and its event is over.
+        python, core = self.world("python"), self.world("core")
+        core.serve()
+        run(python)
+        run(core)
+        expected = [plain(line) for line in python.lines()]
+        self.assertEqual([(line["terminal"], line.get("source")) for line in expected],
+                         [("t-1", "manager"), ("t-2", "opencode"), ("t-1", None), ("t-1", "linear-reply")])
+        self.assertEqual([plain(line) for line in core.logged(4)], expected)
+
     # Nobody answers, and nobody is there.
 
     EVENTS = [("t-1", named("Notification", message="Permission?")), ("t-1", bash(hook.KEY_COMMANDS[0])), ("t-q", bash("make")),
@@ -311,18 +348,31 @@ class LogTests(LogCase):
 
     def test_a_hook_killed_before_the_core_has_read_its_event(self):
         def kill(world, core, event):
-            core.send_signal(signal.SIGSTOP)
-            try:
+            """The test stands between the two: it kills the hook once the whole event has left it, and only then hands
+            the event to the core, whose client is gone before it reads."""
+            path, aside = world.home / "core.sock", world.home / "aside.sock"
+            path.rename(aside)
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(path))
+                listener.listen()
                 process = subprocess.Popen([str(world.program), "hook", "t-1", "sid"], env=world.env,
                                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
                 process.stdin.write(json.dumps(event).encode())
                 process.stdin.close()
-                time.sleep(0.3)  # It has sent the event, and waits for the answer.
-                self.assertIsNone(process.poll())
+                peer, sent = listener.accept()[0], b""
+                while sent.count(b"\n") < 2:
+                    sent += peer.recv(65536)
                 process.kill()
                 process.wait(30)
+                peer.close()
+            core.send_signal(signal.SIGSTOP)
+            try:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(aside))
+                    client.sendall(sent)
             finally:
                 core.send_signal(signal.SIGCONT)
+            aside.replace(path)
         self.each_killed(kill)
 
     def test_a_hook_killed_before_python_has_written(self):
