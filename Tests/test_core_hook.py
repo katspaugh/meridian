@@ -834,6 +834,7 @@ streams.main(*sys.argv[1:])
                     db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t-1'")
                     db.execute("DELETE FROM written")
                     db.execute("DELETE FROM core_applied")
+                    shutil.rmtree(self.home / "events", ignore_errors=True)
                     (self.user / "building").unlink(missing_ok=True)
 
                     def serve():
@@ -862,6 +863,13 @@ streams.main(*sys.argv[1:])
                     serve().communicate(timeout=30)  # The next core finds nothing to do again.
                     self.assertEqual(read(shown), [("Needs you", "Permission requested.")])
                     self.assertEqual((read(told), read("SELECT state FROM written")), ([(1,)], [("Working",), ("Needs you",)]))
+                    # Both events are in the log, once, with the rows around them. A hook that is stopped says so itself.
+                    killed, notified = [json.loads(line) for file in (self.home / "events").iterdir() for line in file.read_text().splitlines()]
+                    self.assertEqual(killed["event"], dict(session_id="sid", hook_event_name="UserPromptSubmit"))
+                    self.assertEqual([killed[side]["activity"][1:3] for side in ("before", "after")],
+                                     [["Ready", "Ready."], ["Working", "Claude is working on your request."]])
+                    self.assertEqual(killed["failed"], "Killed" if number == signal.SIGKILL else "RuntimeError")
+                    self.assertEqual((notified["event"]["hook_event_name"], "failed" in notified), ("Notification", False))
                     self.assertEqual(self.spooled(), [])
 
     def test_without_a_core_python_answers_every_other_event(self):
