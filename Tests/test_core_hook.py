@@ -798,6 +798,65 @@ class ProgramTests(unittest.TestCase):
                              ("Needs you", "Permission requested."))
             self.assertEqual(db.execute("SELECT count(*) FROM core_applied").fetchone(), (3,))
 
+    def test_a_hook_killed_while_it_builds_the_context_has_stored_its_event(self):
+        """Claude gives a prompt's hook up after about 30 s. The real program, core and bridge, whose context never ends:
+        the event and its row are there by then, once, and stay so with what comes later."""
+        slow = self.root / "slow"
+        slow.mkdir()
+        (slow / "streams.py").write_text(f"""import os, sys, time
+sys.path.insert(0, {str(ROOT / "Sources")!r})
+import streams
+def context(*_):
+    open(os.environ["HOME"] + "/building", "w").close()
+    time.sleep(60)
+streams.agent_context = context
+streams.main(*sys.argv[1:])
+""")
+        program = self.bundle("slow-app", slow)
+        self.owned()
+        db = sqlite3.connect(self.home / "activity.sqlite", timeout=10, isolation_level=None)
+        self.addCleanup(db.close)
+        # Every write of the terminal's state, also one that changes nothing.
+        db.execute("CREATE TABLE written (state)")
+        db.execute("CREATE TRIGGER count_writes AFTER UPDATE ON activity BEGIN INSERT INTO written VALUES (new.state); END")
+        event = dict(session_id="sid", hook_event_name="UserPromptSubmit", prompt="Go on.")
+        read = lambda query: db.execute(query).fetchall()
+        for running in (True, False):
+            for number in (signal.SIGKILL, signal.SIGTERM):
+                with self.subTest(core=running, signal=number.name):
+                    db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t-1'")
+                    db.execute("DELETE FROM written")
+                    db.execute("DELETE FROM core_applied")
+                    (self.user / "building").unlink(missing_ok=True)
+
+                    def serve():
+                        core = subprocess.Popen([str(self.program), "serve"], env=self.env, stdin=subprocess.PIPE)
+                        self.addCleanup(lambda: core.poll() is None and core.communicate(timeout=30))
+                        self.until(lambda: self.status() == "Running\n")
+                        return core
+                    core = serve() if running else None
+                    hook = subprocess.Popen([str(program), "hook", "t-1", "sid"], env=self.env, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    hook.stdin.write(json.dumps(event).encode())
+                    hook.stdin.close()
+                    self.until((self.user / "building").exists)
+                    self.assertTrue((self.user / "building").exists())
+                    hook.send_signal(number)
+                    self.assertNotEqual(hook.wait(30), 0)
+                    hook.stdout.close()
+                    hook.stderr.close()
+                    told = "SELECT count(*) FROM core_applied WHERE whole=2"
+                    shown = "SELECT state,detail FROM activity WHERE id='t-1'"
+                    self.assertEqual(read(shown), [("Working", "Claude is working on your request.")])
+                    self.assertEqual((read(told), read("SELECT state FROM written")), ([(1,)], [("Working",)]))
+                    self.run_program(dict(self.NOTIFICATION, notification_type="permission_prompt"))
+                    if core:
+                        core.communicate(timeout=30)
+                    serve().communicate(timeout=30)  # The next core finds nothing to do again.
+                    self.assertEqual(read(shown), [("Needs you", "Permission requested.")])
+                    self.assertEqual((read(told), read("SELECT state FROM written")), ([(1,)], [("Working",), ("Needs you",)]))
+                    self.assertEqual(self.spooled(), [])
+
     def test_without_a_core_python_answers_every_other_event(self):
         names = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse",
                  "PostToolUseFailure", "Stop", "NoSuchEvent"]
