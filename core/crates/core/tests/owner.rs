@@ -94,6 +94,9 @@ fn the_core_owns_the_tables_unless_the_file_says_python() {
             "activity_owner",
             "core_applied",
             "core_applied_time",
+            "core_log",
+            "core_log_time",
+            "core_log_waits",
             "core_turns"
         ]
     );

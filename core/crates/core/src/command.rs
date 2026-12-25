@@ -2,13 +2,15 @@
 //! names of Python's parameters. `tests/commands.rs` runs every one on the cases that `scripts/probes/core_commands.py`
 //! writes by running Python's.
 
-use meridian_proto::{Reason, State};
+use std::cell::Cell;
+
+use meridian_proto::{Line, Reason, State};
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::Result;
 use crate::owner::Turns;
+use crate::{Result, log};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(
@@ -189,6 +191,12 @@ pub enum Command {
         launch: String,
         turns: i64,
     },
+    /// Python has handled the event `id`, and `line` is what it would write to the event log. None of the commands of
+    /// activity_writes.py: `event_log.Entry` sends it.
+    LogEvent {
+        id: String,
+        line: Box<Line>,
+    },
 }
 
 const TRUST: &str = "Antigravity asks whether to trust this folder. Answer in its terminal.";
@@ -207,6 +215,10 @@ pub(crate) struct Write<'a> {
     pub event: Option<f64>,
     /// When this was made, if it waited since: what is newer may have been applied before it.
     pub made: Option<f64>,
+    /// Whether the event log is on.
+    pub log: bool,
+    /// Whether Antigravity's trust question has hidden a state. The event's line says so.
+    pub hidden: Cell<bool>,
 }
 
 impl Write<'_> {
@@ -253,6 +265,7 @@ impl Write<'_> {
         session: Option<&str>,
     ) -> Result<()> {
         if !trusted {
+            self.hidden.set(true);
             let parked = format!("[{}, {}]", quoted(state), quoted(detail));
             self.run(
                 "UPDATE agy_terminals SET parked=?2 WHERE id=?1",
@@ -316,10 +329,40 @@ impl Command {
         )
     }
 
+    /// For a command whose change of the rows is an event of its own in the log: what Python calls the writer there, and
+    /// the terminals. `event_log.change` in activity_writes.py.
+    pub(crate) fn recorded(&self) -> Option<(&'static str, Vec<&str>)> {
+        use Command::*;
+        let (source, key) = match self {
+            RemoveTerminal { key } => ("add-terminal", key),
+            OpenTerminal { key, .. } => ("open-terminal", key),
+            ToShell { key } => ("exit-terminal", key),
+            Vanished { rows } => {
+                let keys = rows.iter().map(|(key, ..)| key.as_str()).collect();
+                return Some(("vanished", keys));
+            }
+            OpenReviewer { key, .. } => ("review-terminal", key),
+            Reviewing { key, .. } => ("manager", key),
+            LinearReply { key, .. } => ("linear-reply", key),
+            CodexThread { key, .. }
+            | CodexState { key, .. }
+            | CodexEmpty { key }
+            | CodexWaiting { key, .. } => ("codex", key),
+            OpencodeStarted { key, .. } => ("opencode", key),
+            AgyStarted { key, .. }
+            | AgyAsks { key, .. }
+            | AgyAnswered { key }
+            | AgyCanceled { key, .. } => ("agy", key),
+            _ => return None,
+        };
+        Some((source, vec![key]))
+    }
+
     /// The answer is what Python's command returns.
     pub(crate) fn run(&self, w: &Write) -> Result<Value> {
         use Command::*;
         match self {
+            LogEvent { id, line } => log::finish(w, id, line)?,
             Register {
                 key,
                 stream,

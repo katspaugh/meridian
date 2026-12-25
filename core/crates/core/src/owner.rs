@@ -8,6 +8,7 @@
 //! An event is applied once by its id, and an event of a turn that is over changes no state. What a client left in the
 //! spool because nobody answered in time is applied before anything that came after it.
 
+use std::cell::Cell;
 use std::fs::{self, File, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
@@ -24,6 +25,7 @@ use serde_json::Value;
 
 use crate::Result;
 use crate::command::{Command, Write};
+use crate::log::{self, By};
 
 /// The schema this core adds its tables to, and the number it then has. Only Python's migrations lead to the first.
 const PYTHON_SCHEMA: i64 = 3;
@@ -89,7 +91,12 @@ pub enum Answer {
 pub struct Owner {
     db: Connection,
     spool: PathBuf,
+    events: PathBuf,
     seen: i64,
+    /// Whether the event log is on.
+    log: bool,
+    /// Whether every whole line that waits in the database is known not to be in the file.
+    sure: bool,
     /// Called between the steps of a write. A test ends the process there.
     pub step: fn(),
 }
@@ -172,6 +179,7 @@ fn switch_in(db: &mut Connection, who: Who, now: f64, step: fn()) -> Result<()> 
         PYTHON_SCHEMA if who == Who::Python => return Ok(()),
         PYTHON_SCHEMA => {
             change.execute_batch(SCHEMA)?;
+            change.execute_batch(log::SCHEMA)?;
             step();
             change.execute("INSERT INTO activity_owner VALUES (1,'python',?1)", [now])?;
             change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -205,13 +213,19 @@ impl Owner {
         if asked == Who::Core {
             switch_in(&mut db, Who::Core, now, step)?;
         }
-        let mut core = Owner::of(home, db, step);
+        let mut core = Owner::of(home, db, step)?;
         if asked == Who::Python {
             if owner(&core.db)? == Who::Core {
                 let (_, lock) = spool(home)?;
                 lock.lock()?;
                 core.drain(now)?;
                 switch_in(&mut core.db, Who::Python, now, step)?;
+            }
+            // Python takes the events that it still handles out of there itself. No core runs from now on, but the app
+            // tries to start one again and again: that writes the lines of those that were killed.
+            if version(&core.db)? == SCHEMA_VERSION {
+                core.lost(&log::dead(&core.db, now)?, now)?;
+                core.write_log(now)?;
             }
             return Err("Python writes the activity tables, as the file activity-owner in the data folder asks.".into());
         }
@@ -222,7 +236,7 @@ impl Owner {
 
     /// The owner for one request, while no core runs. It switches nothing. `None` when the tables are Python's.
     pub fn stand_in(home: &Path, now: f64) -> Result<Option<Owner>> {
-        let mut core = Owner::of(home, connect(home)?, || ());
+        let mut core = Owner::of(home, connect(home)?, || ())?;
         if owner(&core.db)? != Who::Core {
             return Ok(None);
         }
@@ -230,14 +244,17 @@ impl Owner {
         Ok(Some(core))
     }
 
-    fn of(home: &Path, db: Connection, step: fn()) -> Owner {
-        let spool = home.join("spool");
-        Owner {
+    fn of(home: &Path, db: Connection, step: fn()) -> Result<Owner> {
+        let sure = version(&db)? < SCHEMA_VERSION || !log::waits(&db)?;
+        Ok(Owner {
             db,
-            spool,
+            spool: home.join("spool"),
+            events: home.join("events"),
             seen: 0,
+            log: log::on(),
+            sure,
             step,
-        }
+        })
     }
 
     /// Whether another process has written to the database since the last call.
@@ -279,7 +296,10 @@ impl Owner {
             now: request.at.unwrap_or(now),
             event: request.time,
             made: request.at.filter(|at| spooled || now - at > PROMPT),
+            log: self.log,
+            hidden: Cell::default(),
         };
+        let watched = log::watch(&write, request)?;
         let result = request.command.run(&write)?;
         if let Some(event) = &request.event {
             let written = match applied(&change, event)? {
@@ -294,6 +314,14 @@ impl Owner {
             }
             remember(&write, event, PYTHONS, None)?;
         }
+        if let Some(event) = &request.event
+            && write.hidden.get()
+        {
+            log::hidden(&write, event)?;
+        }
+        if let Some(watched) = watched {
+            watched.record(&write, started.elapsed().as_secs_f64())?;
+        }
         if let Some(id) = &request.id {
             remember(&write, id, PYTHONS, Some(&result))?;
         }
@@ -305,6 +333,53 @@ impl Owner {
     /// Apply what a hook's event says, unless it was applied before, by the core or by Python. `spooled`: it waited in
     /// the spool, so that events after it may have come first, and Python did not run for it.
     pub fn event(&mut self, id: &str, line: &Line, spooled: bool, now: f64) -> Result<Answer> {
+        self.take(id, line, spooled, now, self.log)
+    }
+
+    /// Take what a hook sends. Whether Python goes on with the event is not said here (`settles`, `tells`).
+    pub fn hook(&mut self, hook: &Hook, spooled: bool, now: f64) -> Result<Answer> {
+        let (id, line, logged) = (&hook.id, &hook.hook, self.log && hook.log);
+        let by = match hook {
+            Hook { refused: true, .. } => By::Gate,
+            Hook { python: true, .. } => By::Python,
+            _ if spooled || settles(line) || tells(line) => {
+                return self.take(id, line, spooled, now, logged);
+            }
+            _ => By::Python,
+        };
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if owner(&change)? != Who::Core {
+            return Ok(Answer::NotOwner);
+        }
+        let write = Write {
+            change: &change,
+            step: self.step,
+            now,
+            event: None,
+            made: None,
+            log: logged,
+            hidden: Cell::default(),
+        };
+        let about = compare::subagent(line);
+        let before = match by {
+            By::Gate => None,
+            _ => Some(rows(&change, &line.terminal, about.as_ref())?),
+        };
+        log::event(&write, id, line, by, before.as_ref())?;
+        change.commit()?;
+        Ok(Answer::Done(Value::Null))
+    }
+
+    fn take(
+        &mut self,
+        id: &str,
+        line: &Line,
+        spooled: bool,
+        now: f64,
+        logged: bool,
+    ) -> Result<Answer> {
         let step = self.step;
         let change = self
             .db
@@ -320,9 +395,13 @@ impl Owner {
                 now,
                 event: Some(line.time),
                 made: Some(line.time).filter(|at| spooled || now - at > PROMPT),
+                log: logged,
+                hidden: Cell::default(),
             };
-            follow(&write, line)?;
+            let before = follow(&write, line)?;
             let told = !spooled && !settles(line);
+            let by = if told { By::Python } else { By::Core };
+            log::event(&write, id, line, by, Some(&before))?;
             remember(&write, id, if told { TOLD } else { WHOLE }, None)?;
             change.commit()?;
             step();
@@ -332,22 +411,25 @@ impl Owner {
 
     /// Apply what was left in the spool, oldest first. A file goes only after its event is stored.
     pub fn drain(&mut self, now: f64) -> Result<()> {
-        let entries = match fs::read_dir(&self.spool) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return self.forget(now),
-            entries => entries?,
-        };
+        // Looked at first: a hook leaves its last word in the spool before it ends.
+        let dead = log::dead(&self.db, now)?;
         let mut files = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().is_some_and(|end| end == "json") {
-                files.push(path);
+        match fs::read_dir(&self.spool) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            entries => {
+                for entry in entries? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|end| end == "json") {
+                        files.push(path);
+                    }
+                }
             }
         }
         files.sort();
         for path in &files {
             let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
             let applied = match parse::<Spooled>(&text) {
-                Ok(Spooled::Hook(hook)) => self.event(&hook.id, &hook.hook, true, now),
+                Ok(Spooled::Hook(hook)) => self.hook(&hook, true, now),
                 Ok(Spooled::Command(request)) => self.command(&request, true, now),
                 Err(error) => Err(error.into()),
             };
@@ -360,7 +442,37 @@ impl Owner {
             }
             (self.step)();
         }
+        self.lost(&dead, now)?;
         self.forget(now)
+    }
+
+    /// End the lines of the events whose hook was killed.
+    fn lost(&mut self, dead: &[String], now: f64) -> Result<()> {
+        for id in dead {
+            let change = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let write = Write {
+                change: &change,
+                step: self.step,
+                now,
+                event: None,
+                made: None,
+                log: true,
+                hidden: Cell::default(),
+            };
+            log::killed(&write, id)?;
+            change.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Write every line that is whole to the event log. A failure leaves them for the next time.
+    pub fn write_log(&mut self, now: f64) -> Result<()> {
+        let doubtful = !std::mem::replace(&mut self.sure, false);
+        log::move_to_file(&mut self.db, &self.events, now, doubtful, self.step)?;
+        self.sure = true;
+        Ok(())
     }
 
     /// Drop the ids that nothing can repeat any more.
@@ -374,6 +486,14 @@ impl Owner {
         {
             self.db
                 .execute("DELETE FROM core_applied WHERE time<?1", old)?;
+        }
+        // Also a line that could not be written so long: the log may not fill the disk.
+        if self
+            .db
+            .prepare_cached("SELECT 1 FROM core_log WHERE time<?1 LIMIT 1")?
+            .exists(old)?
+        {
+            self.db.execute("DELETE FROM core_log WHERE time<?1", old)?;
         }
         Ok(())
     }
@@ -398,6 +518,19 @@ fn of_sqlite(error: &(dyn std::error::Error + 'static)) -> bool {
 pub struct Hook {
     pub id: String,
     pub hook: Line,
+    /// Python handles the event and sends its commands: it is only kept for the log.
+    #[serde(default)]
+    pub python: bool,
+    /// The owner's gate refused the call, so nothing else happens to the event. It is only logged.
+    #[serde(default)]
+    pub refused: bool,
+    /// Whether the event may be logged at all.
+    #[serde(default = "yes")]
+    pub log: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -503,8 +636,8 @@ impl Turns<'_> {
     }
 }
 
-/// Write what the reducer makes of the event.
-fn follow(write: &Write, line: &Line) -> Result<()> {
+/// Write what the reducer makes of the event. Returns the rows it found.
+fn follow(write: &Write, line: &Line) -> Result<Rows> {
     let key = line.terminal.as_str();
     let about = compare::subagent(line);
     let before = rows(write.change, key, about.as_ref())?;
@@ -587,10 +720,14 @@ fn follow(write: &Write, line: &Line) -> Result<()> {
             turns.shown(key, line.time)?;
         }
     }
-    Ok(())
+    Ok(before)
 }
 
-fn rows(db: &Connection, key: &str, about: Option<&(Option<String>, String)>) -> Result<Rows> {
+pub(crate) fn rows(
+    db: &Connection,
+    key: &str,
+    about: Option<&(Option<String>, String)>,
+) -> Result<Rows> {
     fn word<T>(word: Option<String>, known: fn(&str) -> Option<T>) -> rusqlite::Result<T> {
         let found = word.as_deref().and_then(known);
         found.ok_or_else(|| {

@@ -4,6 +4,7 @@
 
 pub mod command;
 pub mod judge;
+pub mod log;
 pub mod owner;
 pub mod server;
 pub mod shadow;

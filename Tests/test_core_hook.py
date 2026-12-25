@@ -420,7 +420,7 @@ sys.exit(0 if b"PreToolUse" in data else 3)
 WAIT = 1  # How long a hook waits for the core.
 
 
-class ProgramTests(unittest.TestCase):
+class ProgramCase(unittest.TestCase):
     """The built program, in a bundle and a home of its own."""
 
     def setUp(self):
@@ -493,6 +493,8 @@ class ProgramTests(unittest.TestCase):
         text = result.stdout.decode()
         return json.loads(text)["hookSpecificOutput"].get("permissionDecision") if text.strip() else None
 
+
+class ProgramTests(ProgramCase):
     # The same answers.
 
     def in_process(self, event, *mode):
@@ -524,10 +526,13 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(wrong[:10], [], f"{len(wrong)} of {len(cases)} answers differ")
         answers = collections.Counter(json.dumps(answer)[:80] for answer in expected)
         self.assertEqual(len(answers), 3, answers)  # Nothing, deny and ask.
-        # A session other than the argument's: the gates answer as ever, and the core hears nothing.
+        # A session other than the argument's: the gates answer as ever, and the core hears only of what they refused.
         self.assertEqual({event["session_id"] for event, _ in other}, {"after-clear"})
         self.assertEqual(len({json.dumps(answer)[:80] for case, answer in zip(cases, expected) if case in other}), 3)
-        self.assertEqual({message["hook"]["event"]["session_id"] for _, message in core.messages}, {"sid"})
+        self.assertEqual({message["hook"]["event"]["session_id"] for _, message in core.messages if not message.get("refused")}, {"sid"})
+        refused = [json.loads(result.stdout) for (_, mode), result in zip(cases, results) if mode and b'"deny"' in result.stdout]
+        logged = [message["hook"]["decision"] for _, message in core.messages if message.get("refused")]
+        self.assertEqual(sorted(map(json.dumps, logged)), sorted(json.dumps(dict(state=None, detail=None, output=output)) for output in refused))
 
     def test_both_programs_side_by_side(self):
         self.core(lambda message: HELLO + b'{"python":true}\n')
@@ -629,7 +634,7 @@ class ProgramTests(unittest.TestCase):
         self.assertRegex(message["id"], r"^\d{10}\.\d{6}-\d+$")
         line = message["hook"]
         self.assertLess(abs(line.pop("time") - time.time()), 60)
-        self.assertEqual(line, dict(version=1, provider="claude", terminal="t-1", session="sid", event=dict(
+        self.assertEqual(line, dict(version=streams.event_log.VERSION, provider="claude", terminal="t-1", session="sid", event=dict(
             session_id="sid", hook_event_name="UserPromptSubmit", transcript_path="/t.jsonl")))
         self.assertEqual((self.stub_runs(), self.spooled()), ([], []))
 
@@ -744,11 +749,13 @@ class ProgramTests(unittest.TestCase):
                 answered = self.run_program(bash("make"), program=self.stubbed)
                 self.assertEqual((answered.returncode, json.loads(answered.stdout)), (0, {"stub": ["hook", "t-1", "sid"]}))
                 self.assertEqual(len(self.stub_runs()), before[0] + 1)
+                logged = json.loads(self.spooled()[-1].read_text())  # Its event, for the log alone.
+                self.assertEqual(logged, dict(core.messages[1][1], python=True))
                 started = time.monotonic()
                 held = self.run_program(bash(KEY_COMMANDS[0]), program=self.stubbed)
                 self.assertLess(time.monotonic() - started, 5)  # 1 s for the core, on a busy Mac.
                 self.assertEqual(self.permission(held), "ask")
-                self.assertEqual((len(self.stub_runs()), len(self.spooled())), (before[0] + 1, before[1] + 2))
+                self.assertEqual((len(self.stub_runs()), len(self.spooled())), (before[0] + 1, before[1] + 3))
                 self.assertEqual(json.loads(self.spooled()[-1].read_text())["hook"]["decision"]["output"], json.loads(held.stdout))
                 core.close()
                 (self.home / "core.sock").unlink()
@@ -931,7 +938,9 @@ streams.main(*sys.argv[1:])
         for command, expected in ((KEY_COMMANDS[0], "ask"), ("make", None)):
             event = dict(bash(command), session_id="after-clear")
             self.assertEqual(self.permission(self.run_program(event, program=self.stubbed)), expected)
-        self.assertEqual((core.messages, self.stub_runs(), self.spooled()), ([], [], []))
+        # Only the refusal is told, for the log.
+        self.assertEqual([message.get("refused") for _, message in core.messages], [True])
+        self.assertEqual((self.stub_runs(), self.spooled()), ([], []))
 
     def test_a_held_call_is_recorded_without_a_core(self):
         self.assertEqual(self.permission(self.run_program(bash(KEY_COMMANDS[0]))), "ask")
@@ -1015,7 +1024,9 @@ streams.main(*sys.argv[1:])
         self.assertEqual(self.permission(self.run_program(bash("make"), "t-q", program=self.stubbed)), "deny")
         self.env["MERIDIAN_HOME"] = str(support / "Muxteroid")
         self.assertEqual(self.permission(self.run_program(bash("make"), "t-q", program=self.stubbed)), "deny")
-        self.assertEqual(self.stub_runs(), [])
+        # Only what Python has to note of them, since the tables are its own.
+        self.until(lambda: len(self.stub_runs()) == 2)
+        self.assertEqual(len(self.stub_runs()), 2)
 
 
 if __name__ == "__main__":

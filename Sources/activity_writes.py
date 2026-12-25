@@ -21,8 +21,9 @@ When the core does not answer, nothing is written past it:
 - A command that adds or opens a terminal fails instead, because the caller would start a program that nobody follows.
   The core then refuses it if it comes to it later. A look that every refresh repeats is left to the next one.
 
-The commands with a `bridge` are not part of an agent's event and leave a line of their own in the event log, while
-Python owns the tables. The log was made to check the core before it took them over, and the core adds nothing to it.
+The commands with a `bridge` are not part of an agent's event and leave a line of their own in the event log. While the
+core owns the tables it writes the whole log, these lines and the events' (core/crates/core/src/log.rs), and Python only
+tells it what it decided (`log_began`, `log_ended`).
 """
 import contextlib
 import functools
@@ -72,8 +73,8 @@ def writing(db):
 
 class Event:
     """The hook's event: its terminal, id and time, and how many seconds it may still wait for the core."""
-    def __init__(self, key, name, began, left):
-        self.key, self.name, self.began, self.left = key, name, began, left
+    def __init__(self, key, name, began, left, sent=True):
+        self.key, self.name, self.began, self.left, self.sent = key, name, began, left, sent
 
 
 @contextlib.contextmanager
@@ -86,7 +87,7 @@ def handling(key):
     try:
         _hook = Event(key, given[0], float(given[1]), float(given[2]))
     except (IndexError, ValueError):
-        _hook = Event(key, f"{now:.6f}-{os.getpid()}", now, HOOK_WAIT)
+        _hook = Event(key, f"{now:.6f}-{os.getpid()}", now, HOOK_WAIT, sent=False)
     try:
         yield
     finally:
@@ -125,20 +126,15 @@ REPEATED = ("vanished", "agent_session")
 def _send(db, name, values):
     """Whether the core has the command, or will have it, and what it answers."""
     global _count
-    root, at = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent, time.time()
+    at = time.time()
     _count += 1
-    if values.get("trusted") is False:
-        event_log.noted(untrusted=True)
     request = dict(id=f"{at:.6f}-{os.getpid()}-{_count}", command=name, args=_plain(values), at=at)
     if _hook is not None and values.get("key") == _hook.key:
         request.update(event=_hook.name, time=_hook.began)
     wait = min(_hook.left if _hook is not None else WAIT, REFRESH_WAIT if name in REPEATED else WAIT)
     if name in STARTS + REPEATED:
         request["until"] = at + wait
-    started = time.monotonic()
-    answer = core_client.ask(root, request, wait) if wait > 0 else None
-    if _hook is not None:
-        _hook.left = 0 if answer is None else max(0, _hook.left - (time.monotonic() - started))
+    answer = _ask(db, request, wait)
     if answer is not None and "error" not in answer:
         return "done" in answer, answer.get("done")
     trace.record(f"the core did not take {name}" + (": silent" if answer is None else ": error"))
@@ -147,11 +143,23 @@ def _send(db, name, values):
                          "and open it again." if answer is None else str(answer["error"]))
     if name in REPEATED:
         return True, None
-    if core_client.spool(root, request, lambda: core_owns(db)):
+    if core_client.spool(_root(db), request, lambda: core_owns(db)):
         return True, GUESSES[name](db, **values) if name in GUESSES else None
     # Python owns the tables again, and the core may have had the command before.
     found = db.execute("SELECT result FROM core_applied WHERE id=?", (request["id"],)).fetchone()
     return found is not None, json.loads(found[0]) if found and found[0] else None
+
+
+def _root(db):
+    return Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+
+
+def _ask(db, request, wait):
+    started = time.monotonic()
+    answer = core_client.ask(_root(db), request, wait) if wait > 0 else None
+    if _hook is not None:
+        _hook.left = 0 if answer is None else max(0, _hook.left - (time.monotonic() - started))
+    return answer
 
 
 def _plain(values):
@@ -168,6 +176,44 @@ def _plain(values):
         elif name == "ask":
             plain[name] = int(value)
     return plain
+
+
+# MARK: The event log, for event_log.Entry
+
+def _existing(root):
+    """A connection that makes and changes nothing by itself: the log works without the bridge's own `database()`, which
+    a refused call must not need. Not mode=ro, which fails while no other process has the database open."""
+    return contextlib.closing(sqlite3.connect((Path(root) / "activity.sqlite").as_uri() + "?mode=rw", uri=True, timeout=1))
+
+
+def log_name(key):
+    """The id of the event that is being handled. The core reads the process from it."""
+    if _hook is not None and _hook.key == key:
+        return _hook.name
+    return f"{time.time():.6f}-{os.getpid()}"
+
+
+def log_began(root, name, line, refused=False):
+    """Whether the core has the event, or will have it, and so writes its line. A refused one has nothing to follow."""
+    with _existing(root) as db:
+        if not core_owns(db):
+            return False
+        if _hook is not None and _hook.name == name and _hook.sent:
+            return True  # By `meridian hook`.
+        request = dict(id=name, hook=line, **{"refused" if refused else "python": True})
+        answer = _ask(db, request, _hook.left if _hook is not None else WAIT)
+        if answer is not None and "error" not in answer:
+            return "done" in answer
+        try:
+            return core_client.spool(root, request, lambda: core_owns(db))
+        except OSError:
+            return True  # The core may have it all the same, and a second line would be wrong for good.
+
+
+def log_ended(root, name, line):
+    """Whether the core has what Python made of the event, or will have it."""
+    with _existing(root) as db:
+        return _send(db, "log_event", dict(id=name, line=line))[0]
 
 
 # MARK: A terminal's state and its reason, for the commands below

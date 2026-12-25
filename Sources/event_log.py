@@ -9,6 +9,10 @@ after KEEP_DAYS.
 A write to those rows that is not a hook, such as opening a terminal, is recorded by `change`: a line with provider
 "meridian", the writer as `source`, an empty event and the same rows.
 
+While the core owns the tables it writes the log, with the same lines (core/crates/core/src/log.rs): `Entry` then gives
+it the event, unless `meridian hook` has, and what Python made of it. Exactly one of the two writes a line, whoever owns
+the tables when the hook begins and ends.
+
 Nothing here may fail or delay a hook or a writer: every error is swallowed, and a day's file stops growing at DAY_LIMIT.
 MERIDIAN_EVENT_LOG=0 turns it off.
 """
@@ -17,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import time
 
 VERSION = 2  # 2 adds `noted`: without it an Antigravity or OpenCode line does not say why nothing changed.
@@ -84,9 +89,10 @@ class Entry:
     def __init__(self, bridge, provider, key, session, event, fields):
         self.bridge, self.key, self.session = bridge, key, session
         self.on = bool(key) and os.environ.get("MERIDIAN_EVENT_LOG") != "0"  # No key: an agent Meridian did not start.
-        self.agent = None
+        self.agent, self.core, self.name = None, False, None
         if self.on:
             try:
+                self.name = _writes().log_name(key)
                 self.agent = event.get("agent_id")
                 self.line = dict(version=VERSION, time=time.time(), provider=provider, terminal=key, session=session,
                                  event=shorten(told(event, fields)))
@@ -106,24 +112,69 @@ class Entry:
         """An owner's gate refused the call and nothing else happens to the event: no rows are read or written."""
         if self.on:
             self.line["decision"] = dict(state=None, detail=None, output=shorten(output, OUTPUT_LIMIT))
-            write(self.bridge.ROOT, self.line)
+            if not self.given(refused=True):
+                write(self.bridge.ROOT, self.line)
+
+    def given(self, **how):
+        try:
+            return _writes().log_began(self.bridge.ROOT, self.name, self.line, **how)
+        except Exception:
+            return False  # Such as a database that is not there yet.
 
     def __enter__(self):
         global _current
         self.outer, _current = _current, self
-        self.read("before")
+        self.core = self.on and self.given()
+        if not self.core:
+            self.read("before")
         return self
 
     def __exit__(self, kind, error, traceback):
         global _current
         _current = self.outer
-        self.read("after")
         if self.on:
             if kind is not None:
                 self.line["failed"] = kind.__name__
             self.line["seconds"] = round(time.time() - self.line["time"], 3)
-            write(self.bridge.ROOT, self.line)
+        if self.core and self.on:
+            try:
+                if _writes().log_ended(self.bridge.ROOT, self.name, self.line):
+                    return False
+            except Exception:
+                return False  # The core still writes the event.
+        self.read("after")
+        if self.on:
+            try:
+                with self.bridge.database() as db:
+                    taken = _taken(db, self.name)
+                if taken is not None and "before" in {**taken, **self.line}:
+                    write(self.bridge.ROOT, {**taken, **self.line, "before": {**self.line, **taken}["before"]})
+            except Exception:
+                pass
         return False
+
+
+def _taken(db, name):
+    """Python writes the line itself. Take the event out of the core's store, where it is if the core had it before it
+    gave the tables back. Returns what the core knew, {} for nothing, and None when it has written the line."""
+    try:
+        if not db.execute("SELECT 1 FROM core_log WHERE id=?", (name,)).fetchone():
+            return {}
+    except sqlite3.OperationalError as error:
+        if "no such table: core_log" not in str(error):
+            raise
+        return {}
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        line, = db.execute("SELECT CASE WHEN done IS NULL THEN line END FROM core_log WHERE id=?", (name,)).fetchone() or [None]
+        if line is not None:
+            db.execute("DELETE FROM core_log WHERE id=?", (name,))
+    return line and json.loads(line)
+
+
+def _writes():
+    import activity_writes  # It imports this module.
+    return activity_writes
 
 
 @contextlib.contextmanager

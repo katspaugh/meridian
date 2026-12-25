@@ -18,6 +18,10 @@
 //! core:   {"done":null}                  the event is stored
 //!         {"python":true}                Python answers it, and sends its commands; the state that the event gives by
 //!                                        itself is stored with it (`owner::tells`)
+//!                                        In either case the event is kept for the log
+//! client: {"id":…, "hook":<Line>, "python":true}   an event that Python handles anyway, only for the log
+//!         {…, "refused":true}           one whose call the owner's gate refused, the same
+//! core:   {"done":null}                  it is kept
 //! client: {"command":"<name>", "args":{…}, "id":…, "event":"<id of the hook>", "time":<its time>,
 //!          "at":<when it was made>, "until":<when the caller gives up>}
 //! core:   {"done":<what Python's command returns>}
@@ -65,7 +69,7 @@ pub fn shadow(home: &Path) -> Result<()> {
     let _lock = only_one(home, Duration::ZERO)?.ok_or(RUNS)?;
     let mut shadow = Shadow::open(home, meridian_state::VERSION)?;
     let (send, followers) = channel();
-    listen(home, move |stream| talk(&stream, &send))?;
+    listen(home, move |stream| talk(&stream, &send), || ())?;
     follow(&mut shadow, &followers)
 }
 
@@ -74,8 +78,9 @@ pub fn owner(home: &Path) -> Result<()> {
     private_files();
     let _lock = only_one(home, SUCCESSION)?.ok_or(RUNS)?;
     let core = Arc::new(Mutex::new(Owner::open(home, now()?)?));
-    let shared = Arc::clone(&core);
-    listen(home, move |stream| {
+    write_log(&core);
+    let (shared, ending) = (Arc::clone(&core), Arc::clone(&core));
+    let serve = move |stream: UnixStream| {
         let Some(request) = greet(&stream)? else {
             return Ok(());
         };
@@ -84,13 +89,27 @@ pub fn owner(home: &Path) -> Result<()> {
             &stream,
             answer.unwrap_or_else(|error| json!({"error": error.to_string()})),
         )
-    })?;
+    };
+    // The app quits. What is still being written waits in the database for the next core or hook.
+    let end = move || {
+        if let (Ok(mut core), Ok(now)) = (ending.try_lock(), now()) {
+            let _ = core.write_log(now);
+        }
+    };
+    listen(home, serve, end)?;
     loop {
         thread::sleep(POLL);
         // What fails now is tried again: no file goes before its event is stored.
         if let Err(error) = held(&core).drain(now()?) {
             eprintln!("The spool waits: {error}");
         }
+        write_log(&core);
+    }
+}
+
+fn write_log(core: &Mutex<Owner>) {
+    if let Err(error) = now().and_then(|now| held(core).write_log(now)) {
+        eprintln!("The event log waits: {error}");
     }
 }
 
@@ -99,10 +118,13 @@ pub fn once(home: &Path, request: &str) -> Result<Option<Value>> {
     let Some(_lock) = only_one(home, Duration::ZERO)? else {
         return Ok(None);
     };
-    Ok(Some(match Owner::stand_in(home, now()?)? {
-        Some(core) => answer(&Mutex::new(core), request)?,
-        None => json!({"python": true}),
-    }))
+    let Some(core) = Owner::stand_in(home, now()?)? else {
+        return Ok(Some(json!({"python": true})));
+    };
+    let core = Mutex::new(core);
+    let answer = answer(&core, request);
+    write_log(&core);
+    Ok(Some(answer?))
 }
 
 /// Whether a core answers on the socket within a second.
@@ -118,32 +140,29 @@ pub fn answers(home: &Path) -> bool {
 
 fn answer(core: &Mutex<Owner>, request: &str) -> Result<Value> {
     let fields: Value = owner::parse(request)?;
-    let hook = fields.get("hook").is_some();
-    if hook {
-        let Hook { id, hook } = Hook::deserialize(&fields)?;
-        if !owner::settles(&hook) {
-            if owner::tells(&hook) {
-                let mut core = held(core);
-                let told =
-                    (core.drain(now()?)).and_then(|()| core.event(&id, &hook, false, now()?));
-                if let Err(error) = told {
-                    eprintln!("Python writes the event: {error}");
-                }
-            }
-            return Ok(json!({"python": true}));
-        }
-    }
+    let hook = match fields.get("hook") {
+        Some(_) => Some(Hook::deserialize(&fields)?),
+        None => None,
+    };
     let mut core = held(core);
+    if let Some(hook) = &hook
+        && !(hook.python || hook.refused || owner::settles(&hook.hook))
+    {
+        let kept = core
+            .drain(now()?)
+            .and_then(|()| core.hook(hook, false, now()?));
+        if let Err(error) = kept {
+            eprintln!("Python writes the event: {error}");
+        }
+        return Ok(json!({"python": true}));
+    }
     // What waits there came first.
     if let Err(error) = core.drain(now()?) {
         eprintln!("The spool waits: {error}");
     }
-    let answer = if hook {
-        let Hook { id, hook } = serde_json::from_value(fields)?;
-        core.event(&id, &hook, false, now()?)?
-    } else {
-        let request: Request = serde_json::from_value(fields)?;
-        core.request(&request, now()?)?
+    let answer = match hook {
+        Some(hook) => core.hook(&hook, false, now()?)?,
+        None => core.request(&serde_json::from_value::<Request>(fields)?, now()?)?,
     };
     Ok(match answer {
         Answer::Done(result) => json!({"done": result}),
@@ -187,10 +206,11 @@ fn only_one(home: &Path, wait: Duration) -> Result<Option<File>> {
 }
 
 /// Answer on the socket from now on, each client in a thread of its own. When stdin is a pipe, its end is the end of the
-/// app that started this, and of this process.
+/// app that started this, and of this process: `end` is called before.
 fn listen(
     home: &Path,
     talk: impl Fn(UnixStream) -> io::Result<()> + Clone + Send + 'static,
+    end: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
     let socket = home.join("core.sock");
     match fs::remove_file(&socket) {
@@ -202,6 +222,7 @@ fn listen(
     if stdin.metadata()?.file_type().is_fifo() {
         thread::Builder::new().spawn(move || {
             let _ = io::copy(&mut &stdin, &mut io::sink());
+            end();
             process::exit(0);
         })?;
     }

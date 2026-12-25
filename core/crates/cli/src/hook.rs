@@ -14,7 +14,8 @@
 //! The core may take one second of a hook, Python's part included. Without an answer in time, an event that the core
 //! settles alone is kept in the spool under the same id, so a core that did take it can tell. Python answers every other
 //! event. It is told the event's id and time and how long it may still wait (`activity_writes.handling`), and what it
-//! wants to write goes to the core or the spool. A tool call for which Python gives no answer waits for the owner.
+//! wants to write goes to the core or the spool. The event itself is left in the spool too, for the log alone, so that it
+//! has its line there whatever becomes of Python. A call that the gates refuse is sent for the log as well. A tool call for which Python gives no answer waits for the owner.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -32,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
 use meridian_core::owner::settles;
-use meridian_core::server;
+use meridian_core::{log, server};
 use meridian_proto::{Decision, Line, Provider};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -70,6 +71,12 @@ const FIELDS: &[&str] = &[
 struct Message<'a> {
     id: &'a str,
     hook: &'a Line,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    python: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    refused: bool,
+    #[serde(skip_serializing_if = "Clone::clone")]
+    log: bool,
 }
 
 /// The event as the core knows it, for Python to go on with.
@@ -80,11 +87,17 @@ struct Known {
     /// How long the hook may still wait for the core.
     left: Duration,
     message: Vec<u8>,
+    /// The same for the log alone, because Python handles the event.
+    logged: Vec<u8>,
 }
 
 impl Known {
     fn keep(&self) -> bool {
         spool::save(&self.home, &self.id, &self.message).is_ok()
+    }
+
+    fn keep_for_the_log(&self) {
+        let _ = spool::save(&self.home, &self.id, &self.logged);
     }
 }
 
@@ -143,11 +156,16 @@ impl Call {
             "PreToolUse" => Verdict::Hold(gates::unjudged()),
             _ => Verdict::Python,
         });
+        let mut refused = false;
         let decision = match verdict {
             Verdict::Python => return self.python(Some(&name), None),
             Verdict::Refuse(output) => {
                 print(&output);
-                return 0;
+                refused = true;
+                Some(Decision {
+                    output: Some(output),
+                    ..Decision::default()
+                })
             }
             Verdict::Open => None,
             Verdict::Owner => Some(Decision::default()),
@@ -163,7 +181,7 @@ impl Call {
             .is_some_and(|decision| decision.output.is_some());
         let only_owner = decision.is_some();
         // After /clear the gates still hold, but the event is not this terminal's.
-        if event.get("session_id").and_then(Value::as_str) != Some(session) {
+        if !refused && event.get("session_id").and_then(Value::as_str) != Some(session) {
             return 0;
         }
         let Some(home) = home else {
@@ -177,7 +195,8 @@ impl Call {
         let line = line_of(key, session, event, decision);
         let settled = settles(&line);
         let mut known = Known {
-            message: message(&id, &line),
+            message: message(&id, &line, false, refused),
+            logged: message(&id, &line, true, false),
             time: line.time,
             left: ANSWER_WAIT,
             home,
@@ -198,7 +217,11 @@ impl Call {
             }
             Answer::Nobody if settled && known.keep() => 0,
             _ if held => self.record(Some(&known)),
-            _ => self.python(Some(&name), Some(&known)),
+            Answer::Nobody => {
+                known.keep_for_the_log();
+                self.python(Some(&name), Some(&known))
+            }
+            Answer::Python => self.python(Some(&name), Some(&known)),
         }
     }
 
@@ -398,7 +421,7 @@ fn line_of(
         *input = told_input(input);
     }
     Line {
-        version: 1,
+        version: log::VERSION,
         time: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -419,9 +442,16 @@ fn line_of(
     }
 }
 
-fn message(id: &str, line: &Line) -> Vec<u8> {
+fn message(id: &str, line: &Line, python: bool, refused: bool) -> Vec<u8> {
     // Writing plain values to memory cannot fail; an empty message would only go unanswered.
-    let mut message = serde_json::to_vec(&Message { id, hook: line }).unwrap_or_default();
+    let mut message = serde_json::to_vec(&Message {
+        id,
+        hook: line,
+        python,
+        refused,
+        log: log::on(),
+    })
+    .unwrap_or_default();
     message.push(b'\n');
     message
 }
