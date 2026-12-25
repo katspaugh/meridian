@@ -232,6 +232,26 @@ HUGE = scoped("Start. " + "x" * 9000 + " End.", paths=[f"{n:02}" + "p" * 498 for
               commands=[f"{n:02}" + "c" * 498 for n in range(50)])
 
 
+def expect_no_open_write(case):
+    """The core writes from another process: a call while this one has written and not committed waits, then fails."""
+    call, late = scoped_rules.core_client.call, []
+
+    def checked(root, group, command, *args, **options):
+        path = streams.ROOT / "activity.sqlite"
+        if path.exists():
+            other = sqlite3.connect(path, timeout=0, isolation_level=None)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                late.append(command)
+            other.close()
+        return call(root, group, command, *args, **options)
+    changed = patch.object(scoped_rules.core_client, "call", side_effect=checked)
+    changed.start()
+    case.addCleanup(lambda: case.assertEqual(late, [], "called while a write was open"))
+    case.addCleanup(changed.stop)
+
+
 class HookCase(unittest.TestCase):
     provider = "claude"
 
@@ -248,6 +268,7 @@ class HookCase(unittest.TestCase):
             store.set_setting(db, "project:" + self.env.parent["id"], self.project)
             store.set_setting(db, "paused", "1")  # No manager consult.
         store.save_rules(self.root, self.project, ["Global rule.", SWIFT, PUSH, HANDOFF])
+        expect_no_open_write(self)
 
 
 class ClaudeHookTests(HookCase):
@@ -502,6 +523,7 @@ class AntigravityTests(agy_fixture.HookEventTests):
         with streams.database() as db:
             store.set_setting(db, "project:mx-agy", project)
         store.save_rules(streams.ROOT, project, ["Global rule.", SWIFT, HANDOFF])
+        expect_no_open_write(self)
 
     def edit(self, name="PreToolUse"):
         call = dict(name="write_to_file", args=dict(TargetFile=str(self.folder / "Sources/App.swift")))
