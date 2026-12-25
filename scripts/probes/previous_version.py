@@ -228,9 +228,9 @@ def run(options, folder):
         expected["old-claude"] = f"Hook {hooks}."
         # The observer's last answer from its made-up Codex, by the round it was in.
         last = rounds["codex"] - 1
-        expected["old-codex"] = {0: "Codex is working.", 1: "Codex is waiting for approval.",
+        expected["old-codex"] = {0: "Codex is working on your request.", 1: "Codex is waiting for approval.",
                                  2: "Overloaded." if last % 2 else f"Round {last}."}[last % 3]
-        wrong = [key for key, detail in expected.items() if shown.get(key) != detail]
+        wrong = [f"{key} shows {shown.get(key)!r} and not {detail!r}" for key, detail in expected.items() if shown.get(key) != detail]
         if wrong or json.loads(parked)[1] != f"Round {rounds['agy'] - 1}." or whole != "ok":
             sys.exit(f"The last state is not there: {wrong}, {whole}")
         print(f"No error in {options.seconds:g} s: the old version's observers wrote {rounds['codex']} (Codex) and {rounds['agy']} "
