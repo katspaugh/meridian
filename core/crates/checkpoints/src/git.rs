@@ -188,38 +188,81 @@ impl Files<'_> {
     pub fn include_ignored(&mut self, target: &str) -> Result<()> {
         let listed = self.git(&["ls-files", "-z"]).bytes()?;
         let known: HashSet<&[u8]> = names(&listed).collect();
-        let wanted = self
+        let listed = self
             .worktree
-            .git(&["ls-tree", "-r", "-z", "--name-only", target])
+            .git(&["ls-tree", "-r", "-z", target])
             .bytes()?;
+        // `MODE TYPE HASH<tab>NAME`. A repository inside, which is a commit here, is never replaced or removed.
+        let (mut wanted, mut files) = (Vec::new(), HashSet::new());
+        for entry in names(&listed) {
+            let tab = entry
+                .iter()
+                .position(|&c| c == b'\t')
+                .ok_or("git ls-tree gave no name.")?;
+            let name = &entry[tab + 1..];
+            wanted.push(name);
+            if !entry.starts_with(b"160000 ") {
+                files.insert(name);
+            }
+        }
         let root = self.worktree.root.canonicalize()?;
         let there = |name: &&[u8]| {
             let name = Path::new(OsStr::from_bytes(name));
             let path = self.worktree.root.join(name);
             let folder = |path: &Path| path.parent().map(Path::to_path_buf).unwrap_or_default();
-            // Git itself refuses to replace a folder of ignored files, or to write through a linked folder.
-            (path.is_symlink() || path.is_file())
+            // Git itself refuses to write through a linked folder.
+            (path.is_symlink() || path.exists())
                 && folder(&path)
                     .canonicalize()
                     .is_ok_and(|real| real == folder(&root.join(name)))
         };
         // Each file and the folders it is in: an ignored file can be in the place of either.
-        let places: BTreeSet<&[u8]> = names(&wanted)
+        let places: BTreeSet<&[u8]> = wanted
+            .into_iter()
             .flat_map(|name| {
                 let ends = (0..=name.len()).filter(|&at| name.get(at).is_none_or(|&c| c == b'/'));
                 ends.map(move |end| &name[..end])
             })
             .collect();
-        let found: Vec<&[u8]> = places
-            .into_iter()
-            .filter(|name| !known.contains(name))
-            .filter(there)
-            .collect();
+        let mut found = Vec::new();
+        for name in places.into_iter().filter(|name| !known.contains(name)) {
+            let path = Path::new(OsStr::from_bytes(name));
+            let folder = self.worktree.root.join(path);
+            // A folder in the place of a folder stays, and only the files in it are looked at.
+            if (files.contains(name) || folder.is_symlink() || folder.is_file()) && there(&name) {
+                self.unsaved(path, &known, &mut found)?;
+            }
+        }
         if !found.is_empty() {
             let add = ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"];
             self.git(&add).stdin(found.join(&0)).bytes()?;
         }
         self.tree = self.git(&["write-tree"]).text()?;
+        Ok(())
+    }
+
+    /// Add to `found` the files at `path`, in every folder below it, that are not `known`.
+    fn unsaved(&self, path: &Path, known: &HashSet<&[u8]>, found: &mut Vec<Vec<u8>>) -> Result<()> {
+        let name = path.as_os_str().as_bytes();
+        let full = self.worktree.root.join(path);
+        if known.contains(name) {
+            return Ok(());
+        }
+        if path.file_name() == Some(OsStr::new(".git")) {
+            let place = path.parent().unwrap_or(path).display();
+            return Err(format!(
+                "The folder {place} is a Git repository in the place of a file of this checkpoint. Move it away and \
+                 try again."
+            )
+            .into());
+        }
+        if full.is_symlink() || !full.is_dir() {
+            found.push(name.to_owned());
+        } else {
+            for entry in full.read_dir()? {
+                self.unsaved(&path.join(entry?.file_name()), known, found)?;
+            }
+        }
         Ok(())
     }
 
@@ -241,14 +284,16 @@ impl Files<'_> {
             .worktree
             .git(&[&changes[..], &[current, target]].concat())
             .bytes()?;
-        // Nothing can be put back below a link or a file that took the place of a folder, and Git refuses to look
-        // through the link.
+        // Nothing can be put back where a folder is now, or below a link or a file that took the place of a folder.
+        // Git refuses to look through the link.
         let covered = |name: &&[u8]| {
-            let folders = Path::new(OsStr::from_bytes(name)).ancestors().skip(1);
-            folders
-                .filter(|folder| *folder != Path::new(""))
-                .map(|folder| self.worktree.root.join(folder))
-                .any(|folder| folder.is_symlink() || folder.is_file())
+            let path = Path::new(OsStr::from_bytes(name));
+            let folders = path.ancestors().skip(1);
+            self.worktree.root.join(path).is_dir()
+                || folders
+                    .filter(|folder| *folder != Path::new(""))
+                    .map(|folder| self.worktree.root.join(folder))
+                    .any(|folder| folder.is_symlink() || folder.is_file())
         };
         let removed: Vec<&[u8]> = names(&removed).filter(|name| !covered(name)).collect();
         if removed.is_empty() {

@@ -310,6 +310,47 @@ class RewindTests(Case):
         self.rewind(safety)
         self.assertEqual(self.files(), before)
 
+    def folder_of_ignored_files_in_the_place_of_a_file(self):
+        (self.work / "data").write_text("one file\n")
+        good = self.create()["seq"]
+        (self.work / "data").unlink()
+        (self.work / "data/deep").mkdir(parents=True)
+        (self.work / "data/deep/results.txt").write_text("ignored\n")
+        (self.work / "data/link").symlink_to("deep")
+        (self.work / ".gitignore").write_text("*.log\ndata\n")
+        return good, self.files()
+
+    def test_a_folder_of_ignored_files_in_the_place_of_a_file_is_saved(self):
+        good, before = self.folder_of_ignored_files_in_the_place_of_a_file()
+        safety = self.rewind(good)["safety"]
+        self.assertEqual((self.work / "data").read_text(), "one file\n")
+        self.rewind(safety)
+        self.assertEqual(self.files(), before)
+
+    def test_a_repository_inside_that_is_ignored_since_stays(self):
+        inner = self.work / "vendor"
+        inner.mkdir()
+        git(inner, "init", "-q")
+        (inner / "code.txt").write_text("code\n")
+        git(inner, "add", ".")
+        git(inner, "commit", "-qm", "inner")
+        good = self.create()["seq"]
+        (self.work / ".gitignore").write_text("*.log\nvendor\n")
+        (self.work / "a.txt").write_text("bad\n")
+        self.rewind(good)
+        self.assertEqual((self.work / "a.txt").read_text(), "one\n")
+        self.assertEqual((inner / "code.txt").read_text(), "code\n")
+        self.assertEqual(git(inner, "log", "--format=%s"), "inner")
+
+    def test_rewind_refuses_to_replace_a_folder_with_a_repository_in_it(self):
+        good, _ = self.folder_of_ignored_files_in_the_place_of_a_file()
+        git(self.work / "data/deep", "init", "-q")
+        before = self.files()
+        with self.assertRaisesRegex(ValueError, "^The folder data/deep is a Git repository"):
+            self.rewind(good)
+        self.assertEqual(self.files(), before)
+        self.assertEqual([row["seq"] for row in self.rows()], [good])
+
     def test_rewind_refuses_while_an_agent_works(self):
         good = self.create()["seq"]
         (self.work / "a.txt").write_text("in progress\n")
