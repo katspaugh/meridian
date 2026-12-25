@@ -13,7 +13,13 @@ type Group = fn(home: &Path, command: &str, input: Value) -> Option<Result<Value
 /// One line for each group, in alphabetical order.
 fn group(name: &str) -> Option<Group> {
     Some(match name {
+        "checkpoints" => meridian_checkpoints::call,
         "core" => core,
+        "effects" => meridian_effects::call,
+        "pipelines" => meridian_pipelines::call,
+        "rules" => meridian_rules::call,
+        "upkeep" => meridian_upkeep::call,
+        "worktrees" => meridian_worktrees::call,
         _ => return None,
     })
 }

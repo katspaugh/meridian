@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import time
+import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT = 1200
@@ -59,6 +60,13 @@ def main():
     missing = [module for module in modules if not (ROOT / "Tests" / (module + ".py")).is_file()]
     if missing:
         parser.error("no such test module: " + ", ".join(missing))
+    # Built once here, because most modules reach commands that moved to Rust.
+    sys.path.insert(0, str(ROOT / "Tests"))
+    import core_binary
+    try:
+        core_binary.build()
+    except unittest.SkipTest as reason:
+        print(f"meridian was not built: {reason}")
     with concurrent.futures.ThreadPoolExecutor(options.j) as pool:
         results = list(pool.map(run, modules))
     for module, code, ran, skipped, seconds, output in results:

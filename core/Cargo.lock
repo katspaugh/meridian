@@ -336,12 +336,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "meridian-cli"
+name = "meridian-checkpoints"
 version = "0.1.0"
 dependencies = [
  "meridian-common",
+ "serde_json",
+]
+
+[[package]]
+name = "meridian-cli"
+version = "0.1.0"
+dependencies = [
+ "meridian-checkpoints",
+ "meridian-common",
  "meridian-core",
+ "meridian-effects",
+ "meridian-pipelines",
  "meridian-proto",
+ "meridian-rules",
+ "meridian-upkeep",
+ "meridian-worktrees",
  "rusqlite",
  "serde",
  "serde_json",
@@ -368,12 +382,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-effects"
+version = "0.1.0"
+dependencies = [
+ "meridian-common",
+ "serde_json",
+]
+
+[[package]]
 name = "meridian-host"
 version = "1.0.0"
 dependencies = [
  "libc",
  "libghostty-vt",
  "sha2",
+]
+
+[[package]]
+name = "meridian-pipelines"
+version = "0.1.0"
+dependencies = [
+ "meridian-common",
+ "serde_json",
 ]
 
 [[package]]
@@ -385,10 +415,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-rules"
+version = "0.1.0"
+dependencies = [
+ "meridian-common",
+ "serde_json",
+]
+
+[[package]]
 name = "meridian-state"
 version = "0.1.0"
 dependencies = [
  "meridian-proto",
+ "serde_json",
+]
+
+[[package]]
+name = "meridian-upkeep"
+version = "0.1.0"
+dependencies = [
+ "meridian-common",
+ "serde_json",
+]
+
+[[package]]
+name = "meridian-worktrees"
+version = "0.1.0"
+dependencies = [
+ "meridian-common",
  "serde_json",
 ]
 

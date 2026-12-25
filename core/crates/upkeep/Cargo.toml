@@ -1,0 +1,10 @@
+[package]
+name = "meridian-upkeep"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The Beads list, backups and maintenance, and the usage limits of the agents' accounts."
+
+[dependencies]
+meridian-common = { path = "../common" }
+serde_json = "1"

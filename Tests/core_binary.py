@@ -1,4 +1,4 @@
-"""The `meridian` of this checkout, for tests of commands that moved to Rust."""
+"""Builds this checkout's `meridian`, for tests of commands that moved to Rust."""
 import os
 from pathlib import Path
 import shutil
@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def build():
-    """Build it if needed and put it first on PATH. For setUpModule."""
+    """For setUpModule, and once before a full run. Fast when nothing changed."""
     cargo = shutil.which("cargo") or shutil.which("cargo", path=str(Path.home() / ".cargo/bin"))
     if not cargo:
         if os.environ.get("CI"):
@@ -19,8 +19,3 @@ def build():
                            cwd=ROOT / "core", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if built.returncode:
         raise RuntimeError(built.stdout)
-    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "core/target") / "debug"
-    before = os.environ["PATH"]
-    os.environ["PATH"] = str(target) + os.pathsep + before
-    unittest.addModuleCleanup(os.environ.__setitem__, "PATH", before)
-    return target / "meridian"
