@@ -1,4 +1,5 @@
 """Settings bridge. Credentials travel over stdin and stay in macOS Keychain."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import re
 import subprocess
 import tempfile
 
+import activity_writes
 import manager
 import manager_brain as brain
 import manager_comments as comments
@@ -42,7 +44,29 @@ def state(bridge):
                 linearEnvironment=bool(os.environ.get('LINEAR_API_KEY')),
                 botAgent=brain.bot_agent(bridge.ROOT),
                 agents=[agent for agent in brain.AGENTS if brain.shutil.which(agent)],
-                core=core())
+                core=core(),
+                activityOwner=activity_owner(bridge))
+
+
+def activity_owner(bridge):
+    """Who writes what the agents are doing: 'core', or 'python' where the core has not taken it over or gave it back."""
+    with contextlib.closing(bridge.database()) as db:
+        return 'core' if activity_writes.core_owns(db) else 'python'
+
+
+def ask_for_owner(bridge, owner):
+    """Leave the owner that is asked for in the file that the core reads when it starts. Only the core makes the switch,
+    because what waits in its spool comes first."""
+    if owner not in ('core', 'python'):
+        raise ValueError('The owner is core or python.')
+    path = Path(bridge.ROOT) / 'activity-owner'
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, prefix='.activity-owner-', delete=False) as out:
+        out.write(owner + '\n')  # Its mode is 0600.
+    try:
+        os.replace(out.name, path)
+    finally:
+        Path(out.name).unlink(missing_ok=True)
+    return dict(ok=True, message='Asked the core to ' + ('take agent activity over.' if owner == 'core' else 'give agent activity back.'))
 
 
 def save_bot_agent(bridge, agent):
@@ -90,6 +114,8 @@ def perform(bridge, action, payload=None):
         return dict(ok=True, message='Settings saved.')
     if action == 'bot-agent':
         return save_bot_agent(bridge, payload.get('agent'))
+    if action == 'activity-owner':
+        return ask_for_owner(bridge, payload.get('owner'))
     if action == 'save-linear':
         key = payload.get('key', '')
         # Reject command separators, whitespace and quotes before the security interactive parser.

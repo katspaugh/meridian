@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Presses the button in a copied app's settings that gives agent activity back to Python, and the one that lets the core
+take it again, while agents' hooks write all the time. No event may be lost or applied twice. About a minute.
+
+Usage: switch_app.py BUILD_APP     (build.sh's Meridian.app)
+
+The copy has its own bundle ID, HOME and data folder, shows no window and asks for no notifications. Its bridge runs only
+what reads and the settings' own actions. Six made-up Claude terminals each run the copy's hook program, as
+`streams.settings` would have Claude do it, one event after another: a subagent starts and finishes, and now and then
+Claude reports something. Every subagent has a row of its own, so a lost event leaves a row out or unfinished, and one
+applied again would let a finished subagent work. The steps, each with the hooks running:
+
+1. the app starts and the core takes the tables over;   2. the button: Python;   3. the button: the core;
+4. the core is killed and the button gives the tables to Python, without a running core;   5. the button: the core;
+6. the button: Python, and the app quits.
+"""
+import contextlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+TITLES = dict(python="Give agent activity back to Python", core="Let the core write agent activity")
+WRAPPER = """import os, sys
+if (sys.argv[1:] or ['-'])[0] not in ('watch', 'list', 'manager-state', 'bot-profiles', 'hook') and sys.argv[1:] not in (
+        ['settings', 'state'], ['settings', 'activity-owner']):
+    sys.exit('refused by the probe')
+os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'streams_real.py')] + sys.argv[1:])
+"""
+
+
+def wait(condition, seconds):
+    end = time.monotonic() + seconds
+    while not condition() and time.monotonic() < end:
+        time.sleep(0.05)
+    return bool(condition())
+
+
+class Agent(threading.Thread):
+    """A terminal whose hooks run one after the other."""
+    def __init__(self, number, program, env, stop):
+        super().__init__()
+        self.key, self.program, self.env, self.stop = f"probe-{number}", program, env, stop
+        self.finished, self.last, self.times, self.errors = [], None, [], []
+
+    def hook(self, name, **event):
+        started = time.monotonic()
+        done = subprocess.run([self.program, "hook", self.key, "s"], env=self.env, capture_output=True, text=True,
+                              input=json.dumps(dict(event, hook_event_name=name, session_id="s")))
+        self.times.append(time.monotonic() - started)
+        if done.returncode or done.stderr:
+            self.errors.append((name, done.returncode, done.stderr[-300:]))
+
+    def run(self):
+        n = 0
+        while not self.stop.is_set():
+            n += 1
+            agent = f"a{n}"
+            self.hook("SubagentStart", agent_id=agent, agent_type="Explore")
+            self.hook("SubagentStop", agent_id=agent, agent_type="Explore", last_assistant_message=f"Result {n}")
+            self.finished.append(agent)
+            self.last = f"Message {n}"
+            self.hook("Notification", message=self.last, notification_type="permission_prompt")
+
+
+def main(build):
+    temp = Path(tempfile.mkdtemp(prefix="msw.", dir="/tmp")).resolve()
+    bundle, app, stop, agents, good = f"local.meridian.switch-probe-{os.getpid()}", None, threading.Event(), [], True
+    try:
+        copy, user, home = temp / "Meridian.app", temp / "user", temp / "home"
+        subprocess.run(["cp", "-cR", build, copy], check=True)
+        user.mkdir()
+        home.mkdir(mode=0o700)
+        (temp / "bin").mkdir()
+        claude = temp / "bin/claude"
+        claude.write_text("#!/bin/sh\n[ \"$*\" = 'auth status' ] && echo '{\"loggedIn\": true}' && exit\nexit 1\n")
+        claude.chmod(0o755)
+        resources = copy / "Contents/Resources"
+        (resources / "streams.py").rename(resources / "streams_real.py")
+        (resources / "streams.py").write_text(WRAPPER)
+        subprocess.run(["/usr/libexec/PlistBuddy", "-c", f"Set CFBundleIdentifier {bundle}", copy / "Contents/Info.plist"], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", copy], check=True, capture_output=True)
+        subprocess.run(["clang", "-fobjc-arc", "-dynamiclib", "-framework", "Cocoa", "-framework", "UserNotifications",
+                        HERE / "WatchAppProbe.m", "-o", temp / "probe.dylib"], check=True)
+        env = dict(HOME=str(user), MERIDIAN_HOME=str(home), SHELL="/bin/sh", TMPDIR=os.environ.get("TMPDIR", "/tmp"),
+                   USER=os.environ["USER"], PATH=f"{temp}/bin:/usr/bin:/bin")
+        made = "import sys; sys.path.insert(0, sys.argv[1]); import streams_real; db = streams_real.database()\nwith db:\n" \
+               "    for n in range(6):\n        key = f'probe-{n}'\n" \
+               "        db.execute(\"INSERT INTO workstream_terminals VALUES (?,?,'claude','Claude')\", (key, key))\n" \
+               "        db.execute(\"INSERT INTO activity VALUES (?,'s','Working','Busy.',NULL)\", (key,))\n"
+        subprocess.run(["/usr/bin/python3", "-c", made, resources], env=dict(env, PYTHONDONTWRITEBYTECODE="1"), check=True)
+        log = temp / "log"
+        app = subprocess.Popen([copy / "Contents/MacOS/Meridian", "-didMigrateBrandPreferences", "YES"], stdout=subprocess.DEVNULL,
+                               env=dict(env, DYLD_INSERT_LIBRARIES=str(temp / "probe.dylib"), PROBE_PRESS="|".join(TITLES.values())),
+                               stderr=log.open("w"))
+        db = sqlite3.connect(home / "activity.sqlite", timeout=10)
+
+        def owner():
+            with contextlib.suppress(sqlite3.OperationalError):
+                return db.execute("SELECT owner FROM activity_owner").fetchone()[0]
+            return "python"
+
+        def core():
+            return subprocess.run(["pgrep", "-P", str(app.pid), "-f", "meridian serve"], capture_output=True, text=True).stdout.strip()
+        program = copy / "Contents/Helpers/meridian"
+        agents = [Agent(number, program, env, stop) for number in range(6)]
+        for agent in agents:
+            agent.start()
+
+        def step(text, reached, seconds=40):
+            nonlocal good
+            began, before = time.monotonic(), sum(len(agent.times) for agent in agents)
+            done = wait(reached, seconds)
+            good = good and done
+            print(f"{'ok  ' if done else 'FAIL'} {text}: {time.monotonic() - began:.1f} s, "
+                  f"{sum(len(agent.times) for agent in agents) - before} hooks meanwhile")
+            time.sleep(4)
+
+        def press(to):
+            count = log.read_text().count("PRESSED yes " + TITLES[to])
+            app.send_signal(signal.SIGUSR2)
+            if not wait(lambda: log.read_text().count("PRESSED yes " + TITLES[to]) > count, 30):
+                sys.exit("FAIL no button\n" + log.read_text()[-1500:])
+        step("the app starts and the core takes the tables over", lambda: owner() == "core" and core())
+        press("python")
+        step("the button gives them back to Python", lambda: owner() == "python")
+        press("core")
+        step("the button lets the core take them", lambda: owner() == "core" and core())
+        os.kill(int(core()), signal.SIGKILL)
+        press("python")
+        step("the core is killed and the button gives them back all the same", lambda: owner() == "python")
+        press("core")
+        step("the button lets the core take them", lambda: owner() == "core" and core())
+        press("python")
+        step("the button gives them back to Python", lambda: owner() == "python")
+        app.send_signal(signal.SIGUSR1)
+        step("the app quits while hooks write", lambda: app.poll() is not None, 15)
+        stop.set()
+        for agent in agents:
+            agent.join()
+        spooled = [path.name for path in (home / "spool").glob("*")] if (home / "spool").exists() else []
+        lost = again = wrong = 0
+        for agent in agents:
+            rows = dict((name, (state, result)) for name, state, result in
+                        db.execute("SELECT agent,state,result FROM agents WHERE stream=?", (agent.key,)))
+            lost += sum(name not in rows for name in agent.finished)
+            again += sum(name in rows and rows[name] != ("Finished", "Result " + name[1:]) for name in agent.finished)
+            shown = db.execute("SELECT state,detail FROM activity WHERE id=?", (agent.key,)).fetchone()
+            wrong += shown != ("Needs you", agent.last)
+        times = sorted(value for agent in agents for value in agent.times)
+        errors = [error for agent in agents for error in agent.errors]
+        print(f"{len(times)} hooks, {sum(len(agent.finished) for agent in agents)} subagents: {lost} lost, {again} not finished, "
+              f"{wrong} terminals with another state than their last event; {len(spooled)} events left in the spool")
+        print(f"a hook took {times[len(times) // 2]:.2f} s, 95 % under {times[len(times) * 95 // 100]:.2f} s, at most "
+              f"{times[-1]:.2f} s; {len(errors)} ended with an error; load {os.getloadavg()[0]:.0f}", *errors[:3])
+        good = good and len(times) > 500 and not (lost or again or wrong or spooled or errors)
+        print("PASS" if good else "FAIL")
+        return 0 if good else 1
+    finally:
+        stop.set()
+        for agent in agents:
+            if agent.is_alive():
+                agent.join()
+        if app and app.poll() is None:
+            children = subprocess.run(["pgrep", "-P", str(app.pid)], capture_output=True, text=True).stdout.split()
+            app.kill()
+            app.wait()
+            for child in children:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(child), signal.SIGKILL)
+        shutil.rmtree(temp, ignore_errors=True)
+        subprocess.run(["defaults", "delete", bundle], capture_output=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    sys.exit(main(sys.argv[1]))

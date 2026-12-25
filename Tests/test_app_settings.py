@@ -1,10 +1,13 @@
 """Settings never return credentials or put them on process command lines."""
 from unittest.mock import Mock, patch
 from test_manager_actions import Fixture
+import contextlib
+import io
 import json
 import app_settings
 import manager
 import manager_store as store
+import streams
 
 
 class SettingsTests(Fixture):
@@ -26,9 +29,36 @@ class SettingsTests(Fixture):
         with patch.object(app_settings, 'keychain', return_value=Mock(returncode=0)), patch.dict(app_settings.os.environ, {}, clear=True):
             result = app_settings.state(self.bridge)
         self.assertEqual(set(result), {'paused', 'watchComments', 'watchReviews', 'linearStored', 'linearEnvironment',
-                                       'botAgent', 'agents', 'core'})
+                                       'botAgent', 'agents', 'core', 'activityOwner'})
         self.assertTrue(result['linearStored'])
         self.assertFalse(result['linearEnvironment'])
+
+    def test_the_owner_of_the_activity_tables_is_asked_for_in_a_file(self):
+        with patch.object(app_settings, 'keychain', return_value=Mock(returncode=1)):
+            self.assertEqual(app_settings.state(self.bridge)['activityOwner'], 'python')  # No core has taken them.
+            with self.db() as db:
+                db.execute('CREATE TABLE activity_owner (owner TEXT)')
+                db.execute("INSERT INTO activity_owner VALUES ('core')")
+            self.assertEqual(app_settings.state(self.bridge)['activityOwner'], 'core')
+        file = self.root / 'activity-owner'
+        for owner in ('python', 'core'):
+            app_settings.perform(self.bridge, 'activity-owner', dict(owner=owner))
+            self.assertEqual(file.read_text(), owner + '\n')
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        for wrong in ('Python', '', None, ['core']):
+            with self.assertRaises(ValueError):
+                app_settings.perform(self.bridge, 'activity-owner', dict(owner=wrong))
+        self.assertEqual(file.read_text(), 'core\n')
+        self.assertEqual([path.name for path in self.root.glob('*activity-owner*')], ['activity-owner'])
+
+    def test_the_bridge_passes_on_what_the_app_chose(self):
+        for action, payload in (('activity-owner', dict(owner='python')), ('bot-agent', dict(agent='codex')),
+                                ('preferences', dict(paused=True)), ('save-linear', dict(key='k'))):
+            with patch.object(app_settings, 'perform', return_value={}) as perform, \
+                    patch.object(streams.sys, 'stdin', io.StringIO(json.dumps(payload))), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                streams.main('settings', action)
+            self.assertEqual(perform.call_args.args[1:], (action, payload))
 
     def test_the_core_is_one_line_and_never_an_error(self):
         # This checkout has no Contents/Helpers/meridian.

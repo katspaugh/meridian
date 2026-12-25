@@ -6,6 +6,8 @@ private struct AppPreferences: Decodable {
     let agents: [String]
     /// Whether the core runs, in one line.
     let core: String?
+    /// Who writes what the agents are doing: `core` or `python`.
+    let activityOwner: String?
 }
 
 private let agentNames = ["claude": "Claude Code", "codex": "Codex"]
@@ -13,12 +15,14 @@ private struct SettingsResult: Decodable { let ok: Bool; let message: String }
 
 struct AppSettingsView: View {
     @ObservedObject var manager: ManagerStore
+    let process: CoreProcess
     @Environment(\.openWindow) private var openWindow
     @State private var linearStored = false
     @State private var linearEnvironment = false
     @State private var botAgent: String?
     @State private var agents: [String] = []
     @State private var core: String?
+    @State private var activityOwner: String?
     @State private var key = ""
     @State private var busy = false
     @State private var loaded = false
@@ -39,6 +43,7 @@ struct AppSettingsView: View {
         botAgent = state.botAgent
         agents = state.agents
         core = state.core
+        activityOwner = state.activityOwner
         loaded = true
     }
 
@@ -54,6 +59,30 @@ struct AppSettingsView: View {
                 message = result.message
                 if action == "save-linear" { key = "" }
                 try await load()
+            } catch {
+                failed = true
+                message = error.localizedDescription
+            }
+        }
+    }
+
+    /// The way back, and forth again: one click. The core makes the switch as it starts, after what waits for it.
+    private func hand(to owner: String) {
+        Task {
+            busy = true
+            failed = false
+            defer { busy = false }
+            do {
+                let input = try JSONSerialization.data(withJSONObject: ["owner": owner])
+                _ = try await Bridge.run(["settings", "activity-owner"], input: input)
+                process.restart()
+                for _ in 0..<40 where activityOwner != owner {
+                    try await Task.sleep(for: .milliseconds(500))
+                    try await load()
+                }
+                failed = activityOwner != owner
+                message = failed ? "The switch has not happened yet. Meridian tries it again every minute."
+                    : owner == "core" ? "The core writes agent activity." : "Python writes agent activity, as before the core."
             } catch {
                 failed = true
                 message = error.localizedDescription
@@ -163,7 +192,17 @@ struct AppSettingsView: View {
                 Button("Test GitHub connection") { perform("test-github") }
             }
             if let core {
-                Section("Core") { LabeledContent("Agent activity", value: core) }
+                Section("Core") {
+                    LabeledContent("Agent activity", value: core)
+                    if let activityOwner {
+                        Button(activityOwner == "core" ? "Give agent activity back to Python" : "Let the core write agent activity") {
+                            hand(to: activityOwner == "core" ? "python" : "core")
+                        }
+                        Text(activityOwner == "core" ? "Use this if terminals show a wrong state. Nothing is lost, and you can switch again."
+                             : "Python writes it, as before the core.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
             }
             if !message.isEmpty {
                 Text(message).font(.callout).foregroundStyle(failed ? Color.red : Color.secondary)

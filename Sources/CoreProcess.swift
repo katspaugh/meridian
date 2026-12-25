@@ -30,6 +30,14 @@ import Foundation
         }
     }
 
+    /// Ends it, whatever it is doing, and starts the next one at once: for a switch of the owner, which a start makes.
+    /// The next one waits until this one has let go of the tables.
+    func restart() {
+        stop()
+        running = nil
+        start()
+    }
+
     /// Ends it for good, as the app quits.
     func stop() {
         running?.cancel()

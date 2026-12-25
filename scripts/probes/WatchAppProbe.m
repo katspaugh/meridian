@@ -72,6 +72,44 @@ __attribute__((constructor)) static void load(void) {
         });
         dispatch_resume(settings);
     }
+    // On SIGUSR2 it opens the settings out of sight and presses the first button there with one of these titles.
+    if (getenv("PROBE_PRESS")) {
+        NSArray *titles = [@(getenv("PROBE_PRESS")) componentsSeparatedByString:@"|"];
+        signal(SIGUSR2, SIG_IGN);
+        settings = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR2, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(settings, ^{
+            NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;
+            for (NSMenuItem *item in menu.itemArray)
+                if ([item.keyEquivalent isEqual:@","]) [menu performActionForItemAtIndex:[menu indexOfItem:item]];
+            // SwiftUI makes its accessibility elements only when something like VoiceOver asks for them.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [NSApp accessibilitySetValue:@YES forAttribute:@"AXEnhancedUserInterface"];
+#pragma clang diagnostic pop
+            __block int tries = 0;
+            [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+                NSMutableArray *found = [NSMutableArray arrayWithArray:NSApp.windows];
+                for (NSUInteger i = 0; i < found.count && i < 20000; i++) {
+                    id element = found[i];
+                    if ([element respondsToSelector:@selector(accessibilityRole)]
+                        && [[element accessibilityRole] isEqual:NSAccessibilityButtonRole]) {
+                        NSString *title = [element accessibilityTitle] ?: @"";
+                        if (!title.length) title = [element accessibilityLabel] ?: @"";
+                        if ([titles containsObject:title] && [element isAccessibilityEnabled]) {
+                            BOOL done = [element accessibilityPerformPress];
+                            fprintf(stderr, "PRESSED %s %s\n", done ? "yes" : "no", title.UTF8String);
+                            [timer invalidate];
+                            return;
+                        }
+                    }
+                    if ([element respondsToSelector:@selector(accessibilityChildren)])
+                        [found addObjectsFromArray:[element accessibilityChildren] ?: @[]];
+                }
+                if (++tries == 40) { fprintf(stderr, "PRESSED no button\n"); [timer invalidate]; }
+            }];
+        });
+        dispatch_resume(settings);
+    }
     signal(SIGUSR1, SIG_IGN);
     quit = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(quit, ^{ [NSApp terminate:nil]; });

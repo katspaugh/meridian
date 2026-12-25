@@ -2,7 +2,8 @@ import Foundation
 import Testing
 @testable import Meridian
 
-/// A core over made-up processes and a clock that only `sleep` and the test move.
+/// A core over made-up processes and a clock that only `sleep` and the test move. The core's loop may outlive the test, so it
+/// holds this.
 @MainActor private final class Runs {
     var now = 1_000_000.0
     var starts = [Double]()
@@ -11,7 +12,7 @@ import Testing
     var stopped = false
     init(_ lives: [Double]) { self.lives = lives }
 
-    lazy var core = CoreProcess(run: { [unowned self] in
+    lazy var core = CoreProcess(run: { [self] in
         starts.append(now)
         guard !lives.isEmpty else {
             try? await Task.sleep(for: .seconds(600))
@@ -19,7 +20,7 @@ import Testing
             return
         }
         now += lives.removeFirst()
-    }, clock: { [unowned self] in Date(timeIntervalSince1970: now) }, sleep: { [unowned self] seconds in
+    }, clock: { [self] in Date(timeIntervalSince1970: now) }, sleep: { [self] seconds in
         await MainActor.run { now += seconds }
     })
 
@@ -39,4 +40,20 @@ import Testing
     await runs.wait { runs.stopped }
     #expect(runs.stopped)
     #expect(runs.starts.count == 4)
+}
+
+@MainActor @Test func aCoreThatIsStartedAgainWaitsForNothing() async {
+    // The first process runs until it is stopped; the owner then asks for a switch.
+    let runs = Runs([])
+    runs.core.start()
+    await runs.wait { runs.starts.count == 1 }
+    runs.core.restart()
+    await runs.wait { runs.stopped && runs.starts.count == 2 }
+    #expect(runs.stopped)
+    #expect(runs.starts == [1_000_000, 1_000_000])
+    // One that has just ended is started at once too.
+    let ended = Runs([1])
+    ended.core.restart()
+    await ended.wait { ended.starts.count == 2 }
+    #expect(ended.starts == [1_000_000, 1_000_060])
 }
