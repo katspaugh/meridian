@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import core_binary
 import test_substreams
-from test_substreams import streams, substreams
+from test_substreams import git, streams, substreams
 import effects
 import manager_store
 import watch
@@ -182,6 +182,25 @@ class ResumeTests(test_substreams.PullCase):
         self.state.write_text(json.dumps(state))
         self.assertTrue(substreams.merge(streams, self.epic, self.child).startswith("Merged."))
         self.assertEqual(self.shown(), {})
+
+    def test_an_epic_pull_request_that_a_killed_process_opened_is_opened_once(self):
+        git(Path(self.child_meta["worktreeRoot"]), "commit", "--allow-empty", "-qm", "rows")
+        git(Path(self.child_meta["worktreeRoot"]), "push", "-q", "origin", f"HEAD:{self.epic_branch}")
+        for number, looked in ((100, False), (101, True)):
+            with self.subTest(looked=looked):
+                live = self.die_in("create", after=True)
+                with streams.database() as db:
+                    substreams.want_epic_pr(db, self.epic)
+                self.poll()
+                live()
+                self.set_pull(number, state="CLOSED")  # The owner did not want it.
+                if looked:
+                    effects.resume(streams)
+                self.poll()
+                self.assertEqual([p["number"] for p in self.gh()["pulls"]][-1], number)
+                self.assertEqual(self.shown(), {})
+                with streams.database() as db:
+                    self.assertEqual(manager_store.setting(db, "epic_pending:" + self.epic), "0")
 
     def test_a_refused_merge_shows_on_the_sub_workstream_until_it_is_merged(self):
         self.open_pull()

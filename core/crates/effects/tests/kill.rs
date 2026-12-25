@@ -577,6 +577,36 @@ fn a_killed_action_waits_for_whoever_asked() {
 }
 
 #[test]
+fn a_pull_request_that_was_opened_is_found_whatever_became_of_it() {
+    for (state, first) in ["OPEN", "CLOSED", "MERGED"]
+        .map(|s| [(s, true), (s, false)])
+        .concat()
+    {
+        let world = World::new();
+        let create = ask(&world, "github-pull-create");
+        assert_eq!(world.command("run", create, 0, "after"), End::Killed);
+        fs::write(world.folder.join("pulls"), format!("100 {state} main\n")).unwrap();
+        let what = format!("{state}, asked again first: {first}");
+        once(&world, "github-pull-create", first, &what);
+    }
+}
+
+#[test]
+fn another_pull_request_of_the_branch_is_not_taken_for_it() {
+    for other in ["100 OPEN other", "6 CLOSED main"] {
+        let world = World::new();
+        let mut create = ask(&world, "github-pull-create");
+        create["payload"]["after"] = json!(6);
+        assert_eq!(world.command("run", create.clone(), 4, ""), End::Killed);
+        assert_eq!(world.asked("github-pull-create"), 0);
+        fs::write(world.folder.join("pulls"), format!("{other}\n")).unwrap();
+        assert_eq!(world.resumed("").as_deref(), Some("failed"), "{other}");
+        world.command("run", create, 0, "").ok();
+        assert_eq!(world.happened("github-pull-create"), 1, "{other}");
+    }
+}
+
+#[test]
 fn a_pull_request_that_the_owner_reopened_is_not_closed_again() {
     let world = World::new();
     let close = ask(&world, "github-pull-close");

@@ -49,6 +49,8 @@ pub enum Action {
         folder: String,
         branch: String,
         base: String,
+        /// The number of the branch's newest pull request before this one.
+        after: i64,
         title: String,
         body: String,
     },
@@ -76,6 +78,9 @@ impl Action {
                 folder: get("folder")?,
                 branch: get("branch")?,
                 base: get("base")?,
+                after: payload["after"]
+                    .as_i64()
+                    .ok_or("An outside action needs its after.")?,
                 title: get("title")?,
                 body: get("body")?,
             },
@@ -118,13 +123,31 @@ impl Action {
         match self {
             Action::Merge { folder, number, .. } => state(folder, number, "MERGED"),
             Action::Close { folder, number } => state(folder, number, "CLOSED"),
-            Action::Create { folder, branch, .. } => {
+            Action::Create {
+                folder,
+                branch,
+                base,
+                after,
+                ..
+            } => {
                 let args = [
-                    "pr", "list", "--head", branch, "--state", "open", "--json", "url", "--limit",
-                    "1",
+                    "pr",
+                    "list",
+                    "--head",
+                    branch,
+                    "--base",
+                    base,
+                    "--state",
+                    "all",
+                    "--json",
+                    "url,number,state",
                 ];
                 let found = parsed(&gh(folder, &args, LOOK, claim)?)?;
-                Ok(found.get(0).cloned())
+                // One that was closed or merged since was opened too.
+                let ours = |pull: &&Value| {
+                    pull["state"] == "OPEN" || pull["number"].as_i64() > Some(*after)
+                };
+                Ok(found.as_array().into_iter().flatten().find(ours).cloned())
             }
             Action::Comment(input) => {
                 let answer = ask(linear, FIND_COMMENT, json!({"id": input["id"]}), claim)?;
@@ -176,6 +199,7 @@ impl Action {
                 base,
                 title,
                 body,
+                ..
             } => {
                 let args = [
                     "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title,

@@ -456,14 +456,19 @@ def ensure_epic_pr(bridge, parent, create=True):
         if not int(ahead.strip() or 0):
             return None
         title = issue(bridge, parent)["title"]
-        # A new one after the last one was merged or closed is another action.
-        last = (branch_pull(root, branch) or {}).get("number", 0)
-        effects.run(bridge, "github-pull-create", f"{parent}:{branch}:{last}", parent,
-                    dict(folder=root, branch=branch, base=default, title=title,
-                         body=f"Epic for the sub-workstreams of {title}."))
-        existing = branch_pull(root, branch, "open")
-        if not existing:
-            raise ValueError("Could not open the epic pull request.")
+        # A new one after the last one was merged or closed is another action. The last one is noted at the first attempt, so
+        # that a retry after a kill does not take the pull request which that attempt opened for an older one.
+        with bridge.database() as db:
+            noted, _, last = manager_store.setting(db, "epic_last:" + parent, "").rpartition(":")
+        if noted != branch:
+            last = (branch_pull(root, branch) or {}).get("number", 0)
+            with bridge.database() as db:
+                manager_store.set_setting(db, "epic_last:" + parent, f"{branch}:{last}")
+        made = effects.run(bridge, "github-pull-create", f"{parent}:{branch}:{last}", parent,
+                           dict(folder=root, branch=branch, base=default, after=int(last), title=title,
+                                body=f"Epic for the sub-workstreams of {title}."))
+        # An earlier attempt may have opened it, and someone closed or merged it since.
+        existing = branch_pull(root, branch, "open") or dict(made, baseRefName=default)
     if existing.get("baseRefName") != default:
         raise ValueError(f"The open pull request from {branch} targets {existing.get('baseRefName')}, not {default}. "
                          f"Retarget it to {default} to make it the epic pull request.")
@@ -551,7 +556,7 @@ def merge(bridge, parent, stream, checked=""):
     effects.run(bridge, "github-merge", pull["url"], stream, dict(folder=root, number=number, head=head, base=epic))
     with bridge.database() as db:
         once(db, "merged:" + pull["url"])  # The parent knows; the poll must not report it again.
-        manager_store.set_setting(db, "epic_pending:" + parent, "1")
+        want_epic_pr(db, parent)
     try:
         close_merged(bridge, stream, pull["url"])
     except Exception as error:
@@ -855,7 +860,7 @@ def poll_one(bridge, stream, parent, epic, meta):
         elif state == "MERGED":
             if once(db, "merged:" + url):
                 queue(db, parent, stream, "merged", pull_text("merged", url))
-                manager_store.set_setting(db, "epic_pending:" + parent, "1")
+                want_epic_pr(db, parent)
     if retarget:
         send(bridge, parent, stream, retarget)
     if state == "MERGED" and base == epic:
@@ -923,6 +928,12 @@ def routed(bridge, db, parent):
         elif tried[event_id] != "running":
             db.execute("UPDATE substream_events SET delivered=? WHERE id=?", (time.time(), event_id))
     return groups
+
+
+def want_epic_pr(db, parent):
+    """Something was merged into the epic branch: it needs an open pull request, a new one if the last one is over."""
+    manager_store.set_setting(db, "epic_pending:" + parent, "1")
+    db.execute("DELETE FROM manager_settings WHERE key=?", ("epic_last:" + parent,))
 
 
 def retry_epic_prs(bridge):
