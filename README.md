@@ -59,7 +59,7 @@ After each update macOS may ask again for access to folders.
 
 ### Build from source
 
-You'll also need Swift 6.2 or newer (`swift --version`) and Rust from [rustup.rs](https://rustup.rs). `core/rust-toolchain.toml` selects the Rust version. The build downloads the pinned Beads and dtach helpers, and the pinned Tree-sitter sources of the code graph helper. It also fetches a pinned Zig to build `meridian-host`, the process that keeps each terminal's screen. The first build of `meridian-host` takes 3 to 4 minutes. The build also makes `meridian`, the Rust core that will own agents' states. Later builds reuse both until `core/` changes. People who only install Meridian need neither Rust nor Zig.
+You'll also need Swift 6.2 or newer (`swift --version`) and Rust from [rustup.rs](https://rustup.rs). `core/rust-toolchain.toml` selects the Rust version. The build downloads the pinned Beads and dtach helpers, and the pinned Tree-sitter sources of the code graph helper. It also fetches a pinned Zig to build `meridian-host`. The first build of `meridian-host` takes 3 to 4 minutes. Later builds reuse the Rust programs until `core/` changes. People who only install Meridian need neither Rust nor Zig.
 
 ```sh
 git clone https://github.com/katspaugh/meridian.git
@@ -68,12 +68,21 @@ cd meridian
 open build/Meridian.app
 ```
 
+### How it is built
+
+Meridian is a native Swift app around embedded Ghostty terminals, with two Rust programs from [`core/`](core):
+
+- **`meridian-host`** holds one terminal: the program in it, its screen and its scrollback. That is why agents keep running when you quit or update Meridian, and why a terminal has its content when you open it again.
+- **`meridian`** is the core. It takes the events of the agents' hooks and is the only one that writes what each agent is doing, which the sidebar shows. This is on `main` and not yet in release 0.1.0, where Python still writes it. You can [give it back to Python](docs/workstreams.md#local-setup-and-troubleshooting) in the settings.
+
+The rest of the logic behind the app, such as bots and reviews, is still Python and moves to the core step by step. The [design](docs/superpowers/specs/2026-12-24-rust-core-design.md) has the steps and the reasons.
+
 ## Try your first workstream
 
 Use the Meridian checkout you just cloned for a small documentation edit. You can follow the whole workflow locally.
 
 1. Press **⌘N**. Select your signed-in agent, click **Choose…**, and select the `meridian` folder. Leave the issue reference empty and click **Create**. The agent terminal opens. In the inspector on the right, look for the new `meridian/…` branch.
-2. Give the agent a specific task in that terminal. For example, *“Add one sentence to the install section explaining why dtach lets me quit Meridian while an agent is working. Leave the edit uncommitted so I can review it.”* The agent names the stream from your goal. As it records work in Beads, the steps appear under **Tasks**.
+2. Give the agent a specific task in that terminal. For example, *“Add one sentence to the install section explaining why meridian-host lets me quit Meridian while an agent is working. Leave the edit uncommitted so I can review it.”* The agent names the stream from your goal. As it records work in Beads, the steps appear under **Tasks**.
 3. When the agent finishes, select **+** beside the terminal tabs and choose **Plain terminal**. Run `git diff -- README.md` to read the edit. The shell sees the agent’s changes because both tabs share the same worktree. Your original checkout still has its own files.
 4. To revise the wording, select the agent tab and ask for the change. When you’re satisfied, click **Mark complete** at the bottom of the inspector. The stream moves to **Completed**. Its branch and edits stay available. Select it there and click **Reopen** to keep working.
 
