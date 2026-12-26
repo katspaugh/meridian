@@ -526,11 +526,14 @@ if args[:2] == ["pr", "list"]:
     wanted = value("--state", "open").upper()
     rows = [p for p in reversed(pulls) if p["headRefName"] == value("--head") and wanted in ("ALL", p["state"])
             and p["baseRefName"] == value("--base", p["baseRefName"])]
-    print(json.dumps(rows[:1]))
+    # Like gh: only the fields that were asked for, and forks' pull requests among the others.
+    fields = value("--json").split(",")
+    print(json.dumps([{k: v for k, v in dict({"isCrossRepository": False}, **p).items() if k in fields}
+                      for p in rows[:int(value("--limit", 30))]]))
 elif args[:2] == ["pr", "view"]:
     print(json.dumps({key: find(args[2])[key] for key in value("--json").split(",")}))
 elif args[:2] == ["pr", "create"]:
-    if any(p["headRefName"] == value("--head") and p["state"] == "OPEN" for p in pulls):
+    if any(p["headRefName"] == value("--head") and p["state"] == "OPEN" and not p.get("isCrossRepository") for p in pulls):
         print("a pull request already exists", file=sys.stderr); code = 1
     else:
         number = 100 + len(pulls)
@@ -549,12 +552,16 @@ elif args[:2] == ["pr", "merge"]:
 elif args[:2] == ["pr", "close"]:
     find(args[2])["state"] = "CLOSED"
 elif args[:2] == ["pr", "checks"]:
-    code = state.get("checks", {}).get(str(args[2]), 0)
+    # The bucket of each check. Like gh: with --json the exit code says nothing, and without it nothing about "cancel".
+    buckets = state.get("checks", {}).get(str(args[2]), ["pass"])
+    code = 1 if "fail" in buckets else 8 if "pending" in buckets else 0
     if str(args[2]) in state.get("no_checks", []):
         print("no checks reported on the 'x' branch", file=sys.stderr); code = 1
     elif "--required" in args:
         # Like gh: an unprotected base branch has no required checks, whatever the PR's checks say.
         print("no required checks reported on the 'x' branch", file=sys.stderr); code = 1
+    elif "--json" in args:
+        code = 0; print(state.get("unreadable") or json.dumps([dict(name="check %d" % n, bucket=b) for n, b in enumerate(buckets)]))
     elif code:
         print("some checks were not successful", file=sys.stderr)
 else:
@@ -626,6 +633,50 @@ class PullCase(EventCase):
 
 
 class PullTests(PullCase):
+    def fork_pulls(self, branch, base, count=1, state="OPEN"):
+        """Newer pull requests from a fork whose branch has the same name."""
+        found = self.gh()
+        found.setdefault("pulls", []).extend(
+            dict(number=n, url="https://github.com/o/r/pull/%d" % n, state=state, baseRefName=base, headRefName=branch,
+                 headRefOid="f" * 40, isCrossRepository=True) for n in range(500, 500 + count))
+        self.state.write_text(json.dumps(found))
+
+    def test_a_forks_pull_request_never_counts_as_a_workstreams_own(self):
+        branch, root = self.child_meta["worktreeBranch"], self.child_meta["worktreeRoot"]
+        self.fork_pulls(branch, self.epic_branch, state="MERGED")
+        self.assertIsNone(substreams.branch_pull(root, branch))
+        self.poll()  # Its merge is not the sub-workstream's.
+        self.assertEqual((self.kinds(), self.beads.get(self.child)["status"]), ([], "open"))
+        with self.assertRaisesRegex(ValueError, "has no open pull request"):
+            substreams.merge(streams, self.epic, self.child)
+        self.set_pull(500, state="OPEN")
+        substreams.close(streams, self.epic, self.child, "Not needed.")
+        self.assertEqual(self.gh()["pulls"][0]["state"], "OPEN")
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT url FROM links WHERE stream=? AND kind='pr'", (self.child,)).fetchall(), [])
+
+    def test_a_forks_newer_pull_requests_do_not_hide_the_real_one(self):
+        branch, root = self.child_meta["worktreeBranch"], self.child_meta["worktreeRoot"]
+        number = self.open_pull()
+        self.fork_pulls(branch, self.epic_branch, count=150)
+        for state in ("all", "open"):
+            self.assertEqual(substreams.branch_pull(root, branch, state)["number"], number)
+        self.pass_review()
+        substreams.merge(streams, self.epic, self.child)
+        pulls = {p["number"]: p["state"] for p in self.gh()["pulls"]}
+        self.assertEqual((pulls[number], pulls[500]), ("MERGED", "OPEN"))
+
+    def test_a_forks_pull_request_is_not_adopted_as_the_epics(self):
+        self.fork_pulls(self.epic_branch, "main")
+        self.assertIsNone(substreams.ensure_epic_pr(streams, self.epic, create=False))
+
+    def test_a_pull_request_that_does_not_say_where_it_is_from_counts_as_a_forks(self):
+        answer = [dict(number=9, url="https://github.com/o/r/pull/9", state="OPEN", baseRefName="main")]
+        for row, found in ((answer[0], None), (dict(answer[0], isCrossRepository=None), None),
+                           (dict(answer[0], isCrossRepository=False), 9)):
+            with patch.object(substreams, "gh", return_value=subprocess.CompletedProcess([], 0, json.dumps([row]), "")):
+                self.assertEqual((substreams.branch_pull("/", "b") or {}).get("number"), found)
+
     def test_poll_reports_wrong_base_once(self):
         self.open_pull(base="main")
         self.poll()
@@ -908,7 +959,7 @@ class PullTests(PullCase):
             substreams.merge(streams, self.epic, self.child)
         self.set_pull(number, baseRefName=self.epic_branch)
         state = self.gh()
-        state["checks"] = {str(number): 1}
+        state["checks"] = {str(number): ["pass", "fail"]}
         self.state.write_text(json.dumps(state))
         with self.assertRaisesRegex(ValueError, "CI"):
             substreams.merge(streams, self.epic, self.child)
@@ -1279,7 +1330,7 @@ class ReviewFixTests(PullCase):
         self.open_pull()
         self.pass_review()
         state = self.gh()
-        state["checks"] = {"12": 8}
+        state["checks"] = {"12": ["pass", "pending"]}
         self.state.write_text(json.dumps(state))
         with self.assertRaisesRegex(ValueError, "CI on PR #12 is not green yet"):
             substreams.merge(streams, self.epic, self.child)
@@ -1531,11 +1582,39 @@ class ReviewFourTests(PullCase):
                 with self.subTest(text):
                     self.assertIs(substreams.may_check(text, "meridian/x"), expected)
 
+    def test_only_checks_that_passed_or_were_skipped_are_green(self):
+        def green(**answer):
+            self.state.write_text(json.dumps(answer))
+            return substreams.checks_green(self.child_meta["worktreeRoot"], "12", "b")
+        for buckets, wanted in ((["pass"], True), (["pass", "skipping"], True), (["pass", "cancel"], False),
+                                (["cancel"], False), (["pass", "fail"], False), (["pass", "pending"], False),
+                                (["pass", "new in gh"], False), (["pass", None], False), ([], False)):
+            with self.subTest(buckets=buckets):
+                self.assertIs(green(checks={"12": buckets}), wanted)
+        for text in ("Not JSON", "null", "{}", '{"bucket": "pass"}', '["pass"]', '[{"name": "test"}]'):
+            with self.subTest(text=text):
+                self.assertIs(green(unreadable=text), False)
+
+    def test_a_cancelled_check_holds_the_merge_and_leaves_the_notice_for_later(self):
+        self.open_pull()
+        self.pass_review()
+        checks = lambda *buckets: self.state.write_text(json.dumps(dict(self.gh(), checks={"12": buckets})))
+        checks("pass", "cancel")
+        self.poll()
+        self.assertNotIn("ready", self.kinds())
+        with self.assertRaisesRegex(ValueError, "is not green yet"):
+            substreams.merge(streams, self.epic, self.child)
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in self.gh()["calls"]))
+        checks("pass", "pass")
+        self.poll()
+        self.poll()
+        self.assertEqual(self.kinds().count("ready"), 1)
+
     def test_ready_notice_once_reviewed_pr_turns_green(self):
         self.open_pull()
         self.pass_review()
         state = self.gh()
-        state["checks"] = {"12": 8}
+        state["checks"] = {"12": ["pass", "pending"]}
         self.state.write_text(json.dumps(state))
         self.poll()
         self.assertNotIn("ready", self.kinds())

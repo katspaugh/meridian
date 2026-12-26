@@ -170,13 +170,11 @@ class ResumeTests(test_substreams.PullCase):
     def test_the_watcher_notes_a_merge_whose_process_was_killed(self):
         self.open_pull()
         self.pass_review()
-        gh = self.root / "bin/gh"
-        whole = gh.read_text()
-        gh.write_text(whole.replace("save()\nsys.exit(code)", 'save()\nif args[1] == "merge": os.kill(os.getppid(), 9)\nsys.exit(code)'))
+        live = self.die_in("merge", after=True)
         with self.assertRaises(ValueError):
             substreams.merge(streams, self.epic, self.child)
         self.assertEqual(self.beads.get(self.child)["status"], "open")  # Nothing says that it was merged.
-        gh.write_text(whole)
+        live()
         watcher = watch.Watch(streams, None)
         watcher.signal_db = streams.database()
         self.addCleanup(watcher.signal_db.close)
@@ -193,15 +191,30 @@ class ResumeTests(test_substreams.PullCase):
         self.assertIsNone(watcher.resuming)
 
     def die_in(self, command, *, after):
-        """From now on `gh pr command` kills the process that started it, before or after it acts."""
-        gh = self.root / "bin/gh"
+        """From now on `gh pr command` kills the process that started it, before or after it acts.
+
+        The function that this returns brings the whole gh back, once the one that killed has ended: until then
+        it holds the action's claim, and whoever looks leaves the action as it is.
+        """
+        gh, killer = self.root / "bin/gh", self.root / "killer"
         whole = gh.read_text()
         self.addCleanup(gh.write_text, whole)
         point = "save()\nsys.exit(code)" if after else "code = 0\n"
-        kill = f'if args[1] == "{command}":\n    save()\n    os.kill(os.getppid(), 9)\n    sys.exit(1)\n'
+        kill = f'if args[1] == "{command}":\n    save()\n    open({str(killer)!r}, "w").write(str(os.getpid()))\n' \
+               "    os.kill(os.getppid(), 9)\n    sys.exit(1)\n"
         self.assertEqual(whole.count(point), 1)
         gh.write_text(whole.replace(point, kill + point))
-        return lambda: gh.write_text(whole)
+
+        def live():
+            pid, deadline = int(killer.read_text()), time.monotonic() + 30
+            with contextlib.suppress(ProcessLookupError):
+                while True:
+                    os.kill(pid, 0)  # Only asks whether it still runs.
+                    self.assertLess(time.monotonic(), deadline, "The gh that killed its parent did not end.")
+                    time.sleep(0.01)
+            killer.unlink()
+            gh.write_text(whole)
+        return live
 
     def test_a_killed_merge_goes_through_every_check_again(self):
         self.open_pull()
@@ -211,7 +224,7 @@ class ResumeTests(test_substreams.PullCase):
             substreams.merge(streams, self.epic, self.child)
         live()
         state = self.gh()
-        state["checks"] = {"12": 1}  # CI turned red.
+        state["checks"] = {"12": ["fail"]}  # CI turned red.
         self.state.write_text(json.dumps(state))
         effects.resume(streams)
         self.assertEqual(self.gh()["pulls"][0]["state"], "OPEN")
