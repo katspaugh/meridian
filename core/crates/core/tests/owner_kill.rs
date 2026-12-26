@@ -123,7 +123,8 @@ fn content(home: &Home, db: &Connection) -> Vec<Value> {
         let columns = match table {
             "workstream_terminals" => "stream,provider,title",
             "core_log" => "id,line",
-            "manager_settings" => "key", // When the core gave the tables back is another time in each run.
+            // When the core gave the tables back is another time in each run.
+            "manager_settings" => "key,CASE WHEN key NOT GLOB 'core_owned:*' THEN value END",
             _ => "*",
         };
         let rows = all(db, &format!("SELECT {columns} FROM {table} ORDER BY 1"));
@@ -180,6 +181,16 @@ fn leave(home: &Path, terminal: &str, at: f64) {
     line["terminal"] = terminal.into();
     let message = json!({"id": terminal, "hook": line}).to_string();
     fs::write(home.join(format!("spool/{terminal}.json")), message).unwrap();
+    append(&home.join("left"), &format!("{terminal}\n"));
+}
+
+/// The events that hooks have left in this home, whatever became of them.
+fn left(home: &Home) -> Vec<String> {
+    let mut left: Vec<String> = (fs::read_to_string(home.0.join("left")).unwrap().lines())
+        .map(str::to_owned)
+        .collect();
+    left.sort();
+    left
 }
 
 /// The spool takes a while. Then a hook that saw the core own the tables just before the switch leaves its event, which is
@@ -210,8 +221,27 @@ fn starting() {
         *BESIDE.lock().unwrap() = Some(home.clone());
         step = step_beside;
     }
-    let _ = Owner::open_with(&home, START + now, step);
+    opened(&home, Owner::open_with(&home, START + now, step).map(drop));
     println!("steps: {}", STEPS.load(Ordering::Relaxed));
+}
+
+/// A core that starts takes the tables, or gives them back and ends.
+fn opened(home: &Path, result: meridian_core::Result<()>) {
+    if fs::read_to_string(home.join("activity-owner"))
+        .unwrap()
+        .trim()
+        == "core"
+    {
+        result.unwrap();
+        assert_eq!(current(home).unwrap(), Who::Core);
+    } else {
+        let why = result.unwrap_err().to_string();
+        assert!(
+            why.starts_with("Python writes the activity tables"),
+            "{why}"
+        );
+        assert_eq!(current(home).unwrap(), Who::Python);
+    }
 }
 
 /// A home whose core was killed at step `gives` of giving the tables back, and whether it was.
@@ -227,7 +257,14 @@ fn half_given(gives: u32) -> (Home, bool) {
     leave(&home.0, "waits", 5.0);
     home.ask("python");
     let killed = run_as("starting", &home, gives, GIVES).is_none();
-    if current(&home.0).unwrap() == Who::Python {
+    let python = current(&home.0).unwrap() == Who::Python;
+    let handed: &[&str] = match (python, left(&home).len()) {
+        (true, _) => &["beside", "waits"], // The switch was made, so the hook beside it ran.
+        (false, 1) => &["waits"],
+        (false, _) => &["beside", "waits"], // The core has taken the tables once more.
+    };
+    assert_eq!(left(&home), handed, "killed at {gives}");
+    if python {
         // Its hook began while Python owned the tables.
         leave(&home.0, "python", 30.0);
     }
@@ -249,20 +286,22 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// The ids of all events that were applied or wait.
-fn events(home: &Home, db: &Connection) -> Vec<String> {
-    let applied = all(db, "SELECT id FROM core_applied");
-    let mut ids: Vec<String> = applied
-        .iter()
-        .map(|row| row[0].as_str().unwrap().into())
-        .collect();
-    for entry in fs::read_dir(home.0.join("spool")).unwrap() {
-        let name = entry.unwrap().file_name().into_string().unwrap();
-        ids.push(name.split('.').next().unwrap().into());
+/// Every event that was left is applied and gone from the spool, and only the one of Python's time has no effect.
+fn all_count(home: &Home, db: &Connection, when: &str) {
+    let left = left(home);
+    let applied = all(db, "SELECT id FROM core_applied ORDER BY id");
+    let expected: Vec<Value> = left.iter().map(|id| json!([id])).collect();
+    assert_eq!(applied, expected, "{when}");
+    assert_eq!(
+        fs::read_dir(home.0.join("spool")).unwrap().count(),
+        0,
+        "{when}"
+    );
+    for id in &left {
+        let shown = all(db, &format!("SELECT detail FROM activity WHERE id='{id}'"));
+        let detail = if id == "python" { "Before." } else { "Counts." };
+        assert_eq!(shown, [json!([detail])], "{id}, {when}");
     }
-    ids.sort();
-    ids.dedup(); // A file goes only after its event is stored.
-    ids
 }
 
 /// The next core is killed at step `next` of its start, and the one after that ends the work, or first one that stands in
@@ -271,31 +310,24 @@ fn killed_again(half: &Home, next: u32, asks: [&str; 2], stands_in: bool) -> boo
     let home = Home::new();
     copy(&half.0, &home.0);
     let db = Connection::open(home.0.join("activity.sqlite")).unwrap();
-    let expected = events(&home, &db);
     home.ask(asks[0]);
     let killed = run_as("starting", &home, next, NEXT).is_none();
+    let when = format!("then killed at {next}, {asks:?} asked, stands in: {stands_in}");
     if stands_in {
-        drop(Owner::stand_in(&home.0, START + NEXT + 10.0).unwrap());
+        let owner = current(&home.0).unwrap();
+        let core = Owner::stand_in(&home.0, START + NEXT + 10.0).unwrap();
+        assert_eq!(core.is_some(), owner == Who::Core, "{when}");
+        if core.is_some() {
+            all_count(
+                &home,
+                &db,
+                &format!("{when}, and nobody has opened it since"),
+            );
+        }
     }
     home.ask(asks[1]);
-    let _ = Owner::open(&home.0, START + NEXT + 20.0);
-    let when = format!("then killed at {next}, {asks:?} asked, stands in: {stands_in}");
-    let applied = all(&db, "SELECT id FROM core_applied ORDER BY id");
-    assert_eq!(
-        applied,
-        expected.iter().map(|id| json!([id])).collect::<Vec<_>>(),
-        "{when}"
-    );
-    assert_eq!(
-        fs::read_dir(home.0.join("spool")).unwrap().count(),
-        0,
-        "{when}"
-    );
-    for id in &expected {
-        let shown = all(&db, &format!("SELECT detail FROM activity WHERE id='{id}'"));
-        let detail = if id == "python" { "Before." } else { "Counts." };
-        assert_eq!(shown, [json!([detail])], "{id}, {when}");
-    }
+    opened(&home.0, Owner::open(&home.0, START + NEXT + 20.0).map(drop));
+    all_count(&home, &db, &when);
     killed
 }
 
@@ -308,6 +340,7 @@ fn what_waits_counts_wherever_the_core_was_killed_in_a_switch() {
         (["core", "python"], false),
     ];
     let steps = (1..).find(|gives| !half_given(*gives).1).unwrap() - 1;
+    assert!(steps > 0);
     let twice = AtomicU32::new(0);
     std::thread::scope(|scope| {
         for part in 0..4 {
@@ -318,7 +351,9 @@ fn what_waits_counts_wherever_the_core_was_killed_in_a_switch() {
                     assert!(killed);
                     for (asks, stands_in) in ways {
                         let next = (1..).find(|next| !killed_again(&half, *next, asks, stands_in));
-                        twice.fetch_add(next.unwrap() - 1, Ordering::Relaxed);
+                        let kills = next.unwrap() - 1;
+                        assert!(kills > 0, "{asks:?} asked after a kill at {gives}");
+                        twice.fetch_add(kills, Ordering::Relaxed);
                     }
                 }
             });

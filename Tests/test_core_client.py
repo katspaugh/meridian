@@ -266,13 +266,13 @@ class CommandTests(unittest.TestCase):
         self.start("python")
         db, writes = self.db, activity_writes
         with db:
-            db.execute("CREATE TABLE IF NOT EXISTS manager_settings (key TEXT PRIMARY KEY, value TEXT)")
-            for key, provider in (("o", "opencode"), ("a", "agy")):
+            for key, provider in (("o", "opencode"), ("a", "agy"), ("c", "codex")):
                 db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,'Title')", (key, key, provider))
                 db.execute("INSERT INTO activity VALUES (?,'s','Working','Busy.',NULL)", (key,))
             db.execute("INSERT INTO manager_settings VALUES ('opencode_launch:o','launch')")
             db.execute("INSERT INTO agy_terminals (id,launch,pid,turns) VALUES ('a','launch',1,0)")
             db.execute("UPDATE activity SET state='Working',detail='Busy.' WHERE id='t'")
+            db.execute("INSERT INTO activity VALUES ('gone','s','Working','Busy.',NULL)")
             db.execute("DELETE FROM core_turns")
 
         def claude(name, session="s", state="Working", **fields):
@@ -294,7 +294,12 @@ class CommandTests(unittest.TestCase):
                 (True, "a", agy("PostToolUse")),
                 (False, "a", agy("PreInvocation", invocationNum=1)),
                 (True, "a", agy("PreInvocation", invocationNum=0)),
-                (True, "o", lambda: writes.open_terminal(db, "o", "Ready.", "s", bridge=streams))):
+                (True, "o", lambda: writes.open_terminal(db, "o", "Ready.", "s", bridge=streams)),
+                # The core notes none for these. What Python wrote is newer than what waited all the same.
+                (True, "gone", lambda: writes.vanished(db, [("gone", "s", None)], contextlib.nullcontext, bridge=streams)),
+                (True, "r", lambda: writes.open_reviewer(db, "r", "t", "codex", "Codex", bridge=streams)),
+                (True, "o", lambda: writes.opencode_started(db, "o", "s", "Ready", bridge=streams)),
+                (True, "c", lambda: writes.codex_state(db, "c", "s", "Working", "Busy.", False, bridge=streams))):
             with self.subTest(line=what.__code__.co_firstlineno, key=key, noted=noted):
                 before = time.time()
                 what()

@@ -15,13 +15,17 @@ The same with this checkout's own `meridian serve` and activity_writes.py, in a 
 - A core that is stopped (SIGSTOP) does not answer. As soon as a command is being left, another process takes the locks of
   the database that SQLite itself takes to recover it, so that the second look at the owner fails for real, and holds them
   until the caller has its answer or error. Then a new core must apply the command once.
+What the cores write to stderr is counted, and none that ends too early is started again.
 Exits with 1 when a command is applied twice or not at all, `spool` raises, or anything is left in the spool.
     scripts/probes/spool_take_back.py --events [SECONDS] [REVISION ...]
 The switches of --core with agy_event, for SECONDS (12) with each way in which the core that gives the tables back ends: by
 itself, by SIGKILL 0-100 ms after Python owns them, and by SIGKILL as soon as Python does. Each event begins the first turn
 of a terminal of its own, so none is late because of another, and each terminal must have one turn. `without effect` counts
-those that the core has applied without that. CARGO_TARGET_DIR names another build's folder, such as one from before a fix.
-Exits with 1 as --core does, or when an event has no effect."""
+those that the core has applied without that. How each of these cores ended is counted by its exit status: one that should be
+killed can have ended before. A core that ends before it has made the switch is started again, as the app does.
+CARGO_TARGET_DIR names another build's folder, such as one from before a fix.
+Exits with 1 as --core does, or when an event has no effect or no core ended in the way that is measured."""
+import collections
 import concurrent.futures
 import contextlib
 import fcntl
@@ -169,7 +173,14 @@ def leave_commands(source, number, over, results, events):
 
 
 def serve():
-    return subprocess.Popen([PROGRAM, "serve"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(Path(os.environ["MERIDIAN_HOME"]) / "core.err", "a") as said:
+        return subprocess.Popen([PROGRAM, "serve"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=said)
+
+
+def cores_said(root):
+    """Each line that the cores wrote to stderr, and how often."""
+    lines = collections.Counter((root / "core.err").read_text().splitlines())
+    print(f"    the cores said: {dict(lines)}", flush=True)
 
 
 def until(what, seconds=20, pause=0.01):
@@ -189,7 +200,7 @@ def switches(source, seconds, root, db, streams, ending=None):
     leavers = [multiprocessing.Process(target=leave_commands, args=(source, number, over, results, ending is not None))
                for number in range(LEAVERS)]
 
-    core, good, again = serve(), True, 0
+    core, good, again, ends = serve(), True, 0, collections.Counter()
 
     def owner(word):
         def reached():
@@ -197,7 +208,7 @@ def switches(source, seconds, root, db, streams, ending=None):
             ended = core.poll() is not None  # Looked at first: it can make the switch and end after the look at the owner.
             if db.execute("SELECT owner FROM activity_owner").fetchone() == (word,):
                 return True
-            if ended:  # Such as when a slow disk keeps the database locked. The app starts another one, too.
+            if ended and ending:  # Such as when a slow disk keeps the database locked. The app starts another one, too.
                 core, again = serve(), again + 1
             return False
         return reached
@@ -211,14 +222,17 @@ def switches(source, seconds, root, db, streams, ending=None):
         core.terminate()
         old, core = core, serve()
         old.wait()
-        good &= until(owner(word), 60, 0 if ending == AT_ONCE else 0.01)
+        good &= until(owner(word), 60 if ending else 20, 0 if ending == AT_ONCE else 0.01)
         made += 1
         if word == "python" and ending == ITSELF:
             core.wait()
         if ending != AT_ONCE or word == "core":
             time.sleep(random.random() * 0.1)
-        if word == "python" and ending in (LATER, AT_ONCE):
-            core.kill()
+        if word == "python" and ending:
+            if ending != ITSELF:
+                core.kill()
+            # A core that has given the tables back ends with 1, and says that they are Python's.
+            ends[{-signal.SIGKILL: "killed", 1: "ended by themselves"}.get(core.wait(), "ended otherwise")] += 1
     over.set()
     said = [results.get(timeout=60) for _ in leavers]
     for process in leavers:
@@ -232,10 +246,15 @@ def switches(source, seconds, root, db, streams, ending=None):
     calls, kept, back = (sum(one[part] for one in said) for part in range(3))
     raised = sum((one[3] for one in said), [])
     left = sorted(path.name for path in (root / "spool").iterdir())
-    print(f"  {ending + ': ' if ending else ''}"
-          f"{made} switches, {again} cores started again, {calls} commands, {kept} kept for the core, {back} taken back, "
-          f"{applied} applied, {different} different, {len(raised)} raised {sorted(set(raised))}, {len(left)} files left {left[:2]}"
-          + (f", {calls - different} without effect" if ending else ""), flush=True)
+    print(f"  {ending + ': ' if ending else ''}{made} switches, {calls} commands, {kept} kept for the core, {back} taken back, "
+          f"{applied} applied, {different} different, {len(raised)} raised {sorted(set(raised))}, {len(left)} files left {left[:2]}",
+          flush=True)
+    if ending:
+        print(f"    {calls - different} without effect; of {sum(ends.values())} cores that gave the tables back "
+              + ", ".join(f"{ends[end]} {end}" for end in ("killed", "ended by themselves", "ended otherwise"))
+              + f"; {again} started again", flush=True)
+        good &= ends["ended by themselves" if ending == ITSELF else "killed"] > 0 and not ends["ended otherwise"]
+    cores_said(root)
     return good and not raised and not left and calls == applied == different
 
 
@@ -334,7 +353,6 @@ def events_of(source, seconds, ending):
         with contextlib.closing(streams.database()) as db:
             keys = [(f"{number}-{count}",) for number in range(LEAVERS) for count in range(int(seconds * 1000))]
             with db:
-                db.execute("CREATE TABLE IF NOT EXISTS manager_settings (key TEXT PRIMARY KEY, value TEXT)")
                 db.executemany("INSERT INTO workstream_terminals VALUES (?,'w','agy','Antigravity')", keys)
                 db.executemany("INSERT INTO activity VALUES (?,'s','Ready','Before.',NULL)", keys)
                 db.executemany("INSERT INTO agy_terminals (id,launch,pid,turns) VALUES (?,'launch',1,0)", keys)
