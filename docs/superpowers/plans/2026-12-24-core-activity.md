@@ -178,7 +178,7 @@ Pull request 3:
 - [x] The core writes the event log while it owns the tables, with the fields, limits and file permissions of Python's (`core/crates/core/src/log.rs`). An event's line is stored with the event in one transaction and goes to the file once it is whole, so each event has exactly one, also a `Notification`, a subagent's event, a refused call, and one whose hook or core is killed. A killed hook's line says `"failed": "Killed"`. `Tests/test_core_log.py` compares the lines with those that Python writes for the same events, and `owner_day.py` checks them for every recorded event.
 - [x] A hook that is killed before its row is written loses no event that it has sent. `scripts/probes/killed_hook.py` shows what a killed hook leaves with the version before the core, which is no line and a tool or state that nothing explains, and with this one. A killed `Stop` leaves the terminal as it was, now with a line: only Python can say from the reply what the end of a turn means.
 
-**The switch is on hold.** One unrecorded change of the comparison is unexplained: a tool row that the event of 2026-12-25, 08:37:57 UTC found and no line gives. Until it is settled, pull request 3 is not merged and not installed.
+One unrecorded change of the comparison stays unexplained: a tool row that the event of 2026-12-25, 08:37:57 UTC found and no line gives. On 2026-12-26 the owner accepted it as unexplained, so it no longer holds up the switch. Pull request 3 is merged only after its review, the fixes and green CI.
 
 ### Task 7: The app reads from the core
 
