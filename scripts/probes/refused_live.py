@@ -2,9 +2,10 @@
 """The owner refuses a permission in a terminal of a copied app, with the real Claude Code, while another prompt is queued. Does
 the terminal say that Claude goes on, and does Meridian keep its own message out of that turn?
 
-Usage: env -u MERIDIAN_HOME refused_live.py BUILD_APP [core|python new|old]
-       (BUILD_APP: build.sh's Meridian.app; without more all four at once; new: the hooks run `meridian hook`, old:
-       `streams.py hook`; Haiku, a little over a minute)
+Usage: env -u MERIDIAN_HOME refused_live.py BUILD_APP [core|python new|old work|quick]
+       (BUILD_APP: build.sh's Meridian.app; without more six sessions at once: work for both owners with both commands, quick
+       for the core with the new one and for Python with the old; new: the hooks run `meridian hook`, old: `streams.py hook`;
+       work: cases 1, 2 and 5, quick: 3 and 4; Haiku, a little over a minute)
 
 Each session has a copy of the app, a HOME and a data folder of its own, as compact_live.py makes them, and its own core or
 the file that keeps the tables Python's. The app itself is not started, and nothing of the installed one is touched.
@@ -15,6 +16,8 @@ the file that keeps the tables Python's. The app itself is not started, and noth
 2. The same with Esc in the permission prompt.   3. The queued prompt is answered at once, about half a second after the No: Review,
    and it stays so.   4. The queued prompt asks for a permission too, and gets a No again: Ready, because Claude took all that was
    queued at the first one.   5. No with nothing queued: Ready, and it stays so.
+Claude sometimes leaves out the text that gives the time to queue a prompt, or the call. Then it is not the case, and that
+session starts anew, at most twice. The output says so.
 In the end the event log must have the line of each Interrupt, with the state that the terminal showed.
 Exits with 1 when anything is not as it should be.
 """
@@ -34,14 +37,21 @@ import time
 from owner_live import EVENTS, REAL, Rows, Terminal, clock, short, sockets
 from switch_app import wait
 
-FIRST = "Use no tools yet: first write 60 words about a lighthouse. Then run with the Bash tool: touch {}   Then answer Done."
+FIRST = "Use no tools yet: first write 70 words about a lighthouse. Then run with the Bash tool: touch {}   Then answer Done."
 QUEUED = "Run exactly this shell command once, with the Bash tool, in the foreground: ./wait.sh 3   Then answer with exactly: Queued."
 QUICK, AGAIN = "Answer with exactly: Quick.", "Run exactly this shell command once, with the Bash tool: touch again.txt   Then answer with exactly: Done."
 MESSAGE = "A message from the parent. Answer it with exactly: Got it."
 WORKING, ENDED = "Claude is working on your request.", ("Ready", "Turn interrupted.", None, None)
 
 
-def main(build, owner, command):
+NOT_THE_CASE = 3
+
+
+class NotTheCase(Exception):
+    pass
+
+
+def main(build, owner, command, cases):
     build, temp = Path(build).resolve(), Path(tempfile.mkdtemp(prefix="mrf.", dir="/tmp")).resolve()
     copy, user, home, work, ours = temp / "Meridian.app", temp / "user", temp / "home", temp / "work", sockets(temp / "home")
     if ours.exists() or any(REAL.resolve() in path.parents for path in (home, work)):
@@ -141,20 +151,29 @@ def main(build, owner, command):
         need(wait(lambda: rows.now and "Claude is ready" in (rows.now[2] or ""), 40), "Claude is ready in the terminal of the copy")
         time.sleep(2)
 
+        def asked(began, order):
+            """Claude asks for the permission, after just these events."""
+            wait(lambda: sent(began, "PermissionRequest", "Stop"), 40)
+            time.sleep(1.5)
+            found = [event["hook_event_name"] for _, event in sent(began, "UserPromptSubmit", "PermissionRequest", "Stop")]
+            if found != order:
+                show(began)
+                raise NotTheCase(found)
+            said(True, "Claude asks for the permission")
+
         def refused(how, name, queued):
             """Claude asks for a permission with a prompt queued, and is refused it. Returns when it began, and when it was."""
             began = time.time()
             terminal.ask(FIRST.format(name))
             need(wait(lambda: sent(began, "UserPromptSubmit"), 10), "Claude works on the first prompt")
             terminal.ask(queued)
-            need(wait(lambda: sent(began, "PermissionRequest"), 40), "Claude asks for the permission")
-            time.sleep(1.5)
+            asked(began, ["UserPromptSubmit", "UserPromptSubmit", "PermissionRequest"])
             said(len(sent(began, "UserPromptSubmit")) == 2 and rows.now[1] == "Needs you", f"the second prompt is queued, and the terminal says {rows.now[1]}")
             return began, refuse(how)
 
         def since(pressed):
             return [found[1] for at, found in rows.all if pressed + 0.05 < at]
-        for number, how in ((1, "No"), (2, "Esc")):
+        for number, how in ((1, "No"), (2, "Esc")) if cases == "work" else ():
             print(f"\n{number}. {how} in a permission prompt, with a prompt queued")
             began, pressed = refused(how, f"{how.lower()}.txt", QUEUED)
             wait(lambda: rows.now[1] != "Needs you", 5)
@@ -178,38 +197,38 @@ def main(build, owner, command):
                 wait(lambda: rows.now[1] == "Review" and "Got it" in rows.now[2], 5)
             time.sleep(1)
 
-        print("\n3. No, with a prompt queued that is answered at once")
-        began, pressed = refused("No", "quick.txt", QUICK)
-        need(wait(lambda: answered(pressed, "Quick"), 20), "Claude answers the queued prompt")
-        ended = answered(pressed, "Quick")
-        time.sleep(3)
-        show(began)
-        states = since(pressed)
-        said(set(states[:-1]) <= {"Working"} and states[-1:] == ["Review"], f"it did {ended - pressed:.1f} s after the No, and 3 s later the terminal is {rows.now[1]}: {states}")
+        if cases == "quick":
+            print("\n3. No, with a prompt queued that is answered at once")
+            began, pressed = refused("No", "quick.txt", QUICK)
+            need(wait(lambda: answered(pressed, "Quick"), 20), "Claude answers the queued prompt")
+            ended = answered(pressed, "Quick")
+            time.sleep(3)
+            show(began)
+            states = since(pressed)
+            said(set(states[:-1]) <= {"Working"} and states[-1:] == ["Review"], f"it did {ended - pressed:.1f} s after the No, and 3 s later the terminal is {rows.now[1]}: {states}")
 
-        print("\n4. No, and No again in the turn of the queued prompt")
-        began, pressed = refused("No", "first.txt", AGAIN)
-        need(wait(lambda: sent(pressed, "PermissionRequest"), 40), "Claude goes on with the queued prompt, which asks for a permission too")
-        time.sleep(1.5)
-        states = since(pressed)
-        said(states[:1] == ["Working"] and states[-1] == "Needs you" and "Ready" not in states, f"the terminal said Working, and now says Needs you: {states}")
-        pressed = refuse("No")
-        wait(lambda: rows.now[1] != "Needs you", 5)
-        time.sleep(2)
-        show(began)
-        said(rows.now[1:] == ENDED and sent(pressed)[-1][1]["hook_event_name"] == "Interrupt", f"2 s after the second No Claude has sent nothing more, and the terminal is {rows.shown()}")
-
-        print("\n5. No in a permission prompt, with nothing queued")
-        began = time.time()
-        terminal.ask("Run exactly this shell command once, with the Bash tool: touch alone.txt   Then answer with exactly: Done.")
-        need(wait(lambda: sent(began, "PermissionRequest"), 40), "Claude asks for the permission")
-        time.sleep(1.5)
-        pressed = refuse("No")
-        wait(lambda: rows.now[1] != "Needs you", 5)
-        said(rows.now[1:] == ENDED, f"{time.time() - pressed:.1f} s after No the terminal is {rows.shown()}")
-        time.sleep(3)
-        show(began)
-        said(rows.now[1:] == ENDED and sent(pressed)[-1][1]["hook_event_name"] == "Interrupt", f"3 s later Claude has sent nothing more, and it is {rows.now[1]}")
+            print("\n4. No, and No again in the turn of the queued prompt")
+            began, pressed = refused("No", "first.txt", AGAIN)
+            need(wait(lambda: sent(pressed, "PermissionRequest"), 40), "Claude goes on with the queued prompt, which asks for a permission too")
+            time.sleep(1.5)
+            states = since(pressed)
+            said(states[:1] == ["Working"] and states[-1] == "Needs you" and "Ready" not in states, f"the terminal said Working, and now says Needs you: {states}")
+            pressed = refuse("No")
+            wait(lambda: rows.now[1] != "Needs you", 5)
+            time.sleep(2)
+            show(began)
+            said(rows.now[1:] == ENDED and sent(pressed)[-1][1]["hook_event_name"] == "Interrupt", f"2 s after the second No Claude has sent nothing more, and the terminal is {rows.shown()}")
+        else:
+            print("\n5. No in a permission prompt, with nothing queued")
+            began = time.time()
+            terminal.ask("Run exactly this shell command once, with the Bash tool: touch alone.txt   Then answer with exactly: Done.")
+            asked(began, ["UserPromptSubmit", "PermissionRequest"])
+            pressed = refuse("No")
+            wait(lambda: rows.now[1] != "Needs you", 5)
+            said(rows.now[1:] == ENDED, f"{time.time() - pressed:.1f} s after No the terminal is {rows.shown()}")
+            time.sleep(3)
+            show(began)
+            said(rows.now[1:] == ENDED and sent(pressed)[-1][1]["hook_event_name"] == "Interrupt", f"3 s later Claude has sent nothing more, and it is {rows.now[1]}")
         said(not list(work.glob("*.txt")), "no refused command has run")
 
         time.sleep(1)
@@ -217,8 +236,11 @@ def main(build, owner, command):
         told = [line for line in log if line["event"].get("hook_event_name") == "Interrupt"]
         found = [(line["event"]["reason"], line["before"]["activity"][1], line["after"]["activity"][1], "skipped" in line) for line in told]
         print()
-        said(found == [("permission_denied", "Needs you", state, False) for state in ("Working", "Working", "Working", "Working", "Ready", "Ready")], f"the event log has the line of each Interrupt: {found}")
+        said(found == [("permission_denied", "Needs you", state, False) for state in ("Working", "Working", "Ready")], f"the event log has the line of each Interrupt: {found}")
         said(not [line for line in log if "failed" in line], "no line says that a hook failed")
+    except NotTheCase as error:
+        print(f"Not the case, Claude did not do as it was told: {error}")
+        return NOT_THE_CASE if good else 1
     except (RuntimeError, IndexError) as error:
         said(False, str(error))
     finally:
@@ -250,18 +272,24 @@ def main(build, owner, command):
 
 
 def every(build):
-    """The four sessions at once, each a process of its own, and their output one after another."""
+    """The six sessions at once, each a process of its own, and their output one after another."""
     top = Path(__file__).resolve().parents[2]
     head, dirty = (subprocess.run(["git", *what], cwd=top, capture_output=True, text=True).stdout.strip()
                    for what in (("rev-parse", "HEAD"), ("status", "--porcelain", "Sources", "core")))
     unlike = [path.name for path in (Path(build) / "Contents/Resources").glob("*.py") if path.read_bytes() != (top / "Sources" / path.name).read_bytes()]
     print(f"checkout {head}{' with changes in Sources or core' if dirty else ''}; modules of the build unlike it: {', '.join(unlike) or 'none'}; "
           + subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip(), flush=True)
-    runs = [(owner, command, subprocess.Popen([sys.executable, __file__, build, owner, command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
-            for owner in ("core", "python") for command in ("new", "old")]
-    for owner, command, run in runs:
-        print(f"\n==== the tables are {owner}'s; the hooks run {'streams.py hook' if command == 'old' else 'meridian hook'}\n{run.communicate()[0]}", end="", flush=True)
-    return int(any(run.returncode for *_, run in runs))  # A killed one has a negative code.
+    left, good = [(owner, command, "work") for owner in ("core", "python") for command in ("new", "old")] + [("core", "new", "quick"), ("python", "old", "quick")], True
+    for _ in range(3):
+        runs = [(one, subprocess.Popen([sys.executable, __file__, build, *one], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for one in left]
+        left = []
+        for one, run in runs:
+            print(f"\n==== {one[2]}: the tables are {one[0]}'s; the hooks run {'streams.py hook' if one[1] == 'old' else 'meridian hook'}\n{run.communicate()[0]}", end="", flush=True)
+            if run.returncode == NOT_THE_CASE:
+                left.append(one)
+            else:
+                good = good and run.returncode == 0  # A killed one has a negative code.
+    return 0 if good and not left else 1
 
 
 if __name__ == "__main__":
@@ -270,6 +298,6 @@ if __name__ == "__main__":
         sys.exit("REFUSED: MERIDIAN_HOME is the installed app's data folder. Run it with `env -u MERIDIAN_HOME`.")
     if len(sys.argv) == 2:
         sys.exit(every(sys.argv[1]))
-    if len(sys.argv) != 4 or sys.argv[2] not in ("core", "python") or sys.argv[3] not in ("new", "old"):
+    if len(sys.argv) != 5 or sys.argv[2] not in ("core", "python") or sys.argv[3] not in ("new", "old") or sys.argv[4] not in ("work", "quick"):
         sys.exit(__doc__)
     sys.exit(main(*sys.argv[1:]))
