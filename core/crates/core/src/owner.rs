@@ -51,6 +51,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 const KEEP: f64 = 24.0 * 3600.0;
 /// How long a hook waits for the core, in seconds. What is older when it is read may come after what followed it.
 const PROMPT: f64 = 1.0;
+/// Longer than it takes to commit a switch, in seconds. Until then a client still sees the core own the tables.
+const COMMIT: f64 = 0.1;
 /// The end of a file's name in the spool that only the core may remove any more.
 const TAKEN: &str = ".taken.json";
 
@@ -176,10 +178,12 @@ fn owner(db: &Connection) -> Result<Who> {
 /// Make `who` the owner, in one transaction. The core's tables are added when it takes over for the first time.
 pub fn switch(home: &Path, who: Who, now: f64) -> Result<()> {
     let mut db = connect(home)?;
-    switch_in(&mut db, who, now, || ())
+    switch_in(&mut db, who, now, Instant::now(), || ())
 }
 
-fn switch_in(db: &mut Connection, who: Who, now: f64, step: fn()) -> Result<()> {
+/// `now` was the time at `started`. With the tables, Python gets a note of when the core owned them, in
+/// `manager_settings`: the core may be killed before it has applied what came until then (`Turns::late`).
+fn switch_in(db: &mut Connection, who: Who, now: f64, started: Instant, step: fn()) -> Result<()> {
     let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match version(&change)? {
         PYTHON_SCHEMA if who == Who::Python => return Ok(()),
@@ -196,6 +200,22 @@ fn switch_in(db: &mut Connection, who: Who, now: f64, step: fn()) -> Result<()> 
             let why = format!("activity.sqlite has version {other}, not {PYTHON_SCHEMA}.");
             return Err(why.into());
         }
+    }
+    if who == Who::Python {
+        let until = now + started.elapsed().as_secs_f64() + COMMIT;
+        let noted = change.execute(
+            "INSERT OR REPLACE INTO manager_settings
+             SELECT 'core_owned:'||printf('%.6f',since),?1 FROM activity_owner WHERE owner='core'",
+            [format!("{until:.6}")],
+        )?;
+        if noted > 0 {
+            // The spool was empty since.
+            change.execute(
+                "DELETE FROM manager_settings WHERE key GLOB 'core_owned:*' AND CAST(value AS REAL)<?1",
+                [now - KEEP],
+            )?;
+        }
+        step();
     }
     change.execute(
         "UPDATE activity_owner SET owner=?1, since=?2 WHERE owner!=?1",
@@ -214,14 +234,15 @@ impl Owner {
     }
 
     pub fn open_with(home: &Path, now: f64, step: fn()) -> Result<Owner> {
+        let started = Instant::now();
         let mut db = connect(home)?;
         let asked = asked(home)?;
         if asked == Who::Core {
-            switch_in(&mut db, Who::Core, now, step)?;
+            switch_in(&mut db, Who::Core, now, started, step)?;
         }
         let mut core = Owner::of(home, db, step)?;
         if asked == Who::Python {
-            core.give_back(now)?;
+            core.give_back(now, started)?;
             // Python takes the events that it still handles out of there itself. No core runs from now on, but the app
             // tries to start one again and again: that writes the lines of those that were killed.
             if version(&core.db)? == SCHEMA_VERSION {
@@ -423,7 +444,7 @@ impl Owner {
     }
 
     /// Give the tables to Python once the spool is empty.
-    fn give_back(&mut self, now: f64) -> Result<()> {
+    fn give_back(&mut self, now: f64, started: Instant) -> Result<()> {
         if version(&self.db)? < SCHEMA_VERSION {
             return Ok(());
         }
@@ -433,14 +454,14 @@ impl Owner {
             since =
                 (self.db).query_row("SELECT since FROM activity_owner", [], |row| row.get(0))?;
             self.empty(now, true)?;
-            switch_in(&mut self.db, Who::Python, now, self.step)?;
+            switch_in(&mut self.db, Who::Python, now, started, self.step)?;
         }
         while self.claim()? {
             self.db
                 .execute("UPDATE activity_owner SET owner='core', since=?1", [since])?;
             (self.step)();
             self.empty(now, true)?;
-            switch_in(&mut self.db, Who::Python, now, self.step)?;
+            switch_in(&mut self.db, Who::Python, now, started, self.step)?;
         }
         Ok(())
     }
@@ -450,6 +471,7 @@ impl Owner {
         let mut any = false;
         for path in self.files()? {
             any |= claimed(&path)?.is_some();
+            (self.step)();
         }
         Ok(any)
     }
@@ -771,14 +793,18 @@ impl Turns<'_> {
     }
 
     /// Whether a newer turn has begun since the event did. For one that waited, also whether a newer state was written
-    /// since it was made, or the tables were Python's then, whose turns are not known here.
+    /// since it was made, or the tables were Python's then, whose turns are not known here. What was made while an earlier
+    /// core owned them is not late because that one was killed before it had applied it (`switch_in`). Python has
+    /// noted here when it wrote a newer state since (`activity_writes._note_states`).
     pub fn late(&self, key: &str) -> Result<bool> {
         let Write { event, made, .. } = *self.0;
         let Some(began) = event.or(made) else {
             return Ok(false);
         };
         let sql = "SELECT 1 FROM core_turns WHERE terminal=?1 AND (began>?2 OR shown>?3)
-                   UNION ALL SELECT 1 FROM activity_owner WHERE since>?3";
+                   UNION ALL SELECT 1 FROM activity_owner WHERE since>?3 AND NOT EXISTS (
+                       SELECT 1 FROM manager_settings WHERE key GLOB 'core_owned:*'
+                       AND ?3 BETWEEN CAST(substr(key,12) AS REAL) AND CAST(value AS REAL))";
         Ok(self
             .0
             .change
