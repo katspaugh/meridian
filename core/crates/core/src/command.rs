@@ -5,6 +5,7 @@
 use std::cell::Cell;
 
 use meridian_proto::{Line, Reason, State};
+use meridian_state::refused;
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -771,6 +772,10 @@ fn claude_tool(
                     w.turns().began(key, w.event.unwrap_or(w.now))?;
                 }
             }
+            _ if refused(event) && subagent(event).is_none() => {
+                w.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
+                w.turns().began(key, w.event.unwrap_or(w.now))?;
+            }
             _ => {}
         }
     }
@@ -839,7 +844,7 @@ fn claude_state(
     if name == "StopFailure" {
         w.error(key, written)?;
     }
-    if name == "UserPromptSubmit" {
+    if name == "UserPromptSubmit" || refused(event) {
         w.turns().began(key, w.event.unwrap_or(w.now))?;
     }
     w.turns().shown(key, w.now)

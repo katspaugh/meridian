@@ -40,7 +40,7 @@ SESSION = [
     ("t-1", call("Read", {"file_path": "/private/a.md"}, "PostToolUseFailure", error="private")),
     ("t-1", call("Bash", {"command": "make"}, "PermissionRequest")),
     ("t-1", named("Notification", message=LONG, notification_type="permission_prompt")),
-    ("t-1", call("Bash", {"command": "make"}, "PermissionDenied")),
+    ("t-1", call("Bash", {"command": "make"}, "PermissionDenied", reason="private")),
     ("t-1", named("SubagentStart", agent_id="a", agent_type="Explore")),
     ("t-1", call("Grep", {"path": "/private/x", "pattern": "private"}, agent_id="a")),
     ("t-1", call("Bash", {"command": "make"}, "PermissionRequest", agent_id="a", agent_type="Explore")),
@@ -54,6 +54,9 @@ SESSION = [
     ("t-1", bash("ls", session_id="after-clear")),
     ("t-1", named("Stop", last_assistant_message=LONG)),
     ("t-1", named("StopFailure", error_details="Overloaded.")),
+    ("t-1", call("Bash", {"command": "make"}, "PermissionRequest")),
+    ("t-1", named("Interrupt", reason="stop", source="user", via="terminal")),
+    ("t-1", named("Interrupt", reason="permission_denied", source="user", via="terminal")),
 ]
 AGENTS = "SELECT role,state,path,result FROM agents"
 LINES = len(SESSION) - 1  # An event of another conversation has none, unless a gate refused it.

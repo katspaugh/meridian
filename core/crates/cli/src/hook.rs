@@ -68,6 +68,7 @@ const FIELDS: &[&str] = &[
     "last_assistant_message",
     "transcript_path",
     "agent_transcript_path",
+    "reason",
 ];
 
 #[derive(Serialize)]
@@ -426,6 +427,9 @@ fn line_of(
     decision: Option<Decision>,
 ) -> Line {
     event.retain(|name, _| FIELDS.contains(&name.as_str()));
+    if event.get("hook_event_name").and_then(Value::as_str) != Some("Interrupt") {
+        event.remove("reason"); // It can quote a command.
+    }
     if let Some(input) = event.get_mut("tool_input") {
         *input = told_input(input);
     }
