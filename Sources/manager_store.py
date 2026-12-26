@@ -68,6 +68,13 @@ def set_later(db, key, at):
                "WHERE CAST(excluded.value AS REAL)>CAST(value AS REAL)", (key, repr(at)))
 
 
+def took_queued(db, key, at):
+    """A refusal at this time has let Claude take all the prompts that were queued. One that came since has its own note."""
+    db.execute("""DELETE FROM manager_settings WHERE key=? AND NOT EXISTS (
+                  SELECT 1 FROM manager_settings WHERE key=? AND CAST(value AS REAL)>?)""",
+               ("claude_queued:" + key, "claude_prompted:" + key, at))
+
+
 def mark_question(db, stream):
     """Record a read-only question stream, so hooks and the manager need no Beads lookup."""
     set_setting(db, 'question:' + stream, '1')

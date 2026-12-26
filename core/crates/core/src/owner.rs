@@ -767,7 +767,7 @@ impl Turns<'_> {
         Ok(interrupted(event) && self.0.change.prepare_cached(sql)?.exists([key])?)
     }
 
-    /// The refusal has let Claude take all the prompts that were queued: `activity_writes.took_queued`.
+    /// The refusal has let Claude take all the prompts that were queued: `manager_store.took_queued`.
     fn took_queued(&self, key: &str, time: f64) -> Result<()> {
         let sql = "DELETE FROM manager_settings WHERE key='claude_queued:'||?1
                    AND NOT EXISTS (SELECT 1 FROM core_turns WHERE terminal=?1 AND began>?2)";

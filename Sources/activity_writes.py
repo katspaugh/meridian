@@ -418,13 +418,6 @@ def queued(db, key, event):
         "SELECT 1 FROM manager_settings WHERE key=?", ("claude_queued:" + key,)).fetchone() is not None
 
 
-def took_queued(db, key):
-    """The refusal has let Claude take all the prompts that were queued. One that came since then has its own note."""
-    db.execute("""DELETE FROM manager_settings WHERE key=? AND NOT EXISTS (
-                  SELECT 1 FROM manager_settings WHERE key=? AND CAST(value AS REAL)>?)""",
-               ("claude_queued:" + key, "claude_prompted:" + key, log_start(key)[1]))
-
-
 def in_turn(db, key):
     """Whether Claude's turn goes on, by the terminal's rows. The end of a turn takes the running tool away."""
     return db.execute(f"""SELECT 1 FROM activity a WHERE id=? AND (state='{State.WORKING}' OR state='{State.NEEDS_YOU}'

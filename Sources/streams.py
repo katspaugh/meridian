@@ -1121,7 +1121,7 @@ def _hook(key, sid, event, held):
     with database() as db:
         goes_on = activity_writes.queued(db, key, event)
         if goes_on and not activity_writes.stopped(event) and not event.get("agent_id"):
-            activity_writes.took_queued(db, key)
+            manager_store.took_queued(db, key, activity_writes.log_start(key)[1])
             if activity_writes.answered(db, key):
                 event_log.decided(None, None)
                 event_log.noted(skipped="turn")
