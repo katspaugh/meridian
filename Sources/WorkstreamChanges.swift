@@ -65,7 +65,7 @@ private struct PullRequestRow: View {
     private var canSend: Bool {
         guard let terminal else { return false }
         return terminal.terminalSocket != nil && terminal.provider != "shell"
-            && [.ready, .review].contains(terminal.state) && !sending
+            && terminal.acceptsMessage && !sending
     }
 
     private func handoff(_ kind: String, _ details: [String]) {

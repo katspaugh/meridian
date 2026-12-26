@@ -16,6 +16,16 @@ private func terminal(_ state: String, failed: Bool? = nil, live: Bool = true) -
                        session: nil, terminalSocket: nil, live: live, nativeView: false, agents: [], failed: failed)
 }
 
+@Test func anAgentWhoseQuestionEndedItsTurnTakesMessages() throws {
+    func accepts(_ state: String, _ more: String = "") throws -> Bool {
+        let json = #"{"id":"t","title":"Claude","provider":"claude","detail":"","live":true,"nativeView":false,"agents":[],"state":"\#(state)"\#(more)}"#
+        return try JSONDecoder().decode(WorkstreamTerminal.self, from: Data(json.utf8)).acceptsMessage
+    }
+    #expect(try accepts("Ready") && accepts("Review") && accepts("Needs you", #","takesPrompt":true"#))
+    // Without the bridge's word for it a dialog may be open, and Enter would pick an answer.
+    #expect(try !accepts("Needs you") && !accepts("Working") && !accepts("Working", #","takesPrompt":true"#))
+}
+
 private func stream(_ state: String, terminals: [WorkstreamTerminal] = [], tasks: [BeadsTask] = [],
                     pulls: Int = 0, kind: String? = nil, reviews: [WorkstreamReview] = []) -> Meridian.Stream {
     let links = (0..<pulls).map { WorkstreamLink(kind: "pr", label: "PR", url: url($0)) }

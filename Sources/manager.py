@@ -18,6 +18,7 @@ import bot_profiles
 import effects
 from generated_states import PullAttention, ReviewStatus, State
 import lead
+import linear_workstreams as linear
 import manager_brain as brain
 import manager_store as store
 import peer_message
@@ -88,10 +89,12 @@ TURNS = "lead_turns:"  # Finished turns per terminal, for follow-ups.
 OWNER_HOLDS = "the owner has taken this over"
 HANDS_OFF = {"owner": OWNER_HOLDS, "dropped": "the owner dropped this"}  # Where Lead sends nothing.
 TRIED = "already tried, and nothing moved"
+ASKED = "its question waits for the owner"
 UNREACHABLE = "Meridian could not be reached. Check that Claude Code or Codex is installed and signed in, then try again."
 NUDGE_CAP = ("Meridian nudged this agent three times and it is waiting again. "
              "Have a look at where it is stuck.")
 # Only an idle agent: a dialog can be on screen while the state still says Working, and Enter would accept it.
+# "Needs you" is one of these only while linear.stopped_question() knows that the turn is over.
 TELLABLE = (State.REVIEW, State.READY)
 PEER_RETRY = 60  # Seconds between courier runs for a terminal whose last peer message failed.
 SWEEP_INTERVAL = 120
@@ -570,6 +573,11 @@ def tell(bridge, terminal, text, *, user_initiated=False, expected_session=None,
                      prefer_peer=prefer_peer, key=key, about=dict(about, lock=f"manager/tell-{digest}.lock"))
 
 
+def takes_prompt(terminal):
+    """Whether a terminal of bridge.streams() is idle, as the app's buttons need. tell() checks again."""
+    return terminal.get("state") in TELLABLE or terminal.get("state") == State.NEEDS_YOU and bool(terminal.get("takesPrompt"))
+
+
 def _tellable(bridge, terminal, expected_session):
     """(provider, session) of a live agent terminal that may take a prompt now, else None."""
     import workstream_review
@@ -580,10 +588,13 @@ def _tellable(bridge, terminal, expected_session):
     with transaction(bridge) as db:
         row = db.execute("""SELECT t.provider, a.state, a.session, a.detail FROM workstream_terminals t JOIN activity a ON a.id=t.id
                             WHERE t.id=?""", (terminal,)).fetchone()
-        if (not row or row[0] not in ("claude", "codex", "agy", "opencode")
-                or workstream_review.prompt_state(row[1], row[3], activity_schema.reason(db, terminal, row[3])) not in TELLABLE):
+        if not row or row[0] not in ("claude", "codex", "agy", "opencode"):
             return None
-        if expected_session and (row[2] != expected_session or row[1] != State.REVIEW):
+        asked = linear.stopped_question(db, terminal)
+        if (not asked and workstream_review.prompt_state(row[1], row[3], activity_schema.reason(db, terminal, row[3]))
+                not in TELLABLE):
+            return None
+        if expected_session and (row[2] != expected_session or row[1] != State.REVIEW and not asked):
             return None
         if row[0] == "agy":
             import agy_session
@@ -624,8 +635,9 @@ def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_pe
         except (ValueError, subprocess.TimeoutExpired) as error:
             workstream_log.error(f"message to {terminal} not typed, because it cannot be recorded type={type(error).__name__}")
             return False
-    if not user_initiated:
-        with transaction(bridge) as db:
+    with transaction(bridge) as db:
+        # Work that the owner sends with a button is their prompt, unless Lead's question waits: it does not answer that.
+        if not user_initiated or lead.asking(db, terminal):
             store.note_tell(db, terminal, text)
             if peer:
                 store.note_peer(db, terminal, text)
@@ -718,6 +730,8 @@ def _act_one(bridge, item, stream, trigger, summary, exclude, row=None):
             if trigger == "sweep":
                 if lead.holder(db, stream) in HANDS_OFF:
                     return HANDS_OFF[lead.holder(db, stream)]
+                if action == "tell" and linear.stopped_question(db, terminal):
+                    return ASKED  # Lead put that question to the owner, so its own nudge must not get past it.
                 if lead.tried(db, terminal, action, message):
                     return TRIED
                 turns = _turns(db, terminal)
@@ -1034,7 +1048,7 @@ def message_action(bridge, message_id, revision, action, index=None, owner=True)
         button = buttons[index]
         if action == 'tell':
             terminal = next((t for t in row.get('terminals', []) if t['id'] == button['terminal']), None)
-            if not terminal or terminal.get('state') not in TELLABLE or terminal.get('provider') not in ('claude', 'codex', 'agy', 'opencode'):
+            if not terminal or not takes_prompt(terminal) or terminal.get('provider') not in ('claude', 'codex', 'agy', 'opencode'):
                 return False
         if action == 'save':
             if store.project_key(row) != item['project']:
@@ -1142,7 +1156,7 @@ def ready_buttons(row, url, keep=''):
     agents = [t for t in row.get('terminals', []) if t.get('provider') in ('claude', 'codex', 'agy', 'opencode')]
     kept = [t for t in agents if t['id'] == keep and t.get('live')]
     # Otherwise Merge goes to an agent that can take it now, so an offline first tab never hides a live one.
-    ready = [t for t in agents if t.get('live') and t.get('state') in TELLABLE]
+    ready = [t for t in agents if t.get('live') and takes_prompt(t)]
     terminal = (kept or ready or agents or [{}])[0].get('id', '')
     buttons = [dict(label='Open', action='open', terminal=terminal, value=url),
                dict(label='Later', action='later', terminal=terminal, value='')]

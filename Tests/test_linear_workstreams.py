@@ -230,6 +230,19 @@ class LinearFlowTests(unittest.TestCase):
         self.command("ask", key, ask)  # Or the owner asks again.
         self.assertEqual(len(self.comments), 1)
 
+    def test_a_reply_reaches_a_terminal_that_stopped_with_a_later_question(self):
+        key, ask = self.question()
+        self.command("ask", key, ask)
+        next(iter(self.comments.values()))["children"]["nodes"] = [dict(body="Keep it", user={"name": "Kim"})]
+        manager_store.set_setting(self.db, "paused", "0")
+        self.command("poll", key, ask)
+        self.workspace.manager.tell.assert_not_called()  # Nothing shows that this "Needs you" is an idle prompt.
+        manager_store.open_ask(self.db, key, "terminal", "Which host?", [], "")
+        self.db.execute("UPDATE activity SET detail='Which host?'")
+        linear.remember_stopped_question(self.db, "terminal", "session", "Which host?")
+        self.command("deliver", key, ask)
+        self.workspace.manager.tell.assert_called_once()
+
     def test_stop_question_wakes_its_idle_terminal_when_the_thread_is_answered(self):
         key, ask = self.question()
         linear.remember_stopped_question(self.db, "terminal", "session", "Waiting for decision")

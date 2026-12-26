@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import linear_workstreams as linear
 import manager
 import manager_store as store
 import test_manager
@@ -116,6 +117,14 @@ class Fixture(unittest.TestCase):
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,'s',?,'',NULL)", (id, state))
 
+    def stopped_question(self, id="t1", text="Which host?"):
+        """The terminal as the Stop hook leaves it when its agent ends the turn with a question for the owner."""
+        with self.db() as db:
+            ask = store.open_ask(db, "w1", id, text, [], "")
+            db.execute("UPDATE activity SET state='Needs you',detail=? WHERE id=?", (text, id))
+            linear.remember_stopped_question(db, id, "s", text)
+        return ask
+
     @contextlib.contextmanager
     def db(self):
         db = sqlite3.connect(self.bridge.path, timeout=0.1)
@@ -165,6 +174,45 @@ class TellTests(Fixture):
         self.sleep.assert_called_once_with(0.3)
         self.set_activity("t1", "Needs you")
         self.assertFalse(manager.tell(self.bridge, "t1", "hello"))
+
+    def test_a_question_that_ended_the_turn_takes_a_message(self):
+        self.stopped_question()
+        self.assertTrue(manager.tell(self.bridge, "t1", "Use the EU host."))
+        self.assertEqual(self.typed(), [b"\x1b[200~Use the EU host.\x1b[201~", b"\r"])
+
+    def test_work_the_owner_sends_does_not_answer_leads_question(self):
+        def sent(text):
+            """Whether the prompt that the owner's button types is taken for the owner's own words."""
+            self.assertTrue(manager.tell(self.bridge, "t1", text, user_initiated=True))
+            with self.db() as db:
+                return store.note_user_prompt(db, "t1", text)
+        self.assertTrue(sent("Address the review comment."))
+        with self.db() as db:
+            manager.lead.ask(db, "w1", "t1", "other", "", "Which host?", [], "")
+        self.stopped_question()
+        self.assertFalse(sent("Investigate the failed check."))
+        with self.db() as db:
+            self.assertEqual([q["status"] for q in manager.lead.questions(db)], ["open"])
+
+    def test_needs_you_without_that_question_on_screen_takes_none(self):
+        # A later dialog, another conversation's question, and an error: Claude opens a menu at its usage limit.
+        for change in ("detail='Claude needs your permission'", "session='another'", "detail='Claude stopped with an error.'"):
+            self.stopped_question()
+            with self.db() as db:
+                db.execute("UPDATE activity SET " + change)
+            self.assertFalse(manager.tell(self.bridge, "t1", "hello"), change)
+            self.set_activity("t1", "Review")
+        self.run.assert_not_called()
+
+    def test_a_question_takes_the_boss_and_scout_but_not_leads_own_sweep(self):
+        item = dict(terminal="t1", action="tell", message="Go on.")
+        self.stopped_question()
+        self.assertEqual(manager._act_one(self.bridge, item, "w1", "sweep", "Nudge.", None), manager.ASKED)
+        self.run.assert_not_called()
+        with patch.object(store, "paused", return_value=False):
+            for trigger in ("chat", "comments"):
+                self.assertIsNone(manager._act_one(self.bridge, item, "w1", trigger, "Told.", None))
+        self.assertEqual(len(self.typed()), 4)
 
     def test_tell_types_through_dtach_without_meridian_host(self):
         self.set_activity("t1", "Review")

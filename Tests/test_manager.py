@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 SCHEMA_V2 = Path(__file__).with_name("activity_schema_v2.sql")
+import linear_workstreams as linear
 import manager
 import manager_store as store
 
@@ -33,6 +34,7 @@ class Bridge:
             db.execute("INSERT INTO activity VALUES ('t1','s','Review','Claude finished its turn.',NULL)")
             store.initialize(db)
             manager.lead.initialize(db)
+            linear.initialize(db)
             store.set_setting(db, "paused", "0")
         db.close()
 
