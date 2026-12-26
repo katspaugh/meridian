@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 import core_binary
 import linear_workstreams as linear
 import manager_store
+import subagents
 import workstream_links
 
 
@@ -29,6 +30,7 @@ class Workspace:
         self.ROOT = root  # Without a Beads store.
         self.db = sqlite3.connect(root / "activity.sqlite")
         linear.initialize(self.db)
+        subagents.initialize(self.db)
         manager_store.initialize(self.db)
         workstream_links.initialize(self.db)
         self.db.execute("CREATE TABLE workstream_terminals (id TEXT PRIMARY KEY,stream TEXT)")
@@ -229,6 +231,19 @@ class LinearFlowTests(unittest.TestCase):
         self.db.execute("UPDATE linear_questions SET url=NULL")
         self.command("ask", key, ask)  # Or the owner asks again.
         self.assertEqual(len(self.comments), 1)
+
+    def test_a_reply_reaches_a_terminal_that_stopped_with_a_later_question(self):
+        key, ask = self.question()
+        self.command("ask", key, ask)
+        next(iter(self.comments.values()))["children"]["nodes"] = [dict(body="Keep it", user={"name": "Kim"})]
+        manager_store.set_setting(self.db, "paused", "0")
+        self.command("poll", key, ask)
+        self.workspace.manager.tell.assert_not_called()  # Nothing shows that this "Needs you" is an idle prompt.
+        manager_store.open_ask(self.db, key, "terminal", "Which host?", [], "")
+        self.db.execute("UPDATE activity SET detail='Which host?'")
+        linear.remember_stopped_question(self.db, "terminal", "session", "Which host?")
+        self.command("deliver", key, ask)
+        self.workspace.manager.tell.assert_called_once()
 
     def test_stop_question_wakes_its_idle_terminal_when_the_thread_is_answered(self):
         key, ask = self.question()

@@ -20,6 +20,13 @@ struct WorkstreamTerminal: Decodable, Identifiable {
     let agents: [Subagent]
     /// The agent stopped with an error rather than to ask something.
     var failed: Bool? = nil
+    /// The agent ended its turn with the question it needs you for, so no dialog is open and its prompt is idle.
+    var takesPrompt: Bool? = nil
+
+    /// Whether Meridian may type a message into the agent now. The bridge checks again before it types.
+    var acceptsMessage: Bool {
+        [.ready, .review].contains(state) || state == .needsYou && takesPrompt == true
+    }
 }
 
 struct BeadsTask: Decodable, Identifiable {
