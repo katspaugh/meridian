@@ -265,15 +265,18 @@ class TrackerTests(unittest.TestCase):
 
     def test_the_hook_has_answered_before_its_call(self):
         self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
-        written, real = io.BytesIO(), core_client.call
+        written, before, real = io.BytesIO(), [], core_client.call
         def call(*args, **arguments):
-            self.assertIn(b'"An answer."', written.getvalue())
+            before.append(written.getvalue())
             return real(*args, **arguments)
         answer = manager.Outcome({'answer': 'An answer.'}, None, None)
         with patch.object(sys, 'stdout', io.TextIOWrapper(written)), patch.object(manager, 'review', return_value=answer), \
                 patch.object(core_client, 'call', side_effect=call) as called:
             self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
+            sys.stdout.flush()
             self.assertEqual(called.call_count, 1)
+            self.assertEqual(before, [written.getvalue()])  # All that the hook wrote.
+            self.assertEqual(json.loads(before[0]), {'answer': 'An answer.'})
 
     def test_a_connection_to_another_database_is_refused(self):
         with streams.database() as db:
