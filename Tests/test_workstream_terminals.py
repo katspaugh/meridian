@@ -1309,10 +1309,25 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                 self.assertEqual(self.after_interrupt(*operations, reason=reason, **more), "Working", (reason, operations))
                 left = self.rows_of("SELECT value FROM manager_settings WHERE key=?", "claude_queued:" + self.key)
                 self.assertEqual(len(left), reason == "stop")  # Claude takes them all after a refusal.
+        # The first of two began the turn that goes on, whatever became of the second after that.
+        for then in ("popAll", "remove"):
+            self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("enqueue", 12), ("dequeue", 19.9), (then, 19.95), reason="stop", notes=(11, 11.9)), "Working")
         # A subagent's tool that begins just when the Interrupt lets the prompt go does not say that it was taken before.
         self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("dequeue", 19.9), reason="stop", subagent=19.95), "Working")
         # Without a tool in the turn since the prompt came, nothing says that the turn began before this Interrupt.
         self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("dequeue", 11.3), reason="stop", tool=None), "Working")
+
+    def test_a_prompt_whose_hook_the_interrupt_overtakes_shows_no_work(self):
+        """Known to be wrong: Claude goes on with the prompt, but its event is older than the Interrupt, so it is late. Without a note
+        of an earlier prompt it was so before."""
+        for notes in ((11,), ()):
+            self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("remove", 12.6), reason="stop", notes=notes), "Ready")
+            found = []
+            for began, name in ((19.9, "UserPromptSubmit"), (21, "PreToolUse"), (22, "PostToolUse")):
+                with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                    self.run_hook(self.key, "sid", hook_event_name=name, prompt="Next.", tool_name="Bash", tool_input={"command": "ls"})
+                found.append(self.activity(self.key)[0])
+            self.assertEqual(found, ["Ready", "Ready", "Working"], notes)
 
     def test_a_note_from_before_the_update_keeps_the_row_working(self):
         key = self.register(provider="claude", state="Working", sid="sid")

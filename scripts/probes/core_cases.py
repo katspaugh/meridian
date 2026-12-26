@@ -271,6 +271,14 @@ def turns():
     own = dict(calls, agent_id=AGENT)
     for events, at in (([(12, prompt), (14, calls)], 12.3), ([(12, prompt), (14, calls)], 15.9), ([(12, prompt)], 12.3), ([(12, prompt), (15.95, own)], 15.9)):
         yield (10, prompt), (11, calls), *events, (16, stop, queue(("enqueue", 12.2), ("dequeue", at))), (17, prompt), (18, named("Stop"))
+    # Known to be wrong: !ls came and was taken back while the hooks of both prompts ran, and only one of the two has entered since.
+    # Nothing tells the line of such a command from a prompt's, also when there is only one prompt.
+    for events, lines in (([(12, prompt), (12.5, prompt)], [("enqueue", 12.6), ("popAll", 12.7), ("enqueue", 14.2), ("remove", 14.4)]),
+                          ([(12, prompt)], [("enqueue", 12.6), ("popAll", 12.7)])):
+        yield (10, prompt), (11, calls), *events, (13, done), (14.5, calls), (16, stop, queue(*lines)), (17, calls), (18, named("Stop"))
+    # The first of two began the turn that goes on, and the owner took the second back.
+    back = queue(("enqueue", 12.2), ("enqueue", 12.6), ("dequeue", 15.9), ("popAll", 15.95))
+    yield (10, prompt), (11, calls), (12, prompt), (12.5, prompt), (13, done), (14, calls), (16, stop, back), (17, calls), (18, named("Stop"))
     # The queued prompt went on after a first refusal, whose hook ends after the second one's.
     yield (10, prompt), (11, prompt), (12, calls), (13, asks), (15, calls), (16, asks), (17, end, queue(("enqueue", 11.2), ("dequeue", 14.0))), (14.1, no), (20, prompt), (21, asks), (22, no)
     # The end of a background task comes as a prompt when Claude takes it, so it does not wait.
@@ -292,7 +300,7 @@ def lines_of_turns():
             rows, steps = dict(activity=[SESSION, State.READY, "Claude is ready for a prompt.", None], reason=None, tool=None), []
             for at, event, *text in events:
                 if text:
-                    Path("queue.jsonl").write_text(text[0])
+                    (bench.home / "queue.jsonl").write_text(text[0])  # Goes with the temporary home, like all else.
                 line = bench.run(dict(provider="claude", event=event, at=at), rows)
                 rows = None
                 if line["after"].get("agent", True) is None:

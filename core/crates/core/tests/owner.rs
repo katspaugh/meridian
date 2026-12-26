@@ -441,6 +441,41 @@ fn the_hook_of_a_second_refusal_ends_first() {
     }
 }
 
+/// Known to be wrong: Claude goes on with a prompt whose hook began before the Interrupt's and was slower, but its event is late.
+/// Without a note of an earlier prompt it was so before (`test_a_prompt_whose_hook_the_interrupt_overtakes_shows_no_work`).
+#[test]
+fn a_prompt_whose_hook_the_interrupt_overtakes_shows_no_work() {
+    for noted in [true, false] {
+        let home = Home::new();
+        let db = opened(&home);
+        let mut core = home.owner();
+        let of = |at: f64, event: Value| line(at, event, json!(null), json!(null));
+        let tool = |name: &str| json!({"hook_event_name": name, "tool_name": "Read"});
+        let mut stop = json!({"hook_event_name": "Interrupt", "reason": "stop"});
+        if noted {
+            stop["queue"] =
+                json!({"since": 3.0, "entered": 1, "last": 3.2, "waiting": 0, "left": null});
+        }
+        let mut events = vec![prompt(1.0), of(2.0, tool("PreToolUse"))];
+        if noted {
+            events.push(prompt(3.0));
+        }
+        events.push(of(6.0, since_start(stop)));
+        events.extend([
+            prompt(5.9),
+            of(7.0, tool("PreToolUse")),
+            of(8.0, tool("PostToolUse")),
+        ]);
+        let mut found = Vec::new();
+        for (id, line) in events.iter().enumerate() {
+            event(&mut core, &id.to_string(), line);
+            found.push(state(&db)[0].clone());
+        }
+        let shown = &found[found.len() - 4..];
+        assert_eq!(shown, ["Ready", "Ready", "Ready", "Working"], "{noted}");
+    }
+}
+
 /// `turns.jsonl` holds what `scripts/probes/core_cases.py` got from Python for hooks that came in another order than they
 /// began.
 #[test]

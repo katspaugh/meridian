@@ -478,6 +478,7 @@ fn line_of(
 fn about_queue(home: &Path, line: &mut Line) {
     let word = |name: &str| line.event.get(name).and_then(Value::as_str);
     if word("hook_event_name") != Some("Interrupt")
+        || word("session_id") != line.session.as_deref()
         || word("agent_id").is_some_and(|agent| !agent.is_empty())
     {
         return;
@@ -563,4 +564,40 @@ fn line(lines: &mut impl BufRead) -> io::Result<Value> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(serde_json::from_slice(&line)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    #[test]
+    fn only_an_interrupt_of_the_terminals_session_reads_the_transcript() {
+        let home = env::temp_dir().join(format!("meridian-about-queue-{}", process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let db = Connection::open(home.join("activity.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE manager_settings (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO manager_settings VALUES ('claude_queued:t-1','1.0 1 1.0');",
+        )
+        .unwrap();
+        let path = home.join("transcript.jsonl");
+        fs::write(&path, "").unwrap();
+        for (session, name, agent, read) in [
+            ("s", "Interrupt", "", true),
+            ("another", "Interrupt", "", false),
+            ("s", "Interrupt", "a1", false),
+            ("s", "Stop", "", false),
+        ] {
+            let event = json!({"hook_event_name": name, "session_id": session, "agent_id": agent, "transcript_path": path});
+            let Value::Object(event) = event else {
+                unreachable!()
+            };
+            let mut line = line_of("t-1", "s", event, None);
+            about_queue(&home, &mut line);
+            assert_eq!(line.event.get("queue").is_some(), read, "{}", line.event);
+        }
+        fs::remove_dir_all(&home).unwrap();
+    }
 }

@@ -170,6 +170,7 @@ def claude_calls():
     yield "claude_tool", (KEY, SESSION, start, None)
     yield "claude_state", (KEY, SESSION, start, State.READY, "Claude is ready for a prompt.", False)
     yield "claude_tool", (KEY, SESSION, dict(hook_event_name="UserPromptSubmit", notice=True), None)
+    yield "claude_tool", (KEY, SESSION, dict(hook_event_name="UserPromptSubmit", notice=False), None)
     for reason in ("permission_denied", "stop"):
         event = dict(hook_event_name="Interrupt", reason=reason)
         for one in (event, dict(event, agent_id="a1")):

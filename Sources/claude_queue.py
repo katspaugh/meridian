@@ -4,8 +4,9 @@ real CLI), so whatever is not understood here leaves the answer open, and the te
 
 The hook of an Interrupt reads the file, and only while a prompt is noted. The event then carries numbers and times, and no text:
 `since`, the time of the note's first prompt; `entered`, how many typed texts have entered the queue since, and `last`, when the
-last of them did; `waiting`, how many entries, of any kind, have not left it; `left`, when the last line about the queue began a
-turn with one, else null.
+last of them did; `waiting`, how many entries, of any kind, have not left it; `left`, when an entry last began a turn since, else
+null, whatever has become of others after that. What began one before the note's first prompt came is left out: that prompt came
+in a turn, so the turn was running already.
 `meridian hook` does the same (core/crates/cli/src/queue.rs)."""
 from datetime import datetime
 import json
@@ -45,33 +46,38 @@ def noted(value, at):
 def read(path, since, until):
     """What the transcript says about the queue up to the Interrupt at `until`. None when it leaves any doubt."""
     end = time.monotonic() + SECONDS
-    entered, last, waiting, left = 0, None, 0, None
+    size, entered, last, waiting, left = 0, 0, None, 0, None
     try:
         with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as file:
             found = os.fstat(file.fileno())
             if not stat.S_ISREG(found.st_mode) or found.st_size > LIMIT:
                 return None
-            for line in file:
-                if time.monotonic() > end or not line.endswith(b"\n"):
+            for line in iter(lambda: file.readline(LIMIT + 1 - size), b""):
+                size += len(line)
+                if size > LIMIT or time.monotonic() > end or not line.endswith(b"\n"):
                     return None
                 if b'"queue-operation"' not in line:
                     continue
                 entry = json.loads(line)
-                if entry.get("type") != "queue-operation":
+                if entry["type"] != "queue-operation":
                     continue
                 at = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
                 if at > until:
                     continue
                 if entry["operation"] == "enqueue":
-                    waiting, left = waiting + 1, None
+                    waiting += 1
                     if at >= since and not notice(entry.get("content")):
                         entered, last = entered + 1, at
                 elif entry["operation"] in LEAVES:
-                    waiting, left = waiting - 1, at if entry["operation"] == "dequeue" else None
+                    waiting -= 1
+                    if entry["operation"] == "dequeue" and at >= since:
+                        left = at
                 else:
                     return None
                 if waiting < 0:  # One that has entered was not seen, so 0 would not mean that none waits.
                     return None
+            if time.monotonic() > end:
+                return None
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return None
     return dict(since=since, entered=entered, last=last, waiting=waiting, left=left)

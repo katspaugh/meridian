@@ -41,6 +41,15 @@ class ReadTests(unittest.TestCase):
         with patch.object(claude_queue, "SECONDS", -1):
             self.assertIsNone(claude_queue.read(str(self.path), 11.0, 20.0))
 
+    def test_what_grows_past_the_limit_or_ends_too_late_says_nothing(self):
+        self.path.write_text("{}\n" * 9)
+        with patch.object(claude_queue, "LIMIT", 26), patch.object(claude_queue.os, "fstat", return_value=os.stat_result((0o100600, *[0] * 9))):
+            self.assertIsNone(claude_queue.read(str(self.path), 11.0, 20.0))
+        self.path.write_text("{}\n")
+        for late in (0, 1):  # At the beginning, after the line, and after the last one.
+            with patch.object(claude_queue.time, "monotonic", side_effect=[0, 0, late]):
+                self.assertEqual(claude_queue.read(str(self.path), 11.0, 20.0) is None, bool(late))
+
 
 class TakenTests(unittest.TestCase):
     def test_the_note_counts_the_prompts_since_the_first(self):

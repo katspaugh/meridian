@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """How long does the hook of an Interrupt take when it reads Claude's transcript for a queued prompt?
 
-Usage: env -u MERIDIAN_HOME queue_cost.py BUILD_APP     (BUILD_APP: build.sh's Meridian.app; about half a minute)
+Usage: env -u MERIDIAN_HOME queue_cost.py BUILD_APP     (BUILD_APP: build.sh's Meridian.app; about a minute and a half)
 
 A made-up transcript of each size, half of it one line of 4 KB after another and the rest lines of 1 MB, is given to the hook of an
-Interrupt: to `meridian hook` with a core and to `streams.py hook` while the tables are Python's, in a data folder of its own. The
+Interrupt: to `meridian hook` and to `streams.py hook`, while a core owns the tables and while they are Python's, in data folders of its own.
+With Python's tables `meridian hook` hands the event on to streams.py, which reads the transcript once more. The
 file has been read before, so the disk is not measured. "no note": no prompt came in the turn, so the file is not read. Each time is
 the median of 7. The state after it is Ready when the transcript was read to its end, and Working when it was too large or too slow.
 
@@ -26,6 +27,7 @@ import time
 
 SIZES = (0, 10, 100, 250, 260)  # MB
 KEY = "t-1"
+PYTHON = ["/usr/bin/python3"]
 
 
 def line(operation, at):
@@ -65,7 +67,7 @@ def main(app):
                         file.write(text)
                 file.write(line("remove", since + 10))
             path.read_bytes()
-            for owner, command in (("core", [program]), ("python", ["/usr/bin/python3", resources / "streams.py"])):
+            for owner, command in ((owner, command) for owner in ("core", "python") for command in ([program], [*PYTHON, resources / "streams.py"])):
                 home, env = homes[owner]
                 for noted in (True, False):
                     times, states = [], set()
@@ -81,10 +83,10 @@ def main(app):
                         times.append(time.monotonic() - began)
                         with contextlib.closing(sqlite3.connect(home / "activity.sqlite", timeout=10)) as db:
                             states.add(db.execute("SELECT state FROM activity").fetchone()[0])
-                    name = "meridian hook, the core's tables " if owner == "core" else "streams.py hook, Python's tables "
+                    name = f"{'meridian' if command == [program] else 'streams.py'} hook, {'the core' if owner == 'core' else 'Python'}'s tables".ljust(34)
                     print(f"{path.stat().st_size / 1e6:6.1f} MB  {name} {'a prompt noted' if noted else 'no note       '}  "
                           f"{statistics.median(times) * 1000:6.1f} ms (at most {max(times) * 1000:.1f})  {'/'.join(sorted(states))}", flush=True)
-        for owner, command in (("core", [program]), ("python", ["/usr/bin/python3", resources / "streams.py"])):
+        for owner, command in ((owner, command) for owner in ("core", "python") for command in ([program], [*PYTHON, resources / "streams.py"])):
             home, env = homes[owner]
             left = []
             for _ in range(60):
@@ -97,7 +99,7 @@ def main(app):
                 with contextlib.closing(sqlite3.connect(home / "activity.sqlite", timeout=10)) as db:
                     note, = db.execute("SELECT value FROM manager_settings WHERE key=?", ("claude_queued:" + KEY,)).fetchone()
                 left.append((ended - float(note.split()[2])) * 1000)
-            name = "meridian hook, the core's tables " if owner == "core" else "streams.py hook, Python's tables "
+            name = f"{'meridian' if command == [program] else 'streams.py'} hook, {'the core' if owner == 'core' else 'Python'}'s tables".ljust(34)
             print(f"{name} a queued prompt's hook ends {min(left):.1f} ms at least after the time of its note, the median is {statistics.median(left):.1f}", flush=True)
     finally:
         if core:

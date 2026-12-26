@@ -823,7 +823,7 @@ impl Turns<'_> {
     /// comes when Claude takes it.
     pub fn prompted(&self, key: &str, event: &Value, before: &Rows, late: bool) -> Result<()> {
         if in_turn(before) {
-            if event.get("notice").is_none() {
+            if event.get("notice") != Some(&Value::Bool(true)) {
                 let value = noted(self.note(key)?, self.0.event.unwrap_or(self.0.now));
                 let sql =
                     "INSERT OR REPLACE INTO manager_settings VALUES ('claude_queued:'||?1,?2)";

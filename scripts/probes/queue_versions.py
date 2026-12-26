@@ -6,7 +6,8 @@ Usage: env -u MERIDIAN_HOME queue_versions.py OLD NEW     (each a folder with So
 
 In a data folder of its own a prompt comes in a turn, a made-up transcript says that it was taken, and Esc follows. Only when both the
 hook and whoever writes the tables are new may the terminal be Ready. Else it stays Working, as before, and nothing fails. Then Stop
-and the next turn, which Esc ends for every pair. `python` is the hook `streams.py hook` while the tables are Python's.
+and the next turn, which Esc ends for every pair. An older core writes a note without a number, so the new hook never sends it the
+field; "sent old" writes the number into the note, and the line in the event log shows that the field came. `python` is the hook `streams.py hook` while the tables are Python's.
 """
 import concurrent.futures
 import contextlib
@@ -71,14 +72,20 @@ def played(folders, first, second):
         send("PreToolUse", rest, tool_name="Read", tool_input={})
         with contextlib.closing(sqlite3.connect(temp / "home/activity.sqlite", timeout=10)) as db:
             note, = db.execute("SELECT value FROM manager_settings WHERE key='claude_queued:t-1'").fetchone()
+        if second == "sent old":
+            with contextlib.closing(sqlite3.connect(temp / "home/activity.sqlite", timeout=10)) as db, db:
+                note = f"{time.time() - 60!r} 1 {time.time() - 60!r}"
+                db.execute("UPDATE manager_settings SET value=? WHERE key='claude_queued:t-1'", (note,))
         esc = send("Interrupt", rest, reason="stop")
         send("Stop", rest, last_assistant_message="Done.")
         send("UserPromptSubmit", rest, prompt="Go")
         after = send("Interrupt", rest, reason="stop")
-        failed = [line for file in (temp / "home/events").glob("*.jsonl") for line in map(json.loads, file.open()) if "failed" in line]
-        fine = (esc, after, failed) == ("Ready" if (first, second) == ("new", "new") else "Working", "Ready", [])
+        time.sleep(0.5)
+        lines = [line for file in (temp / "home/events").glob("*.jsonl") for line in map(json.loads, file.open())]
+        failed, came = [line for line in lines if "failed" in line], any("queue" in line["event"] for line in lines)
+        fine = (esc, after, failed, came) == ("Ready" if (first, second) == ("new", "new") else "Working", "Ready", [], second in ("sent old",) or (first, second) == ("new", "new"))
         return fine, (f"{'ok  ' if fine else 'FAIL'} {'noted by' if python else 'hook'} {first:10} {'then' if python else 'core'} {second:10} "
-              f"the note has {'a number' if ' ' in note else 'no number'}; after Esc: {esc}; after Esc in the next turn: {after}; failed hooks: {len(failed)}")
+              f"the note has {'a number' if ' ' in note else 'no number'}; after Esc: {esc}; after Esc in the next turn: {after}; failed hooks: {len(failed)}; the field queue {'came' if came else 'did not come'}")
     finally:
         if core:
             core.communicate(timeout=15)
@@ -87,7 +94,7 @@ def played(folders, first, second):
 
 def main(old, new):
     folders = dict(old=Path(old).resolve(), new=Path(new).resolve())
-    pairs = [(hook, core) for hook in folders for core in folders] + [("python old", "python new"), ("python new", "python old")]
+    pairs = [(hook, core) for hook in folders for core in folders] + [("python old", "python new"), ("python new", "python old"), ("new", "sent old")]
     with concurrent.futures.ThreadPoolExecutor(len(pairs)) as pool:
         found = list(pool.map(lambda pair: played(folders, *pair), pairs))
     print("\n".join(text for _, text in found))
