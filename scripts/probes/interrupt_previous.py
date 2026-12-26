@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Whether the previous app version still works after a refused permission, on the new version's database and settings.
+"""Whether the previous app version still works after an Interrupt and a compaction, on the new version's database and settings.
 
-Usage: interrupt_previous.py PREVIOUS_APP NEW_APP     (two builds of Meridian.app; only read)
+Usage: interrupt_previous.py PREVIOUS_APP NEW_APP     (two builds of Meridian.app; only read. The previous one is main's 3654dc4,
+which does not know the event Interrupt)
 
-Per owner of the tables, in a data folder of its own: the new app's hooks end a turn with a refusal. Then the previous app
+Per owner of the tables, in a data folder of its own: the new app's hooks end a turn with a refusal, after a
+compaction and an Esc with a prompt queued, which it notes in the database. Then the previous app
 takes the folder over: its sidebar lists the terminal, and its hooks get a prompt, a permission prompt, the Interrupt that
 a session with the new settings still sends, and the next prompt. An event that it does not know must change no row and
-stop nothing. The new app then goes on with the same folder. Exits with 1 when anything is not as it should be.
+stop nothing. The new app then goes on with the same folder. Claude must be given the workstream's context at the compaction too,
+the same from both apps. Exits with 1 when anything is not as it should be.
 """
 import contextlib
 import hashlib
@@ -24,6 +27,8 @@ import time
 PROMPT = dict(hook_event_name="UserPromptSubmit", prompt="Go")
 ASKS = dict(hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
 NO = dict(hook_event_name="Interrupt", reason="permission_denied", source="user", via="terminal")
+ESC, COMPACT = dict(NO, reason="stop"), dict(hook_event_name="SessionStart", source="compact")
+READY = ("Ready", "Claude is ready for a prompt.")
 WORKING, NEEDS = ("Working", "Claude is working on your request."), ("Needs you", "Permission requested for Bash.")
 ENDED = ("Ready", "Turn interrupted.")
 
@@ -35,6 +40,7 @@ def main(old, new):
             home = Path(temp) / "home"
             home.mkdir(mode=0o700)
             env = dict(HOME=temp, MERIDIAN_HOME=str(home), PATH="/usr/bin:/bin", USER=os.environ["USER"], PYTHONDONTWRITEBYTECODE="1")
+            contexts = []
             if owner == "python":
                 (home / "activity-owner").write_text("python")
 
@@ -51,9 +57,9 @@ def main(old, new):
             host.listen(100)
             with contextlib.closing(sqlite3.connect(home / "activity.sqlite", timeout=10)) as db, db:
                 db.execute("INSERT OR REPLACE INTO activity VALUES (?,'s','Ready','Claude is ready for a prompt.',NULL)", (key,))
-            for app, title, steps in ((new, "new", ((PROMPT, WORKING), (ASKS, NEEDS), (NO, ENDED))),
-                                      (old, "previous", ((PROMPT, WORKING), (ASKS, NEEDS), (NO, NEEDS), (PROMPT, WORKING))),
-                                      (new, "new", ((ASKS, NEEDS), (NO, ENDED)))):
+            for app, title, steps in ((new, "new", ((PROMPT, WORKING), (COMPACT, WORKING), (PROMPT, WORKING), (ESC, WORKING), (ASKS, NEEDS), (NO, ENDED))),
+                                      (old, "previous", ((PROMPT, WORKING), (ASKS, NEEDS), (NO, NEEDS), (PROMPT, WORKING), (ESC, WORKING), (COMPACT, READY), (PROMPT, WORKING))),
+                                      (new, "new", ((ASKS, NEEDS), (NO, ENDED), (PROMPT, WORKING), (ESC, ENDED)))):
                 core = None
                 if owner == "core":
                     (home / "core.sock").unlink(missing_ok=True)
@@ -73,13 +79,18 @@ def main(old, new):
                             done = subprocess.run([app / "Contents/Helpers/meridian", "hook", key, "s"], env=env, capture_output=True,
                                                   input=json.dumps(dict(event, session_id="s")).encode(), timeout=60)
                             row = db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone()
-                            fails = title == "previous" and event is NO  # Before it writes. Claude ignores the exit code of this hook.
+                            fails = title == "previous" and event["hook_event_name"] == "Interrupt"  # Before it writes. Claude ignores the exit code of this hook.
                             right = row == expected and done.returncode == (1 if fails else 0)
                             try:
                                 who, = db.execute("SELECT owner FROM activity_owner").fetchone()
                             except sqlite3.OperationalError:
                                 who = "python"  # No core has made its tables.
                             right = right and who == owner
+                            if event is COMPACT:
+                                told = json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"].replace(str(app), "APP")
+                                contexts.append(told)
+                                right = right and "Beads" in told and told == contexts[0]
+                                print(f"       it gives Claude {len(told)} characters of context, {'the same as' if told == contexts[0] else 'OTHER than'} the first time")
                             good = good and right
                             print(f"{'ok  ' if right else 'FAIL'}   {title:8} {event['hook_event_name']:17} exit {done.returncode} -> owner {who}, {row[0]}: {row[1]} "
                                   f"{done.stderr.decode().strip().splitlines()[-1:] or ''}")

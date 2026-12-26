@@ -264,7 +264,7 @@ fn a_refused_permission_ends_the_turn() {
     let called = json!({"hook_event_name": "PreToolUse", "tool_name": "Read"});
     event(&mut core, "2", &of(2.0, called));
     event(&mut core, "3", &notice(3.0));
-    event(&mut core, "4", &interrupt(4.0, "stop"));
+    event(&mut core, "4", &interrupt(4.0, "rewind"));
     assert_eq!(state(&db), needs);
     assert_eq!((all(&db, tools).len(), all(&db, reasons).len()), (1, 1));
     event(&mut core, "5", &interrupt(5.0, "permission_denied"));

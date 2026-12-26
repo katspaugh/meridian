@@ -69,7 +69,11 @@ const FIELDS: &[&str] = &[
     "transcript_path",
     "agent_transcript_path",
     "reason",
+    "source",
 ];
+
+/// The words that a SessionStart's `source` may be: `event_log.SOURCES`. Any other is left out.
+const SOURCES: [&str; 4] = ["startup", "resume", "clear", "compact"];
 
 #[derive(Serialize)]
 struct Message<'a> {
@@ -427,8 +431,15 @@ fn line_of(
     decision: Option<Decision>,
 ) -> Line {
     event.retain(|name, _| FIELDS.contains(&name.as_str()));
-    if event.get("hook_event_name").and_then(Value::as_str) != Some("Interrupt") {
+    let name = event.get("hook_event_name").and_then(Value::as_str);
+    let source = event.get("source").and_then(Value::as_str);
+    let interrupt = name == Some("Interrupt");
+    let start = name == Some("SessionStart") && source.is_some_and(|word| SOURCES.contains(&word));
+    if !interrupt {
         event.remove("reason"); // It can quote a command.
+    }
+    if !start {
+        event.remove("source");
     }
     if let Some(input) = event.get_mut("tool_input") {
         *input = told_input(input);

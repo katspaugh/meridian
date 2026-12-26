@@ -1116,7 +1116,7 @@ def _hook(key, sid, event, held):
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, interrupted)
     with database() as db:
-        ends = activity_writes.refused(event)
+        ends = activity_writes.interrupted(event) and not activity_writes.queued(db, key, event)
         if (ends or event.get("hook_event_name") == "UserPromptSubmit") and not event.get("agent_id") \
                 and db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, sid)).fetchone():
             # Before the state, so that whatever finds that finds this too (`activity_writes._late`).
@@ -1140,7 +1140,7 @@ def _hook(key, sid, event, held):
     name = event["hook_event_name"]
     tool = event.get("tool_name", "")
     # PreToolUse fires for every tool; only questions and plans wait for the user.
-    waits = activity_writes.refused(event) if name == "Interrupt" else name != "PreToolUse" or tool in manager.REVIEWED_TOOLS
+    waits = activity_writes.interrupted(event) if name == "Interrupt" else name != "PreToolUse" or tool in manager.REVIEWED_TOOLS
     if name == "PostToolUse":
         with database() as db:
             links.tool_result(db, key, tool, event.get("tool_input", {}),

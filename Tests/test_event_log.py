@@ -82,6 +82,19 @@ class EventLogTests(EventLogCase):
             {"hook_event_name": "Interrupt", "session_id": "s", "reason": "permission_denied"},
             {"hook_event_name": "PermissionDenied", "session_id": "s"}])
 
+    def test_only_a_session_start_keeps_its_source(self):
+        for name in ("SessionStart", "UserPromptSubmit"):
+            self.hook(hook_event_name=name, source="compact", model="private")
+        self.assertEqual([line["event"] for line in self.lines()], [
+            {"hook_event_name": "SessionStart", "session_id": "s", "source": "compact"},
+            {"hook_event_name": "UserPromptSubmit", "session_id": "s"}])
+
+    def test_a_session_start_keeps_only_a_known_source(self):
+        known = ["startup", "resume", "clear", "compact"]
+        for source in (*known, "private", "", None, 1, ["compact"], {"compact": "private"}):
+            self.hook(hook_event_name="SessionStart", source=source)
+        self.assertEqual([line["event"].get("source", "left out") for line in self.lines()], known + ["left out"] * 6)
+
     def test_antigravity_commands_are_left_out(self):
         os.environ["MERIDIAN_TERMINAL"] = "t-1"
         event = dict(hookEventName="PreToolUse", conversationId="c",

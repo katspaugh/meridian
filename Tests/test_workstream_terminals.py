@@ -1115,7 +1115,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         needs = at(12, "PermissionRequest", **ask)
         self.assertEqual(needs, ("Needs you", "Permission requested for Bash.", 1))
         # Not the end of a turn that stands at a prompt.
-        for other in ({}, dict(reason="stop"), dict(reason="rewind"), dict(no, agent_id="a1")):
+        for other in ({}, dict(reason="rewind"), dict(no, agent_id="a1")):
             self.assertEqual(at(13, "Interrupt", **other), needs)
         self.assertEqual(at(14, "Interrupt", **no), ended)
         self.assertIsNone(self.reason_of(key))
@@ -1137,6 +1137,48 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         with patch.dict(os.environ, MERIDIAN_HOOK="30-1 30 1"):
             self.run_hook(key, "earlier", hook_event_name="Interrupt", **no)
         self.assertEqual(at(29, "PostToolUse", **ask), ("Working", "Claude is continuing.", 0))
+
+    def test_a_compaction_leaves_the_turn_as_it_is_and_still_gives_the_context(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+        tools = lambda: self.rows_of("SELECT phrase FROM manager_tools WHERE terminal=?", key)
+        read = dict(tool_name="Read", tool_input={"file_path": "/a.md"})
+
+        def start(source):
+            told = json.loads(self.run_hook(key, "sid", hook_event_name="SessionStart", source=source))["hookSpecificOutput"]
+            self.assertEqual(told, dict(hookEventName="SessionStart", additionalContext=streams.agent_context(key, "SessionStart")))
+            return self.activity(key)
+        self.run_hook(key, "sid", hook_event_name="UserPromptSubmit", prompt="Go")
+        self.assertEqual(start("compact"), ("Working", "Claude is working on your request."))
+        for name in ("PreToolUse", "PostToolUse"):
+            self.run_hook(key, "sid", hook_event_name=name, **read)
+        self.assertEqual((start("compact"), tools()), (("Working", "Claude is continuing."), [("Reading a.md",)]))
+        self.run_hook(key, "sid", hook_event_name="PermissionRequest", **read)
+        self.assertEqual((start("compact"), self.reason_of(key)), (("Needs you", "Permission requested for Read."), "permission"))
+        # The turn is over, as before /compact, or Claude has started again.
+        ready = ("Ready", "Claude is ready for a prompt.")
+        for ends in (dict(hook_event_name="Stop", last_assistant_message="Done."), dict(hook_event_name="StopFailure")):
+            self.run_hook(key, "sid", **ends)
+            self.assertEqual((start("compact"), tools()), (ready, []))
+        for source in ("startup", "resume"):
+            self.run_hook(key, "sid", hook_event_name="UserPromptSubmit", prompt="Go")
+            self.assertEqual(start(source), ready)
+
+    def test_esc_ends_a_turn_unless_a_prompt_came_in_it(self):
+        key = self.register(provider="claude", state="Ready", sid="sid")
+        prompt, esc = dict(hook_event_name="UserPromptSubmit", prompt="Go"), dict(hook_event_name="Interrupt", reason="stop")
+        working, ended = ("Working", "Claude is working on your request."), ("Ready", "Turn interrupted.")
+
+        def after(*events):
+            for event in events:
+                self.run_hook(key, "sid", **event)
+            return self.activity(key)
+        self.assertEqual(after(prompt, esc), ended)
+        self.assertEqual(after(prompt, prompt, esc), working)
+        self.assertEqual(after(dict(hook_event_name="Stop", last_assistant_message="Done."), prompt, esc), ended)
+
+    def rows_of(self, query, *values):
+        with streams.database() as db:
+            return db.execute(query, values).fetchall()
 
     def reason_of(self, key):
         with streams.database() as db:
