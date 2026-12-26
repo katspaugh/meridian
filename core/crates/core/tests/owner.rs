@@ -325,6 +325,117 @@ fn a_refused_permission_with_a_prompt_queued_leaves_claude_at_work() {
     assert_eq!(state(&db), json!(["Ready", "Turn interrupted."]));
 }
 
+/// The event as a hook sends it at a time after `START`, as `line` has it: the times in what it says about the queue too.
+fn since_start(mut event: Value) -> Value {
+    for name in ["since", "left"] {
+        if let Some(at) = event["queue"].get(name).and_then(Value::as_f64) {
+            event["queue"][name] = json!(START + at);
+        }
+    }
+    event
+}
+
+/// An Interrupt that says what became of the queued prompts ends the turn only when its numbers fit the note.
+#[test]
+fn an_interrupt_ends_the_turn_when_every_queued_prompt_was_taken() {
+    let taken = json!({"since": 3.0, "entered": 1, "waiting": 0, "left": null});
+    let with = |name: &str, value: Value| {
+        let mut queue = taken.clone();
+        queue[name] = value;
+        Some(queue)
+    };
+    let mut half = taken.clone();
+    half.as_object_mut().unwrap().remove("left");
+    for (note, queue, state_after) in [
+        (None, Some(taken.clone()), "Ready"),
+        (None, with("left", json!(3.5)), "Ready"),
+        (None, None, "Working"), // An older hook does not say it.
+        (Some("1"), Some(taken.clone()), "Working"), // An older version's note.
+        (Some("two"), Some(taken.clone()), "Working"),
+        (None, with("since", json!(2.0)), "Working"),
+        (None, with("entered", json!(0)), "Working"),
+        (None, with("waiting", json!(1)), "Working"),
+        (None, with("waiting", json!("0")), "Working"),
+        (None, with("left", json!(4.5)), "Working"), // After the tool began, which was at 4.
+        (None, Some(half), "Working"),
+        (None, Some(json!("private")), "Working"),
+    ] {
+        let home = Home::new();
+        let db = opened(&home);
+        let mut core = home.owner();
+        let called = json!({"hook_event_name": "PreToolUse", "tool_name": "Read"});
+        let call = |at| line(at, called.clone(), json!(null), json!(null));
+        event(&mut core, "1", &prompt(1.0));
+        event(&mut core, "2", &call(2.0));
+        event(&mut core, "3", &prompt(3.0));
+        event(&mut core, "4", &call(4.0));
+        let sql = "SELECT value FROM manager_settings WHERE key='claude_queued:t-1'";
+        assert_eq!(all(&db, sql), [json!([format!("{:?} 1", START + 3.0)])]);
+        if let Some(note) = note {
+            let two = format!("{:?} 2", START + 3.0);
+            let note = if note == "two" { &two } else { note };
+            db.execute(
+                "UPDATE manager_settings SET value=?1 WHERE key='claude_queued:t-1'",
+                [note],
+            )
+            .unwrap();
+        }
+        let mut stop = json!({"hook_event_name": "Interrupt", "reason": "stop"});
+        let shown = format!("{note:?} {queue:?}");
+        if let Some(queue) = queue {
+            stop["queue"] = queue;
+        }
+        event(
+            &mut core,
+            "5",
+            &line(5.0, since_start(stop), json!(null), json!(null)),
+        );
+        assert_eq!(state(&db)[0], json!(state_after), "{shown}");
+        assert_eq!(all(&db, sql).is_empty(), state_after == "Ready", "{shown}");
+    }
+}
+
+/// The hook of a second refusal ends before the first one's. It finds in the transcript that the queued prompt had begun its
+/// turn before the refused tool, so it ends that turn. Without a transcript the core says Working until a turn ends, and
+/// Python says Ready (`test_the_hook_of_a_second_refusal_ends_first`).
+#[test]
+fn the_hook_of_a_second_refusal_ends_first() {
+    for (queue, state_after) in [
+        (
+            Some(json!({"since": 2.0, "entered": 1, "waiting": 0, "left": 5.0})),
+            "Ready",
+        ),
+        (None, "Working"),
+    ] {
+        let home = Home::new();
+        let db = opened(&home);
+        let mut core = home.owner();
+        let of = |at: f64, event: Value| line(at, event, json!(null), json!(null));
+        let called = json!({"hook_event_name": "PreToolUse", "tool_name": "Read"});
+        let asks = json!({"hook_event_name": "Notification", "message": "Permission?",
+                          "notification_type": "permission_prompt"});
+        let first = json!({"hook_event_name": "Interrupt", "reason": "permission_denied"});
+        let mut second = first.clone();
+        if let Some(queue) = queue {
+            second["queue"] = queue;
+        }
+        let events = [
+            prompt(1.0),
+            prompt(2.0),
+            of(3.0, called.clone()),
+            of(4.0, asks.clone()),
+            of(6.0, called),
+            of(7.0, asks),
+            of(8.0, since_start(second)),
+            of(5.1, first),
+        ];
+        for (id, line) in events.iter().enumerate() {
+            event(&mut core, &id.to_string(), line);
+        }
+        assert_eq!(state(&db)[0], json!(state_after));
+    }
+}
+
 /// `turns.jsonl` holds what `scripts/probes/core_cases.py` got from Python for hooks that came in another order than they
 /// began.
 #[test]
@@ -337,7 +448,12 @@ fn hooks_out_of_order_leave_pythons_rows() {
         let mut core = home.owner();
         for (place, step) in steps.iter().enumerate() {
             let at = step["at"].as_f64().unwrap();
-            let hook = line(at, step["event"].clone(), json!(null), json!(null));
+            let hook = line(
+                at,
+                since_start(step["event"].clone()),
+                json!(null),
+                json!(null),
+            );
             event(&mut core, &place.to_string(), &hook);
             let row = |sql| all(&db, sql).pop().unwrap_or_default();
             let after = json!({

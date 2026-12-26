@@ -1259,15 +1259,93 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                 self.run_hook(key, "sid", hook_event_name=name, **event)
         self.assertEqual(self.activity(key), done)
 
-    def test_a_refusal_after_claude_took_the_queued_prompt_still_says_working(self):
-        """Known to be wrong: Claude stops then, but no event that Meridian gets says that it has taken the prompt. Ready
-        would let Meridian type into a running turn whenever it has not."""
+    def test_the_hook_of_a_second_refusal_ends_first(self):
+        """Without a transcript the core says Working here until a turn ends (core/crates/core/tests/owner.rs)."""
+        events = ((10, "UserPromptSubmit"), (11, "UserPromptSubmit"), (12, "PreToolUse"), (13, "PermissionRequest"),
+                  (15, "PreToolUse"), (16, "PermissionRequest"), (17, "Interrupt"))
+        self.assertEqual(self.refusals(*events), ("Working", "Claude is working on your request.", 0))
+        self.assertEqual(self.refusals(*events, (14, "Interrupt")), ("Ready", "Turn interrupted.", 0))
+
+    def queue_lines(self, *operations):
+        """A made-up transcript with these lines about the queue: (operation, second), or a text as it is."""
+        path = self.root / "queue.jsonl"
+        path.write_text("".join(one if isinstance(one, str) else json.dumps(dict(
+            type="queue-operation", operation=one[0], timestamp=f"1970-01-01T00:00:{one[1]:06.3f}Z", content="Also this.")) + "\n" for one in operations))
+        return str(path)
+
+    def after_interrupt(self, *operations, reason, notes=(11,), tool=13, subagent=None, interrupt=20):
+        key = self.register(f"term-{next(self.numbers)}", provider="claude", state="Ready", sid="sid")
+        ask, path = dict(tool_name="Bash", tool_input={"command": "ls"}), self.queue_lines(*operations)
+        events = [(10, "UserPromptSubmit", dict(prompt="Go")), (10.5, "PreToolUse", ask),
+                  *((at, "UserPromptSubmit", dict(prompt="Also this.")) for at in notes), (12.5, "PostToolUse", ask)]
+        if tool:
+            events.append((tool, "PreToolUse", ask))
+        if subagent:
+            events.append((subagent, "PreToolUse", dict(ask, agent_id="a1")))
+        if reason == "permission_denied":
+            events.append((tool + 1, "PermissionRequest", ask))
+        for began, name, event in (*events, (interrupt, "Interrupt", dict(reason=reason, transcript_path=path))):
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(key, "sid", hook_event_name=name, **event)
+        self.key = key
+        return self.activity(key)[0]
+
+    def test_an_interrupt_after_claude_took_the_queued_prompt_ends_the_turn(self):
+        for reason in ("permission_denied", "stop"):
+            self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("remove", 12.6), reason=reason), "Ready", reason)
+            self.assertEqual(self.rows_of("SELECT * FROM manager_settings WHERE key=?", "claude_queued:" + self.key), [])
+            # The owner took it back, or it joined a turn whose newest tool began after that.
+            self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("popAll", 12), reason=reason), "Ready", reason)
+            self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("dequeue", 11.3), reason=reason), "Ready", reason)
+        self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("remove", 12.6), reason="stop", tool=None), "Ready")  # While Claude thinks.
+
+    def test_an_interrupt_leaves_claude_at_work_when_a_prompt_may_still_wait(self):
+        taken = ("enqueue", 11.2), ("remove", 12.6)
+        for reason in ("permission_denied", "stop"):
+            for operations, more in (((), {}), ((("enqueue", 11.2),), {}), ((("enqueue", 11.2), ("dequeue", 19.9)), {}),
+                                     ((*taken, ("enqueue", 15)), dict(notes=(11, 14.9))),
+                                     (taken, dict(notes=(11, 14.9))),  # The second has not entered the queue, or its line is not there yet.
+                                     ((*taken, '{"type":"queue-op'), {}), ((*taken, ("moved", 15)), {})):
+                self.assertEqual(self.after_interrupt(*operations, reason=reason, **more), "Working", (reason, operations))
+                left = self.rows_of("SELECT value FROM manager_settings WHERE key=?", "claude_queued:" + self.key)
+                self.assertEqual(len(left), reason == "stop")  # Claude takes them all after a refusal.
+        # A subagent's tool that begins just when the Interrupt lets the prompt go does not say that it was taken before.
+        self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("dequeue", 19.9), reason="stop", subagent=19.95), "Working")
+        # Without a tool in the turn since the prompt came, nothing says that the turn began before this Interrupt.
+        self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("dequeue", 11.3), reason="stop", tool=None), "Working")
+
+    def test_a_note_from_before_the_update_keeps_the_row_working(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+        with streams.database() as db:
+            streams.manager_store.set_setting(db, "claude_queued:" + key, "1")
+        path = self.queue_lines(("enqueue", 11.2), ("remove", 12.6))
+        with patch.object(streams.claude_queue, "read") as read:
+            self.run_hook(key, "sid", hook_event_name="Interrupt", reason="stop", transcript_path=path)
+        read.assert_not_called()
+        self.assertEqual(self.activity(key)[0], "Working")
+
+    def test_only_an_interrupt_with_a_prompt_noted_reads_the_transcript(self):
         key = self.register(provider="claude", state="Ready", sid="sid")
-        ask = dict(tool_name="Bash", tool_input={"command": "ls"})
-        for name, event in (("UserPromptSubmit", dict(prompt="Go")), ("PreToolUse", ask), ("UserPromptSubmit", dict(prompt="Also this")),
-                            ("PostToolUse", ask), ("PreToolUse", ask), ("PermissionRequest", ask), ("Interrupt", dict(reason="permission_denied"))):
-            self.run_hook(key, "sid", hook_event_name=name, **event)
-        self.assertEqual(self.activity(key), ("Working", "Claude is working on your request."))
+        stop = dict(hook_event_name="Interrupt", reason="stop", transcript_path=self.queue_lines())
+        with patch.object(streams.claude_queue, "read", return_value=None) as read:
+            for event in (dict(hook_event_name="UserPromptSubmit", prompt="Go"), stop, dict(hook_event_name="UserPromptSubmit", prompt="Go"),
+                          dict(hook_event_name="UserPromptSubmit", prompt="This"), dict(stop, agent_id="a1"),
+                          dict(hook_event_name="PostToolUse", tool_name="Read"), dict(stop, session_id="another")):
+                self.run_hook(key, "sid", **event)
+            read.assert_not_called()
+            self.run_hook(key, "sid", **stop)
+            read.assert_called_once()
+
+    def test_the_end_of_a_background_task_is_no_queued_prompt(self):
+        """Claude sends its event when it takes the message into the turn."""
+        key = self.register(provider="claude", state="Ready", sid="sid")
+        for event in (dict(hook_event_name="UserPromptSubmit", prompt="Go"),
+                      dict(hook_event_name="UserPromptSubmit", prompt="<task-notification>\n<task-id>b1</task-id>")):
+            self.run_hook(key, "sid", **event)
+        self.assertEqual(self.activity(key)[0], "Working")
+        self.assertEqual(self.rows_of("SELECT * FROM manager_settings WHERE key=?", "claude_queued:" + key), [])
+        self.run_hook(key, "sid", hook_event_name="Interrupt", reason="stop")
+        self.assertEqual(self.activity(key)[0], "Ready")
 
     def rows_of(self, query, *values):
         with streams.database() as db:

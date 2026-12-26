@@ -28,6 +28,7 @@ import workstream_log as trace
 import activity_schema
 import activity_writes
 import beads
+import claude_queue
 import effects
 import event_log
 import workstream_links as links
@@ -1082,8 +1083,27 @@ def hook(key, sid, mode=""):
         print('{"judged":true}', flush=True)
 
 
+def about_queue(key, sid, event):
+    """Put on the event what decides whether a queued prompt still waits. Claude itself has no such fields."""
+    try:
+        event.pop("queue", None)
+        event.pop("notice", None)
+        name = event.get("hook_event_name")
+        if name == "UserPromptSubmit" and claude_queue.notice(event.get("prompt")):
+            event["notice"] = True
+        elif name == "Interrupt" and not event.get("agent_id") and event.get("session_id") == sid:
+            with database() as db:
+                note = claude_queue.note(manager_store.setting(db, "claude_queued:" + key))
+            queue = claude_queue.read(event.get("transcript_path"), note[0], activity_writes.log_start(key)[1]) if note else None
+            if queue:
+                event["queue"] = queue
+    except Exception as error:  # The gates judge the event all the same.
+        trace.record(f"queue not read type={type(error).__name__}")
+
+
 def _judged(key, sid, mode):
     event = json.load(sys.stdin)
+    about_queue(key, sid, event)
     # The read-only and Linear key gates hold in every session this process starts, including one after /clear.
     try:
         held = question_gate(key, event, mode == "question")
@@ -1119,6 +1139,8 @@ def _hook(key, sid, event, held):
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, interrupted)
     with database() as db:
+        if activity_writes.interrupted(event) and not event.get("agent_id"):
+            manager_store.forget_taken(db, key, event.get("queue"), activity_writes.log_start(key)[1])
         goes_on = activity_writes.queued(db, key, event)
         if goes_on and not activity_writes.stopped(event) and not event.get("agent_id"):
             manager_store.took_queued(db, key, activity_writes.log_start(key)[1])

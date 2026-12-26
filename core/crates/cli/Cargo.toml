@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
+memchr = "2"
 meridian-checkpoints = { path = "../checkpoints" }
 meridian-common = { path = "../common" }
 meridian-core = { path = "../core" }

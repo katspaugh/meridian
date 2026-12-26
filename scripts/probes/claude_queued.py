@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""When does a real Claude Code take a prompt that was queued in a running turn, and what says so: PostToolBatch, or its transcript?
+"""Does Meridian still read rightly in Claude Code's transcript whether a queued prompt was taken into the running turn?
 
-Usage: claude_queued.py [--claude PATH] [--times N] [--events] CASE...|all     (Haiku; each run is a session of its own, twelve at a time)
+The format of the transcript is not documented, and Sources/claude_queue.py and core/crates/cli/src/queue.rs build on it. Run this
+with `all` for each new version of the CLI. A WRONG READY is dangerous: Meridian would type into a running turn. "stays Working" is
+safe, but the terminal then says so until the next turn ends. By PostToolBatch, a documented event, it cannot be told: see its column.
+
+Usage: claude_queued.py [--claude PATH] [--times N] [--events] CASE...|all     (Haiku; each run is a session of its own, twelve at a time,
+       `all` in about a minute; exits with 1 when the transcript gave a wrong answer, or none of the runs was the case)
 
 The turn runs tools and then asks for a permission, which gets a No (or Esc, where the case says so). Claude goes on by itself after
 that only when the prompt still waited. That is what "taken" and "waited" mean here; no event and no transcript is asked for it.
@@ -18,6 +23,7 @@ that only when the prompt still waited. That is what "taken" and "waited" mean h
   two           one while the tool runs, and another just after the hook of PostToolBatch    back    the owner takes it back (Up)
   both          two while the tool runs    mixed    a prompt and /hello while the tool runs
   notice        while the tool runs, in which also a command in the background ends
+  back-both, back-mixed   the same as both and mixed, and the owner takes them back
   back-notice   the same as back, when the end of a command in the background waits too
   back-waits    and the No comes in the same batch, so that this end still waits
   idle-notice   the same as during, after a command in the background has ended while Claude was idle
@@ -32,26 +38,24 @@ import collections
 import concurrent.futures
 import datetime
 import json
+from pathlib import Path
 import shutil
+import subprocess
 import sys
 import time
 
 from claude_interrupts import Session
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Sources"))
+import claude_queue  # noqa: E402
 
 HOOK = """import json, os, sys, time
 at = time.time()
 event = dict(json.load(sys.stdin), at=at)
 name, temp = event["hook_event_name"], {temp!r}
 if name == "Interrupt":  # What the transcript says at this moment, when a hook of Meridian's would read it.
-    event["queue"] = []
-    for line in open(event["transcript_path"]):
-        if '"queue-operation"' in line:
-            try:
-                entry = json.loads(line)
-            except ValueError:  # It is being written.
-                entry = dict(type="queue-operation", operation="unknown")
-            if entry["type"] == "queue-operation":
-                event["queue"].append(entry)
+    event["copy"] = f"{{temp}}/transcript-{{at}}"
+    open(event["copy"], "wb").write(open(event["transcript_path"], "rb").read())
 open(f"{{temp}}/sent/{{at}}-{{os.getpid()}}", "w").write(json.dumps(event))
 if name == "PreToolUse" and "forbidden" in str(event["tool_input"]):
     print(json.dumps(dict(hookSpecificOutput=dict(hookEventName=name, permissionDecision="deny", permissionDecisionReason="Not allowed. Go on."))))
@@ -66,7 +70,7 @@ ONE = "Run with the Bash tool, in the foreground: sleep 5   " + THEN
 TWO = "In one message make two parallel calls of the Bash tool, both in the foreground: {} and {}   " + THEN
 CASES = {
     "before": "First write 200 words about a lighthouse. Then, in the same message, run with the Bash tool, in the foreground: sleep 2   " + THEN,
-    "early": ONE, "during": ONE, "idle-notice": ONE, "after": ONE, "hook": ONE, "slow-prompt": ONE, "hook-esc": ONE, "think-esc": ONE, "slash": ONE, "shell": ONE, "two": ONE, "back": ONE, "both": ONE, "mixed": ONE, "flight": ONE,
+    "early": ONE, "during": ONE, "idle-notice": ONE, "after": ONE, "hook": ONE, "slow-prompt": ONE, "hook-esc": ONE, "think-esc": ONE, "slash": ONE, "shell": ONE, "two": ONE, "back": ONE, "both": ONE, "mixed": ONE, "back-both": ONE, "back-mixed": ONE, "flight": ONE,
     "notice": "Run with the Bash tool and run_in_background true: sleep 3   Then at once run with the Bash tool, in the foreground: sleep 7   " + THEN,
     "parallel": TWO.format("sleep 5", "sleep 6"), "between": TWO.format("sleep 3", "sleep 8"),
     "back-notice": "Run with the Bash tool and run_in_background true: sleep 1   Then at once run with the Bash tool, in the foreground: sleep 7   " + THEN,
@@ -89,11 +93,6 @@ def stamp(entry):
     return datetime.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
 
 
-def notice(text):
-    """Whether it is Claude's own message that a task in the background has ended. Its event comes when Claude takes it."""
-    return str(text or "").startswith("<task-notification>")
-
-
 def noted(events, stop):
     """When each typed prompt came that found a turn running: Meridian has a note then."""
     found, running = [], False
@@ -101,7 +100,7 @@ def noted(events, stop):
         name = event["hook_event_name"]
         if event["at"] >= stop["at"] or event.get("agent_id"):
             continue
-        if name == "UserPromptSubmit" and not notice(event.get("prompt")):
+        if name == "UserPromptSubmit" and not claude_queue.notice(event.get("prompt")):
             found = [*found, event["at"]] if running else []
         running = name != "Stop" and (running or name == "UserPromptSubmit")
     return found
@@ -115,27 +114,14 @@ def by_batch(events, stop):
 
 
 def by_transcript(events, stop):
-    """The second rule. Of the events it uses only what Meridian could keep: the time of the first typed prompt that came in the turn
-    and how many did (the value of its note), and when the running tool began. Of the transcript, what the Interrupt's hook finds:
-    that many typed prompts have entered the queue since, all that entered has left it, and if the last left by `dequeue`, which
-    starts a turn, a tool has begun since: then it was not this Interrupt that let it go. All else counts as waiting."""
-    note = noted(events, stop)
-    tool = max((event["at"] for event in events if event["hook_event_name"] == "PreToolUse" and event["at"] < stop["at"] and not event.get("agent_id")), default=0)
-    if not note:
+    """What Meridian does, with the note and the tool that it would have, and the transcript as the Interrupt's hook found it."""
+    value = None
+    for at in noted(events, stop):
+        value = claude_queue.noted(value, at)
+    if value is None:
         return None
-    typed = notices = entered = 0
-    for last in stop["queue"]:
-        kind, own = last["operation"], notice(last.get("content"))
-        if kind == "enqueue":
-            typed, notices = typed + (not own), notices + own
-            entered += not own and stamp(last) >= note[0]
-        elif kind in ("remove", "dequeue"):
-            typed, notices = typed - (not own), notices - own
-        elif kind == "popAll":
-            typed = 0  # The owner takes back what they typed. A notice stays.  (`dequeue` does not say what it takes.)
-        else:
-            return False
-    return typed + notices == 0 and entered >= len(note) and (last["operation"] != "dequeue" or stamp(last) < tool)
+    tool = max((event["at"] for event in events if event["hook_event_name"] == "PreToolUse" and event["at"] < stop["at"] and not event.get("agent_id")), default=None)
+    return claude_queue.taken(value, claude_queue.read(stop["copy"], claude_queue.note(value)[0], stop["at"]), tool, stop["at"])
 
 
 def transcript(it):
@@ -146,7 +132,7 @@ def transcript(it):
             entry = json.loads(line)
             kind, more = entry.get("type"), entry.get("attachment") or {}
             if kind == "queue-operation":
-                said = f"queue-operation {entry.get('operation')}{' of a notice' if notice(entry.get('content')) else ''}"
+                said = f"queue-operation {entry.get('operation')}{' of a notice' if claude_queue.notice(entry.get('content')) else ''}"
             elif kind == "attachment" and more.get("type") == "queued_command":
                 said = "attachment queued_command"
             elif kind == "user" and isinstance(entry["message"]["content"], str):
@@ -163,7 +149,7 @@ def play(it, case):
     """Up to the refusal. Returns when it was."""
     if case == "idle-notice":
         it.ask("Run with the Bash tool and run_in_background true: sleep 3   Do not wait for it. Answer at once with exactly: First.")
-        it.need("UserPromptSubmit", 30, prompt=notice)
+        it.need("UserPromptSubmit", 30, prompt=claude_queue.notice)
         time.sleep(4)
     began = time.time()
     it.ask(CASES[case])
@@ -193,16 +179,16 @@ def play(it, case):
         it.key(PROMPT)
         time.sleep(0.05)
         send()
-    elif case in ("both", "mixed", "flight", "gap"):
+    elif case.endswith(("both", "mixed")) or case in ("flight", "gap"):
         time.sleep(0.5)
-        it.key("/hello" if case == "mixed" else PROMPT)
+        it.key("/hello" if case.endswith("mixed") else PROMPT)
         time.sleep(0.8)
         send()
-    elif case.startswith("back"):
+    if case.startswith("back"):
         time.sleep(1.5)
-        for key in ("\x1b[A", "\x15"):  # Up takes it back into the input, and Ctrl+U empties that.
+        for key in ("\x1b[A", *("\x15", "\x7f") * 3):  # Up takes it back into the input, and Ctrl+U empties a line of that.
             it.key(key)
-            time.sleep(0.3)
+            time.sleep(0.2)
     asks = lambda: [event for event in it.events() if event["hook_event_name"] == "PermissionRequest"]
     if case.endswith("esc") or case == "gap":
         it.need("PostToolBatch", 20)
@@ -270,14 +256,11 @@ def run(claude, case):
         rows = [(event["at"], event["hook_event_name"], " ".join(
             [str(event.get("tool_name", "")), *(f"agent" for _ in [0] if event.get("agent_id")), str(event.get("reason", "")), f"prompt {ids.index(event['prompt_id']) + 1}" if event.get("prompt_id") else "",
              str(event.get("tool_input", {}).get("command", ""))[:20], MARK if MARK in str(event.get("last_assistant_message")) else "",
-             "notice" if notice(event.get("prompt")) else ""])) for event in events]
+             "notice" if claude_queue.notice(event.get("prompt")) else ""])) for event in events]
         rows += [(at, "  transcript", said) for at, said in lines] + [(pressed, "** pressed", "Esc" if case.endswith("esc") or case == "gap" else "No")]
         out = [f"  {at - first:7.3f} {name:18} {' '.join(more.split())}" for at, name, more in sorted(rows)]
         for one in batches[:1] + stops[:1]:
             out.append(f"  the fields of {one['hook_event_name']}: {', '.join(sorted(one))}")
-        for kind in sorted({entry["operation"] for entry in stops[0]["queue"]} if stops else ()):
-            fields = {name for entry in stops[0]["queue"] if entry["operation"] == kind for name in entry}
-            out.append(f"  the fields of {kind} in the transcript: {', '.join(sorted(fields))}")
         return case, "; ".join(summary), "\n".join(out)
     finally:
         it.close()
@@ -291,7 +274,6 @@ if __name__ == "__main__":
     cases = [one for case in cases for one in (CASES if case == "all" else [case])]
     if not cases or not path or set(cases) - set(CASES):
         sys.exit(__doc__)
-    import subprocess
     print(subprocess.run([path, "--version"], capture_output=True, text=True).stdout.strip(), flush=True)
     counts = collections.Counter()
     with concurrent.futures.ThreadPoolExecutor(12) as pool:
@@ -302,3 +284,7 @@ if __name__ == "__main__":
     print()
     for (case, summary), number in counts.items():
         print(f"{number} x {case:12} {summary}")
+    wrong = [summary for _, summary in counts if "by the transcript: " in summary and ("WRONG" in summary.split("; ")[2] or "stays" in summary.split("; ")[2])]
+    missing = {case for case, _ in counts} - {case for case, summary in counts if summary != "not the case"}
+    print(f"FAIL: {len(wrong)} wrong by the transcript; never the case: {', '.join(sorted(missing)) or 'none'}" if wrong or missing else "PASS")
+    sys.exit(1 if wrong or missing else 0)

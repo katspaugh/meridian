@@ -759,7 +759,7 @@ fn claude_tool(
     let before = rows(w.change, key, None)?;
     let over = w.turns().over(key, event)?;
     if text(event, "hook_event_name") == Some("UserPromptSubmit") && subagent(event).is_none() {
-        w.turns().prompted(key, &before, over)?;
+        w.turns().prompted(key, event, &before, over)?;
     }
     if !over && !compacted(&before, event) {
         match text(event, "hook_event_name").unwrap_or_default() {

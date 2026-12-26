@@ -33,14 +33,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
-use meridian_core::owner::settles;
+use meridian_core::owner::{note, settles};
 use meridian_core::{log, server};
 use meridian_proto::{Decision, Line, Provider};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::gates::{self, Unknown, Verdict};
-use crate::{home, spool};
+use crate::{home, queue, spool};
 
 /// How long a hook waits for the core, all of its requests together. After the first silence it waits no more.
 const ANSWER_WAIT: Duration = Duration::from_secs(1);
@@ -199,8 +199,10 @@ impl Call {
                 self.python(Some(&name), None)
             };
         };
-        let (id, started) = (id(), Instant::now());
-        let line = line_of(key, session, event, decision);
+        let id = id();
+        let mut line = line_of(key, session, event, decision);
+        about_queue(&home, &mut line);
+        let started = Instant::now();
         let settled = settles(&line);
         let mut known = Known {
             message: message(&id, &line, false, refused),
@@ -430,9 +432,11 @@ fn line_of(
     mut event: Map<String, Value>,
     decision: Option<Decision>,
 ) -> Line {
+    let notice = queue::notice(event.get("prompt"));
     event.retain(|name, _| FIELDS.contains(&name.as_str()));
     let name = event.get("hook_event_name").and_then(Value::as_str);
     let source = event.get("source").and_then(Value::as_str);
+    let notice = notice && name == Some("UserPromptSubmit");
     let interrupt = name == Some("Interrupt");
     let start = name == Some("SessionStart") && source.is_some_and(|word| SOURCES.contains(&word));
     if !interrupt {
@@ -443,6 +447,9 @@ fn line_of(
     }
     if let Some(input) = event.get_mut("tool_input") {
         *input = told_input(input);
+    }
+    if notice {
+        event.insert("notice".into(), true.into());
     }
     Line {
         version: log::VERSION,
@@ -463,6 +470,23 @@ fn line_of(
         before: None,
         after: None,
         failed: None,
+    }
+}
+
+/// Put on an Interrupt what the transcript says about the prompts that are noted as queued: `streams.about_queue`.
+fn about_queue(home: &Path, line: &mut Line) {
+    let word = |name: &str| line.event.get(name).and_then(Value::as_str);
+    if word("hook_event_name") != Some("Interrupt")
+        || word("agent_id").is_some_and(|agent| !agent.is_empty())
+    {
+        return;
+    }
+    let found = home::queued(home, &line.terminal)
+        .and_then(|value| note(&value))
+        .zip(word("transcript_path"))
+        .and_then(|((since, _), path)| queue::read(Path::new(path), since, line.time));
+    if let Some(found) = found {
+        line.event["queue"] = found;
     }
 }
 

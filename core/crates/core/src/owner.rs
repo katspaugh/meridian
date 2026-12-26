@@ -710,6 +710,45 @@ fn remember(write: &Write, id: &str, whole: i64, result: Option<&Value>) -> Resu
     Ok(())
 }
 
+/// The time of the first prompt that is noted as queued, and how many are: `claude_queue.note`. None for an older version's
+/// note, which has no number.
+pub fn note(value: &str) -> Option<(f64, i64)> {
+    let (since, count) = value.split_once(' ')?;
+    let (since, count) = (since.parse::<f64>().ok()?, count.parse().ok()?);
+    (since.is_finite() && count > 0).then_some((since, count))
+}
+
+/// The note with a prompt more: `claude_queue.noted`.
+fn noted(value: Option<String>, at: f64) -> String {
+    let Some(value) = value else {
+        return format!("{at:?} 1");
+    };
+    match note(&value) {
+        Some((since, count)) => format!("{:?} {}", since.min(at), count + 1),
+        None => value,
+    }
+}
+
+/// Whether nothing waits after the Interrupt at `at`: `claude_queue.taken`, whose text says what each part is.
+fn taken(value: &str, queue: &Value, tool: Option<f64>, at: f64) -> bool {
+    let number = |name: &str| queue.get(name).and_then(Value::as_i64);
+    note(value).is_some_and(|(since, count)| {
+        // serde_json may read the last digit of a time as another one.
+        let same = |of: f64| (of - since).abs() < 1e-6;
+        queue.get("since").and_then(Value::as_f64).is_some_and(same)
+            && number("entered").is_some_and(|entered| entered >= count)
+            && number("waiting") == Some(0)
+            && match queue.get("left") {
+                Some(Value::Null) => true,
+                Some(Value::Number(left)) => left
+                    .as_f64()
+                    .zip(tool)
+                    .is_some_and(|(left, tool)| left < tool && tool <= at),
+                _ => false,
+            }
+    })
+}
+
 /// When the terminal's turn began, or was ended by the owner, and its state was last written.
 pub(crate) struct Turns<'a>(pub &'a Write<'a>);
 
@@ -747,13 +786,43 @@ impl Turns<'_> {
             .exists(params![key, began, made])?)
     }
 
-    /// Note whether the newest prompt came while a turn ran. Python has the same note. When a late one comes in a turn,
-    /// it or the newer one was queued.
-    pub fn prompted(&self, key: &str, before: &Rows, late: bool) -> Result<()> {
+    /// Note the prompts that came while a turn ran: since when and how many. Python has the same note. When a late one
+    /// comes in a turn, it or the newer one was queued. Claude's own message about a background task never is: its event
+    /// comes when Claude takes it.
+    pub fn prompted(&self, key: &str, event: &Value, before: &Rows, late: bool) -> Result<()> {
         if in_turn(before) {
-            let sql = "INSERT OR REPLACE INTO manager_settings VALUES ('claude_queued:'||?1,'1')";
-            self.0.run(sql, [key])?;
+            if event.get("notice").is_none() {
+                let value = noted(self.note(key)?, self.0.event.unwrap_or(self.0.now));
+                let sql =
+                    "INSERT OR REPLACE INTO manager_settings VALUES ('claude_queued:'||?1,?2)";
+                self.0.run(sql, [key, &value])?;
+            }
         } else if !late {
+            let sql = "DELETE FROM manager_settings WHERE key='claude_queued:'||?1";
+            self.0.run(sql, [key])?;
+        }
+        Ok(())
+    }
+
+    fn note(&self, key: &str) -> Result<Option<String>> {
+        let sql = "SELECT value FROM manager_settings WHERE key='claude_queued:'||?1";
+        let mut found = self.0.change.prepare_cached(sql)?;
+        Ok(found.query_row([key], |row| row.get(0)).optional()?)
+    }
+
+    /// Drop the note when the Interrupt says that Claude had taken the queued prompts: `manager_store.forget_taken`.
+    fn forget_taken(&self, key: &str, line: &Line) -> Result<()> {
+        let Some(queue) = line.event.get("queue") else {
+            return Ok(());
+        };
+        let sql =
+            "SELECT started FROM manager_tools WHERE terminal=?1 AND phrase NOT LIKE 'subagent: %'";
+        let mut tool = self.0.change.prepare_cached(sql)?;
+        let tool = tool.query_row([key], |row| row.get(0)).optional()?;
+        if self
+            .note(key)?
+            .is_some_and(|note| taken(&note, queue, tool, line.time))
+        {
             let sql = "DELETE FROM manager_settings WHERE key='claude_queued:'||?1";
             self.0.run(sql, [key])?;
         }
@@ -799,6 +868,9 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
     let turns = Turns(write);
     let about = compare::subagent(line);
     let before = rows(write.change, &line.terminal, about.as_ref())?;
+    if about.is_none() && line.provider == Provider::Claude && interrupted(&line.event) {
+        turns.forget_taken(&line.terminal, line)?;
+    }
     let goes_on = about.is_none()
         && line.provider == Provider::Claude
         && !stopped(&line.event)
@@ -886,7 +958,7 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
     let current = (after.activity.as_ref()).is_some_and(|row| row.session == line.session);
     if name == "UserPromptSubmit" && current && about.is_none() && line.provider == Provider::Claude
     {
-        turns.prompted(key, &before, late)?;
+        turns.prompted(key, &line.event, &before, late)?;
     }
     if !late && current && about.is_none() && line.provider != Provider::Meridian {
         let starts = name == "UserPromptSubmit"

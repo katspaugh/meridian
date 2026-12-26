@@ -5,6 +5,7 @@ tables are Python's, and its lines are compared with those of the core. The prog
 """
 import concurrent.futures
 import contextlib
+import datetime
 import json
 import os
 from pathlib import Path
@@ -164,6 +165,58 @@ class LogTests(LogCase):
                         self.assertEqual(world.waiting(), 0)
                     self.assertNotIn("private", "".join(
                         path.read_text() for path in (world.home / "events").iterdir()).replace("/private/var", ""))
+
+    def test_an_interrupt_says_whether_a_queued_prompt_was_taken(self):
+        """The hook reads it in Claude's transcript, and only numbers and times go on from there."""
+        def played(world, run):
+            states, path = [], world.home / "transcript.jsonl"
+            path.touch()
+
+            def queue(operation):
+                at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                with path.open("a") as file:
+                    file.write(json.dumps(dict(type="queue-operation", operation=operation, timestamp=at, content="private")) + "\n")
+            run(named("Stop", last_assistant_message="Done."), "t-1")  # The terminal said Working.
+            for taken in (True, False):
+                for reason in ("stop", "permission_denied"):
+                    for event in (named("UserPromptSubmit", prompt="private"), bash("make"), named("UserPromptSubmit", prompt="private"),
+                                  named("UserPromptSubmit", prompt="<task-notification>private")):
+                        run(event, "t-1")
+                    queue("enqueue")
+                    if taken:
+                        queue("remove")
+                    run(call("Bash", {}, "PostToolUse"), "t-1")
+                    run(bash("make"), "t-1")
+                    run(named("Interrupt", reason=reason, transcript_path=str(path), queue="private", notice="private"), "t-1")
+                    world.until(lambda: any(line["event"].get("reason") == reason for line in world.lines()[1 + len(states) * 8:]))
+                    states.append(world.rows("SELECT state FROM activity WHERE id='t-1'")[0][0])
+                    run(named("Stop", last_assistant_message="Done."), "t-1")
+                    if not taken:
+                        queue("dequeue")
+            return states
+
+        def one(world, ready, run):
+            core = ready(world)
+            states = played(world, run(world))
+            if core:
+                core.communicate(timeout=30)
+            return states, world.logged(33), "".join(path.read_text() for path in (world.home / "events").iterdir())
+        program, python = (lambda world: world.run_program), (lambda world: world.run_python)
+        ways = {"Python": (lambda _: None, python), "the hook program while Python owns the tables": (lambda _: None, program),
+                "the hook program and a core": (lambda world: world.serve(), program),
+                "sessions from before the core": (lambda world: world.serve(), python),
+                "no core runs": (lambda world: world.owned(), program)}
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            runs = {name: pool.submit(one, self.world(name), *way) for name, way in ways.items()}
+            for name, run in runs.items():
+                with self.subTest(name):
+                    states, lines, text = run.result()
+                    self.assertEqual(states, ["Ready", "Ready", "Working", "Working"])
+                    found = [line["event"].get("queue") for line in lines if line["event"]["hook_event_name"] == "Interrupt"]
+                    self.assertEqual([(queue["waiting"], queue["entered"], queue["left"]) for queue in found], [(0, 1, None)] * 2 + [(1, 1, None)] * 2)
+                    self.assertEqual([line["event"].get("notice") for line in lines if line["event"]["hook_event_name"] == "UserPromptSubmit"],
+                                     [None, None, True] * 4)
+                    self.assertNotIn("private", text.replace("/private/var", ""))
 
     # Events that never come through `meridian hook`.
 

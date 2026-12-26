@@ -2,10 +2,10 @@
 """The owner refuses a permission in a terminal of a copied app, with the real Claude Code, while another prompt is queued. Does
 the terminal say that Claude goes on, and does Meridian keep its own message out of that turn?
 
-Usage: env -u MERIDIAN_HOME refused_live.py BUILD_APP [core|python new|old work|quick]
-       (BUILD_APP: build.sh's Meridian.app; without more six sessions at once: work for both owners with both commands, quick
-       for the core with the new one and for Python with the old; new: the hooks run `meridian hook`, old: `streams.py hook`;
-       work: cases 1, 2 and 5, quick: 3 and 4; Haiku, a little over a minute)
+Usage: env -u MERIDIAN_HOME refused_live.py BUILD_APP [core|python new|old work|quick|taken]
+       (BUILD_APP: build.sh's Meridian.app; without more ten sessions at once: work and taken for both owners with both commands,
+       quick for the core with the new one and for Python with the old; new: the hooks run `meridian hook`, old: `streams.py hook`;
+       work: cases 1, 2 and 5, quick: 3 and 4, taken: 6 to 9; Haiku, a little over a minute)
 
 Each session has a copy of the app, a HOME and a data folder of its own, as compact_live.py makes them, and its own core or
 the file that keeps the tables Python's. The app itself is not started, and nothing of the installed one is touched.
@@ -16,6 +16,10 @@ the file that keeps the tables Python's. The app itself is not started, and noth
 2. The same with Esc in the permission prompt.   3. The queued prompt is answered at once, about half a second after the No: Review,
    and it stays so.   4. The queued prompt asks for a permission too, and gets a No again: Ready, because Claude took all that was
    queued at the first one.   5. No with nothing queued: Ready, and it stays so.
+6. A prompt comes while a command runs, Claude takes it into the turn when that has ended, and its next command gets a No: Ready, and
+   it stays so. A message of the parent is then typed at once, and Claude answers it.   7. The same with Esc in the next command,
+   while it runs.   8. The No in a turn with nothing queued, right after: Ready.   9. As 6, while a command in the background ends in
+   the same turn.
 Claude sometimes leaves out the text that gives the time to queue a prompt, or the call. Then it is not the case, and that
 session starts anew, at most twice. The output says so.
 In the end the event log must have the line of each Interrupt, with the state that the terminal showed.
@@ -39,6 +43,9 @@ from switch_app import wait
 
 FIRST = "Use no tools yet: first write 70 words about a lighthouse. Then run with the Bash tool: touch {}   Then answer Done."
 QUEUED = "Run exactly this shell command once, with the Bash tool, in the foreground: ./wait.sh 3   Then answer with exactly: Queued."
+SLOW = "Use the Bash tool in the foreground, one command in each message: first ./wait.sh 5   then {}   Then answer with exactly: Done."
+BESIDE = "Run with the Bash tool and run_in_background true: ./wait.sh 2   " + SLOW
+ALSO = "When you are done, also say the word Taken."
 QUICK, AGAIN = "Answer with exactly: Quick.", "Run exactly this shell command once, with the Bash tool: touch again.txt   Then answer with exactly: Done."
 MESSAGE = "A message from the parent. Answer it with exactly: Got it."
 WORKING, ENDED = "Claude is working on your request.", ("Ready", "Turn interrupted.", None, None)
@@ -197,7 +204,47 @@ def main(build, owner, command, cases):
                 wait(lambda: rows.now[1] == "Review" and "Got it" in rows.now[2], 5)
             time.sleep(1)
 
-        if cases == "quick":
+        if cases == "taken":
+            for number, first, then in ((6, SLOW, "touch six.txt"), (7, SLOW, "./wait.sh 25"), (9, BESIDE, "touch nine.txt")):
+                how = "Esc in a running command" if number == 7 else "No in a permission prompt"
+                print(f"\n{number}. {how}, after Claude has taken the queued prompt" + (", and a command in the background has ended" if number == 9 else ""))
+                began = time.time()
+                terminal.ask(first.format(then))
+                need(wait(lambda: [event for _, event in sent(began, "PreToolUse") if "wait.sh 5" in str(event["tool_input"])], 30), "a command runs")
+                terminal.ask(ALSO)
+                wait(lambda: [event for _, event in sent(began, "PreToolUse", "Stop") if then in str(event.get("tool_input")) or event["hook_event_name"] == "Stop"], 40)
+                time.sleep(2)
+                found = [event["hook_event_name"] for _, event in sent(began, "UserPromptSubmit", "PermissionRequest", "Stop")]
+                order = ["UserPromptSubmit"] * (3 if number == 9 else 2) + ["PermissionRequest"] * (number != 7)
+                if found != order:
+                    show(began)
+                    raise NotTheCase(found)
+                said(rows.now[1] == ("Working" if number == 7 else "Needs you"), f"the second prompt came in the turn, and the terminal says {rows.now[1]}")
+                if number == 7:
+                    pressed = refuse("Esc")
+                else:
+                    pressed = refuse("No")
+                wait(lambda: rows.now[1:] == ENDED, 5)
+                said(rows.now[1:] == ENDED, f"{time.time() - pressed:.1f} s after it the terminal is {rows.shown()}")
+                time.sleep(5)
+                show(began)
+                said(rows.now[1:] == ENDED and sent(pressed)[-1][1]["hook_event_name"] == "Interrupt", f"5 s later Claude has sent nothing more, and it is {rows.now[1]}")
+                if number == 6:
+                    answer = bridge("tell", "parent", key, MESSAGE)
+                    print(f"  {clock(time.time())} streams.py tell parent {key} …: {answer}")
+                    bridge("substream-tick")
+                    said(wait(lambda: answered(pressed, "Got it"), 30), "Meridian types the parent's message, and Claude answers")
+                    wait(lambda: rows.now[1] == "Review", 5)
+                if number == 7:
+                    print("\n8. No in the next turn, with nothing queued")
+                    began = time.time()
+                    terminal.ask(AGAIN)
+                    asked(began, ["UserPromptSubmit", "PermissionRequest"])
+                    pressed = refuse("No")
+                    wait(lambda: rows.now[1] != "Needs you", 5)
+                    said(rows.now[1:] == ENDED, f"{time.time() - pressed:.1f} s after No the terminal is {rows.shown()}")
+                    time.sleep(1)
+        elif cases == "quick":
             print("\n3. No, with a prompt queued that is answered at once")
             began, pressed = refused("No", "quick.txt", QUICK)
             need(wait(lambda: answered(pressed, "Quick"), 20), "Claude answers the queued prompt")
@@ -236,7 +283,13 @@ def main(build, owner, command, cases):
         told = [line for line in log if line["event"].get("hook_event_name") == "Interrupt"]
         found = [(line["event"]["reason"], line["before"]["activity"][1], line["after"]["activity"][1], "skipped" in line) for line in told]
         print()
-        said(found == [("permission_denied", "Needs you", state, False) for state in ("Working", "Working", "Ready")], f"the event log has the line of each Interrupt: {found}")
+        want = ([("permission_denied", "Needs you", "Ready", False), ("stop", "Working", "Ready", False)] + [("permission_denied", "Needs you", "Ready", False)] * 2
+                if cases == "taken" else [("permission_denied", "Needs you", state, False) for state in ("Working", "Working", "Ready")])
+        said(found == want, f"the event log has the line of each Interrupt: {found}")
+        if cases == "taken":
+            told = [line["event"].get("queue") for line in told]
+            said([queue and (queue["waiting"], queue["left"]) for queue in told] == [(0, None), (0, None), None, (0, None)], f"and what the hooks read in the transcript: {told}")
+            said(ALSO not in json.dumps(log), "the log has no text of a prompt")
         said(not [line for line in log if "failed" in line], "no line says that a hook failed")
     except NotTheCase as error:
         print(f"Not the case, Claude did not do as it was told: {error}")
@@ -272,14 +325,14 @@ def main(build, owner, command, cases):
 
 
 def every(build):
-    """The six sessions at once, each a process of its own, and their output one after another."""
+    """All the sessions at once, each a process of its own, and their output one after another."""
     top = Path(__file__).resolve().parents[2]
     head, dirty = (subprocess.run(["git", *what], cwd=top, capture_output=True, text=True).stdout.strip()
                    for what in (("rev-parse", "HEAD"), ("status", "--porcelain", "Sources", "core")))
     unlike = [path.name for path in (Path(build) / "Contents/Resources").glob("*.py") if path.read_bytes() != (top / "Sources" / path.name).read_bytes()]
     print(f"checkout {head}{' with changes in Sources or core' if dirty else ''}; modules of the build unlike it: {', '.join(unlike) or 'none'}; "
           + subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip(), flush=True)
-    left, good = [(owner, command, "work") for owner in ("core", "python") for command in ("new", "old")] + [("core", "new", "quick"), ("python", "old", "quick")], True
+    left, good = [(owner, command, cases) for cases in ("work", "taken") for owner in ("core", "python") for command in ("new", "old")] + [("core", "new", "quick"), ("python", "old", "quick")], True
     for _ in range(3):
         runs = [(one, subprocess.Popen([sys.executable, __file__, build, *one], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for one in left]
         left = []
@@ -298,6 +351,6 @@ if __name__ == "__main__":
         sys.exit("REFUSED: MERIDIAN_HOME is the installed app's data folder. Run it with `env -u MERIDIAN_HOME`.")
     if len(sys.argv) == 2:
         sys.exit(every(sys.argv[1]))
-    if len(sys.argv) != 5 or sys.argv[2] not in ("core", "python") or sys.argv[3] not in ("new", "old") or sys.argv[4] not in ("work", "quick"):
+    if len(sys.argv) != 5 or sys.argv[2] not in ("core", "python") or sys.argv[3] not in ("new", "old") or sys.argv[4] not in ("work", "quick", "taken"):
         sys.exit(__doc__)
     sys.exit(main(*sys.argv[1:]))
