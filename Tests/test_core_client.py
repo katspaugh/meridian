@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -78,8 +79,8 @@ class CommandTests(unittest.TestCase):
         def stop():
             core.stdin.close()
             core.wait()
-        self.stop = stop
-        self.addCleanup(lambda: core.poll() is None and stop())
+        self.stop = lambda: core.poll() is None and stop()
+        self.addCleanup(self.stop)
         end = time.monotonic() + 20
         while not activity_writes.core_owns(self.db) or not (self.root / "core.sock").exists():
             self.assertLess(time.monotonic(), end)
@@ -140,6 +141,77 @@ class CommandTests(unittest.TestCase):
             return True
         self.assertTrue(core_client.spool(self.root, request, switch))
         self.assertEqual([path.name for path in folder.iterdir()], ["1-2-3.taken.json"])
+
+    def test_what_the_core_takes_while_it_is_given_back_is_only_the_cores(self):
+        """On macOS a file can be removed under its old name while the core renames it, and both succeed
+        (scripts/probes/spool_take_back.py). Path.unlink does so here every time."""
+        folder = self.root / "spool"
+        left, taken = folder / "1-2-3.json", folder / "1-2-3.taken.json"
+        unlink = Path.unlink
+
+        def beside_the_core(path, missing_ok=False):
+            if path == left:
+                left.rename(taken)
+            else:
+                unlink(path, missing_ok=missing_ok)
+        owned = iter((True, False))
+        with patch.object(Path, "unlink", beside_the_core):
+            kept = core_client.spool(self.root, dict(id="1-2-3"), lambda: next(owned))
+        self.assertEqual(kept, taken.exists(), "Python and the core both have the command, or neither.")
+        self.assertEqual(list(folder.glob("*.partial")), [])
+
+    @contextlib.contextmanager
+    def third_look(self, then):
+        """Nobody answers, and `then` comes before the third look at the owner: the one that follows the file."""
+        self.stop()
+        looks, owns = [], activity_writes.core_owns
+
+        def look(db):
+            looks.append(None)
+            if len(looks) == 3:
+                then()
+            return owns(db)
+        with patch.object(core_client, "program", return_value=self.root / "missing"), \
+                patch.object(activity_writes, "WAIT", 0.2), patch.object(activity_writes, "core_owns", look):
+            yield
+        self.assertGreaterEqual(len(looks), 3)
+
+    def unreadable(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    def to_python(self):
+        with self.db:
+            self.db.execute("UPDATE activity_owner SET owner='python'")
+
+    def test_a_command_is_the_cores_when_the_owner_cannot_be_read_after_it_was_left(self):
+        with self.third_look(self.unreadable):
+            activity_writes.close_terminal(self.db, "t")
+        left, = (self.root / "spool").iterdir()
+        self.assertEqual((left.suffix, left.stat().st_mode & 0o777), (".json", 0o600))
+        self.assertEqual(self.closed(), 0)
+        self.serve()
+        end = time.monotonic() + 20
+        while not self.closed() and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual((self.closed(), self.ids()), (1, 1))
+
+    def test_python_applies_a_command_that_it_took_back(self):
+        with self.third_look(self.to_python):
+            self.assertTrue(activity_writes.close_terminal(self.db, "t"))
+        self.assertEqual((self.closed(), self.ids()), (1, 0))
+        self.assertEqual(list((self.root / "spool").iterdir()), [])
+
+    def test_the_line_of_an_event_is_the_cores_or_pythons(self):
+        for then, cores in ((self.unreadable, True), (self.to_python, False)):
+            with self.subTest(cores=cores), self.third_look(then):
+                self.assertEqual(activity_writes.log_began(self.root, "1-2", {}, {}), cores)
+                self.assertEqual(len(list((self.root / "spool").iterdir())), cores)
+                (self.root / "spool/1-2.json").unlink(missing_ok=True)
+
+    def test_nothing_is_left_when_the_owner_cannot_be_read_before(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            core_client.spool(self.root, dict(id="1-2-3"), Mock(side_effect=sqlite3.OperationalError("database is locked")))
+        self.assertEqual(list((self.root / "spool").glob("*")), [])
 
     def test_nobody_waits_for_a_lock_of_the_spool(self):
         (self.root / "spool").mkdir(exist_ok=True)
