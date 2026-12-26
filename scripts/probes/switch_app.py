@@ -12,13 +12,15 @@ Claude asks for something. The prompt and the reading are the events that Python
 
 After each of them the terminal's row must be the event's before the next one is sent. Every subagent has a row of its
 own, so a lost event leaves a row out or unfinished, and one applied again would let a finished subagent work. At the end
-nothing may have changed the rows any more. The steps, each with the hooks running:
+nothing may have changed the rows any more, and the event log must have one line for every hook, whoever wrote it. The
+steps, each with the hooks running:
 
 1. the app starts and the core takes the tables over;   2. the button: Python;   3. the button: the core;
 4. the core is killed and the button gives the tables to Python, without a running core;   5. the button: the core;
 6. the app quits while the core owns the tables, and hooks go on without one;   7. the app starts again;
 8. the button: Python, and the app quits.
 """
+import collections
 import contextlib
 import json
 import os
@@ -49,14 +51,21 @@ def wait(condition, seconds):
     return bool(condition())
 
 
+def mark(event):
+    """What tells an event of the probe from the terminal's others of that name, as far as the log keeps it."""
+    return event.get("agent_id") or event.get("message") or Path((event.get("tool_input") or {}).get("file_path", "")).name
+
+
 class Agent(threading.Thread):
     """A terminal whose hooks run one after the other."""
     def __init__(self, number, program, env, stop, path):
         super().__init__()
         self.key, self.program, self.env, self.stop, self.path = f"probe-{number}", program, env, stop, path
         self.finished, self.last, self.times, self.errors, self.missing, self.waited = [], None, [], [], [], 0
+        self.sent = collections.Counter()
 
     def hook(self, name, **event):
+        self.sent[self.key, name, mark(event)] += 1
         started = time.monotonic()
         done = subprocess.run([*self.program, "hook", self.key, "s"], env=self.env, capture_output=True, text=True,
                               input=json.dumps(dict(event, hook_event_name=name, session_id="s")))
@@ -201,7 +210,14 @@ def main(build):
               f"{sum(agent.waited for agent in agents)} events had to wait for their row, {len(missing)} never had it", *missing[:3])
         print(f"{wrong} terminals with another state than their last event; {len(spooled)} events left in the spool; "
               f"{len(errors)} hooks ended with an error; load {os.getloadavg()[0]:.0f}", *errors[:3])
-        good = good and not (lost or again or wrong or missing or spooled or errors)
+        sent = sum((agent.sent for agent in agents), collections.Counter())
+        lines = [json.loads(line) for path in (home / "events").glob("*.jsonl") for line in path.open()]
+        logged = collections.Counter((line["terminal"], line["event"].get("hook_event_name"), mark(line["event"]))
+                                     for line in lines if line["provider"] == "claude")
+        failed = sum("failed" in line for line in lines)
+        print(f"{sum(sent.values())} events sent: {sum((sent - logged).values())} without their line in the event log, "
+              f"{sum((logged - sent).values())} lines too many, {failed} that say a hook failed", *list((sent - logged) + (logged - sent))[:3])
+        good = good and not (lost or again or wrong or missing or spooled or errors or failed) and sent == logged
         print("PASS" if good else "FAIL")
         return 0 if good else 1
     finally:
