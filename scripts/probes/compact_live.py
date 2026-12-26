@@ -18,7 +18,8 @@ calls all the time. A second hook beside Meridian's keeps what Claude sends.
    the events of the next have no line, as before this change.
 
 Every event that Claude sends must have one line in the event log; one that has none is printed. While the
-tables are Python's, the SubagentStop of a side agent of Claude's own sometimes has none, before this change (0306f3f) too.
+tables are Python's, the SubagentStop of a side agent of Claude's own sometimes has none, before this change (0306f3f) too: Claude stops that
+hook with SIGTERM after about 0.2 s.
 Exits with 1 when anything is not as it should be.
 """
 import collections
@@ -85,8 +86,11 @@ def main(build, owner="core", command="new"):
                 f"Line {line} of part {n}: the keeper of light {line * 7919 % 9973} counted {line * 104729 % 99991} ships.\n" for line in range(330 if n == 1 else 10)))
         resources, program = copy / "Contents/Resources", copy / "Contents/Helpers/meridian"
         if command == "old":
-            program = Path(shutil.copy2(program, temp / "meridian"))  # Only for the core: `settings` takes the bridge itself then.
-            (copy / "Contents/Helpers/meridian").chmod(0o644)
+            # The command of sessions from before the core. All else that the bridge asks of the program goes to it.
+            program = Path(shutil.move(program, temp / "meridian"))
+            helper = copy / "Contents/Helpers/meridian"
+            helper.write_text(f"""#!/bin/sh\n[ "$1" = hook ] && exec /usr/bin/python3 {resources}/streams.py "$@"\nexec {program} "$@"\n""")
+            helper.chmod(0o755)
         top = Path(__file__).resolve().parents[2]
         head, dirty = (subprocess.run(["git", *what], cwd=top, capture_output=True, text=True).stdout.strip()
                        for what in (("rev-parse", "HEAD"), ("status", "--porcelain")))
