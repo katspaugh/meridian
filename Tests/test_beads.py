@@ -14,10 +14,12 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 import beads
+import core_binary
 import linear_workstreams
 import substreams
 import workflow_data
@@ -25,6 +27,10 @@ import workflow_data
 HELPERS = Path("/Applications/Meridian.app/Contents/Helpers")
 BD = str(HELPERS / "bd") if (HELPERS / "bd").exists() else shutil.which("bd")
 LISTING = ("list", "--all", "--limit", "0", "--json")
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def lay_out(root):

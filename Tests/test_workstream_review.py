@@ -11,10 +11,15 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_binary
 import test_workstream_terminals as fixture
 import workstream_review as review
 
 bridge = fixture.streams
+
+
+def setUpModule():
+    core_binary.build()
 
 
 class ReviewerTests(unittest.TestCase):

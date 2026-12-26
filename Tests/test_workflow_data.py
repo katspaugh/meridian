@@ -11,18 +11,26 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
+import core_binary
 import workflow_data
 
 URL = "https://github.com/example/project/pull/12"
 OTHER = "https://github.com/example/project/pull/13"
 
 
+def setUpModule():
+    core_binary.build()
+
+
 class MergeTests(unittest.TestCase):
     def setUp(self):
-        self.db = sqlite3.connect(":memory:")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = sqlite3.connect(Path(temp.name) / "activity.sqlite")
         self.addCleanup(self.db.close)
         workflow_data.initialize(self.db)
         workflow_data.initialize(self.db)

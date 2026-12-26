@@ -1567,7 +1567,7 @@ def streams(*, created=None, own=None):
                  "waitingOn": (issue.get("metadata") or {}).get("waiting_on"),
                  "prerequisitesClosed": prerequisites_closed.get(issue["id"], [])}
             )
-    rows = []
+    rows, pipelines = [], []
     for issue in issues:
         if issue.get("parent") or not (issue.get("metadata") or {}).get("folder"):
             continue
@@ -1596,11 +1596,11 @@ def streams(*, created=None, own=None):
         state, detail = representative['state'], representative['detail']
         meta = issue["metadata"]
         stream_agents = [a for t in entries for a in t['agents']]
-        pipeline_view, documents = tracker.guarded(
-            db, (None, []), tracker.snapshot, db, key, meta.get("worktreeRoot") or meta["folder"],
-            created=tracker.timestamp(issue.get("created_at") or ""), own_worktree=bool(meta.get("worktreeRoot")),
+        pipelines.append(dict(
+            stream=key, root=meta.get("worktreeRoot") or meta["folder"],
+            created=issue.get("created_at") or "", own_worktree=bool(meta.get("worktreeRoot")),
             closed=issue["status"] == "closed", waiting=state in (State.NEEDS_YOU, State.REVIEW),
-            active_agents=sum(1 for a in stream_agents if a.get("state") in (State.WORKING, State.NEEDS_YOU)), now=time.time())
+            active_agents=sum(1 for a in stream_agents if a.get("state") in (State.WORKING, State.NEEDS_YOU))))
         # Delivered findings are the agent's work now, and no later review will replace this one.
         if reviews[key] and not reviews[key][0]["delivered"] and state not in (State.NEEDS_YOU, State.WORKING):
             latest = reviews[key][0]["status"]
@@ -1617,12 +1617,15 @@ def streams(*, created=None, own=None):
                          repository=issue["metadata"].get("repository"), sourceFolder=issue["metadata"].get("sourceFolder"), worktreeBranch=issue["metadata"].get("worktreeBranch"),
                          primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
                          reference=issue.get("external_ref") or "", state=state, detail=detail, live=any(t['live'] for t in entries), tasks=children.get(key, []), links=artifacts.get(key, []),
-                         reviewHistory=reviews[key], agents=stream_agents, terminals=entries, pipeline=pipeline_view, documents=documents,
+                         reviewHistory=reviews[key], agents=stream_agents, terminals=entries, pipeline=None, documents=[],
                          kind=issue["metadata"].get("kind") or "build", fromQuestion=issue["metadata"].get("fromQuestion"),
                          builtAs=issue["metadata"].get("builtAs"),
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),
                          parentStream=meta.get("parentStream"), epicBranch=meta.get("epicBranch"),
                          queuedUpdates=0, unfinished=unfinished.get(key, []), codeGraph=code_graph.cached_status(ROOT, meta)))
+    # One call for all of them.
+    for row, found in zip(rows, tracker.guarded(db, [], tracker.snapshots, db, pipelines, time.time())):
+        row["pipeline"], row["documents"] = found
     substreams.annotate(db, rows)
     return rows
 

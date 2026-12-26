@@ -5,6 +5,8 @@ from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_binary
 import pipeline
 from pipeline import MIN
 
@@ -17,6 +19,10 @@ PLAN = '\n'.join([
     '### Task 2: Parse **plan** headings',
     '## Task 3 — Ledger watcher',
 ])
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def planned():

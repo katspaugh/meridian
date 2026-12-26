@@ -9,10 +9,10 @@ use meridian_common::{Error, Result, database};
 use serde_json::{Value, json};
 
 mod matching;
-mod paths;
+pub mod paths;
 mod re;
 mod rule;
-mod unicode;
+pub mod unicode;
 mod uses;
 
 use rule::{Phase, Rule};

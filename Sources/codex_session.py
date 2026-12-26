@@ -126,6 +126,7 @@ def observe_prompts(db, key, path, cache):
             if offset <= os.fstat(rollout.fileno()).st_size:
                 rollout.seek(offset)
             offset = rollout.tell()
+            events = []
             for line in rollout:
                 if not line.endswith(b"\n"):
                     break
@@ -138,10 +139,10 @@ def observe_prompts(db, key, path, cache):
                     continue
                 if not isinstance(record, dict) or record.get("type") != "event_msg":
                     continue
-                stamp = tracker.timestamp(record.get("timestamp"))
+                events.append((record.get("timestamp"), record.get("payload") or {}))
+            for stamp, (_, event) in zip(tracker.timestamps([text for text, _ in events]), events):
                 if stamp < cache["started"]:
                     continue
-                event = record.get("payload") or {}
                 if event.get("type") == "user_message":
                     prompt = event.get("message", "")
                 elif event.get("type") == "item_completed" and (event.get("item") or {}).get("type") == "UserMessage":
@@ -150,8 +151,8 @@ def observe_prompts(db, key, path, cache):
                     continue
                 manager_store.record_user_prompt_time(db, key, prompt, now=stamp)
             cache[("offset", path)] = offset
-    except OSError:
-        return
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return  # The next look reads the same lines again.
 
 
 def observe(client, db, key, previous, cache, capture_handoff=None, turn_started=None, *, bridge):

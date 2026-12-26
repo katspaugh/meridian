@@ -154,6 +154,7 @@ def successes(db, viewer, exclude, limit, now=None):
     statuses = {}
     for review, status in db.execute("SELECT review,status FROM workstream_reviewers ORDER BY rowid"):
         statuses.setdefault(review, []).append(status)
+    results = dict(zip(statuses, workflow_scores.round_results(list(statuses.values()))))
     early = {}  # Each merged stream's first SUCCESS_ROUNDS complete rounds.
     for review, stream, owner, created in db.execute(
             "SELECT id,stream,owner,created FROM workstream_reviews ORDER BY created,id"):
@@ -161,7 +162,7 @@ def successes(db, viewer, exclude, limit, now=None):
         if rounds is None or len(rounds) == SUCCESS_ROUNDS:
             continue
         # A round still under review, with a failed reviewer or with no reviewers is not complete.
-        result = workflow_scores.round_result(statuses.get(review, []))
+        result = results.get(review, "incomplete")
         if result != "incomplete":
             rounds.append((result, created, review, owner))
     cutoff = (time.time() if now is None else now) - SUCCESS_WINDOW

@@ -48,12 +48,13 @@ def diagnose(path):
         rounds = {}
         packets = []
         packet_of = {}
+        results = dict(zip(statuses, workflow_scores.round_results(list(statuses.values()))))
         for review, stream, packet in db.execute("SELECT id,stream,packet FROM workstream_reviews ORDER BY created,id"):
             found = statuses.get(review, [])
             rounds.setdefault(stream, []).append(found)
             packets.append(packet)
             packet_of[review] = packet
-            result = workflow_scores.round_result(found)
+            result = results.get(review, "incomplete")
             if result != "incomplete":
                 complete.setdefault(stream, []).append((result, review))
         assessed = {review for review, in db.execute("SELECT review FROM retro_assessed")}
