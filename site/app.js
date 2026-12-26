@@ -155,11 +155,11 @@
     implement: {
       kicker: 'WORK · ISOLATED WORKTREES',
       title: 'Implement',
-      desc: 'Coding agents run inside embedded Ghostty terminals backed by dtach sockets and shared Beads subtasks. Large tasks can fan out into up to four parallel sub-workstreams.',
+      desc: 'Coding agents run inside embedded Ghostty terminals held by a Rust session host, with shared Beads subtasks. Large tasks can fan out into up to four parallel sub-workstreams.',
       metrics: [
         ['Handoffs (example 30d)', '18'],
         ['Claude / Codex (example)', '11 · 7'],
-        ['Quit resilience', 'dtach'],
+        ['Quit resilience', 'Session host'],
         ['Task persistence', 'Beads'],
       ],
       note: 'Agents read Always-on standing rules at session start and with each prompt; agents with hooks receive file/command rules right after a matching tool call and get handoff rules returned once so review starts from the next handoff (Codex and both reviewers read every rule upfront with its scope noted).',
