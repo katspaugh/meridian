@@ -282,19 +282,31 @@ fn a_refused_permission_ends_the_turn() {
     event(&mut core, "9", &notice(9.0));
     event(&mut core, "10", &interrupt(7.0, "permission_denied"));
     assert_eq!(state(&db), needs);
+}
 
-    // Whoever owns the tables next knows a refusal of before the switch.
-    event(&mut core, "11", &interrupt(12.0, "permission_denied"));
-    let noted = "SELECT value FROM manager_settings WHERE key='claude_refused:t-1'";
-    let at = all(&db, noted)[0][0].as_str().unwrap().parse::<f64>();
-    assert_eq!(at, Ok(START + 12.0));
-    let at = [(START + 20.0).to_string()];
-    let pythons = "UPDATE manager_settings SET value=?1 WHERE key='claude_refused:t-1'";
-    db.execute(pythons, at).unwrap();
-    event(&mut core, "12", &notice(19.0));
-    assert_eq!(state(&db), ended);
-    event(&mut core, "13", &notice(21.0));
-    assert_eq!(state(&db), needs);
+/// `turns.jsonl` holds what `scripts/probes/core_cases.py` got from Python for hooks that came in another order than they
+/// began.
+#[test]
+fn hooks_out_of_order_leave_pythons_rows() {
+    for turn in include_str!("turns.jsonl").lines() {
+        let steps: Vec<Value> = serde_json::from_str(turn).unwrap();
+        assert!(steps.len() > 4);
+        let home = Home::new();
+        let db = opened(&home);
+        let mut core = home.owner();
+        for (place, step) in steps.iter().enumerate() {
+            let at = step["at"].as_f64().unwrap();
+            let hook = line(at, step["event"].clone(), json!(null), json!(null));
+            event(&mut core, &place.to_string(), &hook);
+            let row = |sql| all(&db, sql).pop().unwrap_or_default();
+            let after = json!({
+                "activity": row("SELECT session,state,detail,transcript FROM activity WHERE id='t-1'"),
+                "reason": row("SELECT detail,reason FROM activity_reasons WHERE id='t-1'"),
+                "tool": row("SELECT session,phrase FROM manager_tools WHERE terminal='t-1'"),
+            });
+            assert_eq!(after, step["after"], "event {place} of {turn}");
+        }
+    }
 }
 
 #[test]

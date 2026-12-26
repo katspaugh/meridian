@@ -406,7 +406,8 @@ def refused(event):
 
 def _late(db, key, event):
     """Whether the turn that the event is of was over before it could write: a refusal has ended it, or the next prompt
-    came before the refusal's own hook got here. `streams._hook` notes both times, and the core a refusal that it handles alone (`Turns::refused`)."""
+    came before the refusal's own hook got here. `streams._hook` notes both times. The core has its own (`Turns::late`), and
+    neither knows the other's from before a change of the owner."""
     row = db.execute("SELECT value FROM manager_settings WHERE key=?",
                      (("claude_prompted:" if refused(event) else "claude_refused:") + key,)).fetchone()
     late = row is not None and _hook is not None and _hook.key == key and _hook.began < float(row[0])

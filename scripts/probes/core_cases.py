@@ -11,6 +11,9 @@ texts are made up. --check writes nothing and exits with 1 when FILE is not what
 FILE has two kinds of lines. {"start":N,"rows":{…}} is one set of rows an event may find. {"line":{…},"outcomes":[…]}
 is an event as the log records it, without its rows; each outcome names the starts ("0-3,7") and the rows that changed,
 null for a row that went. No outcomes: a gate refused the call before any row was read.
+
+core/crates/core/tests/turns.jsonl is written with it. Each of its lines is a few events of one terminal in the order in
+which their hooks came, with the second at which each began and the rows after it.
 """
 import argparse
 import collections
@@ -27,6 +30,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ROOT / "core/crates/state/tests/cases.jsonl"
+TURNS = ROOT / "core/crates/core/tests/turns.jsonl"
 JOBS = 3
 KEY, SESSION, AGENT, LAUNCH = "t-1", "s", "a1", "launch"
 
@@ -144,7 +148,10 @@ class Bench:
     def run(self, case, rows):
         """Handle the case's event on these rows. Returns its line from the event log."""
         bridge, self.lines[:] = self.bridge, []
-        self.reset(rows, case["provider"], **case.get("terminal", {}))
+        if rows:  # Else it goes on from the last case.
+            self.reset(rows, case["provider"], **case.get("terminal", {}))
+        if "at" in case:
+            os.environ["MERIDIAN_HOOK"] = f"{case['at']}-1 {case['at']} 1"  # As `meridian hook` says when it began.
         outcome = case.get("decision")
         bridge.manager.review = (lambda *_: bridge.manager.Outcome(*outcome)) if outcome else self.review
         reply = case.get("consult")
@@ -193,6 +200,35 @@ class Bench:
             raise SystemExit(f"The handoff did not reach the line: {case}")
         line.pop("seconds", None)  # A refused call has none.
         return dict(line, time=0)
+
+
+def turns():
+    """Hooks that came in another order than they began: (second, event)."""
+    def named(name, **more):
+        return dict(more, hook_event_name=name, session_id=SESSION)
+    prompt, no = named("UserPromptSubmit"), named("Interrupt", reason="permission_denied")
+    calls, asks = named("PreToolUse", tool_name="Read", tool_input={}), named("PermissionRequest", tool_name="Read")
+    notice = named("Notification", notification_type="permission_prompt", message="Claude needs your permission.")
+    # The refusal of the turn before comes late, and may not let in what the newest refusal keeps out.
+    yield (20, prompt), (21, calls), (22, asks), (24, no), (19, no), (23, notice), (23.5, calls)
+    # It comes after the next prompt, which has asked again.
+    yield (10, prompt), (11, asks), (20, prompt), (21, calls), (22, notice), (19, no), (24, no)
+    # A prompt's own hook comes late, and may not let in a refusal from before the newest prompt.
+    yield (20, prompt), (18, prompt), (21, asks), (19, no), (23, notice)
+
+
+def lines_of_turns():
+    lines = []
+    with tempfile.TemporaryDirectory(prefix="core-cases-") as home:
+        bench = Bench(home)
+        for events in turns():
+            rows, steps = dict(activity=[SESSION, State.READY, "Claude is ready for a prompt.", None], reason=None, tool=None), []
+            for at, event in events:
+                line = bench.run(dict(provider="claude", event=event, at=at), rows)
+                rows = None
+                steps.append(dict(at=at, event=line["event"], after=line["after"]))
+            lines.append(dump(steps) + "\n")
+    return "".join(lines)
 
 
 def failing(*_):
@@ -390,7 +426,9 @@ def work(share):
 
 
 def generate():
-    with concurrent.futures.ProcessPoolExecutor(JOBS) as pool:
+    # The turns in a process of their own: a second Bench would take the first one's replacements for the bridge's functions.
+    with concurrent.futures.ProcessPoolExecutor(JOBS) as pool, concurrent.futures.ProcessPoolExecutor(1) as apart:
+        ordered = apart.submit(lines_of_turns)
         runs = sorted(itertools.chain(*pool.map(work, range(JOBS))))
     results, order = {}, collections.OrderedDict()
     hidden = collections.OrderedDict()
@@ -418,7 +456,7 @@ def generate():
         outcomes = [dict(starts=ranges(numbers), changed=json.loads(changed))
                     for changed, numbers in sorted(found.items(), key=lambda item: min(item[1]))]
         lines.append(dump(dict(line=json.loads(line), outcomes=outcomes)))
-    return "".join(line + "\n" for line in lines), len(runs)
+    return "".join(line + "\n" for line in lines), len(runs), ordered.result()
 
 
 def main():
@@ -426,14 +464,19 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("file", nargs="?", type=Path, default=CASES)
     options = parser.parse_args()
-    text, count = generate()
+    text, count, ordered = generate()
+    files = [(options.file, text)] + ([(TURNS, ordered)] if options.file == CASES else [])
     if options.check:
-        if options.file.read_text(encoding="utf-8") != text:
-            sys.exit(f"{options.file.name} is not what the bridge does today. Run scripts/probes/core_cases.py, look at the "
-                     "difference, and change the reducer in core/crates/state with it.")
+        for file, today in files:
+            if file.read_text(encoding="utf-8") == today:
+                continue
+            sys.exit(f"{file.name} is not what the bridge does today. Run scripts/probes/core_cases.py, look at the "
+                     "difference, and change the core with it.")
     else:
-        options.file.write_text(text, encoding="utf-8")
-    print(f"{count} runs of the bridge, {len(text.splitlines()) - len(STARTS)} events, {len(STARTS)} starting rows, {len(text) // 1024} KB")
+        for file, today in files:
+            file.write_text(today, encoding="utf-8")
+    print(f"{count} runs of the bridge, {len(text.splitlines()) - len(STARTS)} events, {len(STARTS)} starting rows, {len(text) // 1024} KB; "
+          f"{len(ordered.splitlines())} turns")
 
 
 if __name__ == "__main__":

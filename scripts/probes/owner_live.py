@@ -372,8 +372,10 @@ def main(build):
               f"{db.execute('SELECT count(*) FROM core_log WHERE line IS NOT NULL').fetchone()[0]} not in the file yet")
 
         print("\nPart 2: the buttons, while the session works in a turn")
+        switches = []
 
         def press(to):
+            switches.append(time.time())
             count = log.read_text().count("PRESSED yes " + TITLES[to])
             print(f"  {clock(time.time())} before  {rows.shown()}")
             app.send_signal(signal.SIGUSR2)
@@ -381,6 +383,7 @@ def main(build):
             print(f"  {clock(time.time())} PRESSED “{TITLES[to]}”")
             need(pressed and wait(lambda: owner() == to and (to == "python" or core()), 40), f"the tables are {'the core' if to == 'core' else 'Python'}'s")
             wait(lambda: rows.now[0] == to, 5)
+            switches[-1] = switches[-1], time.time()
             print(f"  {clock(time.time())} after   {rows.shown()}")
 
         def steps():
@@ -441,7 +444,15 @@ def main(build):
         said(made == whole, f"{sum(whole.values())} writes expected, one for each event but {same} of the core's whose row said the same already: "
              f"{sum((whole - made).values())} missing, {sum((made - whole).values())} too many")
         chain = sorted(lines(), key=lambda line: line["time"])
-        broken = [later["event"].get("hook_event_name") for line, later in zip(chain, chain[1:]) if line["after"] != later.get("before")]
+        # Known, task mx-v6q2.25: an event that meets a press can have a line without the rows before it. Nothing else may.
+        bare = [line for line in chain if "before" not in line]
+        for number, line in enumerate(bare, 1):
+            ends = line["time"] + line.get("seconds", 0)
+            said(any(line["time"] <= end and ends >= start for start, end in switches), f"mx-v6q2.25, {number} of {len(bare)}: the line of "
+                 f"{line['event'].get('hook_event_name')} from {clock(line['time'])} to {clock(ends)} has no rows before it; it must span a press")
+        print(f"  lines without the rows before the event (mx-v6q2.25): {len(bare)}")
+        broken = [later["event"].get("hook_event_name") for line, later in zip(chain, chain[1:])
+                  if later not in bare and line["after"] != later["before"]]
         said(not broken, f"{len(chain)} lines with the bridge's own: {len(broken)} found other rows than the line before it had left", *broken)
         if made != whole:
             print("  missing", dict(whole - made), "too many", dict(made - whole))

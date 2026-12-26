@@ -713,16 +713,6 @@ impl Turns<'_> {
         Ok(())
     }
 
-    /// Note a refusal where Python looks for it, which may own the tables next: `manager_store.set_later`.
-    fn refused(&self, key: &str, time: f64) -> Result<()> {
-        self.0.run(
-            "INSERT INTO manager_settings VALUES ('claude_refused:'||?1,?2) ON CONFLICT (key)
-             DO UPDATE SET value=excluded.value WHERE CAST(excluded.value AS REAL)>CAST(value AS REAL)",
-            params![key, time.to_string()],
-        )?;
-        self.began(key, time)
-    }
-
     pub fn shown(&self, key: &str, time: f64) -> Result<()> {
         self.0.run(
             "INSERT INTO core_turns VALUES (?1,0,?2) ON CONFLICT (terminal) DO UPDATE SET shown=max(shown,?2)",
@@ -740,19 +730,11 @@ impl Turns<'_> {
         };
         let sql = "SELECT 1 FROM core_turns WHERE terminal=?1 AND (began>?2 OR shown>?3)
                    UNION ALL SELECT 1 FROM activity_owner WHERE since>?3";
-        if (self.0.change.prepare_cached(sql)?).exists(params![key, began, made])? {
-            return Ok(true);
-        }
-        // What Claude's hooks noted while the tables were Python's. SQLite may read the last digit of a text otherwise.
-        let noted = "SELECT value FROM manager_settings WHERE key IN ('claude_refused:'||?1,'claude_prompted:'||?1)";
-        for at in (self.0.change.prepare_cached(noted)?)
-            .query_map([key], |row| row.get::<_, String>(0))?
-        {
-            if at?.parse().is_ok_and(|at: f64| at > began) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self
+            .0
+            .change
+            .prepare_cached(sql)?
+            .exists(params![key, began, made])?)
     }
 }
 
@@ -834,11 +816,9 @@ fn follow(write: &Write, line: &Line) -> Result<Rows> {
     if !late && current && about.is_none() && line.provider != Provider::Meridian {
         let starts = name == "UserPromptSubmit"
             || name == "PreInvocation" && line.event.get("invocationNum") == Some(&0.into());
-        if starts {
+        // What began before a refusal is late too, such as the notification of the prompt.
+        if starts || refused(&line.event) {
             turns.began(key, line.time)?;
-        } else if refused(&line.event) {
-            // What began before it is late too, such as the notification of the prompt.
-            turns.refused(key, line.time)?;
         } else if !matches!(name, "PreToolUse" | "Interrupt") || after.activity != before.activity {
             turns.shown(key, line.time)?;
         }
