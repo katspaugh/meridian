@@ -2,6 +2,7 @@
 import concurrent.futures
 import contextlib
 import io
+import itertools
 import json
 import os
 import sqlite3
@@ -1205,6 +1206,39 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         needs = at(21, "PermissionRequest", **ask)
         self.assertEqual(at(15.5, "Interrupt", **no), needs)  # One from before this turn says nothing about it.
         self.assertEqual(at(22, "Interrupt", **no), ended)
+
+    numbers = itertools.count()
+
+    def refusals(self, *events, state="Ready"):
+        """The state, the detail and the running tools after these hooks, given with the second at which each began."""
+        key = self.register(f"term-{next(self.numbers)}", provider="claude", state=state, sid="sid")  # Its notes stay.
+        ask = dict(tool_name="Bash", tool_input={"command": "ls"})
+        more = dict(UserPromptSubmit=dict(prompt="Go"), PreToolUse=ask, PermissionRequest=ask, Interrupt=dict(reason="permission_denied"))
+        for began, name in events:
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(key, "sid", hook_event_name=name, **more[name])
+        return *self.activity(key), len(self.rows_of("SELECT phrase FROM manager_tools WHERE terminal=?", key))
+
+    def test_a_second_refusal_in_the_turn_of_the_queued_prompt_ends_it(self):
+        """Claude takes all that is queued at the first one."""
+        first = (10, "UserPromptSubmit"), (11, "UserPromptSubmit"), (12, "PreToolUse"), (13, "PermissionRequest"), (14, "Interrupt")
+        again = (15, "PreToolUse"), (16, "PermissionRequest")
+        self.assertEqual(self.refusals(*first), ("Working", "Claude is working on your request.", 0))
+        self.assertEqual(self.refusals(*first, *again, (17, "Interrupt")), ("Ready", "Turn interrupted.", 0))
+        self.assertEqual(self.refusals(*first, *again, (16.5, "UserPromptSubmit"), (17, "Interrupt")), ("Working", "Claude is working on your request.", 0))
+
+    def test_a_refusal_leaves_a_permission_prompt_that_is_newer_than_it(self):
+        """Its hook was slow, and Claude goes on with the queued prompt meanwhile, which is used up all the same."""
+        events = ((10, "UserPromptSubmit"), (11, "UserPromptSubmit"), (12, "PreToolUse"), (13, "PermissionRequest"),
+                  (15, "PreToolUse"), (16, "PermissionRequest"), (14, "Interrupt"))
+        self.assertEqual(self.refusals(*events), ("Needs you", "Permission requested for Bash.", 1))
+        self.assertEqual(self.refusals(*events, (17, "Interrupt")), ("Ready", "Turn interrupted.", 0))
+
+    def test_a_prompt_in_a_row_that_says_working_counts_as_queued(self):
+        """As when the hook of the last turn's Stop was killed, so that only the row says that a turn runs."""
+        events = (10, "UserPromptSubmit"), (11, "PreToolUse"), (12, "PermissionRequest"), (13, "Interrupt")
+        self.assertEqual(self.refusals(*events), ("Ready", "Turn interrupted.", 0))
+        self.assertEqual(self.refusals(*events, state="Working"), ("Working", "Claude is working on your request.", 0))
 
     def test_a_prompt_queued_between_the_call_and_its_permission_prompt_is_gone_on_with(self):
         """It takes the tool's line away, as when Meridian still judges the request while the owner types."""

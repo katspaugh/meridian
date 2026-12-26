@@ -229,7 +229,15 @@ def turns():
     yield (10, prompt), (11, prompt), (12, calls), (13, asks), (15, no), (14, notice), (14.5, calls), (16, done), (17, named("Stop")), (20, prompt), (21, asks), (22, no)
     yield (10, prompt), (11, calls), (12, prompt), (13, notice), (20, prompt), (19, no), (21, asks), (22, no), (21.5, asks)
     # The queued prompt takes the line of the tool away whose permission prompt comes after it.
-    yield (10, prompt), (11, calls), (12, prompt), (13, asks), (14, no), (15, named("StopFailure")), (14.5, no)
+    yield (10, prompt), (11, calls), (12, prompt), (13, asks), (14, no), (15, named("StopFailure"))
+    yield (10, prompt), (11, calls), (12, prompt), (13, asks), (15, named("StopFailure")), (14, no)
+    # Claude takes all that is queued at the first refusal, so a second one ends the turn, unless another prompt came.
+    yield (10, prompt), (11, prompt), (12, calls), (13, asks), (14, no), (15, calls), (16, asks), (17, no), (20, prompt), (21, asks), (22, no)
+    yield (10, prompt), (11, prompt), (12, calls), (13, asks), (14, no), (15, calls), (16, asks), (16.5, prompt), (17, no), (18, named("Stop"))
+    # The refusal's hook is slow, and the queued prompt's turn asks for a permission before it.
+    yield (10, prompt), (11, prompt), (12, calls), (13, asks), (15, calls), (16, asks), (14, no), (17, no)
+    # The hook of the first turn's Stop was killed, so the next prompt looks queued.
+    yield (10, prompt), (11, calls), (20, prompt), (21, asks), (22, no)
     # Known to be wrong: Claude had taken the prompt into the turn and stops after the refusal, but nothing says so. The next
     # prompt looks queued too, until a turn ends.
     yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (15, asks), (16, no), (20, prompt), (21, calls), (22, asks), (23, no), (24, named("Stop")), (30, prompt), (31, asks), (32, no)

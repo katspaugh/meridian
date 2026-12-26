@@ -1120,11 +1120,12 @@ def _hook(key, sid, event, held):
         signal.signal(number, interrupted)
     with database() as db:
         goes_on = activity_writes.queued(db, key, event)
-        if goes_on and not activity_writes.stopped(event) and not event.get("agent_id") and activity_writes.answered(db, key):
-            # The rows show what came of the queued prompt.
-            event_log.decided(None, None)
-            event_log.noted(skipped="turn")
-            return
+        if goes_on and not activity_writes.stopped(event) and not event.get("agent_id"):
+            activity_writes.took_queued(db, key)
+            if activity_writes.answered(db, key):
+                event_log.decided(None, None)
+                event_log.noted(skipped="turn")
+                return
         ends = activity_writes.interrupted(event) and not (goes_on and activity_writes.stopped(event))
         if (ends or event.get("hook_event_name") == "UserPromptSubmit") and not event.get("agent_id") \
                 and db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, sid)).fetchone():

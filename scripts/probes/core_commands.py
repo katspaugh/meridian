@@ -174,7 +174,8 @@ def claude_calls():
         for one in (event, dict(event, agent_id="a1")):
             yield "claude_tool", (KEY, SESSION, one, None)
         yield "claude_state", (KEY, SESSION, event, State.READY, "Turn interrupted.", False)
-        yield "claude_state", (KEY, SESSION, event, State.WORKING, "Claude is working on your request.", True)
+    refusal = dict(hook_event_name="Interrupt", reason="permission_denied")
+    yield "claude_state", (KEY, SESSION, refusal, State.WORKING, "Claude is working on your request.", True)
     for kind in ("permission_prompt", "elicitation_dialog", "other"):
         event = dict(hook_event_name="Notification", notification_type=kind)
         yield "claude_state", (KEY, SESSION, event, State.NEEDS_YOU, "Claude needs you.", False)

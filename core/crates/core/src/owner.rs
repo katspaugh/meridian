@@ -767,6 +767,24 @@ impl Turns<'_> {
         Ok(interrupted(event) && self.0.change.prepare_cached(sql)?.exists([key])?)
     }
 
+    /// The refusal has let Claude take all the prompts that were queued: `activity_writes.took_queued`.
+    fn took_queued(&self, key: &str, time: f64) -> Result<()> {
+        let sql = "DELETE FROM manager_settings WHERE key='claude_queued:'||?1
+                   AND NOT EXISTS (SELECT 1 FROM core_turns WHERE terminal=?1 AND began>?2)";
+        self.0.run(sql, params![key, time])?;
+        Ok(())
+    }
+
+    /// Whether a tool has begun since the refusal, so that the rows are of the turn of the queued prompt.
+    fn went_on(&self, key: &str, time: f64) -> Result<bool> {
+        let sql = "SELECT 1 FROM manager_tools WHERE terminal=?1 AND started>?2";
+        Ok(self
+            .0
+            .change
+            .prepare_cached(sql)?
+            .exists(params![key, time])?)
+    }
+
     /// Whether the event is not of the turn that the terminal shows: it is late, or an Esc or Ctrl+C after which Claude
     /// may go on.
     pub fn over(&self, key: &str, event: &Value) -> Result<bool> {
@@ -785,7 +803,10 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
         && line.provider == Provider::Claude
         && !stopped(&line.event)
         && turns.queued(&line.terminal, &line.event)?;
-    let answered = goes_on && answered(&before);
+    if goes_on {
+        turns.took_queued(&line.terminal, line.time)?;
+    }
+    let answered = goes_on && (answered(&before) || turns.went_on(&line.terminal, line.time)?);
     if goes_on && !answered {
         line.decision = Some(Decision {
             state: Some(State::Working),
@@ -841,7 +862,7 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
         {
             write.run(
                 "INSERT OR REPLACE INTO manager_tools VALUES (?1,?2,?3,?4)",
-                params![key, session, phrase, write.now],
+                params![key, session, phrase, line.time],
             )?;
         }
         _ => {}

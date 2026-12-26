@@ -418,6 +418,13 @@ def queued(db, key, event):
         "SELECT 1 FROM manager_settings WHERE key=?", ("claude_queued:" + key,)).fetchone() is not None
 
 
+def took_queued(db, key):
+    """The refusal has let Claude take all the prompts that were queued. One that came since then has its own note."""
+    db.execute("""DELETE FROM manager_settings WHERE key=? AND NOT EXISTS (
+                  SELECT 1 FROM manager_settings WHERE key=? AND CAST(value AS REAL)>?)""",
+               ("claude_queued:" + key, "claude_prompted:" + key, log_start(key)[1]))
+
+
 def in_turn(db, key):
     """Whether Claude's turn goes on, by the terminal's rows. The end of a turn takes the running tool away."""
     return db.execute(f"""SELECT 1 FROM activity a WHERE id=? AND (state='{State.WORKING}' OR state='{State.NEEDS_YOU}'
@@ -425,8 +432,11 @@ def in_turn(db, key):
 
 
 def answered(db, key):
-    """Whether the turn has ended before the refusal's hook got here: Claude does not wait for that hook. A prompt that was
-    queued after the call has taken its tool away, but not the reason that the permission prompt has."""
+    """Whether the rows show what came after the refusal: Claude does not wait for its hook. The turn has ended, or a tool
+    has begun since. A prompt that was queued after the call has taken its tool away, but not the reason that the
+    permission prompt has."""
+    if db.execute("SELECT 1 FROM manager_tools WHERE terminal=? AND started>?", (key, log_start(key)[1])).fetchone():
+        return True
     state, detail = db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone() or (None, None)
     asks = state == State.NEEDS_YOU and activity_schema.reason(db, key, detail or "") == Reason.PERMISSION
     return not asks and not in_turn(db, key)
@@ -459,7 +469,7 @@ def claude_tool(db, key, session, event, phrase):
     if name == "PreToolUse":
         with writing(db):
             if not _late(db, key, event):
-                db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, time.time()))
+                db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, log_start(key)[1]))
     elif (name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") or interrupted(event)) and not event.get("agent_id"):
         with writing(db):
             late = _late(db, key, event)
