@@ -10,13 +10,22 @@ is left.
 The same with this checkout's own `meridian serve` and activity_writes.py, in a temporary data folder:
 - Processes report subagents of Codex, each a row of its own whose writes a trigger counts, and wait for no answer (WAIT is
   0), so that every command of the core's goes through the spool. Meanwhile the owner changes as with the app's buttons:
-  `ask_for_owner`, then SIGTERM to the core and a new one. Every command must be applied once. They are not commands of an
-  agent's event, such as agy_event: when the core is killed while it gives the tables back, the next one can take such a
-  command for late (`Turns::late`), whoever left it, and then it has the command but changes no state.
+  `ask_for_owner`, then SIGTERM to the core and a new one. Every command must be applied once. The core
+  never finds these late (`Turns::late`); --events counts those that it can.
 - A core that is stopped (SIGSTOP) does not answer. As soon as a command is being left, another process takes the locks of
   the database that SQLite itself takes to recover it, so that the second look at the owner fails for real, and holds them
   until the caller has its answer or error. Then a new core must apply the command once.
-Exits with 1 when a command is applied twice or not at all, `spool` raises, or anything is left in the spool."""
+What the cores write to stderr is counted, and none that ends too early is started again.
+Exits with 1 when a command is applied twice or not at all, `spool` raises, or anything is left in the spool.
+    scripts/probes/spool_take_back.py --events [SECONDS] [REVISION ...]
+The switches of --core with agy_event, for SECONDS (12) with each way in which the core that gives the tables back ends: by
+itself, by SIGKILL 0-100 ms after Python owns them, and by SIGKILL as soon as Python does. Each event begins the first turn
+of a terminal of its own, so none is late because of another, and each terminal must have one turn. `without effect` counts
+those that the core has applied without that. How each of these cores ended is counted by its exit status: one that should be
+killed can have ended before. A core that ends before it has made the switch is started again, as the app does.
+CARGO_TARGET_DIR names another build's folder, such as one from before a fix.
+Exits with 1 as --core does, or when an event has no effect or no core ended in the way that is measured."""
+import collections
 import concurrent.futures
 import contextlib
 import fcntl
@@ -33,6 +42,7 @@ import tempfile
 import time
 
 LEAVERS = 4
+ITSELF, LATER, AT_ONCE = "ends by itself", "killed 0-100 ms after the switch", "killed at once"
 HERE = Path(__file__).resolve().parents[2]
 
 
@@ -142,14 +152,18 @@ def noted(client):
     return said
 
 
-def leave_children(source, number, over, results):
+def leave_commands(source, number, over, results, events):
     writes, client, streams = bridge(source)
     said, writes.WAIT = noted(client), 0
     count, raised = 0, []
     with contextlib.closing(streams.database()) as db:
         while not over.is_set():
             try:
-                writes.codex_child(db, "t", f"{number}-{count}", "Title", "Subagent", "Working")
+                if events:
+                    event = dict(conversationId="s", hookEventName="PreInvocation", invocationNum=0)
+                    writes.agy_event(db, f"{number}-{count}", "launch", 1, event, None, None, True)
+                else:
+                    writes.codex_child(db, "t", f"{number}-{count}", "Title", "Subagent", "Working")
             except Exception as error:
                 raised.append(f"{type(error).__name__}: {error}")
             count += 1
@@ -159,26 +173,45 @@ def leave_children(source, number, over, results):
 
 
 def serve():
-    return subprocess.Popen([PROGRAM, "serve"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(Path(os.environ["MERIDIAN_HOME"]) / "core.err", "a") as said:
+        return subprocess.Popen([PROGRAM, "serve"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=said)
 
 
-def until(what, seconds=20):
+def cores_said(root):
+    """Each line that the cores wrote to stderr, and how often."""
+    lines = collections.Counter((root / "core.err").read_text().splitlines())
+    print(f"    the cores said: {dict(lines)}", flush=True)
+
+
+def until(what, seconds=20, pause=0.01):
     end = time.monotonic() + seconds
     while not what():
         if time.monotonic() > end:
             return False
-        time.sleep(0.01)
+        time.sleep(pause)
     return True
 
 
-def switches(source, seconds, root, db, streams):
+def switches(source, seconds, root, db, streams, ending=None):
+    """ending: how the core that gives the tables back ends. The next one is started after that. None: SIGTERM 0-100 ms after
+    the switch, and the commands are no events."""
     import app_settings
     over, results, made = multiprocessing.Event(), multiprocessing.Queue(), 0
-    leavers = [multiprocessing.Process(target=leave_children, args=(source, number, over, results)) for number in range(LEAVERS)]
+    leavers = [multiprocessing.Process(target=leave_commands, args=(source, number, over, results, ending is not None))
+               for number in range(LEAVERS)]
+
+    core, good, again, ends = serve(), True, 0, collections.Counter()
 
     def owner(word):
-        return lambda: db.execute("SELECT owner FROM activity_owner").fetchone() == (word,)
-    core, good = serve(), True
+        def reached():
+            nonlocal core, again
+            ended = core.poll() is not None  # Looked at first: it can make the switch and end after the look at the owner.
+            if db.execute("SELECT owner FROM activity_owner").fetchone() == (word,):
+                return True
+            if ended and ending:  # Such as when a slow disk keeps the database locked. The app starts another one, too.
+                core, again = serve(), again + 1
+            return False
+        return reached
     good &= until(lambda: (root / "core.sock").exists())
     for process in leavers:
         process.start()
@@ -189,9 +222,17 @@ def switches(source, seconds, root, db, streams):
         core.terminate()
         old, core = core, serve()
         old.wait()
-        good &= until(owner(word))
+        good &= until(owner(word), 60 if ending else 20, 0 if ending == AT_ONCE else 0.01)
         made += 1
-        time.sleep(random.random() * 0.1)
+        if word == "python" and ending == ITSELF:
+            core.wait()
+        if ending != AT_ONCE or word == "core":
+            time.sleep(random.random() * 0.1)
+        if word == "python" and ending:
+            if ending != ITSELF:
+                core.kill()
+            # A core that has given the tables back ends with 1, and says that they are Python's.
+            ends[{-signal.SIGKILL: "killed", 1: "ended by themselves"}.get(core.wait(), "ended otherwise")] += 1
     over.set()
     said = [results.get(timeout=60) for _ in leavers]
     for process in leavers:
@@ -199,12 +240,21 @@ def switches(source, seconds, root, db, streams):
     good &= until(lambda: not list((root / "spool").iterdir()))
     core.terminate()
     core.wait()
-    applied, different = db.execute("SELECT count(*),count(DISTINCT child) FROM seen").fetchone()
+    counted = ("SELECT total(turns),count(*) FROM agy_terminals WHERE turns>0" if ending else
+               "SELECT count(*),count(DISTINCT child) FROM seen")
+    applied, different = map(int, db.execute(counted).fetchone())
     calls, kept, back = (sum(one[part] for one in said) for part in range(3))
     raised = sum((one[3] for one in said), [])
     left = sorted(path.name for path in (root / "spool").iterdir())
-    print(f"  {made} switches, {calls} commands, {kept} kept for the core, {back} taken back, {applied} applied, {different} "
-          f"different, {len(raised)} raised {sorted(set(raised))}, {len(left)} files left {left[:2]}", flush=True)
+    print(f"  {ending + ': ' if ending else ''}{made} switches, {calls} commands, {kept} kept for the core, {back} taken back, "
+          f"{applied} applied, {different} different, {len(raised)} raised {sorted(set(raised))}, {len(left)} files left {left[:2]}",
+          flush=True)
+    if ending:
+        print(f"    {calls - different} without effect; of {sum(ends.values())} cores that gave the tables back "
+              + ", ".join(f"{ends[end]} {end}" for end in ("killed", "ended by themselves", "ended otherwise"))
+              + f"; {again} started again", flush=True)
+        good &= ends["ended by themselves" if ending == ITSELF else "killed"] > 0 and not ends["ended otherwise"]
+    cores_said(root)
     return good and not raised and not left and calls == applied == different
 
 
@@ -286,10 +336,33 @@ def real(source, seconds):
             return good
 
 
+def events(source, seconds):
+    good = True
+    for ending in (ITSELF, LATER, AT_ONCE):
+        with concurrent.futures.ProcessPoolExecutor(1) as one:  # Each with a data folder of its own.
+            good &= one.submit(events_of, source, seconds, ending).result()
+    return good
+
+
+def events_of(source, seconds, ending):
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        os.environ["MERIDIAN_HOME"] = str(root)
+        (root / "spool").mkdir(mode=0o700)
+        _, _, streams = bridge(source)
+        with contextlib.closing(streams.database()) as db:
+            keys = [(f"{number}-{count}",) for number in range(LEAVERS) for count in range(int(seconds * 1000))]
+            with db:
+                db.executemany("INSERT INTO workstream_terminals VALUES (?,'w','agy','Antigravity')", keys)
+                db.executemany("INSERT INTO activity VALUES (?,'s','Ready','Before.',NULL)", keys)
+                db.executemany("INSERT INTO agy_terminals (id,launch,pid,turns) VALUES (?,'launch',1,0)", keys)
+            return switches(source, seconds, root, db, streams, ending)
+
+
 def main():
     words = sys.argv[1:]
-    run_one, usual = (real, 20) if words[:1] == ["--core"] else (run, 25)
-    words = words[1:] if run_one is real else words
+    run_one, usual = {"--core": (real, 20), "--events": (events, 12)}.get((words or [None])[0], (run, 25))
+    words = words if run_one is run else words[1:]
     seconds = float(words[0]) if words else usual
     good = True
     with tempfile.TemporaryDirectory() as folder:
@@ -301,7 +374,10 @@ def main():
                 source = Path(folder) / "core_client.py"
                 source.write_bytes(text)
             print((revision or "this checkout") + ": ", end="", flush=True)
-            if run_one is real:
+            if run_one is events:
+                print(flush=True)
+                good &= events(source, seconds)
+            elif run_one is real:
                 print(flush=True)
                 # In a process of its own, which imports one core_client.py.
                 with concurrent.futures.ProcessPoolExecutor(1) as one:
