@@ -106,7 +106,8 @@ def status(thread, turn):
         return State.NEEDS_YOU, "Codex has a question."
     if failed(thread, turn):
         return State.NEEDS_YOU, ((turn or {}).get("error") or {}).get("message") or "Codex encountered an error."
-    if state["type"] == "active":
+    # A turn may be in progress for a moment before the thread is active, or after.
+    if state["type"] == "active" or turn and turn["status"] == "inProgress":
         return State.WORKING, "Codex is working on your request."
     if not turn:
         return State.READY, "Codex is ready for a prompt."

@@ -426,11 +426,11 @@ def gh(folder, *args, check=True):
 
 
 def branch_pull(folder, branch, state="all"):
-    """The newest pull request whose head is `branch`."""
+    """The newest pull request whose head is this repository's `branch`. gh compares only the name, which a fork's branch
+    may have too. A pull request that does not say where it is from counts as a fork's."""
     out = gh(folder, "pr", "list", "--head", branch, "--state", state, "--json",
-             "number,url,state,baseRefName,headRefOid,updatedAt", "--limit", "1").stdout
-    items = json.loads(out or "[]")
-    return items[0] if items else None
+             "number,url,state,baseRefName,headRefOid,updatedAt,isCrossRepository", "--limit", "1000").stdout
+    return next((pull for pull in json.loads(out or "[]") if pull.get("isCrossRepository") is False), None)
 
 
 def label(url):

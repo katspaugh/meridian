@@ -37,8 +37,11 @@ pub fn save(home: &Path, id: &str, message: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&partial);
     }
     written?;
-    // The core may just have given the tables away (`owner::spool`). When the file is gone, it has the event.
-    if owner::current(home)? == Who::Python && fs::remove_file(&done).is_ok() {
+    // The core may just have given the tables away (`owner::spool`). When the file is gone, it has the event. An owner that
+    // cannot be read says nothing: the file stays, and the core applies it. Taken back by its name, as the core takes it:
+    // on macOS a file can be removed under the old name while the core renames it, and then both have the event.
+    if matches!(owner::current(home), Ok(Who::Python)) && fs::rename(&done, &partial).is_ok() {
+        let _ = fs::remove_file(&partial);
         return Err(PYTHONS.into());
     }
     Ok(())

@@ -526,11 +526,14 @@ if args[:2] == ["pr", "list"]:
     wanted = value("--state", "open").upper()
     rows = [p for p in reversed(pulls) if p["headRefName"] == value("--head") and wanted in ("ALL", p["state"])
             and p["baseRefName"] == value("--base", p["baseRefName"])]
-    print(json.dumps(rows[:1]))
+    # Like gh: only the fields that were asked for, and forks' pull requests among the others.
+    fields = value("--json").split(",")
+    print(json.dumps([{k: v for k, v in dict({"isCrossRepository": False}, **p).items() if k in fields}
+                      for p in rows[:int(value("--limit", 30))]]))
 elif args[:2] == ["pr", "view"]:
     print(json.dumps({key: find(args[2])[key] for key in value("--json").split(",")}))
 elif args[:2] == ["pr", "create"]:
-    if any(p["headRefName"] == value("--head") and p["state"] == "OPEN" for p in pulls):
+    if any(p["headRefName"] == value("--head") and p["state"] == "OPEN" and not p.get("isCrossRepository") for p in pulls):
         print("a pull request already exists", file=sys.stderr); code = 1
     else:
         number = 100 + len(pulls)
@@ -626,6 +629,50 @@ class PullCase(EventCase):
 
 
 class PullTests(PullCase):
+    def fork_pulls(self, branch, base, count=1, state="OPEN"):
+        """Newer pull requests from a fork whose branch has the same name."""
+        found = self.gh()
+        found.setdefault("pulls", []).extend(
+            dict(number=n, url="https://github.com/o/r/pull/%d" % n, state=state, baseRefName=base, headRefName=branch,
+                 headRefOid="f" * 40, isCrossRepository=True) for n in range(500, 500 + count))
+        self.state.write_text(json.dumps(found))
+
+    def test_a_forks_pull_request_never_counts_as_a_workstreams_own(self):
+        branch, root = self.child_meta["worktreeBranch"], self.child_meta["worktreeRoot"]
+        self.fork_pulls(branch, self.epic_branch, state="MERGED")
+        self.assertIsNone(substreams.branch_pull(root, branch))
+        self.poll()  # Its merge is not the sub-workstream's.
+        self.assertEqual((self.kinds(), self.beads.get(self.child)["status"]), ([], "open"))
+        with self.assertRaisesRegex(ValueError, "has no open pull request"):
+            substreams.merge(streams, self.epic, self.child)
+        self.set_pull(500, state="OPEN")
+        substreams.close(streams, self.epic, self.child, "Not needed.")
+        self.assertEqual(self.gh()["pulls"][0]["state"], "OPEN")
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT url FROM links WHERE stream=? AND kind='pr'", (self.child,)).fetchall(), [])
+
+    def test_a_forks_newer_pull_requests_do_not_hide_the_real_one(self):
+        branch, root = self.child_meta["worktreeBranch"], self.child_meta["worktreeRoot"]
+        number = self.open_pull()
+        self.fork_pulls(branch, self.epic_branch, count=150)
+        for state in ("all", "open"):
+            self.assertEqual(substreams.branch_pull(root, branch, state)["number"], number)
+        self.pass_review()
+        substreams.merge(streams, self.epic, self.child)
+        pulls = {p["number"]: p["state"] for p in self.gh()["pulls"]}
+        self.assertEqual((pulls[number], pulls[500]), ("MERGED", "OPEN"))
+
+    def test_a_forks_pull_request_is_not_adopted_as_the_epics(self):
+        self.fork_pulls(self.epic_branch, "main")
+        self.assertIsNone(substreams.ensure_epic_pr(streams, self.epic, create=False))
+
+    def test_a_pull_request_that_does_not_say_where_it_is_from_counts_as_a_forks(self):
+        answer = [dict(number=9, url="https://github.com/o/r/pull/9", state="OPEN", baseRefName="main")]
+        for row, found in ((answer[0], None), (dict(answer[0], isCrossRepository=None), None),
+                           (dict(answer[0], isCrossRepository=False), 9)):
+            with patch.object(substreams, "gh", return_value=subprocess.CompletedProcess([], 0, json.dumps([row]), "")):
+                self.assertEqual((substreams.branch_pull("/", "b") or {}).get("number"), found)
+
     def test_poll_reports_wrong_base_once(self):
         self.open_pull(base="main")
         self.poll()

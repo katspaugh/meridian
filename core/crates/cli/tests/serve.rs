@@ -486,6 +486,53 @@ fn what_hooks_leave_during_switches_is_applied_once_or_given_back() {
     println!("{} kept, {refused} given back", seen.len());
 }
 
+#[test]
+fn an_event_is_kept_when_the_owner_cannot_be_read_after_it_was_left() {
+    let home = Home::new();
+    let db = home.bridge();
+    db.execute(
+        "INSERT INTO activity VALUES ('t-1','s','Working','Busy.',NULL)",
+        [],
+    )
+    .unwrap();
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+    drop(Owner::open(&home.0, now()).unwrap());
+    let (path, away) = (home.0.join("activity.sqlite"), home.0.join("away"));
+    let mut failed = false;
+    for number in 0..100 {
+        let mut line = prompt(0.0);
+        line["time"] = json!(now());
+        line["event"] = json!({"hook_event_name": "SubagentStart", "agent_id": format!("a-{number}"), "agent_type": "Explore"});
+        // Large, so that writing it takes longer than it takes to move the database away.
+        let message =
+            json!({"id": format!("{number}"), "hook": line, "padding": "x".repeat(1 << 20)});
+        let message = message.to_string();
+        let [partial, left] =
+            ["partial", "json"].map(|end| home.0.join(format!("spool/{number}.{end}")));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        std::thread::scope(|scope| {
+            let mover = scope.spawn(|| {
+                while !partial.exists() && !done.load(relaxed) {}
+                fs::rename(&path, &away).unwrap();
+                !left.exists() // Then the read after it fails for sure.
+            });
+            let saved = meridian_cli::spool::save(&home.0, &number.to_string(), message.as_bytes());
+            done.store(true, relaxed);
+            failed = mover.join().unwrap();
+            fs::rename(&away, &path).unwrap();
+            assert!(saved.is_ok() && left.exists(), "{saved:?}");
+        });
+        drop(Owner::open(&home.0, now()).unwrap());
+        let agent = format!("SELECT count(*) FROM agents WHERE agent='a-{number}'");
+        assert_eq!(all(&db, &agent), [json!([1])]);
+        if failed {
+            break;
+        }
+    }
+    assert!(failed, "the owner could be read every time");
+}
+
 /// `meridian call core request`, with its exit status.
 fn once(home: &Home, request: &Value) -> (bool, String) {
     let mut call = command(home, "call core request");

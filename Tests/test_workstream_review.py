@@ -711,6 +711,39 @@ class ReviewerTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT session FROM workstream_reviews").fetchall(), [("thread",)])
             self.assertEqual(db.execute("SELECT detail FROM activity WHERE id=?", (self.owner,)).fetchone()[0], "Done.")
 
+    def test_a_codex_turn_in_progress_is_never_review(self):
+        import codex_session
+        from unittest.mock import Mock
+        thread, turn = {"status": {"type": "idle"}}, {"id": "turn-1", "status": "inProgress", "items": []}
+        def rpc(method, args):
+            return ({"data": ["thread"]} if method == "thread/loaded/list" else
+                    {"thread": dict(thread, cwd="/")} if method == "thread/read" else {"data": [dict(turn)]})
+        client, cache, previous, seen = Mock(), {}, None, []
+        client.call.side_effect = rpc
+        capture = Mock(return_value=("Review", "Done."))
+        with bridge.database() as db:
+            for kind, status in (("idle", "completed"), ("idle", "inProgress"), ("active", "inProgress"),
+                                 ("idle", "inProgress"), ("idle", "completed")):
+                thread["status"] = {"type": kind}
+                turn.update(status=status, id="turn-1" if not seen else "turn-2")
+                previous = codex_session.observe(client, db, self.owner, previous, cache, capture, bridge=None)
+                state, = db.execute("SELECT state FROM activity WHERE id=?", (self.owner,)).fetchone()
+                seen.append((state, capture.call_count))
+        # The handoff is looked for once, when the turn has ended.
+        self.assertEqual(seen, [("Review", 0), ("Working", 0), ("Working", 0), ("Working", 0), ("Review", 1)])
+
+    def test_codex_states_by_thread_and_turn(self):
+        import codex_session
+        # The statuses of the app-server's schema, ThreadStatus and TurnStatus, in codex-cli 0.179.0.
+        turns = (None, "completed", "interrupted", "failed", "inProgress")
+        for kind, states in (("idle", ("Ready", "Review", "Ready", "Needs you", "Working")),
+                             ("notLoaded", ("Ready", "Review", "Ready", "Needs you", "Working")),
+                             ("active", ("Working",) * 5), ("systemError", ("Needs you",) * 5)):
+            for status, state in zip(turns, states):
+                with self.subTest(thread=kind, turn=status):
+                    turn = status and {"status": status, "items": []}
+                    self.assertEqual(codex_session.status({"status": {"type": kind}}, turn)[0], state)
+
     def test_handoff_records_implementer_model(self):
         self.env.register(key=self.owner, provider="claude", state="Review")
         transcript = self.env.root / "session.jsonl"
