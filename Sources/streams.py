@@ -1634,7 +1634,7 @@ def streams(*, created=None, own=None):
                          repository=issue["metadata"].get("repository"), sourceFolder=issue["metadata"].get("sourceFolder"), worktreeBranch=issue["metadata"].get("worktreeBranch"),
                          primary=primary.get(key), linearQuestions=questions.get(key, []), lastUserMessage=last_messages.get(key),
                          reference=issue.get("external_ref") or "", state=state, detail=detail, live=any(t['live'] for t in entries), tasks=children.get(key, []), links=artifacts.get(key, []),
-                         reviewHistory=reviews[key], agents=stream_agents, terminals=entries, pipeline=None, documents=[],
+                         reviewHistory=reviews[key], reviewerPaused=bots_paused, agents=stream_agents, terminals=entries, pipeline=None, documents=[],
                          kind=issue["metadata"].get("kind") or "build", fromQuestion=issue["metadata"].get("fromQuestion"),
                          builtAs=issue["metadata"].get("builtAs"),
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),

@@ -363,6 +363,7 @@ dependencies = [
  "meridian-common",
  "meridian-core",
  "meridian-effects",
+ "meridian-feed",
  "meridian-pipelines",
  "meridian-proto",
  "meridian-rules",
@@ -400,6 +401,16 @@ dependencies = [
  "libc",
  "meridian-common",
  "rusqlite",
+ "serde_json",
+]
+
+[[package]]
+name = "meridian-feed"
+version = "0.1.0"
+dependencies = [
+ "meridian-proto",
+ "rusqlite",
+ "serde",
  "serde_json",
 ]
 

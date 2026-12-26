@@ -18,6 +18,7 @@ meridian-checkpoints = { path = "../checkpoints" }
 meridian-common = { path = "../common" }
 meridian-core = { path = "../core" }
 meridian-effects = { path = "../effects" }
+meridian-feed = { path = "../feed" }
 meridian-pipelines = { path = "../pipelines" }
 meridian-proto = { path = "../proto" }
 meridian-rules = { path = "../rules" }

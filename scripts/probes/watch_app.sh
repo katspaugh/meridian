@@ -78,8 +78,8 @@ launch() {
     sleep 1
     echo "app pid $app runs $(ps -o comm= -p "$app" | sed "s|$T|COPY|")"
 }
-# The wrapper hands over to streams_real.py in the same process.
-calls() { pgrep -P "$app" -f "$T/Meridian.app/Contents/Resources/streams_real.py $1\$" || true; }
+# The wrapper hands over to streams_real.py in the same process. watch runs under `meridian feed`, the app's child.
+calls() { pgrep -P "$app$(pgrep -P "$app" -f "/Contents/Helpers/meridian feed" | sed 's/^/,/' | tr -d '\n')" -f "$T/Meridian.app/Contents/Resources/streams_real.py $1\$" || true; }
 alive() { kill -0 "$1" 2>/dev/null && ! ps -o stat= -p "$1" | grep -q Z; }
 wait_watch() {
     local limit=$((SECONDS + 90)) pid

@@ -4,6 +4,8 @@ import Foundation
 @MainActor protocol FeedProcess: AnyObject {
     /// Each read, with the lines it completed, and the exit reach the main queue in the order they happened.
     func start(onLines: @escaping @MainActor ([FeedLine]) -> Void, onExit: @escaping @MainActor () -> Void) throws
+    /// Ask for a snapshot built from now on, also when nothing changed.
+    func ask()
     func stop()
 }
 
@@ -72,10 +74,15 @@ final class FeedReader {
     }
 }
 
-/// `streams.py watch`, with the environment every bridge call gets. Its stdin is a pipe the app never writes to:
-/// when the app quits or crashes the pipe closes, and watch exits.
+/// `meridian feed`, which runs `streams.py watch` and puts what the activity tables say into its rows at once. Without that
+/// program, or `alone`, `streams.py watch` by itself: its lines are the same and only later. Both have the environment
+/// every bridge call gets. When the app quits or crashes, the pipe to their stdin closes, and they exit.
 @MainActor final class WatchProcess: FeedProcess {
     private let process = Process()
+    private let alone: Bool
+
+    init(alone: Bool = false) { self.alone = alone }
+
     private let input = Pipe(), output = Pipe()
 
     func start(onLines: @escaping @MainActor ([FeedLine]) -> Void, onExit: @escaping @MainActor () -> Void) throws {
@@ -88,8 +95,16 @@ final class FeedReader {
                        output.fileHandleForReading, output.fileHandleForWriting] {
             _ = fcntl(handle.fileDescriptor, F_SETFD, FD_CLOEXEC)
         }
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [script.path, "watch"]
+        // An answer to nobody must not end the app.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let feed = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/meridian")
+        if !alone, FileManager.default.isExecutableFile(atPath: feed.path) {
+            process.executableURL = feed
+            process.arguments = ["feed", script.path]
+        } else {
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [script.path, "watch"]
+        }
         process.environment = Bridge.environment(ProcessInfo.processInfo.environment, traced: false)
         process.standardInput = input
         process.standardOutput = output
@@ -113,17 +128,20 @@ final class FeedReader {
         try process.run()
     }
 
+    func ask() { try? input.fileHandleForWriting.write(contentsOf: Data("\n".utf8)) }
+
     func stop() {
         try? input.fileHandleForWriting.close()
         if process.isRunning { process.terminate() }
     }
 }
 
-/// Owns the `watch` process and applies what it sends to `Store` and `ManagerStore`.
+/// Owns the feed's process and applies what it sends to `Store` and `ManagerStore`.
 ///
-/// It restarts watch after an exit or `silence` seconds without a line, waiting 1, 2, 4… up to 30 s between
+/// It restarts the process after an exit or `silence` seconds without a line, waiting 1, 2, 4… up to 30 s between
 /// attempts, and back to 1 s after a snapshot. While no snapshot has come from the running process, `refreshStreams`
-/// and `refreshManager` start `list` and `manager-state` as the refresh loop always did.
+/// and `refreshManager` start `list` and `manager-state` as the refresh loop always did. While it runs, the rows come from
+/// it alone: `list` reads the tables once and answers later, so it could bring back a state that the feed has replaced.
 @MainActor final class SnapshotFeed {
     static let silence: TimeInterval = 30
     static let longestDelay: TimeInterval = 30
@@ -131,7 +149,8 @@ final class FeedReader {
 
     private let store: Store
     private let manager: ManagerStore
-    private let makeProcess: @MainActor () -> FeedProcess
+    /// `alone`: `streams.py watch` without the program that runs it.
+    private let makeProcess: @MainActor (_ alone: Bool) -> FeedProcess
     private let clock: () -> Date
     private var process: FeedProcess?
     /// Which process the events come from; an older one's late lines and exit are ignored.
@@ -141,15 +160,18 @@ final class FeedReader {
     private var delay: TimeInterval = 1
     private var ticking: Task<Void, Never>?
     private var stopped = false
+    /// One that ended without a snapshot is followed by the other kind.
+    private var alone = false, hadRows = false
     /// A snapshot came from the running process, and it has been heard from since.
     private(set) var isLive = false
 
     init(store: Store, manager: ManagerStore, clock: @escaping () -> Date = Date.init,
-         makeProcess: @escaping @MainActor () -> FeedProcess = { WatchProcess() }) {
+         makeProcess: @escaping @MainActor (_ alone: Bool) -> FeedProcess = { WatchProcess(alone: $0) }) {
         self.store = store
         self.manager = manager
         self.clock = clock
         self.makeProcess = makeProcess
+        store.askFeed = { [weak self] in await self?.ask() }
     }
 
     /// Starts watch now and looks after it once a second. Call after setup passed.
@@ -175,14 +197,16 @@ final class FeedReader {
     func tick(now: Date? = nil) {
         let now = now ?? clock()
         guard !stopped else { return }
+        store.showOldError()
         if process != nil, now.timeIntervalSince(lastHeard) >= Self.silence {
             end()
             failed(at: now)
         }
         guard process == nil, now >= nextStart else { return }
         generation += 1
-        let current = generation, started = makeProcess()
+        let current = generation, started = makeProcess(alone)
         lastHeard = now
+        hadRows = false
         process = started
         do {
             try started.start(onLines: { [weak self] in self?.receive($0, from: current) },
@@ -191,6 +215,19 @@ final class FeedReader {
             process = nil
             failed(at: now)
         }
+    }
+
+    /// Has the process build the rows from now on, and waits until they are shown. False when they did not come, and nil
+    /// when no process is there to ask.
+    private func ask() async -> Bool? {
+        guard isLive, let process else { return nil }
+        let asked = clock().timeIntervalSince1970, source = generation, end = ContinuousClock.now + .seconds(10)
+        process.ask()
+        while isLive, source == generation, ContinuousClock.now < end {
+            if store.rowsBuilt >= asked { return true }
+            do { try await Task.sleep(for: .milliseconds(20)) } catch { return false }
+        }
+        return false
     }
 
     /// The loop's sidebar refresh: `list` only while watch is down.
@@ -215,6 +252,7 @@ final class FeedReader {
                 store.apply(rows, built: built)
                 if let state { manager.apply(state, built: built) }
                 isLive = true
+                hadRows = true
                 delay = 1
             case let .error(source, message):
                 if source == "manager" { manager.showError(message) } else { store.showError(message) }
@@ -243,6 +281,7 @@ final class FeedReader {
 
     private func failed(at now: Date) {
         isLive = false
+        alone = !hadRows && !alone
         nextStart = now + delay
         delay = min(delay * 2, Self.longestDelay)
     }
