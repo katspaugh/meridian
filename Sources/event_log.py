@@ -33,7 +33,8 @@ OUTPUT_LIMIT = 100  # For an answer to the agent, which can hold rules or report
 CLAUDE = ("hook_event_name", "session_id", "agent_id", "agent_type", "tool_name", "tool_input", "message",
           "notification_type", "error_details", "last_assistant_message", "transcript_path", "agent_transcript_path",
           "reason",  # Only an Interrupt's: another event's can quote a command.
-          "source")  # Only a SessionStart's.
+          "source")  # Only a SessionStart's, and only one of SOURCES.
+SOURCES = ("startup", "resume", "clear", "compact")
 AGY = ("hookEventName", "conversationId", "rootConversationId", "invocationNum", "transcriptPath", "toolCall",
        "terminationReason", "error", "fullyIdle")
 
@@ -64,6 +65,8 @@ def told(event, fields):
     for name, owner in (("reason", "Interrupt"), ("source", "SessionStart")):
         if event.get("hook_event_name") != owner:
             kept.pop(name, None)
+    if kept.get("source") not in SOURCES:
+        kept.pop("source", None)
     if "tool_input" in kept:
         data = kept["tool_input"] if isinstance(kept["tool_input"], dict) else {}
         kept["tool_input"] = {name: Path(str(data[name])).name if name != "description" else data[name]

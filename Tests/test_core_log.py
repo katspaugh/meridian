@@ -62,6 +62,8 @@ SESSION = [
     ("t-1", call("Bash", {"command": "make"}, "PermissionRequest")),
     ("t-1", named("Interrupt", reason="stop", source="user", via="terminal")),
     ("t-1", named("Interrupt", reason="permission_denied", source="user", via="terminal")),
+    ("t-1", named("SessionStart", source="private")),
+    ("t-1", named("SessionStart", source={"compact": "private"})),
 ]
 AGENTS = "SELECT role,state,path,result FROM agents"
 LINES = len(SESSION) - 1  # An event of another conversation has none, unless a gate refused it.
@@ -478,7 +480,9 @@ streams.main(*sys.argv[1:])
                                            capture_output=True, timeout=30).returncode, 0)
 
     def test_a_hook_that_begins_with_the_core_and_ends_with_python_has_one_line(self):
-        expected = next(line for line in self.expected()[0] if line["event"]["hook_event_name"] == "UserPromptSubmit")
+        prompts = [line for line in self.expected()[0] if line["event"]["hook_event_name"] == "UserPromptSubmit"]
+        self.assertEqual(len(prompts), 4)
+        expected = prompts[0]
         for killed in (False, True):
             with self.subTest(killed=killed):
                 world = self.world("switch")

@@ -72,6 +72,9 @@ const FIELDS: &[&str] = &[
     "source",
 ];
 
+/// The words that a SessionStart's `source` may be: `event_log.SOURCES`. Any other is left out.
+const SOURCES: [&str; 4] = ["startup", "resume", "clear", "compact"];
+
 #[derive(Serialize)]
 struct Message<'a> {
     id: &'a str,
@@ -429,7 +432,9 @@ fn line_of(
 ) -> Line {
     event.retain(|name, _| FIELDS.contains(&name.as_str()));
     let name = event.get("hook_event_name").and_then(Value::as_str);
-    let (interrupt, start) = (name == Some("Interrupt"), name == Some("SessionStart"));
+    let source = event.get("source").and_then(Value::as_str);
+    let interrupt = name == Some("Interrupt");
+    let start = name == Some("SessionStart") && source.is_some_and(|word| SOURCES.contains(&word));
     if !interrupt {
         event.remove("reason"); // It can quote a command.
     }
