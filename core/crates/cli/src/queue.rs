@@ -70,6 +70,9 @@ fn within(path: &Path, since: f64, until: f64, time: Duration, limit: u64) -> Op
             "remove" | "dequeue" | "popAll" => waiting -= 1,
             _ => return None,
         }
+        if waiting < 0 {
+            return None; // One that has entered was not seen, so 0 would not mean that none waits.
+        }
         left = (operation == "dequeue").then_some(at);
     }
     Some(json!({"since": since, "entered": entered, "waiting": waiting, "left": left}))

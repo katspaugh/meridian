@@ -68,6 +68,8 @@ def read(path, since, until):
                     waiting, left = waiting - 1, at if entry["operation"] == "dequeue" else None
                 else:
                     return None
+                if waiting < 0:  # One that has entered was not seen, so 0 would not mean that none waits.
+                    return None
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return None
     return dict(since=since, entered=entered, waiting=waiting, left=left)
