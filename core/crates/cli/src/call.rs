@@ -36,6 +36,15 @@ pub fn run(home: &Path, name: &str, command: &str) -> Result<()> {
     Ok(stdout.write_all(b"\n")?)
 }
 
-fn core(_: &Path, command: &str, _: Value) -> Option<Result<Value>> {
-    (command == "version").then(|| Ok(json!({"call": 1})))
+fn core(home: &Path, command: &str, input: Value) -> Option<Result<Value>> {
+    match command {
+        "version" => Some(Ok(json!({"call": 1}))),
+        // One request of the socket's, for a caller that found nobody there.
+        "request" => Some(
+            meridian_core::server::once(home, &input.to_string()).and_then(|answer| {
+                answer.ok_or_else(|| "a core already runs for this home".into())
+            }),
+        ),
+        _ => None,
+    }
 }

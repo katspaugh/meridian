@@ -227,6 +227,7 @@ GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgre
 READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
                     "Answer from what you can read.")
 GATE_FAILED = "Meridian could not check this tool call against its read-only and Linear key guards, so it waits for you."
+HOOK_FAILED = "Meridian could not check this tool call, so it did not run. Its app may be being replaced: try again in a minute."
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
                   "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
@@ -561,6 +562,7 @@ def terminal_issue(key, allow_closed=False, *, created=None):
     with database() as db:
         register_original(db, issue)
         provider = registered_provider(db, key, parent, allow_closed)
+        beads.remember_metadata(db, parent, issue["metadata"])
         if created is not None:
             # The first session can start before the sidebar has ever listed this workstream.
             manager_store.set_setting(db, "project:" + parent, manager_store.project_key(issue["metadata"]))
@@ -951,23 +953,25 @@ The user owns completion of the parent. Simple questions can be answered directl
 In these examples, replace bd with the command prefix above."""
     with database() as db:
         guide += workstream_review.guide(db, key)
+    # Nothing here asks bd, which can take many seconds: the agent waits for its context.
     if event == "SessionStart" and metadata is None:
-        try:
-            metadata = json.loads(bd("show", key, "--json"))[0].get("metadata") or {}
-        except (ValueError, IndexError) as error:
-            trace.record(f"worktree guide failed type={type(error).__name__}")
-            metadata = {}
+        metadata = beads.known_metadata(sys.modules[__name__], key)
     guide += substreams.guide(sys.modules[__name__], key, event == "SessionStart", metadata=metadata)
     blockers = []
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
-        children = [] if new_stream else beads.children(sys.modules[__name__], key)
-        current = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"]
-        guide += "\nOpen child tasks at session start:\n" + ("\n".join(current[:40]) or "(none)")
-        guide += worktree_setup.guide(metadata)
+        issues, current = ([], True) if new_stream else beads.known(sys.modules[__name__])
+        children = [i for i in issues or [] if i.get("parent") == key]
+        lines = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"][:40]
+        if issues is None:
+            lines = [f"Meridian has no saved list of the child tasks. Run bd children {key} --json to see them."]
+        elif not current:
+            lines.append(f"The list may miss the latest changes. Check it with bd children {key} --json")
+        guide += "\nOpen child tasks at session start:\n" + ("\n".join(lines) or "(none)")
+        guide += worktree_setup.guide(metadata or {})
         if shutil.which("meridian-graph") or code_graph.find_helper():
             guide += "\n" + CODE_GRAPH_GUIDE
-        blockers = blocked_children(children, children)
+        blockers = blocked_children(children, children) if current else []  # Else a statement about old statuses.
     with database() as db:
         if db.execute("SELECT 1 FROM linear_primary WHERE stream=?", (key,)).fetchone():
             command = shlex.join([sys.executable, str(Path(__file__).resolve()), "linear-context", key])
@@ -1070,6 +1074,15 @@ def interrupted(signum, frame):
 
 
 def hook(key, sid, mode=""):
+    asked = os.environ.pop("MERIDIAN_JUDGED", None)  # Not for the programs that this one starts.
+    with activity_writes.handling(key):
+        _judged(key, sid, mode)
+    if asked:
+        # The last line, for `meridian hook`: without it nobody has judged the call, and it waits for the owner.
+        print('{"judged":true}', flush=True)
+
+
+def _judged(key, sid, mode):
     event = json.load(sys.stdin)
     # The read-only and Linear key gates hold in every session this process starts, including one after /clear.
     try:
@@ -1089,7 +1102,7 @@ def hook(key, sid, mode=""):
         if held is not None and held.output is not None:
             print(json.dumps(held.output))
         return
-    with event_log.Entry(sys.modules[__name__], "claude", key, sid, event, event_log.CLAUDE):
+    with event_log.Entry(sys.modules[__name__], "claude", key, sid, event, event_log.CLAUDE, held):
         _hook(key, sid, event, held)
     if event.get("hook_event_name") == "Stop":
         # Outside the event, which did not cause it.
@@ -1114,7 +1127,10 @@ def _hook(key, sid, event, held):
             outcome = manager.review(sys.modules[__name__], key, sid, event)
     except Exception as error:
         trace.record(f"manager review failed type={type(error).__name__}")
-        outcome = manager.NOTHING
+        # A call that nobody judged waits for the owner. Claude itself asks them the questions and plans.
+        unjudged = event.get("hook_event_name") == "PreToolUse" and event.get("tool_name") not in manager.REVIEWED_TOOLS
+        outcome = (manager.Outcome(manager.pre_tool("ask", permissionDecisionReason=GATE_FAILED), None, None) if unjudged
+                   else manager.NOTHING)
     event_log.decided(outcome.state, outcome.detail, outcome.output)
     name = event["hook_event_name"]
     tool = event.get("tool_name", "")
@@ -1270,7 +1286,7 @@ def agy_hook():
     if isinstance(event, dict):
         held = agy_gate(event)
         try:
-            with event_log.Entry(sys.modules[__name__], "agy", os.environ.get("MERIDIAN_TERMINAL"),
+            with activity_writes.handling(os.environ.get("MERIDIAN_TERMINAL")), event_log.Entry(sys.modules[__name__], "agy", os.environ.get("MERIDIAN_TERMINAL"),
                                  event.get("conversationId"), event, event_log.AGY):
                 event_log.decided(None, None, held)
                 output = agy_event(event, held)
@@ -1282,14 +1298,21 @@ def agy_hook():
 
 
 def settings(key, sid, question=False):
-    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "hook", key, sid, *(["question"] if question else [])])
+    # The app's own `meridian` runs this file itself where Python has to answer. A checkout has none beside it.
+    helpers = helper_dir()
+    program = ([str(helpers / "meridian")] if helpers and os.access(helpers / "meridian", os.X_OK)
+               else [sys.executable, str(Path(__file__).resolve())])
+    command = shlex.join([*program, "hook", key, sid, *(["question"] if question else [])])
+    # Claude stops a tool call only on status 2 and lets it pass on any other error, such as the shell's own when the
+    # app is just being replaced. The shell takes an empty file for a script that ends well.
+    held = f"[ -s {shlex.quote(program[0])} ] && {command} || {{ echo {shlex.quote(HOOK_FAILED)} >&2; exit 2; }}"
     hooks = {}
     # Hooks the manager may review wait for its consult.
     timeouts = {"PermissionRequest": 180, "PermissionDenied": 180, "PreToolUse": 180, "Stop": 300}
     for event in ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PermissionDenied", "PreToolUse",
                   "Notification", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure",
                   "SubagentStart", "SubagentStop"):
-        item = {"hooks": [{"type": "command", "command": command}]}
+        item = {"hooks": [{"type": "command", "command": held if event == "PreToolUse" else command}]}
         if event in timeouts:
             item["hooks"][0]["timeout"] = timeouts[event]
         if event == "Notification":
@@ -2143,7 +2166,8 @@ def main(action, *args):
     if action == "settings":
         import app_settings
         verb, = args
-        payload = json.loads(sys.stdin.read(4096)) if verb in ("preferences", "save-linear") else None
+        chosen = verb in ("preferences", "save-linear", "bot-agent", "activity-owner")
+        payload = json.loads(sys.stdin.read(4096)) if chosen else None
         print(json.dumps(app_settings.perform(sys.modules[__name__], verb, payload)))
         return
     if action in ("linear-ask", "linear-share") and not called_by_app():
@@ -2469,7 +2493,7 @@ def main(action, *args):
         return
     if action == "opencode-event":
         message = json.load(sys.stdin)
-        with event_log.Entry(sys.modules[__name__], "opencode", *args[:2], message, event_log.OPENCODE):
+        with activity_writes.handling(args[0]), event_log.Entry(sys.modules[__name__], "opencode", *args[:2], message, event_log.OPENCODE):
             opencode_session.event(sys.modules[__name__], *args, message)
         return
     if action == "opencode-rules":

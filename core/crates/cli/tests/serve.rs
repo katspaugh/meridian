@@ -1,13 +1,14 @@
-//! The built `meridian serve`, as the owner and as a shadow, and `meridian shadow-status`: what they write, whom they
-//! answer, when they end.
+//! The built `meridian serve`, as the owner and as a shadow, and the two status commands: what they write, whom they
+//! answer, when they end. And `meridian call core request`, which stands in for a core that does not run.
 
 #[path = "../../core/tests/common/mod.rs"]
 mod common;
 
 use common::*;
+use meridian_core::owner::Owner;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -33,10 +34,14 @@ fn command(home: &Home, args: &str) -> Command {
     command
 }
 
-fn status(home: &Home, args: &str) -> Output {
-    command(home, &format!("shadow-status {args}"))
-        .output()
-        .unwrap()
+fn status(home: &Home) -> Output {
+    command(home, "shadow-status").output().unwrap()
+}
+
+/// The line in the app's settings.
+fn line(home: &Home) -> String {
+    let done = command(home, "status").output().unwrap();
+    String::from_utf8(done.stdout).unwrap()
 }
 
 fn serve(home: &Home, stdin: Stdio) -> Core {
@@ -130,22 +135,20 @@ fn it_writes_its_own_files_only_and_nobody_else_can_read_them() {
         b"The bridge's."
     );
 
-    let short = String::from_utf8(status(&home, "--short").stdout).unwrap();
-    assert_eq!(short, "1 day compared, 1 difference\n");
+    let found = String::from_utf8(status(&home).stdout).unwrap();
+    assert!(found.starts_with("Running: yes\n"), "{found}");
     drop(core);
     // Reading the status writes nothing, also when nobody else has the database open.
     let before = files(&home);
-    let short = String::from_utf8(status(&home, "--short").stdout).unwrap();
-    assert_eq!(short, "Not running. 1 day compared, 1 difference\n");
-    let long = String::from_utf8(status(&home, "").stdout).unwrap();
-    assert!(long.starts_with("Running: no\n"), "{long}");
+    let found = String::from_utf8(status(&home).stdout).unwrap();
+    assert!(found.starts_with("Running: no\n"), "{found}");
     assert_eq!(files(&home), before);
 }
 
 #[test]
 fn the_status_needs_no_shadow() {
     let home = Home::new();
-    let done = status(&home, "--short");
+    let done = status(&home);
     assert_eq!(
         (done.status.code(), done.stdout),
         (Some(0), b"Not running\n".to_vec())
@@ -221,13 +224,14 @@ fn the_owner_stores_events_and_commands() {
     let hook = |id: &str, name: &str| {
         let mut line = prompt(0.0);
         line["time"] = json!(START * 2.0);
-        line["event"] = json!({"hook_event_name": name, "error_details": id});
+        line["event"] = json!({"hook_event_name": name, "message": id, "notification_type": "permission_prompt"});
         json!({"id": id, "hook": line})
     };
-    assert_eq!(ask(hook("1", "StopFailure")), json!({"done": null}));
+    assert_eq!(ask(hook("1", "Notification")), json!({"done": null}));
     assert_eq!(state(), json!(["Needs you", "1"]));
-    // Python answers a prompt, and says with a command what follows from it.
-    assert_eq!(ask(hook("2", "UserPromptSubmit")), json!({"python": true}));
+    // What a finished turn means is Python's to decide, and it says so with a command.
+    let kept = json!({"python": true, "kept": true});
+    assert_eq!(ask(hook("2", "Stop")), kept);
     assert_eq!(state(), json!(["Needs you", "1"]));
     let close = json!({"id": "3", "event": "2", "time": 1.0, "command": "close_terminal", "args": {"key": "t-1"}});
     assert_eq!(ask(close.clone()), json!({"done": true}));
@@ -236,11 +240,11 @@ fn the_owner_stores_events_and_commands() {
     assert!(unknown["error"].is_string(), "{unknown}");
 
     // A hook that got no answer left its event.
-    leave(&home, "4", &hook("4", "StopFailure").to_string());
+    leave(&home, "4", &hook("4", "Notification").to_string());
     wait(|| state() == json!(["Needs you", "4"]));
     db.execute("UPDATE activity_owner SET owner='python'", [])
         .unwrap();
-    assert_eq!(ask(hook("5", "StopFailure")), json!({"python": true}));
+    assert_eq!(ask(hook("5", "Notification")), json!({"python": true}));
     let reopen = json!({"command": "reopen_terminal", "args": {"key": "t-1"}});
     assert_eq!(ask(reopen), json!({"python": true}));
 }
@@ -255,12 +259,11 @@ fn leave(home: &Home, id: &str, text: &str) {
 }
 
 /// The built `meridian hook`, as Claude runs it for terminal t-1. A checkout has no bridge beside the program.
-fn hook(home: &Home, error: &str) -> Output {
+fn hook(home: &Home, message: &str) -> Output {
     let mut hook = command(home, "hook t-1 s");
     hook.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = hook.stderr(Stdio::piped()).spawn().unwrap();
-    let event =
-        json!({"session_id": "s", "hook_event_name": "StopFailure", "error_details": error});
+    let event = json!({"session_id": "s", "hook_event_name": "Notification", "message": message});
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(event.to_string().as_bytes()).unwrap();
     drop(stdin);
@@ -287,12 +290,16 @@ fn the_owner_takes_what_the_real_hook_sends_and_leaves() {
     assert_eq!(state(), json!(["Needs you", "Over the socket."]));
     drop(core);
 
-    // Without a core each leaves a file. The names give the order, whatever order the folder has.
+    // While another process is the core and does not answer, each leaves a file. The names give the order, whatever
+    // order the folder has.
+    let lock = File::open(home.0.join("core.lock")).unwrap();
+    lock.lock().unwrap();
     for text in ["First.", "Second.", "The last."] {
         quiet(hook(&home, text));
     }
     assert_eq!(state(), json!(["Needs you", "Over the socket."]));
     assert_eq!(fs::read_dir(home.0.join("spool")).unwrap().count(), 3);
+    drop(lock);
     let _core = start(&home, "serve", Stdio::null());
     wait(|| fs::read_dir(home.0.join("spool")).unwrap().count() == 0);
     assert_eq!(state(), json!(["Needs you", "The last."]));
@@ -311,6 +318,247 @@ fn the_owner_says_which_file_it_sets_aside() {
     lines.read_line(&mut said).unwrap();
     assert!(said.contains("1.unreadable: EOF while parsing"), "{said:?}");
     assert!(home.0.join("spool/1.unreadable").exists());
+}
+
+#[test]
+fn a_state_that_nobody_has_to_decide_is_stored_with_its_event_before_python_starts() {
+    let home = Home::new();
+    let db = home.bridge();
+    db.execute(
+        "INSERT INTO activity VALUES ('t-1','s','Ready','Ready.',NULL)",
+        [],
+    )
+    .unwrap();
+    let _core = start(&home, "serve", Stdio::null());
+    let ask = |request: Value| Client::ask(&home, &request).hear();
+    let state = || all(&db, "SELECT state,detail FROM activity")[0].clone();
+    let send = |id: &str, event: Value| {
+        let mut line = prompt(0.0);
+        (line["time"], line["event"]) = (json!(START * 2.0), event);
+        ask(json!({"id": id, "hook": line}))
+    };
+    let continuing = json!(["Working", "Claude is continuing."]);
+    let failed = "Claude is continuing after a tool error.";
+    let called = json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "a.md"}});
+    for (id, event, expected) in [
+        (
+            "1",
+            json!({"hook_event_name": "SessionStart"}),
+            json!(READY),
+        ),
+        (
+            "2",
+            json!({"hook_event_name": "UserPromptSubmit"}),
+            json!(WORKING),
+        ),
+        ("3", called, json!(WORKING)),
+        (
+            "4",
+            json!({"hook_event_name": "PostToolUseFailure"}),
+            json!(["Working", failed]),
+        ),
+        (
+            "5",
+            json!({"hook_event_name": "StopFailure", "error_details": "Overloaded."}),
+            json!(["Needs you", "Overloaded."]),
+        ),
+        (
+            "6",
+            json!({"hook_event_name": "PostToolUse"}),
+            continuing.clone(),
+        ),
+    ] {
+        assert_eq!(send(id, event), json!({"python": true, "kept": true}));
+        assert_eq!(state(), expected, "event {id}");
+        let applied = format!("SELECT count(*) FROM core_applied WHERE id='{id}'");
+        assert_eq!(all(&db, &applied), [json!([1])], "event {id}");
+        if id == "3" {
+            let tool = all(&db, "SELECT phrase FROM manager_tools");
+            assert_eq!(tool, [json!(["Reading a.md"])]);
+        }
+    }
+    // These wait for a decision: the terminal shows none before it.
+    for (id, name, tool) in [
+        ("7", "PermissionRequest", "Bash"),
+        ("8", "PreToolUse", "ExitPlanMode"),
+        ("9", "Stop", ""),
+        ("10", "PermissionDenied", "Bash"),
+    ] {
+        assert_eq!(
+            send(id, json!({"hook_event_name": name, "tool_name": tool})),
+            json!({"python": true, "kept": true})
+        );
+        assert_eq!(state(), continuing);
+    }
+
+    // Python repeats the state at its end. By then the terminal may show something newer, which stays.
+    let notice = json!({"hook_event_name": "Notification", "message": "Permission?", "notification_type": "permission_prompt"});
+    assert_eq!(send("11", notice), json!({"done": null}));
+    let mut write = json!({"id": "6-1", "event": "6", "time": START * 2.0, "command": "claude_state", "args": {
+        "key": "t-1", "session": "s", "event": {"hook_event_name": "PostToolUse"}, "state": "Working",
+        "detail": "Claude is continuing.", "decided": false}});
+    assert_eq!(ask(write.clone()), json!({"done": null}));
+    assert_eq!(state(), json!(["Needs you", "Permission?"]));
+    // What Python decides itself is written.
+    write["id"] = json!("6-2");
+    write["args"]["decided"] = json!(true);
+    write["args"]["detail"] = json!("Decided.");
+    assert_eq!(ask(write.clone()), json!({"done": null}));
+    assert_eq!(state(), json!(["Working", "Decided."]));
+    // And the event stays one whose own state is not written again.
+    write["id"] = json!("6-3");
+    write["args"]["decided"] = json!(false);
+    assert_eq!(ask(write.clone()), json!({"done": null}));
+    assert_eq!(state(), json!(["Working", "Decided."]));
+}
+
+#[test]
+fn an_event_that_could_not_be_stored_is_not_called_stored() {
+    let home = Home::new();
+    let db = home.bridge();
+    let _core = start(&home, "serve", Stdio::null());
+    db.execute_batch("ALTER TABLE core_log RENAME TO gone")
+        .unwrap();
+    for name in ["UserPromptSubmit", "Stop", "Notification"] {
+        let mut line = prompt(0.0);
+        (line["time"], line["event"]) = (json!(START * 2.0), json!({"hook_event_name": name}));
+        let answer = Client::ask(&home, &json!({"id": name, "hook": line})).hear();
+        assert!(answer["error"].is_string(), "{name}: {answer}");
+    }
+    assert!(all(&db, "SELECT * FROM core_applied").is_empty());
+}
+
+#[test]
+fn what_hooks_leave_during_switches_is_applied_once_or_given_back() {
+    let home = Home::new();
+    let db = home.bridge();
+    db.execute_batch(
+        "INSERT INTO activity VALUES ('t-1','s','Working','Busy.',NULL);
+         CREATE TABLE seen (agent TEXT);
+         CREATE TRIGGER see AFTER INSERT ON agents BEGIN INSERT INTO seen VALUES (NEW.agent); END;",
+    )
+    .unwrap();
+    let (path, ended) = (&home.0, &std::sync::atomic::AtomicBool::new(false));
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+    drop(Owner::open(path, now()).unwrap());
+    let kept: Vec<(String, bool)> = std::thread::scope(|scope| {
+        let hook = |number: usize| {
+            move || {
+                let mut done = Vec::new();
+                while !ended.load(relaxed) {
+                    let agent = format!("a-{number}-{}", done.len());
+                    let mut line = prompt(0.0);
+                    line["time"] = json!(now());
+                    line["event"] = json!({"hook_event_name": "SubagentStart", "agent_id": agent, "agent_type": "Explore"});
+                    let id = format!("{:.6}-{number}", now());
+                    let message = json!({"id": id, "hook": line}).to_string();
+                    let saved = meridian_cli::spool::save(path, &id, message.as_bytes()).is_ok();
+                    done.push((agent, saved));
+                }
+                done
+            }
+        };
+        let hooks: Vec<_> = (0..4).map(|number| scope.spawn(hook(number))).collect();
+        for _ in 0..100 {
+            home.ask("python");
+            assert!(Owner::open(path, now()).is_err());
+            home.ask("core");
+            drop(Owner::open(path, now()).unwrap());
+        }
+        ended.store(true, relaxed);
+        hooks
+            .into_iter()
+            .flat_map(|hook| hook.join().unwrap())
+            .collect()
+    });
+    drop(Owner::open(path, now()).unwrap());
+    let mut expected: Vec<Value> = (kept.iter().filter(|(_, saved)| *saved))
+        .map(|(agent, _)| json!([agent]))
+        .collect();
+    let refused = kept.len() - expected.len();
+    assert!(expected.len() > 100 && refused > 100, "{refused}");
+    expected.sort_by_key(Value::to_string);
+    let mut seen = all(&db, "SELECT agent FROM seen");
+    seen.sort_by_key(Value::to_string);
+    assert!(seen == expected, "{} and {}", seen.len(), expected.len());
+    assert_eq!(fs::read_dir(path.join("spool")).unwrap().count(), 0);
+    println!("{} kept, {refused} given back", seen.len());
+}
+
+/// `meridian call core request`, with its exit status.
+fn once(home: &Home, request: &Value) -> (bool, String) {
+    let mut call = command(home, "call core request");
+    call.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = call.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(request.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let done = child.wait_with_output().unwrap();
+    let text = [done.stdout, done.stderr].concat();
+    (
+        done.status.success(),
+        String::from_utf8(text).unwrap().trim_end().into(),
+    )
+}
+
+#[test]
+fn one_request_is_answered_while_no_core_runs() {
+    let home = Home::new();
+    let db = home.bridge();
+    let close = |key: &str| json!({"id": key, "command": "close_terminal", "args": {"key": key}});
+    let closed = || all(&db, "SELECT id FROM closed_terminals ORDER BY id");
+    // It asks for no switch, whatever the file says.
+    assert_eq!(
+        once(&home, &close("1")),
+        (true, r#"{"python":true}"#.into())
+    );
+    assert_eq!(line(&home), "Off. Python writes it.\n");
+    assert!(closed().is_empty());
+
+    drop(start(&home, "serve", Stdio::null()));
+    let done = (true, r#"{"done":true}"#.to_owned());
+    leave(&home, "2", &close("2").to_string());
+    assert_eq!(line(&home), "Not running, 1 waiting\n");
+    // What waits comes first.
+    assert_eq!(
+        [once(&home, &close("1")), once(&home, &close("1"))],
+        [done.clone(), done]
+    );
+    assert_eq!(closed(), [json!(["1"]), json!(["2"])]);
+    assert_eq!(line(&home), "Not running\n");
+    let mode = fs::metadata(home.0.join("core.lock"))
+        .unwrap()
+        .permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+
+    // What is wrong with a request is an answer, as on the socket: nobody shall send it again.
+    let unknown = json!({"command": "forget", "args": {}});
+    let (answered, text) = once(&home, &unknown);
+    assert!(
+        answered && text.contains("unknown variant `forget`"),
+        "{text}"
+    );
+
+    let _core = start(&home, "serve", Stdio::null());
+    let refused = (false, "a core already runs for this home".to_owned());
+    assert_eq!(once(&home, &close("3")), refused);
+    assert_eq!(line(&home), "Running\n");
+}
+
+#[test]
+fn a_new_core_waits_for_the_one_before_it() {
+    let home = Home::new();
+    home.bridge();
+    let first = serve(&home, Stdio::null());
+    let mut second = command(&home, "serve").spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(second.try_wait().unwrap().is_none());
+    drop(first);
+    let _second = Core(second);
+    wait(|| line(&home) == "Running\n");
 }
 
 #[test]

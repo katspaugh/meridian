@@ -9,6 +9,10 @@ after KEEP_DAYS.
 A write to those rows that is not a hook, such as opening a terminal, is recorded by `change`: a line with provider
 "meridian", the writer as `source`, an empty event and the same rows.
 
+While the core owns the tables it writes the log, with the same lines (core/crates/core/src/log.rs): `Entry` then gives
+it the event, unless `meridian hook` has, and what Python made of it. Exactly one of the two writes a line, whoever owns
+the tables when the hook begins and ends.
+
 Nothing here may fail or delay a hook or a writer: every error is swallowed, and a day's file stops growing at DAY_LIMIT.
 MERIDIAN_EVENT_LOG=0 turns it off.
 """
@@ -17,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import time
 
 VERSION = 2  # 2 adds `noted`: without it an Antigravity or OpenCode line does not say why nothing changed.
@@ -81,15 +86,19 @@ def rows(db, key, session=None, agent=None):
 
 class Entry:
     """One event being handled. Use as a context manager around its handling; `decided` notes a decision on the way."""
-    def __init__(self, bridge, provider, key, session, event, fields):
+    def __init__(self, bridge, provider, key, session, event, fields, held=None):
+        """held: the decision of the owner's gates, which came before the event."""
         self.bridge, self.key, self.session = bridge, key, session
         self.on = bool(key) and os.environ.get("MERIDIAN_EVENT_LOG") != "0"  # No key: an agent Meridian did not start.
-        self.agent = None
+        self.agent, self.core, self.name = None, False, None
         if self.on:
             try:
-                self.agent = event.get("agent_id")
-                self.line = dict(version=VERSION, time=time.time(), provider=provider, terminal=key, session=session,
-                                 event=shorten(told(event, fields)))
+                self.name, began = _writes().log_start(key)
+                self.agent, self.whole = event.get("agent_id"), told(event, fields)
+                self.line = dict(version=VERSION, time=began, provider=provider, terminal=key, session=session,
+                                 event=shorten(self.whole))
+                if held is not None:
+                    self.line["decision"] = dict(state=held.state, detail=held.detail, output=shorten(held.output, OUTPUT_LIMIT))
             except Exception:
                 self.on = False
 
@@ -106,24 +115,76 @@ class Entry:
         """An owner's gate refused the call and nothing else happens to the event: no rows are read or written."""
         if self.on:
             self.line["decision"] = dict(state=None, detail=None, output=shorten(output, OUTPUT_LIMIT))
-            write(self.bridge.ROOT, self.line)
+            if not self.given(refused=True):
+                write(self.bridge.ROOT, self.line)
+
+    def given(self, **how):
+        try:
+            return _writes().log_began(self.bridge.ROOT, self.name, self.line, self.whole, **how)
+        except Exception:
+            return False  # Such as a database that is not there yet.
 
     def __enter__(self):
         global _current
         self.outer, _current = _current, self
-        self.read("before")
+        self.core = self.on and self.given()
+        if not self.core:
+            self.read("before")
         return self
 
     def __exit__(self, kind, error, traceback):
         global _current
         _current = self.outer
-        self.read("after")
         if self.on:
             if kind is not None:
                 self.line["failed"] = kind.__name__
             self.line["seconds"] = round(time.time() - self.line["time"], 3)
-            write(self.bridge.ROOT, self.line)
+            try:
+                if _writes().log_ended(self.bridge.ROOT, self.name, self.line):
+                    return False
+            except Exception:
+                if self.core:
+                    return False  # The core still writes the event.
+        self.read("after")
+        if self.on:
+            try:
+                with self.bridge.database() as db:
+                    kept = _finished(db, self.name, self.line)
+                if not kept and "before" in self.line:
+                    write(self.bridge.ROOT, self.line)
+            except Exception:
+                pass
         return False
+
+
+def _finished(db, name, line):
+    """Whether the core had the event before it gave the tables back, and so has its line in its store. It is made whole
+    there, and the next core that starts writes it to the file, also one that finds that the tables are Python's: the app
+    starts one every minute. Written here it could be there twice, or not at all, when this process is killed."""
+    try:
+        if not db.execute("SELECT 1 FROM core_log WHERE id=?", (name,)).fetchone():
+            return False
+    except sqlite3.OperationalError as error:
+        if "no such table: core_log" not in str(error):
+            raise
+        return False
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        known = db.execute("SELECT line FROM core_log WHERE id=? AND done IS NULL AND line IS NOT NULL", (name,)).fetchone()
+        if known:  # Else a core took this process for lost, and has written the line.
+            known = json.loads(known[0])
+            db.execute("UPDATE core_log SET done=?,line=? WHERE id=?",
+                       (time.time(), _text({**known, **line, "before": {**line, **known}["before"]}), name))
+    return True
+
+
+def _text(line):
+    return json.dumps(line, ensure_ascii=True, separators=(",", ":"))
+
+
+def _writes():
+    import activity_writes  # It imports this module.
+    return activity_writes
 
 
 @contextlib.contextmanager
@@ -201,7 +262,7 @@ def write(root, line):
         if not path.exists():
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             expire(directory, now)
-        data = (json.dumps(line, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+        data = (_text(line) + "\n").encode()
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
             # One write to a file opened for appending: lines of processes that end together never mix.

@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 # streams reads MERIDIAN_HOME when imported; test_manager_actions points it at an empty folder first.
 from test_manager_actions import Fixture, streams
+import beads
 import lead
 import manager
 import manager_store as store
@@ -224,6 +225,7 @@ class LeadQuestionTests(Fixture):
         self.rows[0]["terminals"].append(self.terminal("t2", "codex", "Review"))
         with self.db() as db:
             lead.sync(db, self.rows, now=NOW)
+            beads.remember_metadata(db, "w1", dict(folder="/repo"))
 
     def ask(self, text="Which host?", kind="choose", pull="", terminal="t1", now=NOW, options=()):
         with self.db() as db:

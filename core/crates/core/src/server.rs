@@ -16,19 +16,27 @@
 //! ```text
 //! client: {"id":…, "hook":<Line>}
 //! core:   {"done":null}                  the event is stored
-//!         {"python":true}                Python answers it, and sends its commands
-//! client: {"command":"<name>", "args":{…}, "id":…, "event":"<id of the hook>", "time":<its time>}
+//!         {"python":true, "kept":true}   the event is stored, with the state that it gives by itself (`owner::tells`);
+//!                                        Python answers it, and sends its commands
+//!         {"python":true}                Python owns the tables, and nothing is stored
+//!         {"error":…}                    nothing is stored
+//! client: {"id":…, "hook":<Line>, "python":true}   an event that Python handles anyway, only for the log
+//!         {…, "refused":true}           one whose call the owner's gate refused, the same
+//! core:   {"done":null}                  it is kept
+//! client: {"command":"<name>", "args":{…}, "id":…, "event":"<id of the hook>", "time":<its time>,
+//!          "at":<when it was made>, "until":<when the caller gives up>}
 //! core:   {"done":<what Python's command returns>}
 //!         {"python":true}                Python owns the tables, and nothing was written
 //! ```
 //!
-//! `id`, `event` and `time` of a command may be missing. Another version, and what is not known or fails, is answered
-//! with `{"error":"…"}`.
+//! Only the first two of a command have to be there. Another version, and what is not known or fails, is answered with
+//! `{"error":"…"}`. The core ends with the app and agents go on, so a client that finds nobody on the socket answers
+//! itself with `once`: `core.lock` makes sure that one process at a time is the core.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -36,6 +44,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, process, thread};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Result;
@@ -47,6 +56,8 @@ use crate::store::HOLD;
 const POLL: Duration = Duration::from_secs(1);
 /// How long a client may take to say what it wants, and to take a message.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How long a new core waits for the one before it to end, which the app starts again only after a minute.
+const SUCCESSION: Duration = Duration::from_secs(5);
 const REQUEST_LIMIT: u64 = 16 * 1024 * 1024;
 /// Messages a follower may be behind before it is dropped. It can connect again.
 const BEHIND: usize = 256;
@@ -55,50 +66,98 @@ type Follower = SyncSender<String>;
 
 /// Follow the event log until the process is ended.
 pub fn shadow(home: &Path) -> Result<()> {
-    let _lock = only_one(home)?;
+    private_files();
+    let _lock = only_one(home, Duration::ZERO)?.ok_or(RUNS)?;
     let mut shadow = Shadow::open(home, meridian_state::VERSION)?;
     let (send, followers) = channel();
-    listen(home, move |stream| talk(&stream, &send))?;
+    listen(home, move |stream| talk(&stream, &send), || ())?;
     follow(&mut shadow, &followers)
 }
 
 /// Write the activity tables until the process is ended. An error when they are Python's.
 pub fn owner(home: &Path) -> Result<()> {
-    let _lock = only_one(home)?;
+    private_files();
+    let _lock = only_one(home, SUCCESSION)?.ok_or(RUNS)?;
     let core = Arc::new(Mutex::new(Owner::open(home, now()?)?));
-    let shared = Arc::clone(&core);
-    listen(home, move |stream| {
+    write_log(&core);
+    let (shared, ending) = (Arc::clone(&core), Arc::clone(&core));
+    let serve = move |stream: UnixStream| {
         let Some(request) = greet(&stream)? else {
             return Ok(());
         };
-        let answer = answer(&shared, &request);
-        say(
-            &stream,
-            answer.unwrap_or_else(|error| json!({"error": error.to_string()})),
-        )
-    })?;
+        say(&stream, answered(&shared, &request))
+    };
+    // The app quits. What is still being written waits in the database for the next core or hook.
+    let end = move || {
+        if let (Ok(mut core), Ok(now)) = (ending.try_lock(), now()) {
+            let _ = core.write_log(now);
+        }
+    };
+    listen(home, serve, end)?;
     loop {
         thread::sleep(POLL);
         // What fails now is tried again: no file goes before its event is stored.
         if let Err(error) = held(&core).drain(now()?) {
             eprintln!("The spool waits: {error}");
         }
+        write_log(&core);
     }
+}
+
+fn write_log(core: &Mutex<Owner>) {
+    if let Err(error) = now().and_then(|now| held(core).write_log(now)) {
+        eprintln!("The event log waits: {error}");
+    }
+}
+
+/// Answer one request as the core, while none runs. `None` when one does. It makes no switch.
+pub fn once(home: &Path, request: &str) -> Result<Option<Value>> {
+    let Some(_lock) = only_one(home, Duration::ZERO)? else {
+        return Ok(None);
+    };
+    let Some(core) = Owner::stand_in(home, now()?)? else {
+        return Ok(Some(json!({"python": true})));
+    };
+    let core = Mutex::new(core);
+    let answer = answered(&core, request);
+    write_log(&core);
+    Ok(Some(answer))
+}
+
+/// Whether a core answers on the socket within a second.
+pub fn answers(home: &Path) -> bool {
+    let hello = || -> io::Result<Value> {
+        let mut stream = UnixStream::connect(home.join("core.sock"))?;
+        stream.set_read_timeout(Some(POLL))?;
+        stream.write_all(b"{\"hello\":1}\n")?;
+        Ok(serde_json::from_str(&read(&mut BufReader::new(stream))?)?)
+    };
+    hello().is_ok_and(|answer| answer == json!({"hello": 1}))
+}
+
+fn answered(core: &Mutex<Owner>, request: &str) -> Value {
+    answer(core, request).unwrap_or_else(|error| json!({"error": error.to_string()}))
 }
 
 fn answer(core: &Mutex<Owner>, request: &str) -> Result<Value> {
     let fields: Value = owner::parse(request)?;
-    let answer = if fields.get("hook").is_some() {
-        let Hook { id, hook } = serde_json::from_value(fields)?;
-        if !owner::settles(&hook) {
-            return Ok(json!({"python": true}));
-        }
-        held(core).event(&id, &hook, false, now()?)?
-    } else {
-        let request: Request = serde_json::from_value(fields)?;
-        held(core).request(&request, now()?)?
+    let hook = match fields.get("hook") {
+        Some(_) => Some(Hook::deserialize(&fields)?),
+        None => None,
+    };
+    let mut core = held(core);
+    let goes_on = (hook.as_ref())
+        .is_some_and(|hook| !(hook.python || hook.refused || owner::settles(&hook.hook)));
+    // What waits there came first.
+    if let Err(error) = core.drain(now()?) {
+        eprintln!("The spool waits: {error}");
+    }
+    let answer = match hook {
+        Some(hook) => core.hook(&hook, false, now()?)?,
+        None => core.request(&serde_json::from_value::<Request>(fields)?, now()?)?,
     };
     Ok(match answer {
+        Answer::Done(_) if goes_on => json!({"python": true, "kept": true}),
         Answer::Done(result) => json!({"done": result}),
         Answer::NotOwner => json!({"python": true}),
     })
@@ -113,26 +172,38 @@ fn now() -> Result<f64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64())
 }
 
-/// The lock of the home's one core, for as long as the file is open. Nobody else may read what this process writes.
-fn only_one(home: &Path) -> Result<File> {
+const RUNS: &str = "a core already runs for this home";
+
+/// Nobody else may read what this process writes.
+fn private_files() {
     // SAFETY: umask only sets a number of this process, which has one thread so far.
     unsafe { libc::umask(0o177) };
+}
+
+/// The lock of the home's one core, for as long as the file is open. `None` when another process keeps it so long.
+fn only_one(home: &Path, wait: Duration) -> Result<Option<File>> {
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
         .open(home.join("core.lock"))?;
-    if lock.try_lock().is_err() {
-        return Err("a core already runs for this home".into());
+    let end = Instant::now() + wait;
+    while lock.try_lock().is_err() {
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
     }
-    Ok(lock)
+    Ok(Some(lock))
 }
 
 /// Answer on the socket from now on, each client in a thread of its own. When stdin is a pipe, its end is the end of the
-/// app that started this, and of this process.
+/// app that started this, and of this process: `end` is called before.
 fn listen(
     home: &Path,
     talk: impl Fn(UnixStream) -> io::Result<()> + Clone + Send + 'static,
+    end: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
     let socket = home.join("core.sock");
     match fs::remove_file(&socket) {
@@ -144,6 +215,7 @@ fn listen(
     if stdin.metadata()?.file_type().is_fifo() {
         thread::Builder::new().spawn(move || {
             let _ = io::copy(&mut &stdin, &mut io::sink());
+            end();
             process::exit(0);
         })?;
     }
@@ -216,15 +288,17 @@ fn accept(
 
 /// The client's request. `None` when it speaks another version, which it is told.
 fn greet(stream: &UnixStream) -> io::Result<Option<String>> {
-    stream.set_read_timeout(Some(PATIENCE))?;
-    stream.set_write_timeout(Some(PATIENCE))?;
+    // A hook sends its two lines at once, and may have been killed since. Its event has happened all the same. macOS
+    // refuses to set anything on such a stream, which ends by itself.
+    let _ = stream.set_read_timeout(Some(PATIENCE));
+    let _ = stream.set_write_timeout(Some(PATIENCE));
     let mut requests = BufReader::new(stream.take(REQUEST_LIMIT));
     let hello: Value = serde_json::from_str(&read(&mut requests)?)?;
     if hello.get("hello") != Some(&json!(1)) {
         say(stream, json!({"error": "This core speaks version 1."}))?;
         return Ok(None);
     }
-    say(stream, json!({"hello": 1}))?;
+    let _ = say(stream, json!({"hello": 1}));
     read(&mut requests).map(Some)
 }
 

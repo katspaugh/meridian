@@ -81,9 +81,9 @@ MUTATIONS = [
     ("hook.rs", 'told_input(input)', 'input.clone()', ["ProgramTests.test_no_command_or_content_leaves_the_hook"]),
     ("hook.rs", 'Some(Component::Normal(name)) => name.to_string_lossy().into_owned(),', 'Some(Component::Normal(_)) => path.into(),', ["ProgramTests.test_no_command_or_content_leaves_the_hook"]),
     ("hook.rs", '(!only_owner || only_adds_context(&output))', '(!only_owner || !only_adds_context(&Value::Null))', ["ProgramTests.test_a_held_call_is_the_owners_whatever_the_core_says"]),
-    ("hook.rs", '_ if held => self.record(),', '_ if held => 0,', ["ProgramTests.test_a_held_call_is_recorded_without_a_core"]),
+    ("hook.rs", '_ if held => self.record(Some(&known)),', '_ if held => 0,', ["ProgramTests.test_a_held_call_is_recorded_without_a_core"]),
     ("hook.rs", "if line.pop() != Some(b'\\n') {", "if line.is_empty() {", ["ProgramTests.test_a_core_that_does_not_answer"]),
-    ("hook.rs", '    "SubagentStop",\n', '    "SubagentStop",\n    "PostToolUseFailure",\n', ["ProgramTests.test_without_a_core_python_answers_every_other_event"]),
+    ("../../core/src/owner.rs", '| "SubagentStop")\n        ) || line', '| "SubagentStop" | "PostToolUseFailure")\n        ) || line', ["ProgramTests.test_without_a_core_python_answers_every_other_event"]),
     ("hook.rs", 'name.is_none_or(|name| name == "PreToolUse")', 'name == Some("PreToolUse")', ["ProgramTests.test_without_python_a_tool_call_waits_for_the_owner"]),
 ]
 

@@ -349,6 +349,7 @@ dependencies = [
 name = "meridian-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "meridian-checkpoints",
  "meridian-common",
  "meridian-core",

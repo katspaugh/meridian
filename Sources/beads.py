@@ -12,6 +12,7 @@ import os
 import tempfile
 import time
 
+import manager_store
 import workstream_log as trace
 
 # bd refuses every command with this text while maintenance, such as a flatten, holds its workspace gate.
@@ -60,6 +61,38 @@ def issues(bridge, fresh=False):
 def children(bridge, parent):
     """Every task of one workstream, always read from bd: its agent has often just changed them."""
     return _parse(bridge.bd("list", "--parent", parent, *LISTING))
+
+
+def known(bridge):
+    """The issues of the last saved answer, whatever its age, and whether nothing changed since; (None, False) when
+    none was saved. Never asks bd, which can take many seconds: for a hook, whose agent waits. The app's refreshes keep
+    the answer new."""
+    path = bridge.ROOT / "cache/issues.json"
+    found = _load(path, signature(bridge.ROOT / ".beads"))
+    if found is not None:
+        return found, True
+    try:
+        found = json.loads(path.read_bytes())["issues"]
+        return (found, False) if isinstance(found, list) else (None, False)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, False
+
+
+def remember_metadata(db, stream, metadata):
+    """Keep what a workstream's launch read, because no saved list may have a new workstream yet."""
+    saved = json.dumps(metadata, sort_keys=True)
+    if manager_store.setting(db, "metadata:" + stream) != saved:
+        manager_store.set_setting(db, "metadata:" + stream, saved)
+
+
+def known_metadata(bridge, stream):
+    """A workstream's metadata without asking bd, or None. Its folders and branch are those of its creation."""
+    with bridge.database() as db:
+        saved = manager_store.setting(db, "metadata:" + stream)
+    if saved is not None:
+        return json.loads(saved)
+    # Launched by a version that did not keep it.
+    return next((issue.get("metadata") or {} for issue in known(bridge)[0] or [] if issue["id"] == stream), None)
 
 
 def _parse(output):

@@ -108,7 +108,8 @@ fn every_command_does_what_pythons_does() {
     assert!(runs > 10_000, "{runs}");
 }
 
-/// Python's commands without a case stop `core_commands.py`; here are those that only the core has.
+/// Python's commands without a case stop `core_commands.py`; here are those that only the core has. `log_event` is one: it
+/// changes none of Python's tables, and `Tests/test_core_log.py` compares what it writes.
 #[test]
 fn the_core_has_no_command_that_python_lacks() {
     let unknown = json!({"command": "?", "args": {}});
@@ -126,6 +127,7 @@ fn the_core_has_no_command_that_python_lacks() {
         .collect();
     let pythons: BTreeSet<&str> = (cases.iter())
         .filter_map(|line| line["command"].as_str())
+        .chain(["log_event"])
         .collect();
     assert_eq!(mine, pythons);
 }

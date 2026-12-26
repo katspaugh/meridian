@@ -9,11 +9,14 @@ import subprocess
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import saved_list
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
@@ -139,8 +142,51 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertEqual(row['tasks'][0]['id'], self.child['id'])
         self.assertEqual(streams.streams()[0]['terminals'], row['terminals'])
 
+    def test_a_hook_gives_the_agent_its_context_without_asking_beads(self):
+        self.parent["metadata"].update(worktreeRoot=str(self.folder), repository=str(self.folder), sharedLinks=[".env"])
+        key = self.register(provider="claude", sid="sid")
+        saved_list.save(streams)
+        streams.bd.reset_mock()
+        streams.bd.side_effect = AssertionError("The agent waits for bd.")
+        for event in (dict(hook_event_name="SessionStart"), dict(hook_event_name="UserPromptSubmit", prompt="Go on.")):
+            with patch.object(streams.manager, "review", REVIEW), \
+                    patch.object(streams.checkpoints, "capture") as capture:
+                out = json.loads(self.run_hook(key, "sid", **event))
+            context = out["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("workstream mx-example.", context)
+            if event["hook_event_name"] == "SessionStart":
+                self.assertIn("Open child tasks at session start:\nmx-example.1 [in_progress]", context)
+                self.assertIn(f"original checkout at {self.folder}: .env", context)
+            else:  # The checkpoint and the owner's words are kept all the same.
+                self.assertEqual(capture.call_args.args[1]["metadata"]["worktreeRoot"], str(self.folder))
+                with streams.database() as db:
+                    self.assertEqual(db.execute("SELECT project,text FROM manager_prompts").fetchall(),
+                                     [(str(self.folder.resolve()), "Go on.")])
+        streams.bd.assert_not_called()
+
+    def test_a_context_from_an_old_or_missing_list_says_so(self):
+        key = self.register(provider="claude", sid="sid")
+        context = streams.agent_context(key, "SessionStart")
+        self.assertIn("Meridian has no saved list of the child tasks. Run bd children mx-example --json", context)
+        self.child.update(status="blocked", metadata={"blocked_reason": "The VPN is disconnected"})
+        saved_list.save(streams)
+        self.assertIn("still marked blocked", streams.agent_context(key, "SessionStart"))
+        saved_list.change(streams)
+        context = streams.agent_context(key, "SessionStart")
+        self.assertIn("The list may miss the latest changes. Check it with bd children mx-example --json", context)
+        self.assertIn("mx-example.1 [blocked]", context)
+        self.assertNotIn("still marked blocked", context)
+
+    def test_a_workstream_that_no_list_has_yet_keeps_its_setup_notes(self):
+        self.parent["metadata"].update(worktreeSetupNote="Could not fetch main from origin.")
+        self.register(provider="claude", sid="sid")
+        streams.terminal_issue("mx-example")  # As its launch does.
+        streams.bd.side_effect = AssertionError("The agent waits for bd.")
+        self.assertIn("Could not fetch main from origin.", streams.agent_context("mx-example", "SessionStart"))
+
     def test_extra_agent_receives_shared_parent_context(self):
         key = self.register()
+        saved_list.save(streams)
         context = streams.agent_context(key, "SessionStart")
         self.assertIn("workstream mx-example.", context)
         self.assertIn("--parent mx-example", context)
@@ -152,22 +198,26 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.parent["metadata"].update(repository="/src/app", sharedLinks=[".env", "node_modules"],
                                        worktreeSetupNote="Could not fetch main from origin.")
         key = self.register()
+        saved_list.save(streams)
+        streams.bd.reset_mock()
         context = streams.agent_context(key, "SessionStart")
         self.assertIn("original checkout at /src/app: .env, node_modules.", context)
         self.assertIn("Could not fetch main from origin. Tell the owner in your first reply.", context)
         prompt = streams.agent_context(key, "UserPromptSubmit")
         self.assertNotIn("Meridian linked", prompt)
-        self.assertEqual([call.args[0] for call in streams.bd.call_args_list], ["show", "list"])
+        streams.bd.assert_not_called()
 
     def test_codex_startup_reads_parent_once_and_keeps_context(self):
         key = self.register()
         self.parent["metadata"].update(sharedLinks=["node_modules"], repository="/repo")
+        saved_list.save(streams)
+        streams.bd.reset_mock()
         with patch.object(streams.codex_session, "run") as run:
             streams.main("codex-run", key)
         guide = run.call_args.args[4]
         self.assertIn("node_modules", guide)
         self.assertIn(self.child["title"], guide)
-        self.assertEqual([call.args[0] for call in streams.bd.call_args_list], ["show", "list"])
+        self.assertEqual([call.args[0] for call in streams.bd.call_args_list], ["show"])
 
     def test_supervisor_rechecks_closed_terminal_without_beads(self):
         key = self.register()
@@ -222,6 +272,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             "unblock_action": "Connect NordLayer, then tell the agent",
         })
         streams.streams()
+        saved_list.save(streams)
         for event in ("SessionStart", "UserPromptSubmit"):
             context = streams.agent_context(key, event)
             self.assertIn("mx-example.1 Implement change", context)
@@ -230,6 +281,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertIn("bd update CHILD -s in_progress --unset-metadata blocked_reason --unset-metadata unblock_action "
                           "--unset-metadata waiting_on --if-status blocked to resume it", context)
         self.child.update(status="in_progress", metadata={})
+        saved_list.save(streams)
         streams.streams()
         context = streams.agent_context(key, "UserPromptSubmit")
         self.assertNotIn("The VPN is disconnected", context)
@@ -239,10 +291,11 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.child.update(status="blocked", metadata={"blocked_reason": "The VPN is disconnected"})
         streams.streams()
 
-    def test_session_start_reads_blockers_from_beads_not_the_cache(self):
+    def test_session_start_reads_blockers_from_the_newest_list(self):
         key = self.register(provider="claude", sid="sid")
         self.block_child()
         self.child.update(status="in_progress", metadata={})
+        saved_list.save(streams)
         context = streams.agent_context(key, "SessionStart")
         self.assertIn("mx-example.1 [in_progress]", context)
         self.assertNotIn("still marked blocked", context)
@@ -1109,18 +1162,24 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         key = self.register(provider="opencode", state="Working", detail="OpenCode is working.", sid="ses")
         writes, runs = streams.activity_writes, streams.activity_writes.opencode_runs
 
-        def replaced(db, *args):
-            found = runs(db, *args)
-            with streams.database() as other:  # Another process opens a new session once this one has looked.
+        def another():
+            with streams.database() as other:
                 other.execute("UPDATE activity SET session='new',state='Needs you',detail='Quota gone.' WHERE id=?", (key,))
                 writes.record_error(other, key, "Quota gone.")
+        opens = threading.Thread(target=another)  # Another process opens a new session once this one has looked.
+
+        def replaced(db, *args):
+            found = runs(db, *args)
+            opens.start()
+            opens.join(0.5)
             return found
         with streams.database() as db:
             streams.manager_store.set_setting(db, "opencode_launch:" + key, "launch")
             with patch.object(writes, "opencode_runs", replaced):
                 written = writes.opencode_state(db, key, "ses", "launch", streams.State.NEEDS_YOU, "Overloaded.", True)
+            opens.join()  # It had to wait for the lock.
             self.assertEqual(db.execute("SELECT detail FROM agent_errors WHERE id=?", (key,)).fetchone(), ("Quota gone.",))
-        self.assertEqual((written, self.activity(key), self.reason_of(key)), (False, ("Needs you", "Quota gone."), "error"))
+        self.assertEqual((written, self.activity(key), self.reason_of(key)), (True, ("Needs you", "Quota gone."), "error"))
 
     def test_a_stale_failure_leaves_the_current_session_alone(self):
         key = self.register(provider="claude", state="Working", sid="new")
@@ -1930,12 +1989,12 @@ class RefreshLockTests(unittest.TestCase):
             with self.subTest(name):
                 self.activity("term-1")
                 update("transcript=?", str(transcript))
-                real = streams.event_log.change
+                real = streams.activity_writes.vanished
 
                 def late(*args, **options):
                     change()  # After the rows were read, and before the transaction that marks them.
                     return real(*args, **options)
-                with patch.object(streams.event_log, "change", late):
+                with patch.object(streams.activity_writes, "vanished", late):
                     streams.streams()
                 self.assertEqual(self.state("term-1"), "Working")
                 transcript.unlink(missing_ok=True)

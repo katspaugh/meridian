@@ -5,6 +5,7 @@ a fork.
 """
 import json
 
+import beads
 import core_client
 import manager_store
 import scoped_rules
@@ -46,7 +47,13 @@ def boundary(bridge, terminal, summary=BEFORE_PROMPT):
         with bridge.database() as db:
             if manager_store.is_question(db, stream):
                 return
-        issue = show(bridge, stream)
+        if summary == BEFORE_PROMPT:
+            # The agent waits for this one, so it does not ask bd.
+            issue = dict(id=stream, metadata=beads.known_metadata(bridge, stream))
+            if issue["metadata"] is None:
+                bridge.trace.record("checkpoint skipped: the workstream's folder is not saved yet")
+        else:
+            issue = show(bridge, stream)
         if (issue.get("metadata") or {}).get("worktreeRoot"):
             capture(bridge, issue, summary, prompt=summary == BEFORE_PROMPT)
     except Exception as error:

@@ -1807,7 +1807,7 @@ struct NewStream: View {
             if id != nil { openWindow(id: "dashboard") }
         }
         Settings {
-            SetupRequired(setup: notifications.setup) { AppSettingsView(manager: notifications.manager) }
+            SetupRequired(setup: notifications.setup) { AppSettingsView(manager: notifications.manager, process: notifications.core) }
         }
         WindowGroup("Document", id: "document", for: URL.self) { $url in
             if let url { DocumentWindow(url: url) }

@@ -1,7 +1,7 @@
 use std::process::exit;
 use std::{env, path::Path};
 
-const USAGE: &str = "Use meridian hook KEY SESSION [question], call GROUP COMMAND, serve [--shadow] or shadow-status [--short].";
+const USAGE: &str = "Use meridian hook KEY SESSION [question], call GROUP COMMAND, serve [--shadow], status or shadow-status.";
 
 fn main() {
     let mut args = env::args_os().skip(1);
@@ -15,8 +15,8 @@ fn main() {
         (Some("call"), [group, name]) => at_home(|home| meridian_cli::call::run(home, group, name)),
         (Some("serve"), ["--shadow"]) => at_home(meridian_core::server::shadow),
         (Some("serve"), []) => at_home(meridian_core::server::owner),
-        (Some("shadow-status"), []) => status(false),
-        (Some("shadow-status"), ["--short"]) => status(true),
+        (Some("status"), []) => show(meridian_core::status::line),
+        (Some("shadow-status"), []) => show(meridian_core::status::report),
         _ => Err(USAGE.into()),
     };
     if let Err(error) = done {
@@ -25,9 +25,9 @@ fn main() {
     }
 }
 
-fn status(short: bool) -> meridian_core::Result<()> {
+fn show(text: fn(&Path) -> meridian_core::Result<String>) -> meridian_core::Result<()> {
     at_home(|home| {
-        print!("{}", meridian_core::status::report(home, short)?);
+        print!("{}", text(home)?);
         Ok(())
     })
 }

@@ -7,12 +7,13 @@ goes unnoticed.
 import pathlib, shutil, subprocess, sys, tempfile
 
 CORE, PYTHON = "core/crates/core/src/command.rs", "Sources/activity_writes.py"
-LATE, REVIEWING = "if w.turns().late(key, w.event)? {", "            Reviewing { key, session, line } => {"
+LATE, REVIEWING = "if w.turns().late(key)? {", "            Reviewing { key, session, line } => {"
 # What goes wrong, where, (text, its place among equal ones, the new text) of each change, and the test that notices.
 CHANGES = [
     ("a late `reviewing` is written", CORE, [(LATE, 1, "if false {")], "owner"),
-    ("a late `agy_event` is written", CORE, [(LATE, 2, "if false {")], "owner"),
-    ("a late `claude_tool` is written", CORE, [("if !w.turns().late(key, w.event)? {", 1, "if true {")], "owner"),
+    ("a late `opencode_state` is written", CORE, [(LATE, 2, "if false {")], "owner"),
+    ("a late `agy_event` is written", CORE, [(LATE, 3, "if false {")], "owner"),
+    ("a late `claude_tool` is written", CORE, [("if !w.turns().late(key)? {", 1, "if true {")], "owner"),
     ("a detail of 2,001 characters is kept", CORE, [("nth(2000)", 1, "nth(2001)")], "commands"),
     ("only the core's text of a command changes", CORE, [("Linear reply received.", 1, "Linear answered.")], "commands"),
     ("only the core has one more command", CORE, [("pub enum Command {", 1, "pub enum Command {\n    Forget {},"),

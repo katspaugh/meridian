@@ -13,6 +13,7 @@ import uuid
 import activity_schema
 import activity_writes
 import agent_navigation
+import beads
 import bot_profiles
 import effects
 from generated_states import PullAttention, ReviewStatus, State
@@ -156,13 +157,13 @@ def review(bridge, key, sid, event):
         with transaction(bridge) as db:
             owner_prompt = store.note_user_prompt(db, key, event.get("prompt", ""))
         if owner_prompt:
-            with bridge.bridge_lock():
-                rows = bridge.streams()
-            row = next((r for r in rows if r.get('id') == bridge.terminal_owner(key)), {})
+            # The agent waits for this, so it does not ask bd.
+            stream = bridge.terminal_owner(key)
+            metadata = beads.known_metadata(bridge, stream)
             with transaction(bridge) as db:
-                store.record_prompt(db, store.project_key(row), key, event.get('prompt', ''))
-                if row:
-                    store.set_setting(db, 'project:' + row['id'], store.project_key(row))
+                if metadata is not None:
+                    store.set_setting(db, 'project:' + stream, store.project_key(metadata))
+                store.record_prompt(db, store.setting(db, 'project:' + stream), key, event.get('prompt', ''))
                 store.set_setting(db, 'planned_reminder:' + key, '0')
         return NOTHING
     if name in ("PreToolUse", "PermissionRequest", "PermissionDenied"):

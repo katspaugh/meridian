@@ -96,6 +96,8 @@ class Case(unittest.TestCase):
         self.addCleanup(patch.stopall)
         self.stream = streams.create_stream("Task", str(self.checkout), "", "claude", brief="Fix the bug.")
         self.meta = self.beads.get(self.stream)["metadata"]
+        with streams.database() as db:
+            streams.beads.remember_metadata(db, self.stream, self.meta)  # As its launch does.
         self.work = Path(self.meta["worktreeRoot"])
 
     def bridge(self, *args):
@@ -504,6 +506,15 @@ class BoundaryTests(Case):
         (self.work / "a.txt").write_text("half\n")
         self.hook("StopFailure", error_details="API error")
         self.assertEqual([r["summary"] for r in self.rows()][:2], ["API error", checkpoints.BEFORE_PROMPT])
+
+    def test_a_prompt_in_a_workstream_nobody_has_saved_leaves_a_trace(self):
+        self.activity("Ready")
+        with streams.database() as db:
+            db.execute("DELETE FROM manager_settings WHERE key=?", ("metadata:" + self.stream,))
+        with patch.object(streams.trace, "record") as record:
+            checkpoints.boundary(streams, self.stream)
+        self.assertEqual(self.rows(), [])
+        record.assert_any_call("checkpoint skipped: the workstream's folder is not saved yet")
 
     def test_every_agents_finished_turn_reaches_the_checkpoint(self):
         # Codex, Antigravity and OpenCode report the end of a turn through capture_handoff.

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_manager_actions import Fixture
+import beads
 import manager
 import manager_store as store
 
@@ -137,11 +138,12 @@ class ProactiveTests(Fixture):
 
     def test_manager_prompts_are_not_used_as_owner_rule_evidence(self):
         with self.db() as db:
+            beads.remember_metadata(db, "w1", dict(folder="/repo"))
             store.note_tell(db, 't1', 'Go.')
         manager.review(self.bridge, 't1', 's', dict(hook_event_name='UserPromptSubmit', prompt='Go.'))
         self.assertEqual(self.query('SELECT * FROM manager_prompts'), [])
         manager.review(self.bridge, 't1', 's', dict(hook_event_name='UserPromptSubmit', prompt='My instruction'))
-        self.assertEqual(self.query('SELECT text FROM manager_prompts'), [('My instruction',)])
+        self.assertEqual(self.query('SELECT project,text FROM manager_prompts'), [('/repo', 'My instruction')])
 
     def test_reminder_is_once_per_prompt_and_works_when_paused(self):
         self.set_activity('t1', 'Working')

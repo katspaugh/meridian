@@ -2,13 +2,15 @@
 //! names of Python's parameters. `tests/commands.rs` runs every one on the cases that `scripts/probes/core_commands.py`
 //! writes by running Python's.
 
-use meridian_proto::{Reason, State};
+use std::cell::Cell;
+
+use meridian_proto::{Line, Reason, State};
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::Result;
 use crate::owner::Turns;
+use crate::{Result, log};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(
@@ -189,6 +191,12 @@ pub enum Command {
         launch: String,
         turns: i64,
     },
+    /// Python has handled the event `id`, and `line` is what it would write to the event log. None of the commands of
+    /// activity_writes.py: `event_log.Entry` sends it.
+    LogEvent {
+        id: String,
+        line: Box<Line>,
+    },
 }
 
 const TRUST: &str = "Antigravity asks whether to trust this folder. Answer in its terminal.";
@@ -205,6 +213,12 @@ pub(crate) struct Write<'a> {
     pub now: f64,
     /// When the event began that the command is a part of.
     pub event: Option<f64>,
+    /// When this was made, if it waited since: what is newer may have been applied before it.
+    pub made: Option<f64>,
+    /// Whether the event log is on.
+    pub log: bool,
+    /// Whether Antigravity's trust question has hidden a state. The event's line says so.
+    pub hidden: Cell<bool>,
 }
 
 impl Write<'_> {
@@ -251,6 +265,7 @@ impl Write<'_> {
         session: Option<&str>,
     ) -> Result<()> {
         if !trusted {
+            self.hidden.set(true);
             let parked = format!("[{}, {}]", quoted(state), quoted(detail));
             self.run(
                 "UPDATE agy_terminals SET parked=?2 WHERE id=?1",
@@ -266,14 +281,17 @@ impl Write<'_> {
                 params![key, state, detail, session],
             )?;
         }
-        Ok(())
+        self.turns().shown(key, self.now)
     }
 
+    /// Whether the terminal is still in this turn of the agy process. Python could not count the turns that waited with
+    /// this, so then the time says it.
     fn agy_turn(&self, key: &str, launch: &str, turns: i64) -> Result<bool> {
-        self.is(
-            "SELECT 1 FROM agy_terminals WHERE id=?1 AND launch=?2 AND turns=?3",
-            params![key, launch, turns],
-        )
+        let any = self.made.is_some() && self.event.is_some();
+        Ok(self.is(
+            "SELECT 1 FROM agy_terminals WHERE id=?1 AND launch=?2 AND (turns=?3 OR ?4)",
+            params![key, launch, turns, any],
+        )? && !(any && self.turns().late(key)?))
     }
 }
 
@@ -303,10 +321,48 @@ fn subagent(event: &Value) -> Option<&str> {
 }
 
 impl Command {
+    /// Whether this only writes what the hook's event says by itself (`owner::tells`).
+    pub(crate) fn repeats_the_event(&self) -> bool {
+        matches!(
+            self,
+            Command::ClaudeTool { .. } | Command::ClaudeState { decided: false, .. }
+        )
+    }
+
+    /// For a command whose change of the rows is an event of its own in the log: what Python calls the writer there, and
+    /// the terminals. `event_log.change` in activity_writes.py.
+    pub(crate) fn recorded(&self) -> Option<(&'static str, Vec<&str>)> {
+        use Command::*;
+        let (source, key) = match self {
+            RemoveTerminal { key } => ("add-terminal", key),
+            OpenTerminal { key, .. } => ("open-terminal", key),
+            ToShell { key } => ("exit-terminal", key),
+            Vanished { rows } => {
+                let keys = rows.iter().map(|(key, ..)| key.as_str()).collect();
+                return Some(("vanished", keys));
+            }
+            OpenReviewer { key, .. } => ("review-terminal", key),
+            Reviewing { key, .. } => ("manager", key),
+            LinearReply { key, .. } => ("linear-reply", key),
+            CodexThread { key, .. }
+            | CodexState { key, .. }
+            | CodexEmpty { key }
+            | CodexWaiting { key, .. } => ("codex", key),
+            OpencodeStarted { key, .. } => ("opencode", key),
+            AgyStarted { key, .. }
+            | AgyAsks { key, .. }
+            | AgyAnswered { key }
+            | AgyCanceled { key, .. } => ("agy", key),
+            _ => return None,
+        };
+        Some((source, vec![key]))
+    }
+
     /// The answer is what Python's command returns.
     pub(crate) fn run(&self, w: &Write) -> Result<Value> {
         use Command::*;
         match self {
+            LogEvent { id, line } => log::finish(w, id, line)?,
             Register {
                 key,
                 stream,
@@ -406,7 +462,7 @@ impl Command {
                 )?;
             }
             Reviewing { key, session, line } => {
-                if w.turns().late(key, w.event)? {
+                if w.turns().late(key)? {
                     return Ok(Value::Null);
                 }
                 let shown = w.run(
@@ -542,10 +598,14 @@ impl Command {
                 if !runs {
                     return Ok(json!(false));
                 }
+                if w.turns().late(key)? {
+                    return Ok(json!(true));
+                }
                 w.run(
                     "UPDATE activity SET state=?3,detail=?4 WHERE id=?1 AND session=?2",
                     [key, session, state, detail],
                 )?;
+                w.turns().shown(key, w.now)?;
                 w.remember(key, detail, None)?;
                 if *failed {
                     w.error(key, detail)?;
@@ -600,7 +660,7 @@ impl Command {
                 else {
                     return Ok(Value::Null);
                 };
-                if w.turns().late(key, w.event)? {
+                if w.turns().late(key)? {
                     return Ok(json!(turns));
                 }
                 agy_event(
@@ -695,7 +755,7 @@ fn claude_tool(
     )? {
         return Ok(json!(false));
     }
-    if !w.turns().late(key, w.event)? {
+    if !w.turns().late(key)? {
         match text(event, "hook_event_name").unwrap_or_default() {
             "PreToolUse" => {
                 w.run(
@@ -725,7 +785,7 @@ fn claude_state(
     (state, detail): (&str, &str),
     decided: bool,
 ) -> Result<()> {
-    if w.turns().late(key, w.event)? {
+    if w.turns().late(key)? {
         return Ok(());
     }
     let name = text(event, "hook_event_name").ok_or("The event has no name.")?;
@@ -779,11 +839,10 @@ fn claude_state(
     if name == "StopFailure" {
         w.error(key, written)?;
     }
-    let time = w.event.unwrap_or(w.now);
     if name == "UserPromptSubmit" {
-        w.turns().began(key, time)?;
+        w.turns().began(key, w.event.unwrap_or(w.now))?;
     }
-    w.turns().shown(key, time)
+    w.turns().shown(key, w.now)
 }
 
 fn follow_subagent(w: &Write, key: &str, session: &str, event: &Value) -> Result<()> {

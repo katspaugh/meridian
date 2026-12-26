@@ -56,6 +56,7 @@ fn child() {
         let request: Request = serde_json::from_value(command).unwrap();
         core.request(&request, START).unwrap();
     }
+    core.write_log(START).unwrap();
     ask("python");
     assert!(Owner::open_with(home, START, step).is_err());
     println!("steps: {}", STEPS.load(Ordering::Relaxed));
@@ -113,11 +114,15 @@ fn content(home: &Home, db: &Connection) -> Vec<Value> {
         let table = table[0].as_str().unwrap();
         let columns = match table {
             "workstream_terminals" => "stream,provider,title",
+            "core_log" => "id,line",
             _ => "*",
         };
         let rows = all(db, &format!("SELECT {columns} FROM {table} ORDER BY 1"));
         content.push(json!([table, rows]));
     }
+    // Each line of the event log once, also when the kill came between the file and the database.
+    let log = fs::read_to_string(home.file(DAY)).unwrap_or_default();
+    content.push(log.lines().collect());
     content
 }
 
@@ -132,6 +137,7 @@ fn killed_at_each_step() {
         "{expected:?}"
     );
     assert_eq!(expected[0], json!(0));
+    assert_eq!(expected.last().unwrap().as_array().unwrap().len(), 6);
     println!("{steps} steps");
     std::thread::scope(|scope| {
         for part in 0..4 {

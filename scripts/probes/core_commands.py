@@ -174,7 +174,7 @@ def run():
     import activity_schema
     import activity_writes
     activity_writes.time.time = lambda: NOW
-    commands = {name: found for name, found in vars(activity_writes).items() if hasattr(found, "__wrapped__") and name != "command"}
+    commands = {name: found for name, found in vars(activity_writes).items() if hasattr(found, "__wrapped__") and "db" in inspect.signature(found).parameters and name != "writing"}
     db = sqlite3.connect(":memory:")
     activity_schema.migrate(db, Path(os.environ["MERIDIAN_HOME"]) / "activity.sqlite")
     schema = [sql for sql, in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid")]
