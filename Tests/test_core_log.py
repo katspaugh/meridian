@@ -54,6 +54,11 @@ SESSION = [
     ("t-1", bash("ls", session_id="after-clear")),
     ("t-1", named("Stop", last_assistant_message=LONG)),
     ("t-1", named("StopFailure", error_details="Overloaded.")),
+    ("t-1", named("UserPromptSubmit", prompt="private")),
+    ("t-1", named("SessionStart", source="compact")),
+    ("t-1", named("Interrupt", reason="stop")),
+    ("t-1", named("UserPromptSubmit", prompt="private")),
+    ("t-1", named("UserPromptSubmit", prompt="private", source="private")),  # Queued: Claude may go on after the next Interrupt.
     ("t-1", call("Bash", {"command": "make"}, "PermissionRequest")),
     ("t-1", named("Interrupt", reason="stop", source="user", via="terminal")),
     ("t-1", named("Interrupt", reason="permission_denied", source="user", via="terminal")),
@@ -318,7 +323,8 @@ class LogTests(LogCase):
 
     KILLED = [(named("UserPromptSubmit", prompt="Go"), ("Working", "Claude is working on your request."), None),
               (named("StopFailure", error_details="Overloaded."), ("Needs you", "Overloaded."), None),
-              (named("SessionStart", source="compact"), ("Ready", "Claude is ready for a prompt."), None),
+              (named("SessionStart", source="resume"), ("Ready", "Claude is ready for a prompt."), None),
+              (named("SessionStart", source="compact"), ("Working", "Busy"), ("sid", "Reading a.md")),
               # What a Stop means only Python can say, from the reply. The terminal stays as it was, as before.
               (named("Stop", last_assistant_message="Done."), ("Working", "Busy"), ("sid", "Reading a.md"))]
 
@@ -472,7 +478,7 @@ streams.main(*sys.argv[1:])
                                            capture_output=True, timeout=30).returncode, 0)
 
     def test_a_hook_that_begins_with_the_core_and_ends_with_python_has_one_line(self):
-        expected, = [line for line in self.expected()[0] if line["event"]["hook_event_name"] == "UserPromptSubmit"]
+        expected = next(line for line in self.expected()[0] if line["event"]["hook_event_name"] == "UserPromptSubmit")
         for killed in (False, True):
             with self.subTest(killed=killed):
                 world = self.world("switch")

@@ -214,7 +214,20 @@ def turns():
     # It comes after the next prompt, which has asked again.
     yield (10, prompt), (11, asks), (20, prompt), (21, calls), (22, notice), (19, no), (24, no)
     # A prompt's own hook comes late, and may not let in a refusal from before the newest prompt.
-    yield (20, prompt), (18, prompt), (21, asks), (19, no), (23, notice)
+    yield (20, prompt), (18, prompt), (21, asks), (19, no), (23, notice), (24, named("Interrupt", reason="stop"))
+    esc, compacted, done = named("Interrupt", reason="stop"), named("SessionStart", source="compact"), named("PostToolUse", tool_name="Read")
+    # Esc ends the turn, and what began before it comes late. The next turn is its own, also when Esc comes after its prompt.
+    yield (10, prompt), (11, calls), (13, esc), (12, done), (12.5, calls), (20, prompt), (19, esc), (21, calls), (22, esc)
+    # A prompt that came while the turn ran may go on after Esc, so nothing changes, until a turn that began with none.
+    yield (10, prompt), (11, calls), (12, prompt), (13, esc), (14, done), (15, esc), (16, named("Stop")), (20, prompt), (21, esc)
+    # Claude had taken the prompt into the turn, so Esc did end it: the next prompt looks queued too, until a turn ends.
+    yield (10, prompt), (11, calls), (12, prompt), (13, esc), (14, prompt), (15, esc), (16, prompt), (17, named("Stop")), (18, prompt), (19, esc)
+    # The hook of a prompt comes after the next prompt's, with a tool noted, and after the turn has ended.
+    yield (10, prompt), (13, prompt), (14, calls), (12, prompt), (15, esc), (16, named("Stop")), (12, prompt), (20, prompt), (21, esc), (19, prompt)
+    yield (10, prompt), (11, calls), (12, asks), (13, prompt), (14, esc), (15, named("StopFailure")), (20, prompt), (21, esc)
+    # Claude compacts its context in a turn, at its start and while a prompt waits, and by /compact after one.
+    yield (10, prompt), (11, compacted), (12, calls), (13, done), (14, compacted), (15, prompt), (16, compacted), (17, named("Stop")), (18, compacted)
+    yield (10, prompt), (11, calls), (12, notice), (13, compacted), (14, no), (15, compacted), (16, named("SessionStart", source="resume"))
 
 
 def lines_of_turns():
@@ -240,6 +253,7 @@ def claude_cases():
     # The first of each name meets every decision; the others are the texts that may be missing, empty or long.
     events = [
         dict(hook_event_name="SessionStart"), dict(hook_event_name="SessionStart", transcript_path="now.jsonl"),
+        *(dict(hook_event_name="SessionStart", source=source, transcript_path="now.jsonl") for source in ("compact", "resume")),
         dict(hook_event_name="UserPromptSubmit"),
         dict(hook_event_name="PermissionRequest", tool_name="Write"), dict(hook_event_name="PermissionRequest"),
         dict(hook_event_name="PermissionRequest", tool_name="AskUserQuestion"),
@@ -287,8 +301,10 @@ def claude_cases():
                            starts=SUBAGENT if agent else MAIN, fails="KeyError" if unknown else None,
                            event=dict(dict(event, session_id=SESSION), **(dict(agent_id=AGENT) if agent else {})))
         seen.add(name)
-    # Late: the owner's next prompt, or the refusal that ended the turn, is newer than the event.
+    # Late: the owner's next prompt, or the Interrupt that ended the turn, is newer than the event. Or a prompt was queued.
     for over, name, more in (("claude_prompted:", "Interrupt", dict(reason="permission_denied")),
+                             ("claude_prompted:", "Interrupt", dict(reason="stop")), ("claude_queued:", "Interrupt", dict(reason="stop")),
+                             ("claude_queued:", "Interrupt", dict(reason="permission_denied")),
                              ("claude_refused:", "Notification", dict(notification_type="permission_prompt", message="Allow?")),
                              ("claude_refused:", "PermissionRequest", dict(tool_name="Write")),
                              ("claude_refused:", "PreToolUse", dict(tool_name="Read", tool_input={}))):

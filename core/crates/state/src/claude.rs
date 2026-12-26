@@ -7,11 +7,32 @@ use serde_json::Value;
 /// How Meridian's own lines began while it reviewed a request, in rows written without a reason.
 const REVIEWING: [&str; 2] = ["Meridian is ", "The manager is "];
 
-/// Whether a No, or Esc in the prompt, ended Claude's turn: `activity_writes.refused`. Nothing follows from any other
-/// Interrupt.
-pub fn refused(event: &Value) -> bool {
-    text(event, "hook_event_name") == Some("Interrupt")
-        && text(event, "reason") == Some("permission_denied")
+/// Whether the owner ended Claude's turn: `activity_writes.interrupted`. The line of an Interrupt after which Claude may
+/// go on says that it was skipped.
+pub fn interrupted(event: &Value) -> bool {
+    stopped(event)
+        || text(event, "hook_event_name") == Some("Interrupt")
+            && text(event, "reason") == Some("permission_denied")
+}
+
+/// Whether it was with Esc or Ctrl+C while the turn ran, and not in a permission prompt.
+pub fn stopped(event: &Value) -> bool {
+    text(event, "hook_event_name") == Some("Interrupt") && text(event, "reason") == Some("stop")
+}
+
+/// Whether Claude's turn goes on, by the terminal's rows: `activity_writes.in_turn`. The end of a turn takes the running
+/// tool away.
+pub fn in_turn(rows: &Rows) -> bool {
+    rows.activity.as_ref().is_some_and(|row| {
+        row.state == State::Working || row.state == State::NeedsYou && rows.tool.is_some()
+    })
+}
+
+/// Whether Claude has only compacted its context, by itself, in a turn that goes on. After /compact none does.
+pub fn compacted(rows: &Rows, event: &Value) -> bool {
+    text(event, "hook_event_name") == Some("SessionStart")
+        && text(event, "source") == Some("compact")
+        && in_turn(rows)
 }
 
 pub fn follow(rows: &mut Rows, line: &Line) {
@@ -26,7 +47,8 @@ pub fn follow(rows: &mut Rows, line: &Line) {
         .activity
         .as_ref()
         .is_some_and(|row| row.session.is_some() && row.session == line.session)
-        && line.skipped != Some(Skipped::Turn);
+        && line.skipped != Some(Skipped::Turn)
+        && !compacted(rows, event);
     if current {
         match name {
             "PreToolUse" => {
@@ -38,14 +60,14 @@ pub fn follow(rows: &mut Rows, line: &Line) {
             "Stop" | "StopFailure" | "SessionStart" | "UserPromptSubmit" if !subagent => {
                 rows.tool = None
             }
-            "Interrupt" if refused(event) && !subagent => rows.tool = None,
+            "Interrupt" if interrupted(event) && !subagent => rows.tool = None,
             _ => {}
         }
     }
     // PreToolUse comes for every tool; only questions and plans wait for the owner.
     let waits = match name {
         "PreToolUse" => matches!(tool, "AskUserQuestion" | "ExitPlanMode"),
-        "Interrupt" => refused(event),
+        "Interrupt" => interrupted(event),
         _ => true,
     };
     if subagent {

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""What a real Claude Code sends when the owner says No or presses Esc, and whether it starts with Meridian's settings.
+"""What a real Claude Code sends when the owner says No or presses Esc, when it starts a session or compacts its context,
+and whether it starts with Meridian's settings.
 
 Usage: claude_interrupts.py [--claude PATH] CASE...     (Haiku; each case is a session of its own, three run at a time)
 
@@ -8,6 +9,16 @@ Usage: claude_interrupts.py [--claude PATH] CASE...     (Haiku; each case is a s
   esc-tool, ctrl-c   in a running command                                esc-text while Claude writes
   queued-esc         Esc in a running command, with a prompt queued      queued-no the same in a permission prompt
   agent-no, agent-esc, front-no, front-esc   the prompt of a subagent, in the background and in the foreground
+  queued-text, queued-ctrl-c   the same while Claude writes, and with Ctrl+C in a running command
+  taken-esc          Esc after Claude has taken the queued prompt into the running turn
+  background-esc     Esc in a running command, when one in the background has ended meanwhile
+  idle, idle-background, idle-agent   Esc and then Ctrl+C when the turn is over, with nothing at work, with a command and with
+                     a subagent in the background
+  resume, clear      a session that is started again with --resume, and /clear between turns
+  compact            /compact between turns        compact-queued   typed in a running turn
+  compact-turn       Claude compacts its context by itself in a turn, which its settings make small for this
+  agent-compact      the same in a subagent    prompt-compact   a prompt that is typed while /compact works
+  compact-esc        /compact after Esc has ended a turn             esc-compact      Esc while /compact works
   starts             with the settings that `streams.settings` writes for this Claude, and with Interrupt whatever it is
 
 Each session has a HOME and a folder of its own, with one link: to the folder of the login keychain, where Claude finds
@@ -31,9 +42,10 @@ import threading
 import time
 
 EVENTS = ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PermissionDenied", "PreToolUse", "Notification", "PostToolUse",
-          "PostToolUseFailure", "PostToolBatch", "Stop", "StopFailure", "SubagentStart", "SubagentStop", "Interrupt", "SessionEnd")
-SHOWN = ("tool_name", "agent_id", "source", "reason", "via", "notification_type", "last_assistant_message")
+          "PostToolUseFailure", "PostToolBatch", "Stop", "StopFailure", "SubagentStart", "SubagentStop", "Interrupt", "PreCompact", "PostCompact", "SessionEnd")
+SHOWN = ("tool_name", "agent_id", "source", "trigger", "reason", "via", "notification_type", "last_assistant_message")
 KEYS = dict(down=b"\x1b[B", enter=b"\r", esc=b"\x1b", tab=b"\t", ctrl_c=b"\x03")
+SMALL = dict(CLAUDE_CODE_AUTO_COMPACT_WINDOW="100000", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE="60")  # So that a few files fill its context.
 RUN = "Run exactly this shell command once, with the Bash tool, in the foreground: {}   Then answer with exactly: Done."
 AGENT = ("Use the Agent tool once, subagent_type general-purpose, run_in_background {}, with this prompt: 'Run exactly this shell command "
          "once with the Bash tool: touch sub.txt  Then answer Done.'  Afterwards answer with exactly: Parent done.")
@@ -55,15 +67,19 @@ class Session:
         kept = dict(hooks={name: [dict(hooks=[dict(type="command", command=f"/usr/bin/python3 {hook}")])] for name in names})
         allow = dict(permissions=dict(defaultMode="default", allow=["Bash(sleep:*)"]))
         (user / ".claude/settings.json").write_text(json.dumps(dict(allow, **kept) if settings else allow))
-        env = dict(HOME=str(user), MERIDIAN_HOME=str(self.temp / "home"), SHELL="/bin/sh", USER=os.environ["USER"], LANG="en_US.UTF-8",
+        self.claude, self.args = claude, ["--settings", settings or json.dumps(kept)]
+        self.env = dict(HOME=str(user), MERIDIAN_HOME=str(self.temp / "home"), SHELL="/bin/sh", USER=os.environ["USER"], LANG="en_US.UTF-8",
                    TERM="xterm-256color", PATH="/usr/bin:/bin:/usr/sbin", TMPDIR=os.environ.get("TMPDIR", "/tmp"),
                    ANTHROPIC_MODEL="haiku", DISABLE_AUTOUPDATER="1", **more or {})
+        self.start()
+
+    def start(self, *more):
         self.data = b""
         self.pid, self.fd = pty.fork()
         if not self.pid:
             os.chdir(self.work)
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 130, 0, 0))
-            os.execve(claude, [claude, "--settings", settings or json.dumps(kept)], env)
+            os.execve(self.claude, [self.claude, *self.args, *more], self.env)
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -87,7 +103,7 @@ class Session:
     def has(self, name, seconds=60, **fields):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
-            if any(event["hook_event_name"] == name and all(event.get(key) == value for key, value in fields.items()) for event in self.events()):
+            if any(event["hook_event_name"] == name and all(value(event.get(key)) if callable(value) else event.get(key) == value for key, value in fields.items()) for event in self.events()):
                 return True
             time.sleep(0.05)
         return False
@@ -112,11 +128,14 @@ class Session:
     def no(self):
         self.key(re.findall(r"(\d)\.\s*No\b", self.text())[-1])
 
-    def close(self):
+    def kill(self):
         with contextlib.suppress(ProcessLookupError):
             os.kill(self.pid, signal.SIGKILL)
         os.waitpid(self.pid, 0)
         os.close(self.fd)
+
+    def close(self):
+        self.kill()
         (self.temp / "user/Library/Keychains").unlink()  # The link, not the folder.
         shutil.rmtree(self.temp, ignore_errors=True)
 
@@ -140,15 +159,93 @@ def play(it, case):
         time.sleep(6)
         it.key("esc")
         time.sleep(5)
-    elif case in ("esc-tool", "ctrl-c", "esc-text", "queued-esc"):
-        it.ask("Write a story of 900 words about a lighthouse. Use no tools." if case == "esc-text" else RUN.format("sleep 15"))
-        it.need("UserPromptSubmit" if case == "esc-text" else "PreToolUse")
+    elif case in ("esc-tool", "ctrl-c", "esc-text", "queued-esc", "queued-text", "queued-ctrl-c"):
+        it.ask("Write a story of 900 words about a lighthouse. Use no tools." if case.endswith("-text") else RUN.format("sleep 15"))
+        it.need("UserPromptSubmit" if case.endswith("-text") else "PreToolUse")
         time.sleep(3)
-        if case == "queued-esc":
+        if case.startswith("queued-"):
             it.ask("Answer with exactly: Queued.")
             time.sleep(1.5)
-        it.key("ctrl_c" if case == "ctrl-c" else "esc")
-        it.has("Stop", 20 if case == "queued-esc" else 5)
+        it.key("ctrl_c" if case.endswith("ctrl-c") else "esc")
+        it.has("Stop", 20 if case.startswith("queued-") else 5)
+    elif case in ("resume", "clear", "compact", "esc-compact"):
+        it.ask("Answer with exactly: First.")
+        it.need("Stop")
+        time.sleep(2)
+        if case == "resume":
+            it.kill()
+            it.start("--resume", it.events()[0]["session_id"])
+        else:
+            it.ask("/clear" if case == "clear" else "/compact")
+        if case == "esc-compact":
+            it.need("PreCompact")
+            time.sleep(1)
+            it.key("esc")
+            time.sleep(5)
+        else:
+            it.need("SessionStart", 90, source=case)
+            time.sleep(8)  # What follows without a prompt.
+        it.ask("Answer with exactly: Second.")
+        it.has("Stop", 30, last_assistant_message="Second.")
+    elif case == "taken-esc":
+        it.ask(RUN.format("sleep 6"))
+        it.need("PreToolUse")
+        time.sleep(1)
+        it.ask("Then also run with the Bash tool, in the foreground: sleep 25")
+        it.need("PreToolUse", 40, tool_input=lambda data: "25" in str(data))
+        time.sleep(2)
+        it.key("esc")
+        it.has("Stop", 12)
+    elif case == "background-esc":
+        it.ask("Run with the Bash tool and run_in_background true: sleep 7   Then at once run with the Bash tool in the foreground: sleep 40   "
+               "Then answer with exactly: Done.")
+        it.need("PreToolUse", 40, tool_input=lambda data: "40" in str(data))
+        time.sleep(12)
+        it.key("esc")
+        it.has("Stop", 15)
+    elif case.startswith("idle"):
+        it.ask({"idle": "Answer with exactly: First.",
+                "idle-background": "Run with the Bash tool and run_in_background true: sleep 40   Do not wait for it. Answer at once with exactly: First.",
+                "idle-agent": "Use the Agent tool once, subagent_type general-purpose, run_in_background true, with this prompt: 'Run with the Bash tool "
+                              "in the foreground: sleep 25  Then answer Done.'  Do not wait for it. Answer at once with exactly: First."}[case])
+        it.need("Stop")
+        time.sleep(3)
+        for key in ("esc", "esc", "ctrl_c"):
+            it.key(key)
+            time.sleep(3)
+    elif case == "prompt-compact":
+        it.ask("Answer with exactly: First.")
+        it.need("Stop")
+        time.sleep(2)
+        it.ask("/compact")
+        it.need("PreCompact")
+        it.ask("Answer with exactly: Second.")
+        it.has("Stop", 40, last_assistant_message="Second.")
+    elif case == "compact-queued":
+        it.ask(RUN.format("sleep 12"))
+        it.need("PreToolUse")
+        time.sleep(2)
+        it.ask("/compact")
+        it.need("SessionStart", 90, source="compact")
+        time.sleep(8)
+    elif case == "compact-esc":
+        it.ask(RUN.format("sleep 15"))
+        it.need("PreToolUse")
+        time.sleep(3)
+        it.key("esc")
+        time.sleep(3)
+        it.ask("/compact")
+        it.need("SessionStart", 90, source="compact")
+        time.sleep(8)
+    elif case in ("compact-turn", "agent-compact"):
+        for number in range(1, 7):
+            (it.work / f"part{number}.txt").write_text("".join(
+                f"Line {line} of part {number}: the keeper of light {line * 7919 % 9973} counted {line * 104729 % 99991} ships.\n" for line in range(260)))
+        read = ("Read part1.txt, part2.txt, part3.txt, part4.txt, part5.txt and part6.txt with the Read tool, one after another: each in a "
+                "message of its own, the next only after the one before. Then answer with exactly: All read.")
+        it.ask(read if case == "compact-turn" else f"Use the Agent tool once, subagent_type general-purpose, with this prompt: '{read}'  "
+               "Then answer with exactly: Parent done.")
+        it.need("Stop", 70, last_assistant_message=lambda text: ("All read" if case == "compact-turn" else "Parent done") in str(text))
     elif case == "queued-no":
         it.ask("Use no tools yet: first write 120 words about a lighthouse. Then run with the Bash tool: touch a.txt   Then answer Done.")
         it.need("UserPromptSubmit")
@@ -167,7 +264,8 @@ def play(it, case):
 
 
 def run(claude, case):
-    it, out = Session(claude, more={"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"} if case.startswith("front-") else None), [f"\n== {case}"]
+    more = dict(SMALL if "compact" in case else {}, CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1") if case.startswith(("front-", "agent-c")) else SMALL if case == "compact-turn" else None
+    it, out = Session(claude, more=more), [f"\n== {case}"]
     try:
         it.need("SessionStart", 40)
         time.sleep(2)
@@ -175,11 +273,13 @@ def run(claude, case):
     except (RuntimeError, IndexError) as error:
         out.append(f"  FAIL {error!r}")
     finally:
-        first = None
+        first, sessions = None, []
         for event in it.events():
             first = first or event["at"]
+            if event["session_id"] not in sessions:
+                sessions.append(event["session_id"])
             fields = ", ".join(f"{name}={' '.join(str(event[name]).split())[:50]}" for name in SHOWN if name in event)
-            out.append(f"  {event['at'] - first:7.3f} {event['hook_event_name']:18} {fields}")
+            out.append(f"  {event['at'] - first:7.3f} {event['hook_event_name']:18} session {sessions.index(event['session_id']) + 1} {fields}")
         it.close()
     return "\n".join(out)
 

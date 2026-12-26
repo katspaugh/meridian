@@ -16,8 +16,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use meridian_proto::{Activity, Agent, Line, Provider, Reason, Rows, State};
-use meridian_state::{compare, reduce, refused};
+use meridian_proto::{Activity, Agent, Line, Provider, Reason, Rows, Skipped, State};
+use meridian_state::{compacted, compare, in_turn, interrupted, reduce, stopped};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -401,10 +401,18 @@ impl Owner {
                 log: logged,
                 hidden: Cell::default(),
             };
-            let before = follow(&write, line)?;
+            let (before, over) = follow(&write, line)?;
             let told = !spooled && !settles(line);
             let by = if told { By::Python } else { By::Core };
-            log::event(&write, id, line, by, Some(&before))?;
+            let mut shown = line.clone();
+            if over
+                && !told
+                && line.provider == Provider::Claude
+                && compare::subagent(line).is_none()
+            {
+                shown.skipped = Some(Skipped::Turn); // As Python notes it.
+            }
+            log::event(&write, id, &shown, by, Some(&before))?;
             remember(&write, id, if told { TOLD } else { WHOLE }, None)?;
             change.commit()?;
             step();
@@ -700,7 +708,7 @@ fn remember(write: &Write, id: &str, whole: i64, result: Option<&Value>) -> Resu
     Ok(())
 }
 
-/// When the terminal's turn began, or was ended by a refusal, and its state was last written.
+/// When the terminal's turn began, or was ended by the owner, and its state was last written.
 pub(crate) struct Turns<'a>(pub &'a Write<'a>);
 
 impl Turns<'_> {
@@ -736,16 +744,39 @@ impl Turns<'_> {
             .prepare_cached(sql)?
             .exists(params![key, began, made])?)
     }
+
+    /// Note whether the newest prompt came while a turn ran. Python has the same note. When a late one comes in a turn,
+    /// it or the newer one was queued.
+    pub fn prompted(&self, key: &str, before: &Rows, late: bool) -> Result<()> {
+        if in_turn(before) {
+            let sql = "INSERT OR REPLACE INTO manager_settings VALUES ('claude_queued:'||?1,'1')";
+            self.0.run(sql, [key])?;
+        } else if !late {
+            let sql = "DELETE FROM manager_settings WHERE key='claude_queued:'||?1";
+            self.0.run(sql, [key])?;
+        }
+        Ok(())
+    }
+
+    /// Whether the event is not of the turn that the terminal shows: it is late, or an Interrupt after which Claude may
+    /// go on with a prompt that came while the turn ran (`activity_writes.queued`).
+    pub fn over(&self, key: &str, event: &Value) -> Result<bool> {
+        let sql = "SELECT 1 FROM manager_settings WHERE key='claude_queued:'||?1";
+        Ok(
+            self.late(key)?
+                || stopped(event) && self.0.change.prepare_cached(sql)?.exists([key])?,
+        )
+    }
 }
 
-/// Write what the reducer makes of the event. Returns the rows it found.
-fn follow(write: &Write, line: &Line) -> Result<Rows> {
+/// Write what the reducer makes of the event. Returns the rows it found, and whether its turn was over (`Turns::over`).
+fn follow(write: &Write, line: &Line) -> Result<(Rows, bool)> {
     let key = line.terminal.as_str();
     let about = compare::subagent(line);
     let before = rows(write.change, key, about.as_ref())?;
     let mut after = reduce(&before, line);
     let turns = Turns(write);
-    let late = line.provider != Provider::Meridian && turns.late(key)?;
+    let late = line.provider != Provider::Meridian && turns.over(key, &line.event)?;
     if late {
         // A subagent has its own row, which no turn of the terminal replaces.
         after = Rows {
@@ -813,17 +844,23 @@ fn follow(write: &Write, line: &Line) -> Result<Rows> {
         )?;
     }
     let current = (after.activity.as_ref()).is_some_and(|row| row.session == line.session);
+    if name == "UserPromptSubmit" && current && about.is_none() && line.provider == Provider::Claude
+    {
+        turns.prompted(key, &before, late)?;
+    }
     if !late && current && about.is_none() && line.provider != Provider::Meridian {
         let starts = name == "UserPromptSubmit"
             || name == "PreInvocation" && line.event.get("invocationNum") == Some(&0.into());
-        // What began before a refusal is late too, such as the notification of the prompt.
-        if starts || refused(&line.event) {
+        // What began before an Interrupt is late too, such as the notification of a prompt that was refused.
+        if starts || interrupted(&line.event) {
             turns.began(key, line.time)?;
+        } else if compacted(&before, &line.event) {
+            // Nothing was written.
         } else if !matches!(name, "PreToolUse" | "Interrupt") || after.activity != before.activity {
             turns.shown(key, line.time)?;
         }
     }
-    Ok(before)
+    Ok((before, late))
 }
 
 pub(crate) fn rows(
