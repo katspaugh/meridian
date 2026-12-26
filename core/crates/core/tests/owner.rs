@@ -231,6 +231,84 @@ fn a_late_event_changes_no_state() {
     assert_eq!(state(&db), json!([READY.0, READY.1]));
 }
 
+/// The No is the last thing of its turn: neither the notification of the prompt, which can start just before it, nor
+/// what Python still writes about it, brings the prompt back.
+#[test]
+fn a_refused_permission_ends_the_turn() {
+    let home = Home::new();
+    let db = opened(&home);
+    let mut core = home.owner();
+    let ended = json!(["Ready", "Turn interrupted."]);
+    let of = |at: f64, event: Value| line(at, event, json!(null), json!(null));
+    let interrupt = |at, reason: &str| {
+        of(
+            at,
+            json!({"hook_event_name": "Interrupt", "reason": reason}),
+        )
+    };
+    let notice = |at| {
+        of(
+            at,
+            json!({"hook_event_name": "Notification", "message": "Permission?",
+                          "notification_type": "permission_prompt"}),
+        )
+    };
+    let asks = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash"});
+    let args = json!({"key": "t-1", "session": "s", "event": asks, "state": "Needs you", "detail": "Late.",
+                      "decided": false});
+    let needs = json!(["Needs you", "Permission?"]);
+    let tools = "SELECT phrase FROM manager_tools";
+    let reasons = "SELECT reason FROM activity_reasons";
+
+    event(&mut core, "1", &prompt(1.0));
+    let called = json!({"hook_event_name": "PreToolUse", "tool_name": "Read"});
+    event(&mut core, "2", &of(2.0, called));
+    event(&mut core, "3", &notice(3.0));
+    event(&mut core, "4", &interrupt(4.0, "stop"));
+    assert_eq!(state(&db), needs);
+    assert_eq!((all(&db, tools).len(), all(&db, reasons).len()), (1, 1));
+    event(&mut core, "5", &interrupt(5.0, "permission_denied"));
+    assert_eq!(state(&db), ended);
+    assert_eq!((all(&db, tools).len(), all(&db, reasons).len()), (0, 0));
+
+    event(&mut core, "6", &notice(4.9));
+    let mut late = command("claude_state", args);
+    (late.event, late.time) = (Some("7".into()), Some(START + 4.8));
+    core.request(&late, START).unwrap();
+    assert_eq!(state(&db), ended);
+
+    // One that comes after the next prompt, also when that turn asks again.
+    event(&mut core, "8", &prompt(8.0));
+    event(&mut core, "9", &notice(9.0));
+    event(&mut core, "10", &interrupt(7.0, "permission_denied"));
+    assert_eq!(state(&db), needs);
+}
+
+/// `turns.jsonl` holds what `scripts/probes/core_cases.py` got from Python for hooks that came in another order than they
+/// began.
+#[test]
+fn hooks_out_of_order_leave_pythons_rows() {
+    for turn in include_str!("turns.jsonl").lines() {
+        let steps: Vec<Value> = serde_json::from_str(turn).unwrap();
+        assert!(steps.len() > 4);
+        let home = Home::new();
+        let db = opened(&home);
+        let mut core = home.owner();
+        for (place, step) in steps.iter().enumerate() {
+            let at = step["at"].as_f64().unwrap();
+            let hook = line(at, step["event"].clone(), json!(null), json!(null));
+            event(&mut core, &place.to_string(), &hook);
+            let row = |sql| all(&db, sql).pop().unwrap_or_default();
+            let after = json!({
+                "activity": row("SELECT session,state,detail,transcript FROM activity WHERE id='t-1'"),
+                "reason": row("SELECT detail,reason FROM activity_reasons WHERE id='t-1'"),
+                "tool": row("SELECT session,phrase FROM manager_tools WHERE terminal='t-1'"),
+            });
+            assert_eq!(after, step["after"], "event {place} of {turn}");
+        }
+    }
+}
+
 #[test]
 fn a_late_command_changes_no_state() {
     let home = Home::new();

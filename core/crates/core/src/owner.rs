@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use meridian_proto::{Activity, Agent, Line, Provider, Reason, Rows, State};
-use meridian_state::{compare, reduce};
+use meridian_state::{compare, reduce, refused};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -655,7 +655,7 @@ pub fn settles(line: &Line) -> bool {
     line.provider == Provider::Claude
         && (matches!(
             line.event.get("hook_event_name").and_then(Value::as_str),
-            Some("Notification" | "SubagentStart" | "SubagentStop")
+            Some("Notification" | "SubagentStart" | "SubagentStop" | "Interrupt")
         ) || line
             .decision
             .as_ref()
@@ -700,7 +700,7 @@ fn remember(write: &Write, id: &str, whole: i64, result: Option<&Value>) -> Resu
     Ok(())
 }
 
-/// When the terminal's turn began and its state was last written.
+/// When the terminal's turn began, or was ended by a refusal, and its state was last written.
 pub(crate) struct Turns<'a>(pub &'a Write<'a>);
 
 impl Turns<'_> {
@@ -816,9 +816,10 @@ fn follow(write: &Write, line: &Line) -> Result<Rows> {
     if !late && current && about.is_none() && line.provider != Provider::Meridian {
         let starts = name == "UserPromptSubmit"
             || name == "PreInvocation" && line.event.get("invocationNum") == Some(&0.into());
-        if starts {
+        // What began before a refusal is late too, such as the notification of the prompt.
+        if starts || refused(&line.event) {
             turns.began(key, line.time)?;
-        } else if name != "PreToolUse" || after.activity != before.activity {
+        } else if !matches!(name, "PreToolUse" | "Interrupt") || after.activity != before.activity {
             turns.shown(key, line.time)?;
         }
     }

@@ -9,6 +9,8 @@ mod claude;
 pub mod compare;
 mod opencode;
 
+pub use claude::refused;
+
 use meridian_proto::{Line, Provider, Reason, Rows, Skipped, State};
 use serde_json::Value;
 

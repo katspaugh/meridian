@@ -62,6 +62,12 @@ def set_setting(db, key, value):
     db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)", (key, value))
 
 
+def set_later(db, key, at):
+    """Keep the latest of these times."""
+    db.execute("INSERT INTO manager_settings VALUES (?,?) ON CONFLICT (key) DO UPDATE SET value=excluded.value "
+               "WHERE CAST(excluded.value AS REAL)>CAST(value AS REAL)", (key, repr(at)))
+
+
 def mark_question(db, stream):
     """Record a read-only question stream, so hooks and the manager need no Beads lookup."""
     set_setting(db, 'question:' + stream, '1')

@@ -1116,6 +1116,11 @@ def _hook(key, sid, event, held):
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, interrupted)
     with database() as db:
+        ends = activity_writes.refused(event)
+        if (ends or event.get("hook_event_name") == "UserPromptSubmit") and not event.get("agent_id") \
+                and db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, sid)).fetchone():
+            # Before the state, so that whatever finds that finds this too (`activity_writes._late`).
+            manager_store.set_later(db, ("claude_refused:" if ends else "claude_prompted:") + key, activity_writes.log_start(key)[1])
         valid = activity_writes.claude_tool(db, key, sid, event, manager_store.tool_phrase(event)
                                             if event.get("hook_event_name") == "PreToolUse" else None)
     # First, with no connection open here: a review may consult the manager for minutes.
@@ -1135,7 +1140,7 @@ def _hook(key, sid, event, held):
     name = event["hook_event_name"]
     tool = event.get("tool_name", "")
     # PreToolUse fires for every tool; only questions and plans wait for the user.
-    waits = name != "PreToolUse" or tool in manager.REVIEWED_TOOLS
+    waits = activity_writes.refused(event) if name == "Interrupt" else name != "PreToolUse" or tool in manager.REVIEWED_TOOLS
     if name == "PostToolUse":
         with database() as db:
             links.tool_result(db, key, tool, event.get("tool_input", {}),
@@ -1156,6 +1161,7 @@ def _hook(key, sid, event, held):
             "PostToolUseFailure": (State.WORKING, "Claude is continuing after a tool error."),
             "Stop": (State.REVIEW, event.get("last_assistant_message") or "Claude finished its turn."),
             "StopFailure": (State.NEEDS_YOU, event.get("error_details") or "Claude stopped with an error."),
+            "Interrupt": (State.READY, "Turn interrupted."),  # As for the other agents: there is no reply to read.
         }[name]
         if name == "Stop" and valid and state == State.REVIEW:
             state, detail = capture_handoff(key, sid, str(detail))
@@ -1297,7 +1303,18 @@ def agy_hook():
     print(json.dumps(output or {}))
 
 
-def settings(key, sid, question=False):
+def reports_interrupts(claude, env):
+    """Whether this Claude Code has the hook event Interrupt. One before 2.1.335 does not start with it in its settings:
+    it shows a warning about an unknown event and waits for an answer."""
+    try:
+        version = subprocess.run([claude, "--version"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    found = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    return bool(found) and tuple(map(int, found.groups())) >= (2, 1, 335)
+
+
+def settings(key, sid, question=False, interrupts=False):
     # The app's own `meridian` runs this file itself where Python has to answer. A checkout has none beside it.
     helpers = helper_dir()
     program = ([str(helpers / "meridian")] if helpers and os.access(helpers / "meridian", os.X_OK)
@@ -1311,7 +1328,7 @@ def settings(key, sid, question=False):
     timeouts = {"PermissionRequest": 180, "PermissionDenied": 180, "PreToolUse": 180, "Stop": 300}
     for event in ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PermissionDenied", "PreToolUse",
                   "Notification", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure",
-                  "SubagentStart", "SubagentStop"):
+                  "SubagentStart", "SubagentStop", *(["Interrupt"] if interrupts else [])):
         item = {"hooks": [{"type": "command", "command": held if event == "PreToolUse" else command}]}
         if event in timeouts:
             item["hooks"][0]["timeout"] = timeouts[event]
@@ -2042,7 +2059,7 @@ def launch(key, *, created=None, host=None):
             sid = old[0] if resume else str(uuid.uuid4())
             activity_writes.open_terminal(db, key, "Opening Claude Code.", sid, old[1] if resume else None,
                                           bridge=sys.modules[__name__])
-        args = [claude, "--resume" if resume else "--session-id", sid, "--settings", settings(key, sid, question)]
+        args = [claude, "--resume" if resume else "--session-id", sid, "--settings", settings(key, sid, question, reports_interrupts(claude, env))]
         if question:
             # Plan mode first; the hook denies whatever plan mode would still let through.
             args += ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,ExitPlanMode"]

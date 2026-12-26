@@ -75,6 +75,13 @@ class EventLogTests(EventLogCase):
         self.assertEqual(inputs, [{"description": "Call the service"}] * 3 + [{"file_path": "note.txt"}, {}])
         self.assertNotIn("s3cret", "".join(p.read_text() for p in (self.root / "events").iterdir()))
 
+    def test_only_an_interrupt_keeps_its_reason(self):
+        for name in ("Interrupt", "PermissionDenied"):
+            self.hook(hook_event_name=name, reason="permission_denied", source="user", via="terminal")
+        self.assertEqual([line["event"] for line in self.lines()], [
+            {"hook_event_name": "Interrupt", "session_id": "s", "reason": "permission_denied"},
+            {"hook_event_name": "PermissionDenied", "session_id": "s"}])
+
     def test_antigravity_commands_are_left_out(self):
         os.environ["MERIDIAN_TERMINAL"] = "t-1"
         event = dict(hookEventName="PreToolUse", conversationId="c",
