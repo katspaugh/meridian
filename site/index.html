@@ -74,7 +74,7 @@
         <a class="announce-pill" href="#workflow-stage">
           <span class="pill-dot"></span>
           <span class="pill-tag">Open source</span>
-          <span>MIT licensed · Native Swift &amp; Ghostty for macOS 26+</span>
+          <span>MIT licensed · Native Swift, Rust &amp; Ghostty for macOS 26+</span>
           <span class="pill-arrow" aria-hidden="true">→</span>
         </a>
 
@@ -314,13 +314,13 @@
       </div>
     </section>
 
-    <!-- Section: Workstreams & dtach -->
+    <!-- Section: Workstreams & session host -->
     <section class="section" id="workstreams">
       <div class="container">
         <div class="section-head centered">
-          <p class="eyebrow">WORKSTREAMS &amp; DTACH</p>
+          <p class="eyebrow">PERSISTENT WORKSTREAMS</p>
           <h2 class="section-title">Isolated worktrees that survive ⌘Q</h2>
-          <p class="section-sub">In a Git project, every task gets its own worktree, Beads tasks, and bundled dtach sockets (non-Git folders edit in place) — quit Meridian, install an update, and reattach without stopping a single agent.</p>
+          <p class="section-sub">In a Git project, every task gets its own worktree, Beads tasks, and terminals held by a small Rust session host (non-Git folders edit in place) — quit Meridian, install an update, and reattach without stopping a single agent.</p>
         </div>
 
         <div class="stage-viewport" data-animate-stage>
@@ -395,7 +395,7 @@
                   <div class="m-term-footer">
                     <span class="t-cursor">›</span>
                     <span class="t-dim">Ghostty · worktrees/a94c1f</span>
-                    <span class="m-pill-attached">dtach attached</span>
+                    <span class="m-pill-attached">host attached</span>
                   </div>
                 </div>
 
@@ -444,14 +444,14 @@
                   <animateMotion dur="2.9s" repeatCount="indefinite" begin="-1.4s" path="M 120 150 C 72 150, 48 150, 0 150"/>
                 </circle>
               </svg>
-              <span class="conduit-pill">dtach socket</span>
+              <span class="conduit-pill">host socket</span>
             </div>
 
-            <!-- Persistent dtach Daemon Card -->
+            <!-- Session Host Card -->
             <div class="m-window m-daemon-card" aria-hidden="true">
               <div class="m-daemon-head">
                 <div>
-                  <div class="m-daemon-title">dtach sessions</div>
+                  <div class="m-daemon-title">session host</div>
                   <div class="m-daemon-sub">survives ⌘Q quit</div>
                 </div>
                 <span class="m-status-live"><span class="m-dot dot-emerald"></span>alive</span>
@@ -827,7 +827,7 @@
           <button class="loop-tab" id="loop-tab-review" role="tab" aria-selected="false" aria-controls="loop-panel-review" data-loop="review">Dual review</button>
           <button class="loop-tab" id="loop-tab-retro" role="tab" aria-selected="false" aria-controls="loop-panel-retro" data-loop="retro">Retro loop</button>
           <button class="loop-tab" id="loop-tab-integrations" role="tab" aria-selected="false" aria-controls="loop-panel-integrations" data-loop="integrations">GitHub &amp; Linear</button>
-          <button class="loop-tab" id="loop-tab-dtach" role="tab" aria-selected="false" aria-controls="loop-panel-dtach" data-loop="dtach">Persistent dtach</button>
+          <button class="loop-tab" id="loop-tab-dtach" role="tab" aria-selected="false" aria-controls="loop-panel-dtach" data-loop="dtach">Persistent terminals</button>
           <button class="loop-tab" id="loop-tab-researcher" role="tab" aria-selected="false" aria-controls="loop-panel-researcher" data-loop="researcher">Researcher</button>
         </div>
 
@@ -974,12 +974,12 @@
             </div>
           </div>
 
-          <!-- Loop 5: Persistent dtach -->
+          <!-- Loop 5: Persistent terminals -->
           <div class="loop-panel" id="loop-panel-dtach" role="tabpanel" aria-labelledby="loop-tab-dtach" data-loop-panel="dtach" hidden>
             <div class="loop-copy">
               <span class="loop-kicker">QUIT SAFE · REBOOT READY</span>
               <h3>Close Meridian without interrupting your agents</h3>
-              <p>Every terminal tab runs behind a bundled <strong>dtach</strong> socket. Quit Meridian with <strong>⌘Q</strong>, install an update, and reopen — your running agents and shells reattach immediately. After a reboot, one click resumes the saved conversation.</p>
+              <p>Every new terminal tab runs in its own <strong>meridian-host</strong>, a small Rust process that keeps the program, its screen, and its scrollback. Quit Meridian with <strong>⌘Q</strong>, install an update, and reopen — your running agents and shells come back with their content. After a reboot, one click resumes the saved conversation.</p>
               <ul class="loop-points">
                 <li>Switch tabs with <code>Ctrl+Tab</code> while processes run uninterrupted</li>
                 <li>macOS notifications jump directly to the tab waiting for input</li>
@@ -991,7 +991,7 @@
                 <div class="lv-dtach-timeline">
                   <div class="lv-dt-node n1"><span>⌘Q</span><small>App quits</small></div>
                   <div class="lv-dt-line"><i></i></div>
-                  <div class="lv-dt-node n2"><span>dtach</span><small>Agents keep running</small></div>
+                  <div class="lv-dt-node n2"><span>Host</span><small>Agents keep running</small></div>
                   <div class="lv-dt-line"><i></i></div>
                   <div class="lv-dt-node n3"><span>Reopen</span><small>Instant reattach</small></div>
                 </div>
@@ -1079,7 +1079,7 @@
         <div class="stack-pills" aria-label="Built-in native stack">
           <span>Ghostty Terminal</span>
           <span>Beads Tasks</span>
-          <span>dtach Persistence</span>
+          <span>Rust Session Host</span>
           <span>Git Worktrees</span>
           <span>GitHub CLI</span>
           <span>Linear GraphQL</span>
@@ -1096,7 +1096,7 @@
         <div class="section-head">
           <p class="eyebrow">NATIVE CRAFT</p>
           <h2 class="section-title">Built native for macOS, end to end.</h2>
-          <p class="section-sub">SwiftUI + embedded Ghostty + bundled Beads and dtach helpers — designed for developers running multiple coding agents all day.</p>
+          <p class="section-sub">SwiftUI + embedded Ghostty + a Rust session host + bundled Beads — designed for developers running multiple coding agents all day.</p>
         </div>
 
         <div class="bento-grid" data-animate-stage>
@@ -1214,7 +1214,7 @@
 
           <details class="faq-item">
             <summary>What happens when I quit Meridian while agents are working?</summary>
-            <p>Running sessions stay alive through bundled <code>dtach</code> sockets. Quit with ⌘Q, install an update, and reopen Meridian to reattach right where your agents left off. After a full reboot, clicking Start terminal resumes the saved agent conversation.</p>
+            <p>They keep running. A small Rust process, <code>meridian-host</code>, holds each terminal with its screen and scrollback. Quit with ⌘Q, install an update, and reopen Meridian to continue right where your agents left off. After a full reboot, clicking Start terminal resumes the saved agent conversation.</p>
           </details>
 
           <details class="faq-item">
@@ -1239,7 +1239,8 @@
 
           <details class="faq-item">
             <summary>Can I build Meridian from source?</summary>
-            <p>Yes. With Swift 6.2 or newer, clone <code>github.com/katspaugh/meridian</code> and run <code>./build.sh</code>. The build downloads the pinned Beads and dtach helpers and outputs <code>build/Meridian.app</code>.</p>
+            <p>Yes. With Swift 6.2 or newer and Rust from <code>rustup.rs</code>, clone <code>github.com/katspaugh/meridian</code> and run <code>./build.sh</code>. The build compiles the Rust helpers, downloads the other pinned ones, such as Beads, and outputs <code>build/Meridian.app</code>. If you only install Meridian, you need neither Swift nor Rust.</p>
+            <p>A build of <code>main</code> also runs Meridian’s new Rust core, which records what each agent is doing. It is not in release 0.1.0, where Python still does that.</p>
           </details>
         </div>
       </div>
@@ -1267,7 +1268,7 @@
           </div>
 
           <details class="source-details">
-            <summary>Or build from source with Swift 6.2+</summary>
+            <summary>Or build from source with Swift 6.2+ and Rust</summary>
             <div class="source-block">
               <pre><code id="source-build-cmd">git clone https://github.com/katspaugh/meridian.git
 cd meridian
@@ -1313,7 +1314,7 @@ open build/Meridian.app</code></pre>
       <div class="footer-col">
         <h4>Product</h4>
         <a href="#workflow-stage">Software factory</a>
-        <a href="#workstreams">Workstreams &amp; dtach</a>
+        <a href="#workstreams">Persistent workstreams</a>
         <a href="#reviewers">Dual reviewers</a>
         <a href="#substreams">Sub-workstreams</a>
         <a href="#factory">Bots</a>
