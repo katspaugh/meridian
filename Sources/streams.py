@@ -1183,6 +1183,8 @@ def _hook(key, sid, event, held):
                 # Before the state: alone it matches no row, but without it a reply on Linear would not clear the state.
                 # A reply that comes between the two is seen in `hook`.
                 linear.remember_stopped_question(db, key, sid, str(detail))
+            else:
+                linear.forget_stopped_question(db, sid)
             activity_writes.claude_state(db, key, sid, event, state, detail, bool(outcome.state))
         if name in ("SessionStart", "UserPromptSubmit"):
             print(json.dumps({"hookSpecificOutput": {
@@ -1507,6 +1509,7 @@ def streams(*, created=None, own=None):
         activity = db.execute("SELECT id,session,state,detail,transcript FROM activity").fetchall()
         # Each reason with the detail it was written for: it counts only while the row still shows that detail.
         reasons = activity_schema.reasons(db)
+        asked = {key for key, in db.execute("SELECT a.id FROM activity a WHERE " + linear.STOPPED_QUESTION)}
         # Several refreshes and hooks run at once. Reading sockets, transcripts and reviews can take seconds, so
         # each group of writes is committed before the next slow read, and nobody waits out SQLite's timeout.
         db.commit()
@@ -1612,6 +1615,7 @@ def streams(*, created=None, own=None):
             why = why[1] if why[0] == detail else None
             entries.append(dict(id=tid, title=title, provider=provider, state=state, detail=detail,
                                 failed=failed(state, detail, why, errors.get(tid)), **({"reason": why} if why else {}),
+                                **({"takesPrompt": True} if state == State.NEEDS_YOU and tid in asked else {}),
                                 live=tid in live, terminalSocket=str(TERMINALS / tid) if tid in attached else None,
                                 session=sid, nowText=tools.get(tid, (None, '', None))[1] if state == State.WORKING and tools.get(tid, (None,))[0] == sid else '',
                                 nowStarted=tools.get(tid, (None, '', None))[2] if state == State.WORKING and tools.get(tid, (None,))[0] == sid else None,

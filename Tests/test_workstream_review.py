@@ -629,6 +629,24 @@ class ReviewerTests(unittest.TestCase):
         self.assertIn("files have changed since that review", tell.call_args.args[2])
         self.assertEqual((self.history()[0]["status"], self.history()[0]["delivered"]), ("Changes requested", True))
 
+    def test_findings_reach_an_owner_that_stopped_with_a_question_but_not_a_dialog(self):
+        self.queue()
+        self.unpause()
+        review.tick(bridge)
+        self.complete_pair()
+        with bridge.database() as db:
+            bridge.manager_store.open_ask(db, self.stream, self.owner, "Which host?", [], "")
+            db.execute("UPDATE activity SET state='Needs you',detail='Which host?' WHERE id=?", (self.owner,))
+        with patch.object(review.manager, "tell", return_value=True) as tell:
+            review.tick(bridge)
+            tell.assert_not_called()
+            self.assertFalse(self.history()[0]["awaitingDelivery"])
+            with bridge.database() as db:
+                bridge.linear.remember_stopped_question(db, self.owner, "extra-session", "Which host?")
+            self.assertTrue(self.history()[0]["awaitingDelivery"])
+            review.tick(bridge)
+            tell.assert_called_once()
+
     def test_invalid_verdict_never_passes_and_closed_reviewer_never_becomes_shell(self):
         self.queue()
         self.unpause()
