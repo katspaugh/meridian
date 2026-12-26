@@ -120,7 +120,7 @@ class Bench:
             self.tables = [name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' "
                                                         "AND name NOT LIKE 'sqlite_%'")]
 
-    def reset(self, rows, provider, trusted=True, launch=LAUNCH, pid=None, closed=False):
+    def reset(self, rows, provider, trusted=True, launch=LAUNCH, pid=None, closed=False, over=None):
         with self.bridge.database() as db:
             for table in self.tables:
                 db.execute(f"DELETE FROM {table}")
@@ -136,6 +136,8 @@ class Bench:
             if closed:
                 db.execute("INSERT INTO closed_terminals VALUES (?)", (KEY,))
             self.bridge.manager_store.set_setting(db, "opencode_launch:" + KEY, launch)
+            if over:
+                self.bridge.manager_store.set_setting(db, over + KEY, "9e9")
             db.execute("INSERT INTO agy_terminals (id,launch,pid,turns,folder) VALUES (?,?,?,1,?)",
                        (KEY, launch, os.getppid() if pid is None else pid, str(self.home / ("" if trusted else "new"))))
 
@@ -226,6 +228,8 @@ def claude_cases():
              last_assistant_message="Found it all."),
         dict(hook_event_name="SubagentStop", agent_type="", agent_transcript_path="", last_assistant_message=""),
         dict(hook_event_name="SubagentStop", last_assistant_message=LONG),
+        dict(hook_event_name="Interrupt", reason="permission_denied", transcript_path="now.jsonl"),
+        dict(hook_event_name="Interrupt", reason="stop"), dict(hook_event_name="Interrupt"),
         dict(hook_event_name="PreCompact"),  # Not one of ours: the hook fails.
     ]
     decisions = [None, ({"decision": "block", "reason": "Go on."}, State.WORKING, "Sent back to work."),
@@ -247,6 +251,12 @@ def claude_cases():
                            starts=SUBAGENT if agent else MAIN, fails="KeyError" if unknown else None,
                            event=dict(dict(event, session_id=SESSION), **(dict(agent_id=AGENT) if agent else {})))
         seen.add(name)
+    # Late: the owner's next prompt, or the refusal that ended the turn, is newer than the event.
+    for over, name, more in (("claude_prompted:", "Interrupt", dict(reason="permission_denied")),
+                             ("claude_refused:", "Notification", dict(notification_type="permission_prompt", message="Allow?")),
+                             ("claude_refused:", "PermissionRequest", dict(tool_name="Write")),
+                             ("claude_refused:", "PreToolUse", dict(tool_name="Read", tool_input={}))):
+        yield dict(provider="claude", starts=MAIN, terminal=dict(over=over), event=dict(more, hook_event_name=name, session_id=SESSION))
     # Every tool line, and the owner's gates. The first of the starts are enough: the tool line hangs on the session only.
     few = [*MAIN[:8], *MAIN[-8:]]
     path, call = dict(file_path="/x/a.md"), dict(hook_event_name="PreToolUse", session_id=SESSION)

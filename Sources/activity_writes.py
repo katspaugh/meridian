@@ -398,6 +398,23 @@ HOOK_REASONS = {"PermissionRequest": Reason.PERMISSION, "PreToolUse": Reason.QUE
 NOTIFICATION_REASONS = {"permission_prompt": Reason.PERMISSION, "elicitation_dialog": Reason.QUESTION}
 
 
+def refused(event):
+    """Whether a No, or Esc in the prompt, ended Claude's turn. Nothing follows from any other Interrupt: after Esc in a
+    running turn Claude may go on at once with a prompt that was queued, and no event says so."""
+    return event.get("hook_event_name") == "Interrupt" and event.get("reason") == "permission_denied"
+
+
+def _late(db, key, event):
+    """Whether the turn that the event is of was over before it could write: a refusal has ended it, or the next prompt
+    came before the refusal's own hook got here. `streams._hook` notes both times, and the core a refusal that it handles alone (`Turns::refused`)."""
+    row = db.execute("SELECT value FROM manager_settings WHERE key=?",
+                     (("claude_prompted:" if refused(event) else "claude_refused:") + key,)).fetchone()
+    late = row is not None and _hook is not None and _hook.key == key and _hook.began < float(row[0])
+    if late:
+        event_log.noted(skipped="turn")
+    return late
+
+
 @command
 def claude_tool(db, key, session, event, phrase):
     """Note the tool a hook is about, or that none runs any more. Returns whether the hook is the terminal's."""
@@ -406,10 +423,12 @@ def claude_tool(db, key, session, event, phrase):
     name = event.get("hook_event_name")
     if name == "PreToolUse":
         with writing(db):
-            db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, time.time()))
-    elif name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") and not event.get("agent_id"):
+            if not _late(db, key, event):
+                db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, time.time()))
+    elif (name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") or refused(event)) and not event.get("agent_id"):
         with writing(db):
-            db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
+            if not _late(db, key, event):
+                db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
     return True
 
 
@@ -418,6 +437,8 @@ def claude_state(db, key, session, event, state, detail, decided):
     """Write what a hook makes of its terminal. decided: Meridian chose the state, so its text gives the reason."""
     name = event["hook_event_name"]
     with writing(db):
+        if _late(db, key, event):
+            return
         # A permission prompt's notification follows it within seconds, while the manager may still settle it.
         if name == "Notification":
             shown = str((db.execute("SELECT detail FROM activity WHERE id=? AND session=?", (key, session)).fetchone()

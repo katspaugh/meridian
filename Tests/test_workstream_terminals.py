@@ -1099,6 +1099,45 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         with streams.database() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
 
+    def test_a_refused_permission_ends_the_turn(self):
+        key = self.register(provider="claude", state="Working", sid="sid")
+
+        def at(began, name, **event):
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(key, "sid", hook_event_name=name, **event)
+            with streams.database() as db:
+                return *self.activity(key), db.execute("SELECT count(*) FROM manager_tools WHERE terminal=?", (key,)).fetchone()[0]
+        ask = dict(tool_name="Bash", tool_input={"command": "ls"})
+        prompt = dict(notification_type="permission_prompt", message="Claude needs your permission")
+        no, ended = dict(reason="permission_denied"), ("Ready", "Turn interrupted.", 0)
+        at(10, "UserPromptSubmit", prompt="Go")
+        at(11, "PreToolUse", **ask)
+        needs = at(12, "PermissionRequest", **ask)
+        self.assertEqual(needs, ("Needs you", "Permission requested for Bash.", 1))
+        # Not the end of a turn that stands at a prompt.
+        for other in ({}, dict(reason="stop"), dict(reason="rewind"), dict(no, agent_id="a1")):
+            self.assertEqual(at(13, "Interrupt", **other), needs)
+        self.assertEqual(at(14, "Interrupt", **no), ended)
+        self.assertIsNone(self.reason_of(key))
+        # What began before the answer comes after it.
+        for name, event in (("Notification", prompt), ("PermissionRequest", ask), ("PreToolUse", ask)):
+            self.assertEqual(at(13.9, name, **event), ended, name)
+        # The next turn, and the answer of the one before after its prompt.
+        at(20, "UserPromptSubmit", prompt="Go on")
+        at(21, "PreToolUse", **ask)
+        needs = at(22, "Notification", **prompt)
+        self.assertEqual(needs, ("Needs you", "Claude needs your permission", 1))
+        self.assertEqual(at(19, "Interrupt", **no), needs)
+        self.assertEqual(self.reason_of(key), "permission")
+        # Nor does a late one let in what the newest refusal keeps out.
+        self.assertEqual(at(24, "Interrupt", **no), ended)
+        self.assertEqual(at(18, "Interrupt", **no), ended)
+        self.assertEqual(at(23, "Notification", **prompt), ended)
+        # A refusal in the conversation that the terminal had before is not about this one.
+        with patch.dict(os.environ, MERIDIAN_HOOK="30-1 30 1"):
+            self.run_hook(key, "earlier", hook_event_name="Interrupt", **no)
+        self.assertEqual(at(29, "PostToolUse", **ask), ("Working", "Claude is continuing.", 0))
+
     def reason_of(self, key):
         with streams.database() as db:
             shown = db.execute("SELECT detail FROM activity WHERE id=?", (key,)).fetchone()[0]
@@ -1266,6 +1305,22 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertEqual(hooks["Stop"][0]["hooks"][0]["timeout"], 300)
         self.assertNotIn("timeout", hooks["PostToolUse"][0]["hooks"][0])
         self.assertEqual(hooks["Notification"][0]["matcher"], "permission_prompt|elicitation_dialog")
+
+    def test_only_a_claude_that_knows_interrupt_is_asked_for_it(self):
+        """An older one stops at a warning before it starts."""
+        claude = self.root / "claude"
+        for says, knows in (("echo '2.1.335 (Claude Code)'", True), ("echo 2.2.0", True), ("echo 3.0.0", True), ("echo '2.1.334 (Claude Code)'", False),
+                            ("echo 2.0.999", False), ("echo unknown", False), ("exit 1", False)):
+            claude.write_text("#!/bin/sh\n" + says + "\n")
+            claude.chmod(0o755)
+            key = self.register(key="term-version", provider="claude")
+            with patch.object(streams.shutil, "which", return_value=str(claude)), patch.object(streams.shutil, "copyfile"), \
+                 patch.object(streams, "run") as run:
+                streams.launch(key)
+            args = run.call_args.args[0]
+            hooks = json.loads(args[args.index("--settings") + 1])["hooks"]
+            self.assertEqual("Interrupt" in hooks, knows, says)
+        self.assertFalse(streams.reports_interrupts(str(self.root / "gone"), {}))
 
     def test_database_has_the_manager_tables(self):
         with streams.database() as db:

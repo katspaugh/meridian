@@ -89,6 +89,7 @@ fn the_same_rows_as_python() {
         "StopFailure",
         "SubagentStart",
         "SubagentStop",
+        "Interrupt",
         "PreCompact",
     ];
     let agy = [

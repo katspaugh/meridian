@@ -891,6 +891,7 @@ streams.main(*sys.argv[1:])
         events = [dict(session_id="sid", hook_event_name=name, message="m", error_details="e", agent_type="x",
                        **({"agent_id": "a"} if name.startswith("Subagent") else {}))
                   for name in ("Notification", "SubagentStart", "SubagentStop")]
+        events += [dict(session_id="sid", hook_event_name="Interrupt", reason=reason) for reason in ("permission_denied", "stop")]
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             for event, result in zip(events, pool.map(self.run_python, events)):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""), event)

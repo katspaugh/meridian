@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use meridian_proto::{Activity, Agent, Line, Provider, Reason, Rows, State};
-use meridian_state::{compare, reduce};
+use meridian_state::{compare, reduce, refused};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -655,7 +655,7 @@ pub fn settles(line: &Line) -> bool {
     line.provider == Provider::Claude
         && (matches!(
             line.event.get("hook_event_name").and_then(Value::as_str),
-            Some("Notification" | "SubagentStart" | "SubagentStop")
+            Some("Notification" | "SubagentStart" | "SubagentStop" | "Interrupt")
         ) || line
             .decision
             .as_ref()
@@ -700,7 +700,7 @@ fn remember(write: &Write, id: &str, whole: i64, result: Option<&Value>) -> Resu
     Ok(())
 }
 
-/// When the terminal's turn began and its state was last written.
+/// When the terminal's turn began, or was ended by a refusal, and its state was last written.
 pub(crate) struct Turns<'a>(pub &'a Write<'a>);
 
 impl Turns<'_> {
@@ -711,6 +711,16 @@ impl Turns<'_> {
             params![key, time],
         )?;
         Ok(())
+    }
+
+    /// Note a refusal where Python looks for it, which may own the tables next: `manager_store.set_later`.
+    fn refused(&self, key: &str, time: f64) -> Result<()> {
+        self.0.run(
+            "INSERT INTO manager_settings VALUES ('claude_refused:'||?1,?2) ON CONFLICT (key)
+             DO UPDATE SET value=excluded.value WHERE CAST(excluded.value AS REAL)>CAST(value AS REAL)",
+            params![key, time.to_string()],
+        )?;
+        self.began(key, time)
     }
 
     pub fn shown(&self, key: &str, time: f64) -> Result<()> {
@@ -730,11 +740,19 @@ impl Turns<'_> {
         };
         let sql = "SELECT 1 FROM core_turns WHERE terminal=?1 AND (began>?2 OR shown>?3)
                    UNION ALL SELECT 1 FROM activity_owner WHERE since>?3";
-        Ok(self
-            .0
-            .change
-            .prepare_cached(sql)?
-            .exists(params![key, began, made])?)
+        if (self.0.change.prepare_cached(sql)?).exists(params![key, began, made])? {
+            return Ok(true);
+        }
+        // What Claude's hooks noted while the tables were Python's. SQLite may read the last digit of a text otherwise.
+        let noted = "SELECT value FROM manager_settings WHERE key IN ('claude_refused:'||?1,'claude_prompted:'||?1)";
+        for at in (self.0.change.prepare_cached(noted)?)
+            .query_map([key], |row| row.get::<_, String>(0))?
+        {
+            if at?.parse().is_ok_and(|at: f64| at > began) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -818,7 +836,10 @@ fn follow(write: &Write, line: &Line) -> Result<Rows> {
             || name == "PreInvocation" && line.event.get("invocationNum") == Some(&0.into());
         if starts {
             turns.began(key, line.time)?;
-        } else if name != "PreToolUse" || after.activity != before.activity {
+        } else if refused(&line.event) {
+            // What began before it is late too, such as the notification of the prompt.
+            turns.refused(key, line.time)?;
+        } else if !matches!(name, "PreToolUse" | "Interrupt") || after.activity != before.activity {
             turns.shown(key, line.time)?;
         }
     }

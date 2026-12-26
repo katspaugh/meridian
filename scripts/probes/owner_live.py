@@ -13,9 +13,11 @@ HOME is a folder of the probe, so that no setting, transcript or log of the user
 the folder of the login keychain, where Claude finds its login. A second hook beside Meridian's keeps what Claude sends.
 
 Part 1: the core owns the tables. Claude is asked to run `touch`, which its own prompt holds: once the answer is yes, and
-once it is no. Every change of the terminal's rows is printed with its time.
-Part 2: the button gives the tables to Python. Then Claude runs a script 24 times in one turn, and meanwhile the buttons
-give the tables to the core, to Python and to the core again. The script only appends its number to a file.
+once it is no, which must take the terminal out of "Needs you" with nothing else sent. Every change of the terminal's
+rows is printed with its time.
+Part 2: the button gives the tables to Python, and a No must do the same there. Then Claude runs a script 24 times in
+one turn, and meanwhile the buttons give the tables to the core, to Python and to the core again. The script only
+appends its number to a file.
 
 It refuses to run when MERIDIAN_HOME is the user's data folder, and before the first write it checks that no path it will
 use belongs to the installed app. It stops only what it started. Exits with 1 when anything is not as it should be.
@@ -47,13 +49,14 @@ from switch_app import COUNTED, TITLES, WRAPPER, compared, wait
 HERE = Path(__file__).resolve().parent
 REAL = Path.home() / "Library/Application Support/Meridian"
 EVENTS = ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PermissionDenied", "PreToolUse", "Notification", "PostToolUse",
-          "PostToolUseFailure", "Stop", "StopFailure", "SubagentStart", "SubagentStop")
+          "PostToolUseFailure", "Stop", "StopFailure", "SubagentStart", "SubagentStop", "Interrupt")
 # Claude has hooks for more events than Meridian asks for. They show what it could have told Meridian.
-OTHERS = ("Interrupt", "PostToolBatch", "UserPromptExpansion", "Elicitation", "ElicitationResult", "TaskCreated", "TaskCompleted",
+OTHERS = ("PostToolBatch", "UserPromptExpansion", "Elicitation", "ElicitationResult", "TaskCreated", "TaskCompleted",
           "TeammateIdle", "CwdChanged", "PreCompact", "PostCompact", "SessionEnd")
 STEPS = 24
 ALLOWED = "Run exactly this shell command once, with the Bash tool: touch allowed.txt   Then answer with exactly: First done."
 DENIED = "Run exactly this shell command once, with the Bash tool: touch denied.txt   Then answer with exactly: Second done."
+AGAIN = "Run exactly this shell command once, with the Bash tool: touch again.txt   Then answer with exactly: Fourth done."
 AFTER = "Run nothing. Answer with exactly: Third done."
 WORK = (f"Run the script ./step.sh {STEPS} times with the Bash tool: ./step.sh 1, then ./step.sh 2, and so on up to ./step.sh {STEPS}. "
         "Each run is a tool call of its own, with nothing else in it. Start the next one only when the one before has ended. "
@@ -304,15 +307,15 @@ def main(build):
                     continue
                 event = line["event"]
                 stored = next((entry for name, entry in ids.items() if abs(float(name.split("-")[0]) - line["time"]) < 0.0005), None)
-                sides = [(line[side].get("activity") or [None] * 3)[1:3] for side in ("before", "after")]
+                sides = [(line.get(side, {}).get("activity") or [None] * 3)[1:3] for side in ("before", "after")]
                 print(f"  {clock(line['time'])} line    {event['hook_event_name']:17} {event.get('tool_name', ''):5}"
                       + " -> ".join(f"{state}: {short(detail, 44)}" for state, detail in (sides if sides[0] != sides[1] else sides[:1]))
                       + (f"; FAILED {line['failed']}" if "failed" in line else "")
                       + (f"; core_applied whole={stored[0]}, core_log done {clock(stored[1])}" if stored and stored[1] else "; by Python alone"))
                 yield line, stored
 
-        print("\nPart 1: a permission prompt that is answered in the terminal")
-        for prompt, answer, marker in ((ALLOWED, "yes", "allowed.txt"), (DENIED, "no", "denied.txt")):
+        def prompted(prompt, answer, marker, who):
+            """Ask for a command that Claude's own prompt holds, and answer that by its number. Returns when both began."""
             print(f"\n{answer.upper()}: {prompt}")
             began, mark = time.time(), len(terminal.data)
             print(f"  {clock(began)} before  {rows.shown()}\n  {clock(time.time())} {listed()}")
@@ -324,24 +327,36 @@ def main(build):
             print("\n".join("    | " + short(line, 110) for line in question.splitlines() if re.search(r"touch|proceed|\d\. ", line)))
             wait(lambda: False, 9)  # Claude sends its notification a few seconds later.
             print(f"  {clock(time.time())} waits   {rows.shown()}\n  {clock(time.time())} {listed()}")
-            said(rows.now[0] == "core" and rows.now[1] == "Needs you" and rows.now[3] == "permission",
+            said(rows.now[0] == who and rows.now[1] == "Needs you" and rows.now[3] == "permission",
                  "while it waits the terminal needs the owner, with the reason of a permission")
             options = dict((label.split()[0].strip(",").lower(), number) for number, label in re.findall(r"(\d)\. (Yes\b|No\b)", question)[::-1])
-            mark = len(terminal.data)
-            print(f"  {clock(time.time())} key     {options[answer]} ({answer})")
+            pressed = time.time()
+            print(f"  {clock(pressed)} key     {options[answer]} ({answer})")
             terminal.key(options[answer])
+            return began, pressed
+
+        def left_alone(began, pressed, who):
+            """After a No, with nothing else sent: the terminal needs nobody, and it stays so."""
+            ended = (who, "Ready", "Turn interrupted.", None, None)
+            wait(lambda: rows.now == ended, 5)
+            at = next((at for at, found in rows.all if at > pressed and found == ended), None)
+            wait(lambda: False, 8)
+            print(f"  {clock(time.time())} {time.time() - pressed:.0f} s after the answer, with nothing else sent: {rows.shown()}\n  {clock(time.time())} {listed()}")
+            said(at and rows.now == ended, f"the No alone ends the turn {f'after {at - pressed:.2f} s' if at else 'NEVER'}: Ready, with no reason and no running tool")
+            for names, what in ((EVENTS, "that Meridian asks for"), (OTHERS, "that Meridian does not ask for")):
+                found = [event["hook_event_name"] + (f" (reason: {event['reason']})" if "reason" in event else "") for _, event in turn(began, names)]
+                print(f"  Claude's events of this turn {what}: {', '.join(found) or 'none'}")
+            kept = [line["event"].get("reason") for line in lines() if line["time"] >= began and line["event"].get("hook_event_name") == "Interrupt"]
+            said(kept == ["permission_denied"], f"the event log has one line of the Interrupt, with its reason: {kept}")
+
+        print("\nPart 1: a permission prompt that is answered in the terminal")
+        for prompt, answer, marker in ((ALLOWED, "yes", "allowed.txt"), (DENIED, "no", "denied.txt")):
+            began, pressed = prompted(prompt, answer, marker, "core")
             if answer == "yes":
                 need(wait(lambda: rows.now[1] == "Review", 60), "the turn ends")
+                said(not turn(began, ("Interrupt",)), "a Yes is no Interrupt")
             else:
-                wait(lambda: False, 15)
-                print(f"  {clock(time.time())} 15 s after the answer, with nothing else sent: {rows.shown()}\n  {clock(time.time())} {listed()}")
-                left = [short(line, 110) for line in terminal.text(mark).splitlines() if re.search(r"interrupt|reject|instead", line, re.I)]
-                print("\n".join("    | " + line for line in dict.fromkeys(left)))
-                names = [event["hook_event_name"] for _, event in turn(began)]
-                print(f"  Claude's events of this turn that Meridian asks for: {', '.join(names)}")
-                others = [f"{clock(at)} {event['hook_event_name']}" + (f" (reason: {event['reason']})" if "reason" in event else "")
-                          for at, event in turn(began, OTHERS)]
-                print(f"  Its events that Meridian does not ask for: {', '.join(others) or 'none'}")
+                left_alone(began, pressed, "core")
                 print(f"\nTHE NEXT EVENT: {AFTER}")
                 terminal.ask(AFTER)
                 said(wait(lambda: rows.now[1] == "Review" and "Third" in rows.now[2], 60), "the next turn ends")
@@ -371,6 +386,7 @@ def main(build):
         def steps():
             return (work / "steps.txt").read_text().split() if (work / "steps.txt").exists() else []
         press("python")
+        left_alone(*prompted(AGAIN, "no", "again.txt", "python"), "python")
         print(f"\n{WORK}")
         began = time.time()
         terminal.ask(WORK)
@@ -416,8 +432,8 @@ def main(build):
                 continue
             says = {"SessionStart": "Claude is ready for a prompt.", "UserPromptSubmit": "Claude is working on your request.",
                     "PermissionRequest": f"Permission requested for {event.get('tool_name')}.", "Notification": event.get("message"),
-                    "PostToolUse": "Claude is continuing.", "Stop": event.get("last_assistant_message")}.get(name)
-            if says in (line["before"]["activity"] or ()) and any(abs(at - line["time"]) < 0.0005 for at in ids):
+                    "PostToolUse": "Claude is continuing.", "Interrupt": "Turn interrupted.", "Stop": event.get("last_assistant_message")}.get(name)
+            if says in (line.get("before", {}).get("activity") or ()) and any(abs(at - line["time"]) < 0.0005 for at in ids):
                 same += 1  # The core does not write a row that says so already. Python does.
             else:
                 whole["state", says] += 1
@@ -425,7 +441,7 @@ def main(build):
         said(made == whole, f"{sum(whole.values())} writes expected, one for each event but {same} of the core's whose row said the same already: "
              f"{sum((whole - made).values())} missing, {sum((made - whole).values())} too many")
         chain = sorted(lines(), key=lambda line: line["time"])
-        broken = [later["event"].get("hook_event_name") for line, later in zip(chain, chain[1:]) if line["after"] != later["before"]]
+        broken = [later["event"].get("hook_event_name") for line, later in zip(chain, chain[1:]) if line["after"] != later.get("before")]
         said(not broken, f"{len(chain)} lines with the bridge's own: {len(broken)} found other rows than the line before it had left", *broken)
         if made != whole:
             print("  missing", dict(whole - made), "too many", dict(made - whole))
