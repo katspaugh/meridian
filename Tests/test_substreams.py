@@ -1183,11 +1183,15 @@ class RowTests(EventCase):
             run = dict(agent_id="a1", tool_name="Bash", tool_input={})
             self.assertTrue(streams.manager._tellable(streams, key, None))
             with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+                self.run_hook(key, hook_event_name="SubagentStart", agent_id="a1")
+                self.assertIsNone(streams.manager._tellable(streams, key, None))
                 self.run_hook(key, hook_event_name="PermissionRequest", **run)
                 self.assertEqual((terminal()["state"], terminal()["detail"]), ("Needs you", "Which host?"))
                 self.assertNotIn("takesPrompt", terminal())
                 self.assertIsNone(streams.manager._tellable(streams, key, None))
-                self.run_hook(key, hook_event_name="PostToolUse", **run)
+                self.run_hook(key, hook_event_name="PostToolUse", **run)  # Maybe of another call.
+                self.assertIsNone(streams.manager._tellable(streams, key, None))
+                self.run_hook(key, hook_event_name="SubagentStop", agent_id="a1")
                 self.assertIs(terminal().get("takesPrompt"), True)
             # The same words from a tool's dialog are no idle prompt.
             self.run_hook(key, hook_event_name="UserPromptSubmit", prompt="Go on.")

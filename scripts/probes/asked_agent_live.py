@@ -213,6 +213,10 @@ def main(sources):
         def subagents():
             with streams.database() as db:
                 return [state for state, in db.execute("SELECT state FROM agents WHERE stream=?", (key,))]
+        works = wait(lambda: "Working" in subagents() and said("FOXTROT") and shown() == ("Needs you", "Which host?"), 40)
+        sent = bridge("manager-tell", key, "Reply with only the word GOLF.")
+        check("manager-tell is refused while the subagent works", works and sent.returncode != 0,
+              f"{last(sent)}, {subagents()}, {shown()}")
         opened = wait(lambda: "Needs you" in subagents() and said("FOXTROT") and shown()[0] == "Needs you", 60)
         check("a background subagent's dialog is open", opened, f"{subagents()}, {shown()}")
         sent = bridge("manager-tell", key, "Reply with only the word GOLF.")

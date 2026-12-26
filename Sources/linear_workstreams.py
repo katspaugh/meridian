@@ -227,11 +227,12 @@ def forget_stopped_question(db, session):
 
 
 # For a query on `activity a`: the agent ended its turn with the question the terminal shows, so its prompt is idle
-# although it "Needs you". Every other "Needs you" may be a dialog, where a message's Enter would pick an answer; so may
-# one that a subagent in the background opened, which the terminal's own row hears of only seconds later.
+# although it "Needs you". Every other "Needs you" may be a dialog, where a message's Enter would pick an answer. A
+# subagent that still runs may open one too: it counts as working while Lead reviews its request, and again after another
+# of its tools ends, and the terminal's own row hears of the dialog only seconds later.
 STOPPED_QUESTION = f"""(a.state='{State.NEEDS_YOU}' AND EXISTS (SELECT 1 FROM linear_stopped_questions s
     JOIN manager_asks m ON m.id=s.ask WHERE m.terminal=a.id AND s.session=a.session AND s.detail=a.detail)
-    AND NOT EXISTS (SELECT 1 FROM agents g WHERE g.stream=a.id AND g.session=a.session AND g.state='{State.NEEDS_YOU}'))"""
+    AND NOT EXISTS (SELECT 1 FROM agents g WHERE g.stream=a.id AND g.session=a.session AND g.state!='{State.FINISHED}'))"""
 
 
 def stopped_question(db, terminal):

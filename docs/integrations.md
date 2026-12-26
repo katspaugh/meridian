@@ -19,7 +19,7 @@ Open a workstream with a linked PR. The **Pull request** section in the inspecto
 | A failed check | Expand the failed check in **Pull request**. Click **Open failed job** to inspect it yourself, or **Investigate with agent** to hand it off. For GitHub Actions, the agent receives the available failed steps, log excerpt, and job commit. |
 | An unresolved review comment | Expand the unresolved threads. Choose **Address with agent** beside the comment. The agent receives the comment, file location, and link to the discussion. |
 
-If the handoff button is disabled, select a live, idle agent tab in the parent workstream. An agent that ended its turn with a question for you counts as idle, although it shows **Needs you**; one with an open dialog or an error does not. For automatic follow-up on new comments or incoming review requests, see [Using bots](bots.md).
+If the handoff button is disabled, select a live, idle agent tab in the parent workstream. An agent that ended its turn with a question for you counts as idle, although it shows **Needs you**; one with an open dialog, an error or a subagent that still runs does not. For automatic follow-up on new comments or incoming review requests, see [Using bots](bots.md).
 
 ## Start from a Linear issue
 
