@@ -1214,6 +1214,46 @@ class RowTests(EventCase):
         self.assertEqual(rows[self.epic]["queuedUpdates"], 2)
         self.assertEqual(rows[self.epic]["detail"], "2 updates for the parent")
 
+    def test_a_question_that_ended_the_turn_keeps_needs_you_and_takes_messages(self):
+        self.live.add(self.child)
+        key, waits = self.child, "Claude needs your permission"
+
+        def terminal():
+            return self.rows()[key]["terminals"][0]
+
+        def asked(bridge, terminal, sid, event):
+            with streams.database() as db:
+                manager_store.open_ask(db, terminal, terminal, "Which host?", [], "")
+            return streams.manager.Outcome(None, "Needs you", "Which host?")
+        with patch.object(substreams, "hook_outcome", return_value=None), \
+                patch.object(streams.manager, "review", side_effect=asked):
+            self.run_hook(key, hook_event_name="Stop", last_assistant_message="Which host?")
+            self.assertEqual((terminal()["state"], terminal()["detail"], terminal().get("takesPrompt")),
+                             ("Needs you", "Which host?", True))
+            # A subagent in the background opens a dialog. The terminal's own row hears of it only seconds later.
+            run = dict(agent_id="a1", tool_name="Bash", tool_input={})
+            self.assertTrue(streams.manager._tellable(streams, key, None))
+            with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+                self.run_hook(key, hook_event_name="SubagentStart", agent_id="a1")
+                self.assertIsNone(streams.manager._tellable(streams, key, None))
+                self.run_hook(key, hook_event_name="PermissionRequest", **run)
+                self.assertEqual((terminal()["state"], terminal()["detail"]), ("Needs you", "Which host?"))
+                self.assertNotIn("takesPrompt", terminal())
+                self.assertIsNone(streams.manager._tellable(streams, key, None))
+                self.run_hook(key, hook_event_name="PostToolUse", **run)  # Maybe of another call.
+                self.assertIsNone(streams.manager._tellable(streams, key, None))
+                self.run_hook(key, hook_event_name="SubagentStop", agent_id="a1")
+                self.assertIs(terminal().get("takesPrompt"), True)
+            # The same words from a tool's dialog are no idle prompt.
+            self.run_hook(key, hook_event_name="UserPromptSubmit", prompt="Go on.")
+            self.run_hook(key, hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input={})
+            self.assertEqual((terminal()["state"], terminal()["detail"]), ("Needs you", "Which host?"))
+            self.assertNotIn("takesPrompt", terminal())
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            self.run_hook(key, hook_event_name="Notification", notification_type="permission_prompt", message=waits)
+        self.assertEqual((terminal()["state"], terminal()["detail"]), ("Needs you", waits))
+        self.assertNotIn("takesPrompt", terminal())
+
     def test_managed_folds_children_and_links(self):
         with streams.database() as db:
             streams.links.save(db, self.child, "pr", "o/r#12", "https://github.com/o/r/pull/12")

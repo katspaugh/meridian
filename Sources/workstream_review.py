@@ -20,6 +20,7 @@ from generated_states import Reason, ReviewStatus, State
 import bot_profiles
 import code_graph
 import activity_writes
+from linear_workstreams import STOPPED_QUESTION
 import manager
 import manager_store
 import workstream_log as trace
@@ -699,7 +700,7 @@ def histories(db, streams):
             awaits = ([owner, session] if owner not in owners and not delivered and ReviewStatus.CHANGES_REQUESTED in statuses
                       and not any(s in ACTIVE for s in statuses) else None)
             awaiting = (awaits is not None
-                        and db.execute(f"""SELECT 1 FROM activity a WHERE a.id=? AND a.session=? AND a.state='{State.REVIEW}'
+                        and db.execute(f"""SELECT 1 FROM activity a WHERE a.id=? AND a.session=? AND (a.state='{State.REVIEW}' OR {STOPPED_QUESTION})
                                        AND NOT EXISTS (SELECT 1 FROM closed_terminals WHERE id=a.id)""",
                                        (owner, session)).fetchone() is not None)
             owners.add(owner)
@@ -903,7 +904,7 @@ def head_tree(bridge, stream, head):
 def deliver(bridge):
     with bridge.database() as db:
         rows = db.execute(f"""SELECT r.id,r.owner,r.packet,r.stream,r.revision,r.session FROM workstream_reviews r
-            JOIN activity a ON a.id=r.owner AND a.session=r.session AND a.state='{State.REVIEW}'
+            JOIN activity a ON a.id=r.owner AND a.session=r.session AND (a.state='{State.REVIEW}' OR {STOPPED_QUESTION})
             WHERE r.delivered=0 AND r.id=(SELECT MAX(id) FROM workstream_reviews WHERE stream=r.stream AND owner=r.owner)
             AND NOT EXISTS (SELECT 1 FROM workstream_reviewers WHERE review=r.id AND status IN ('{ReviewStatus.QUEUED}','{ReviewStatus.REVIEWING}'))
             AND EXISTS (SELECT 1 FROM workstream_reviewers WHERE review=r.id AND status='{ReviewStatus.CHANGES_REQUESTED}')""").fetchall()

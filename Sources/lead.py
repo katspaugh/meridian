@@ -439,6 +439,12 @@ def questions(db):
            JOIN manager_asks a ON a.id=q.ask WHERE q.status<>'closed' ORDER BY q.asked, q.ask""")]
 
 
+def asking(db, terminal):
+    """Whether an open question of Lead's is about this terminal."""
+    return bool(ready(db) and db.execute("""SELECT 1 FROM lead_questions q JOIN manager_asks a ON a.id=q.ask
+                                            WHERE a.terminal=? AND q.status='open'""", (terminal,)).fetchone())
+
+
 def older_questions(db):
     """Open cards from before the ledger, which Lead must not ask again either."""
     return [dict(id=i, stream=stream, text=text, asked=time) for i, stream, text, time, bot in db.execute(
