@@ -5,8 +5,8 @@ The format of the transcript is not documented, and Sources/claude_queue.py and 
 with `all` for each new version of the CLI. A WRONG READY is dangerous: Meridian would type into a running turn. "stays Working" is
 safe, but the terminal then says so until the next turn ends. By PostToolBatch, a documented event, it cannot be told: see its column.
 
-Usage: claude_queued.py [--claude PATH] [--times N] [--events] CASE...|all     (Haiku; each run is a session of its own, twelve at a time,
-       `all` in about a minute; exits with 1 when the transcript gave a wrong answer, or none of the runs was the case)
+Usage: claude_queued.py [--claude PATH] [--times N] [--at-once N] [--events] CASE...|all     (Haiku; each run is a session of its own, twelve at a
+       time, `all` in about a minute; on a busy Mac the prompts come too late, and fewer at once help; exits with 1 when the transcript gave a wrong answer, or none of the runs was the case)
 
 The turn runs tools and then asks for a permission, which gets a No (or Esc, where the case says so). Claude goes on by itself after
 that only when the prompt still waited. That is what "taken" and "waited" mean here; no event and no transcript is asked for it.
@@ -287,13 +287,14 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     path = args.pop(args.index("--claude") + 1) if "--claude" in args else shutil.which("claude")
     times = int(args.pop(args.index("--times") + 1)) if "--times" in args else 1
+    at_once = int(args.pop(args.index("--at-once") + 1)) if "--at-once" in args else 12
     cases = [case for case in args if not case.startswith("--")]
     cases = [one for case in cases for one in (CASES if case == "all" else [case])]
     if not cases or not path or set(cases) - set(CASES):
         sys.exit(__doc__)
     print(subprocess.run([path, "--version"], capture_output=True, text=True).stdout.strip(), flush=True)
     counts = collections.Counter()
-    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+    with concurrent.futures.ThreadPoolExecutor(at_once) as pool:
         for case, summary, out in pool.map(lambda case: run(path, case), [case for case in cases for _ in range(times)]):
             counts[case, summary] += 1
             if "--events" in args:

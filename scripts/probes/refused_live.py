@@ -28,6 +28,7 @@ In the end the event log must have the line of each Interrupt, with the state th
 Exits with 1 when anything is not as it should be.
 """
 import contextlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -183,7 +184,8 @@ def main(build, owner, command, cases):
             return began, refuse(how)
 
         def since(pressed):
-            return [found[1] for at, found in rows.all if pressed + 0.05 < at]
+            """The states from then on. The hook of a refusal first takes the tool off the row, so that may still say Needs you."""
+            return list(itertools.dropwhile(lambda state: state == "Needs you", (found[1] for at, found in rows.all if pressed + 0.05 < at)))
         for number, how in ((1, "No"), (2, "Esc")) if cases == "work" else ():
             print(f"\n{number}. {how} in a permission prompt, with a prompt queued")
             began, pressed = refused(how, f"{how.lower()}.txt", QUEUED)
@@ -258,7 +260,7 @@ def main(build, owner, command, cases):
             terminal.ask(QUEUED)
             need(wait(lambda: len(sent(began, "UserPromptSubmit")) == 2, 5), "the second prompt is queued")
             time.sleep(1.5)
-            pressed = refuse("Esc")
+            pressed = esc = refuse("Esc")
             need(wait(lambda: answered(pressed, "Queued"), 40), "Claude goes on with the queued prompt and answers it")
             wait(lambda: rows.now[1] == "Review", 5)
             time.sleep(1)
@@ -326,7 +328,10 @@ def main(build, owner, command, cases):
         said(apart and min(apart) >= 0, f"the queued prompts entered Claude's queue {', '.join(f'{one:.1f}' for one in apart)} ms after the time of their notes")
         if cases == "taken":
             told = [line["event"].get("queue") for line in told]
-            said([queue and (queue["waiting"], queue["left"]) for queue in told] == [(0, None), (0, None), None, (0, None), (1, None), None], f"and what the hooks read in the transcript: {told}")
+            # In case 10 Esc lets the prompt go, just before the hook reads: it finds the prompt waiting, or that it began a turn after Esc.
+            read = [queue and (queue["waiting"], queue["left"]) for queue in told]
+            goes = read.pop(4) if len(read) == 6 else None
+            said(read == [(0, None), (0, None), None, (0, None), None] and goes and (goes == (1, None) or goes[0] == 0 and goes[1] and goes[1] > esc), f"and what the hooks read in the transcript: {told}")
             said(ALSO not in json.dumps(log), "the log has no text of a prompt")
         said(not [line for line in log if "failed" in line], "no line says that a hook failed")
     except NotTheCase as error:
