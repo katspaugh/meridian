@@ -368,15 +368,18 @@ def every(build, taken):
     head, dirty = (subprocess.run(["git", *what], cwd=top, capture_output=True, text=True).stdout.strip()
                    for what in (("rev-parse", "HEAD"), ("status", "--porcelain", "Sources", "core")))
     unlike = [path.name for path in (Path(build) / "Contents/Resources").glob("*.py") if path.read_bytes() != (top / "Sources" / path.name).read_bytes()]
-    # The bundle's programs are signed anew, so both copies get the same signature before they are compared.
+    # The bundle's programs are signed anew, so both copies get the same signature: its hash then covers all the code of a program.
     out = subprocess.run(["swift", "build", "-c", "release", "--show-bin-path"], cwd=top, capture_output=True, text=True).stdout.strip()
+    target = f"core/target/{'aarch64' if os.uname().machine == 'arm64' else 'x86_64'}-apple-darwin/release/meridian"
     with tempfile.TemporaryDirectory() as folder:
-        for made, name in ((Path(out) / "Meridian", "MacOS/Meridian"), (top / f"core/target/{'aarch64' if os.uname().machine == 'arm64' else 'x86_64'}-apple-darwin/release/meridian", "Helpers/meridian")):
-            pair = [Path(folder) / f"{number}-{made.name}" for number in (1, 2)]
-            for path, copy in zip((made, Path(build) / "Contents" / name), pair):
-                shutil.copy(path, copy)
-                subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "same", copy], check=True, capture_output=True)
-            if pair[0].read_bytes() != pair[1].read_bytes():
+        def code(program):
+            copy = shutil.copy(program, Path(folder) / "copy")
+            subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "same", copy], check=True, capture_output=True)
+            return re.search(r"^CDHash=(\w+)$", subprocess.run(["codesign", "-dvvv", copy], check=True, capture_output=True, text=True).stderr, re.M)[1]
+        for made, name in ((Path(out) / "Meridian", "MacOS/Meridian"), (top / target, "Helpers/meridian")):
+            of_build, of_app = code(made), code(Path(build) / "Contents" / name)
+            print(f"{name}: {of_app} in the app, {of_build} in the build output", flush=True)
+            if of_app != of_build:
                 unlike.append(name)
     print(f"checkout {head}{' with changes in Sources or core' if dirty else ''}; modules and programs of the build unlike it: {', '.join(unlike) or 'none'}; "
           + subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip(), flush=True)
