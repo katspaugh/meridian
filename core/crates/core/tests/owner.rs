@@ -539,6 +539,34 @@ fn the_way_back_needs_no_event_that_can_be_applied() {
     assert_eq!(spooled(&home), ["1.unreadable"]);
 }
 
+/// The home of the test that runs `fail_on_the_first`.
+static FAILING: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The core has a mistake that shows with the event of the file `1.json`.
+fn fail_on_the_first() {
+    let home = FAILING.lock().unwrap().clone();
+    if home.is_some_and(|home| home.join("spool/1.taken.json").exists()) {
+        panic!("as the test wants it");
+    }
+}
+
+#[test]
+fn the_way_back_survives_an_event_on_which_the_core_fails() {
+    let home = Home::new();
+    let db = opened(&home);
+    home.owner();
+    spool(&home, "1", &failure(1.0, "One."));
+    spool(&home, "2", &prompt(2.0));
+    home.ask("python");
+    *FAILING.lock().unwrap() = Some(home.0.clone());
+    assert!(Owner::open_with(&home.0, START, fail_on_the_first).is_err());
+    let owner = "SELECT owner FROM activity_owner";
+    assert_eq!(all(&db, owner), [json!(["python"])]);
+    assert_eq!(state(&db), json!([WORKING.0, WORKING.1]));
+    assert_eq!(all(&db, "SELECT id FROM core_applied"), [json!(["2"])]);
+    assert_eq!(spooled(&home), ["1.unreadable"]);
+}
+
 #[test]
 fn a_core_from_before_the_log_gets_the_log() {
     // Version 4 as the core first had it.

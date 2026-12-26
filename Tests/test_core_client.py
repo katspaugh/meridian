@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 import activity_writes
 import agy_session
+import codex_session
 import core_binary
 import core_client
 import streams
@@ -164,6 +165,21 @@ class CommandTests(unittest.TestCase):
         said = [call.args[0] for call in record.call_args_list if "failed" in call.args[0]]
         self.assertEqual(said, ["noting Antigravity's process failed type=OSError", "looking at Antigravity failed type=OSError",
                                 "looking at Antigravity failed type=ValueError"])
+
+    def test_codex_goes_on_without_the_line_about_its_session(self):
+        tui = Mock(pid=7, **{"poll.side_effect": [None, None, 0, 0, 0]})
+        server = Mock(pid=8, **{"poll.return_value": None})
+        with patch.object(codex_session.subprocess, "Popen", side_effect=[server, tui]), \
+                patch.object(codex_session, "endpoint", return_value=Mock()), patch.object(codex_session.signal, "signal"), \
+                patch.object(codex_session, "server_command"), patch.object(codex_session, "tui_command"), \
+                patch.object(codex_session, "Client", side_effect=OSError("No socket.")), patch.object(codex_session.time, "sleep"), \
+                patch.object(activity_writes, "codex_waiting", side_effect=[OSError("The spool is full."), ValueError("private")]), \
+                patch.object(activity_writes.trace, "record") as record:
+            codex_session.run("t", self.db, self.root, None, None, bridge=streams)
+        tui.terminate.assert_not_called()
+        said = [call.args[0] for call in record.call_args_list if "failed" in call.args[0]]
+        self.assertEqual(said, ["showing that Codex does not answer failed type=OSError",
+                                "showing that Codex does not answer failed type=ValueError"])
 
 
 if __name__ == "__main__":
