@@ -387,7 +387,9 @@ dependencies = [
 name = "meridian-effects"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "meridian-common",
+ "rusqlite",
  "serde_json",
 ]
 

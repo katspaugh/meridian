@@ -6,5 +6,7 @@ publish = false
 description = "Actions outside Meridian, stored before they run, so that none is done twice."
 
 [dependencies]
+libc = "0.2"
 meridian-common = { path = "../common" }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1"

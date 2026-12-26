@@ -23,6 +23,7 @@ struct WorkstreamInspector: View {
     let children: [Stream]
     let openStream: (String) -> Void
     let deliverUpdates: () -> Void
+    let dismissAction: (String) -> Void
     let rewind: (Checkpoint) async -> Void
     let fork: (Checkpoint, _ provider: String) async -> Void
     let toggleCompletion: (_ keepTasksOpen: Bool) -> Void
@@ -213,6 +214,15 @@ struct WorkstreamInspector: View {
                         Spacer(minLength: 4)
                         Button("Deliver") { deliverUpdates() }.disabled(busy)
                             .help("Type the waiting sub-workstream updates into this workstream's agent now")
+                    }
+                    .font(.caption)
+                }
+                ForEach(stream.unfinished) { action in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(action.line).lineLimit(1).truncationMode(.tail).help(action.line)
+                        Spacer(minLength: 4)
+                        Button("Dismiss") { dismissAction(action.key) }.disabled(busy)
+                            .help("Stop showing this. Meridian does not do it again by itself.")
                     }
                     .font(.caption)
                 }
