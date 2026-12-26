@@ -120,7 +120,11 @@ Each step gets its own plan, sub-workstreams, one review and an installation the
 
 Steps 1 and 2 do not depend on each other and run at the same time, after stage 1 is installed.
 
+On 2026-12-25 the owner asked to run steps 4 and 5 now, in parallel with step 3's shadow days. The parts that share no table with step 3 start at once; `2026-12-25-core-steps-4-5.md` in the plans has the split. Installations keep the order of the table.
+
 **Shadow (step 3).** The core receives the same events as Python and computes the same rows, but nobody uses them. Differences are logged by row id and field name, without contents. Before that, the events recorded so far are replayed and compared. It takes over after two days without an unexplained difference; one starts the count again. Python stays available as the fallback throughout. (Two days instead of the first plan's seven, to finish sooner: a case that comes up once a week may show only after the change.)
+
+On 2026-12-25 the owner ended the two days early: the core takes over that day, provided the comparison is clean when it does. All events recorded by then are replayed through the core's own code path first.
 
 **Moving a group of tables.** All its writers move in one change. Python that still needs the data calls `meridian`. The schema number has one owner: `activity_schema.py` until step 3, the core after it. Going back to the previous app version must keep working for one release, so a step only adds tables and columns; the next release removes the old ones.
 

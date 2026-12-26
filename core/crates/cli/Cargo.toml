@@ -13,8 +13,16 @@ name = "meridian"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
+meridian-checkpoints = { path = "../checkpoints" }
+meridian-common = { path = "../common" }
 meridian-core = { path = "../core" }
+meridian-effects = { path = "../effects" }
+meridian-pipelines = { path = "../pipelines" }
 meridian-proto = { path = "../proto" }
+meridian-rules = { path = "../rules" }
+meridian-upkeep = { path = "../upkeep" }
+meridian-worktrees = { path = "../worktrees" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

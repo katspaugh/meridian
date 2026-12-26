@@ -1,0 +1,10 @@
+[package]
+name = "meridian-common"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "What every group of commands that moves out of Python needs: Meridian's database, and other programs run with a time limit."
+
+[dependencies]
+libc = "0.2"
+rusqlite = { version = "0.44", features = ["bundled"] }

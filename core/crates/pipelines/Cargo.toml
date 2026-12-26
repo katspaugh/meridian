@@ -1,0 +1,10 @@
+[package]
+name = "meridian-pipelines"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "What each workstream's pipeline has done, and the scores made from it."
+
+[dependencies]
+meridian-common = { path = "../common" }
+serde_json = "1"

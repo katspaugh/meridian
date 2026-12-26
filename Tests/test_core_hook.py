@@ -10,6 +10,7 @@ import collections
 import concurrent.futures
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -407,18 +408,22 @@ def done(output=None):
 
 STUB = """import json, os, signal, sys, time
 if os.path.exists(os.environ["HOME"] + "/wait"):
-    signal.signal(signal.SIGTERM, lambda *a: sys.exit("stopped"))
+    number = int(open(os.environ["HOME"] + "/wait").read() or signal.SIGTERM)
+    signal.signal(number, lambda *a: sys.exit("stopped"))
     open(os.environ["HOME"] + "/waiting", "w").close()
     time.sleep(60)
 data = sys.stdin.buffer.read()
 with open(os.environ["HOME"] + "/ran", "a") as log:
     log.write(json.dumps([os.getpid(), sys.argv[1:], data.decode("latin-1")]) + "\\n")
 print(json.dumps({"stub": sys.argv[1:]}))
-sys.exit(3)
+if "MERIDIAN_JUDGED" in os.environ:
+    print('{"judged":true}')
+sys.exit(0 if b"PreToolUse" in data else 3)
 """
+WAIT = 1  # How long a hook waits for the core.
 
 
-class ProgramTests(unittest.TestCase):
+class ProgramCase(unittest.TestCase):
     """The built program, in a bundle and a home of its own."""
 
     def setUp(self):
@@ -446,6 +451,17 @@ class ProgramTests(unittest.TestCase):
         (self.root / name / "Resources").symlink_to(resources)
         return helpers / "meridian"
 
+    def owned(self):
+        """The core takes the tables over, and ends."""
+        core = subprocess.Popen([str(self.program), "serve"], env=self.env, stdin=subprocess.PIPE)
+        self.until(lambda: self.status() == "Running\n")
+        core.communicate(timeout=30)
+        self.assertEqual(self.status(), "Not running\n")
+        (self.home / "core.sock").unlink()
+
+    def status(self, command="status"):
+        return subprocess.run([str(self.program), command], env=self.env, capture_output=True, text=True).stdout
+
     def core(self, reply):
         core = Core(self.home, reply)
         self.addCleanup(core.close)
@@ -456,9 +472,9 @@ class ProgramTests(unittest.TestCase):
         return subprocess.run([str(program or self.program), "hook", key, "sid", *mode], input=data, env=self.env,
                               capture_output=True, timeout=60)
 
-    def run_python(self, event, key="t-1", *mode):
+    def run_python(self, event, key="t-1", *mode, bridge=ROOT / "Sources/streams.py"):
         data = event if isinstance(event, bytes) else json.dumps(event).encode()
-        return subprocess.run(["/usr/bin/python3", str(ROOT / "Sources/streams.py"), "hook", key, "sid", *mode],
+        return subprocess.run(["/usr/bin/python3", str(bridge), "hook", key, "sid", *mode],
                               input=data, env=self.env, capture_output=True, timeout=60)
 
     def stub_runs(self):
@@ -480,6 +496,8 @@ class ProgramTests(unittest.TestCase):
         text = result.stdout.decode()
         return json.loads(text)["hookSpecificOutput"].get("permissionDecision") if text.strip() else None
 
+
+class ProgramTests(ProgramCase):
     # The same answers.
 
     def in_process(self, event, *mode):
@@ -511,17 +529,20 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(wrong[:10], [], f"{len(wrong)} of {len(cases)} answers differ")
         answers = collections.Counter(json.dumps(answer)[:80] for answer in expected)
         self.assertEqual(len(answers), 3, answers)  # Nothing, deny and ask.
-        # A session other than the argument's: the gates answer as ever, and the core hears nothing.
+        # A session other than the argument's: the gates answer as ever, and the core hears only of what they refused.
         self.assertEqual({event["session_id"] for event, _ in other}, {"after-clear"})
         self.assertEqual(len({json.dumps(answer)[:80] for case, answer in zip(cases, expected) if case in other}), 3)
-        self.assertEqual({message["hook"]["event"]["session_id"] for _, message in core.messages}, {"sid"})
+        self.assertEqual({message["hook"]["event"]["session_id"] for _, message in core.messages if not message.get("refused")}, {"sid"})
+        refused = [json.loads(result.stdout) for (_, mode), result in zip(cases, results) if mode and b'"deny"' in result.stdout]
+        logged = [message["hook"]["decision"] for _, message in core.messages if message.get("refused")]
+        self.assertEqual(sorted(map(json.dumps, logged)), sorted(json.dumps(dict(state=None, detail=None, output=output)) for output in refused))
 
     def test_both_programs_side_by_side(self):
         self.core(lambda message: HELLO + b'{"python":true}\n')
         half = b'{"session_id":"sid","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"linear-ask \\ud800"}}'
         cases = [(bash("make"), "t-1"), (bash("make"), "t-q"), (bash("ls"), "t-2"), (bash("make"), "t-1", "question"),
                  (bash(KEY_COMMANDS[1]), "t-1"), (bash(KEY_COMMANDS[1], "PermissionRequest"), "t-1"), (half, "t-1"),
-                 (UNPRINTED[0], "t-1"), (bash("make"), "unknown"), (b"[]", "t-1"), (b"", "t-1"),
+                 (UNPRINTED[0], "t-1"), (bash("make"), "unknown"),
                  (dict(session_id="sid", hook_event_name="SessionStart", source="startup"), "t-1"),
                  (dict(session_id="sid", hook_event_name="NoSuchEvent"), "t-1")]
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
@@ -616,7 +637,7 @@ class ProgramTests(unittest.TestCase):
         self.assertRegex(message["id"], r"^\d{10}\.\d{6}-\d+$")
         line = message["hook"]
         self.assertLess(abs(line.pop("time") - time.time()), 60)
-        self.assertEqual(line, dict(version=1, provider="claude", terminal="t-1", session="sid", event=dict(
+        self.assertEqual(line, dict(version=streams.event_log.VERSION, provider="claude", terminal="t-1", session="sid", event=dict(
             session_id="sid", hook_event_name="UserPromptSubmit", transcript_path="/t.jsonl")))
         self.assertEqual((self.stub_runs(), self.spooled()), ([], []))
 
@@ -650,6 +671,8 @@ class ProgramTests(unittest.TestCase):
         self.assertNotIn(secret, json.dumps([message for _, message in core.messages]))
         core.close()
         (self.home / "core.sock").unlink()
+        self.owned()
+        self.core(lambda message: None)
         for tool, value in inputs:
             self.run_program(call(tool, value, "SubagentStop", agent_id="a", prompt=secret), program=self.stubbed)
         self.assertEqual(len(self.spooled()), len(inputs))
@@ -671,9 +694,8 @@ class ProgramTests(unittest.TestCase):
     def test_the_shadow_leaves_every_event_to_python(self):
         shadow = subprocess.Popen([str(self.program), "serve", "--shadow"], env=self.env, stdin=subprocess.PIPE)
         self.addCleanup(shadow.communicate, timeout=30)  # Closes its stdin, which ends it.
-        self.until(lambda: subprocess.run([str(self.program), "shadow-status", "--short"], env=self.env,
-                                          capture_output=True, text=True).stdout.startswith("0 days"))
-        # A core that does not answer leaves a Notification in the spool, where nobody would read it.
+        self.until(lambda: self.status("shadow-status").startswith("Running: yes"))
+        # What a core settles alone is nothing that a shadow may take.
         for name in ("Notification", "PreToolUse", "PostToolUse", "Stop"):
             result = self.run_program(call("Read", {}, name), program=self.stubbed)
             self.assertEqual(json.loads(result.stdout), {"stub": ["hook", "t-1", "sid"]})
@@ -690,14 +712,33 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual((process.wait(30), process.stderr.read().strip()), (1, b"stopped"))
         process.stderr.close()
 
+    def test_a_stopped_call_stops_python(self):
+        """For a tool call this process waits for Python, so the signal has to be passed on."""
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=number.name):
+                (self.user / "wait").write_text(str(int(number)))
+                (self.user / "waiting").unlink(missing_ok=True)
+                process = subprocess.Popen([str(self.stubbed), "hook", "t-1", "sid"], env=self.env, stdin=subprocess.PIPE,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                process.stdin.write(json.dumps(bash("make")).encode())
+                process.stdin.close()
+                self.until((self.user / "waiting").exists)
+                process.send_signal(number)
+                self.assertEqual((process.wait(30), process.stderr.read().strip(), process.stdout.read()), (1, b"stopped", b""))
+                process.stdout.close()
+                process.stderr.close()
+
     FAILURES = {"silent": lambda message: None, "closed": lambda message: b"", "hello only": lambda message: HELLO,
                 "half a line": lambda message: HELLO + b'{"done":', "no line end": lambda message: HELLO + b'{"done":null}',
                 "another version": lambda message: b'{"hello":2}\n{"done":null}\n',
                 "no hello": lambda message: b'{"done":null}\n{"done":null}\n',
                 "another answer": lambda message: HELLO + b'{"done":"yes"}\n'}
 
+    NOTIFICATION = dict(session_id="sid", hook_event_name="Notification", message="Permission requested.")
+
     def test_a_core_that_does_not_answer(self):
-        notification = dict(session_id="sid", hook_event_name="Notification", message="Permission requested.")
+        self.owned()
+        notification = self.NOTIFICATION
         for name, reply in self.FAILURES.items():
             with self.subTest(core=name):
                 core = Core(self.home, reply)
@@ -709,45 +750,147 @@ class ProgramTests(unittest.TestCase):
                 self.assertEqual((len(self.stub_runs()), len(self.spooled())), (before[0], before[1] + 1))
                 self.assertEqual(json.loads(self.spooled()[-1].read_text()), core.messages[0][1])
                 answered = self.run_program(bash("make"), program=self.stubbed)
-                self.assertEqual((answered.returncode, len(self.stub_runs())), (3, before[0] + 1))
+                self.assertEqual((answered.returncode, json.loads(answered.stdout)), (0, {"stub": ["hook", "t-1", "sid"]}))
+                self.assertEqual(len(self.stub_runs()), before[0] + 1)
+                logged = json.loads(self.spooled()[-1].read_text())  # Its event, for the log alone.
+                self.assertEqual(logged, dict(core.messages[1][1], python=True))
                 started = time.monotonic()
                 held = self.run_program(bash(KEY_COMMANDS[0]), program=self.stubbed)
-                self.assertLess(time.monotonic() - started, 5)  # 1 s for the core and 1 s for Python, on a busy Mac.
+                self.assertLess(time.monotonic() - started, 5)  # 1 s for the core, on a busy Mac.
                 self.assertEqual(self.permission(held), "ask")
-                self.until(lambda: len(self.stub_runs()) >= before[0] + 2)
-                self.assertEqual(len(self.stub_runs()), before[0] + 2)  # Python records it; its answer is dropped.
+                self.assertEqual((len(self.stub_runs()), len(self.spooled())), (before[0] + 1, before[1] + 3))
+                self.assertEqual(json.loads(self.spooled()[-1].read_text())["hook"]["decision"]["output"], json.loads(held.stdout))
                 core.close()
                 (self.home / "core.sock").unlink()
                 if name == "silent":
-                    self.assertGreater(seconds, 1.9)
+                    self.assertGreater(seconds, 0.9 * WAIT)
                 self.assertLess(seconds, 10)
-
-    def test_without_a_core_an_event_without_an_answer_waits_in_the_spool(self):
-        (self.home / "core.sock").write_text("")  # Left behind, nobody listens.
-        for name in ("Notification", "StopFailure", "SubagentStart", "SubagentStop"):
-            result = self.run_program(dict(session_id="sid", hook_event_name=name, agent_id="a"), program=self.stubbed)
-            self.assertEqual((result.returncode, result.stdout), (0, b""))
-        files = self.spooled()
-        self.assertEqual([json.loads(file.read_text())["hook"]["event"]["hook_event_name"] for file in files],
-                         ["Notification", "StopFailure", "SubagentStart", "SubagentStop"])
-        for file in files:
+        for file in self.spooled():
             self.assertEqual(file.name, json.loads(file.read_text())["id"] + ".json")
             self.assertEqual((file.stat().st_mode & 0o777, file.parent.stat().st_mode & 0o777), (0o600, 0o700))
-        self.assertEqual(self.stub_runs(), [])
+
+    def test_a_silent_core_that_owns_nothing_leaves_every_event_to_python(self):
+        """The spool would be read by nobody."""
+        self.core(lambda message: None)
+        self.run_program(self.NOTIFICATION, program=self.stubbed)
+        self.assertEqual(self.permission(self.run_program(bash(KEY_COMMANDS[0]), program=self.stubbed)), "ask")
+        self.until(lambda: len(self.stub_runs()) == 2)
+        self.assertEqual((len(self.stub_runs()), self.spooled()), (2, []))
+
+    def test_the_wait_for_the_core_is_one_second_for_the_whole_hook(self):
+        """Python is told what is left of it, and under which id the core knows the event."""
+        told = self.root / "told"
+        told.mkdir()
+        (told / "streams.py").write_text("import os, sys\nsys.stdin.read()\nprint(os.environ['MERIDIAN_HOOK'], file=sys.stderr)\n")
+        program = self.bundle("telling", told)
+        for reply, low, high in ((lambda message: None, 0, 0), (lambda message: HELLO + b'{"python":true}\n', 0.01, WAIT)):
+            core = Core(self.home, reply)
+            for name in ("PreToolUse", "Stop"):
+                name, began, left = self.run_program(call("Read", {}, name), program=program).stderr.split()
+                message = core.messages[-1][1]
+                self.assertEqual((name.decode(), float(began)), (message["id"], message["hook"]["time"]))
+                self.assertTrue(low <= float(left) <= high, left)
+            core.close()
+            (self.home / "core.sock").unlink()
+
+    def test_while_no_core_runs_the_hook_stands_in_for_it(self):
+        self.owned()
+        with contextlib.closing(socket.socket(socket.AF_UNIX)) as left_behind:
+            left_behind.bind(str(self.home / "core.sock"))
+        for name in ("SubagentStart", "SubagentStop", "Notification"):
+            result = self.run_program(dict(self.NOTIFICATION, hook_event_name=name, **{} if name == "Notification" else {"agent_id": "a"}),
+                                      program=self.stubbed)
+            self.assertEqual((result.returncode, result.stdout), (0, b""))
+        self.assertEqual((self.stub_runs(), self.spooled()), ([], []))
+        with contextlib.closing(sqlite3.connect(self.home / "activity.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT state FROM agents").fetchall(), [("Finished",)])
+            self.assertEqual(db.execute("SELECT state,detail FROM activity WHERE id='t-1'").fetchone(),
+                             ("Needs you", "Permission requested."))
+            self.assertEqual(db.execute("SELECT count(*) FROM core_applied").fetchone(), (3,))
+
+    def test_a_hook_killed_while_it_builds_the_context_has_stored_its_event(self):
+        """Claude gives a prompt's hook up after about 30 s. The real program, core and bridge, whose context never ends:
+        the event and its row are there by then, once, and stay so with what comes later."""
+        slow = self.root / "slow"
+        slow.mkdir()
+        (slow / "streams.py").write_text(f"""import os, sys, time
+sys.path.insert(0, {str(ROOT / "Sources")!r})
+import streams
+def context(*_):
+    open(os.environ["HOME"] + "/building", "w").close()
+    time.sleep(60)
+streams.agent_context = context
+streams.main(*sys.argv[1:])
+""")
+        program = self.bundle("slow-app", slow)
+        self.owned()
+        db = sqlite3.connect(self.home / "activity.sqlite", timeout=10, isolation_level=None)
+        self.addCleanup(db.close)
+        # Every write of the terminal's state, also one that changes nothing.
+        db.execute("CREATE TABLE written (state)")
+        db.execute("CREATE TRIGGER count_writes AFTER UPDATE ON activity BEGIN INSERT INTO written VALUES (new.state); END")
+        event = dict(session_id="sid", hook_event_name="UserPromptSubmit", prompt="Go on.")
+        read = lambda query: db.execute(query).fetchall()
+        for command, running, number in itertools.product(([str(program)], ["/usr/bin/python3", str(slow / "streams.py")]),
+                                                          (True, False), (signal.SIGKILL, signal.SIGTERM)):
+            with self.subTest(command=Path(command[0]).name, core=running, signal=number.name):
+                db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t-1'")
+                db.execute("DELETE FROM written")
+                db.execute("DELETE FROM core_applied")
+                shutil.rmtree(self.home / "events", ignore_errors=True)
+                (self.user / "building").unlink(missing_ok=True)
+
+                def serve():
+                    core = subprocess.Popen([str(self.program), "serve"], env=self.env, stdin=subprocess.PIPE)
+                    self.addCleanup(lambda: core.poll() is None and core.communicate(timeout=30))
+                    self.until(lambda: self.status() == "Running\n")
+                    return core
+                core = serve() if running else None
+                hook = subprocess.Popen([*command, "hook", "t-1", "sid"], env=self.env, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                hook.stdin.write(json.dumps(event).encode())
+                hook.stdin.close()
+                self.until((self.user / "building").exists)
+                self.assertTrue((self.user / "building").exists())
+                hook.send_signal(number)
+                self.assertNotEqual(hook.wait(30), 0)
+                hook.stdout.close()
+                hook.stderr.close()
+                told = "SELECT count(*) FROM core_applied WHERE whole=2"
+                shown = "SELECT state,detail FROM activity WHERE id='t-1'"
+                self.assertEqual(read(shown), [("Working", "Claude is working on your request.")])
+                self.assertEqual((read(told), read("SELECT state FROM written")), ([(1,)], [("Working",)]))
+                self.run_program(dict(self.NOTIFICATION, notification_type="permission_prompt"))
+                if core:
+                    core.communicate(timeout=30)
+                serve().communicate(timeout=30)  # The next core finds nothing to do again.
+                self.assertEqual(read(shown), [("Needs you", "Permission requested.")])
+                self.assertEqual((read(told), read("SELECT state FROM written")), ([(1,)], [("Working",), ("Needs you",)]))
+                # Both events are in the log, once, with the rows around them. A hook that is stopped says so itself.
+                killed, notified = [json.loads(line) for file in (self.home / "events").iterdir() for line in file.read_text().splitlines()]
+                self.assertEqual(killed["event"], dict(session_id="sid", hook_event_name="UserPromptSubmit"))
+                self.assertEqual([killed[side]["activity"][1:3] for side in ("before", "after")],
+                                 [["Ready", "Ready."], ["Working", "Claude is working on your request."]])
+                self.assertEqual(killed["failed"], "Killed" if number == signal.SIGKILL else "RuntimeError")
+                self.assertEqual((notified["event"]["hook_event_name"], "failed" in notified), ("Notification", False))
+                self.assertEqual(self.spooled(), [])
 
     def test_without_a_core_python_answers_every_other_event(self):
         names = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse",
                  "PostToolUseFailure", "Stop", "NoSuchEvent"]
-        for name in names:
-            self.run_program(call("Read", {}, name), program=self.stubbed)
-        self.assertEqual([json.loads(run[2])["hook_event_name"] for run in self.stub_runs()], names)
+        for owned in (False, True):  # Whoever owns the tables.
+            if owned:
+                self.owned()
+            for name in names:
+                self.run_program(call("Read", {}, name), program=self.stubbed)
+        self.assertEqual([json.loads(run[2])["hook_event_name"] for run in self.stub_runs()], names * 2)
         self.assertEqual(self.spooled(), [])
 
     def test_python_never_answers_the_events_of_the_spool(self):
-        """The list in hook.rs, checked against the bridge."""
+        """`owner::settles`, checked against the bridge. A StopFailure is not one: it is a checkpoint too."""
         events = [dict(session_id="sid", hook_event_name=name, message="m", error_details="e", agent_type="x",
                        **({"agent_id": "a"} if name.startswith("Subagent") else {}))
-                  for name in ("Notification", "StopFailure", "SubagentStart", "SubagentStop")]
+                  for name in ("Notification", "SubagentStart", "SubagentStop")]
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             for event, result in zip(events, pool.map(self.run_python, events)):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""), event)
@@ -772,7 +915,9 @@ class ProgramTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT terminal FROM manager_approvals").fetchall(), [])
 
     def test_a_full_spool_leaves_the_event_to_python(self):
-        (self.home / "spool").mkdir()
+        self.owned()
+        self.core(lambda message: None)
+        (self.home / "spool").mkdir(exist_ok=True)
         for number in range(10_000):
             (self.home / f"spool/{number}.json").touch()
         self.run_program(dict(session_id="sid", hook_event_name="Notification"), program=self.stubbed)
@@ -807,7 +952,9 @@ class ProgramTests(unittest.TestCase):
         for command, expected in ((KEY_COMMANDS[0], "ask"), ("make", None)):
             event = dict(bash(command), session_id="after-clear")
             self.assertEqual(self.permission(self.run_program(event, program=self.stubbed)), expected)
-        self.assertEqual((core.messages, self.stub_runs(), self.spooled()), ([], [], []))
+        # Only the refusal is told, for the log.
+        self.assertEqual([message.get("refused") for _, message in core.messages], [True])
+        self.assertEqual((self.stub_runs(), self.spooled()), ([], []))
 
     def test_a_held_call_is_recorded_without_a_core(self):
         self.assertEqual(self.permission(self.run_program(bash(KEY_COMMANDS[0]))), "ask")
@@ -820,9 +967,69 @@ class ProgramTests(unittest.TestCase):
     def test_without_python_a_tool_call_waits_for_the_owner(self):
         (self.root / "empty").mkdir()
         program = self.bundle("bare", self.root / "empty")
-        for data in (bash("make"), b"not json", b'{"hook_event_name":"PreToolUse","a":"\\ud800"}'):
+        for data in (bash("make"), b"not json", b"[]", b"", b'{"hook_event_name":"PreToolUse","a":"\\ud800"}'):
             self.assertEqual(self.permission(self.run_program(data, program=program)), "ask")
         self.assertEqual(self.run_program(call("Read", {}, "Stop"), program=program).returncode, 1)
+        # Where the core owns the tables, what the event alone says is kept.
+        self.owned()
+        self.assertEqual(self.run_program(call("Read", {}, "Stop", last_assistant_message="Done."), program=program).returncode, 0)
+        self.assertEqual([json.loads(file.read_text())["hook"]["event"]["hook_event_name"] for file in self.spooled()], ["Stop"])
+
+    def test_a_python_that_fails_leaves_a_tool_call_to_the_owner(self):
+        self.core(lambda message: HELLO + b'{"python":true}\n')
+        judged = """print('{"judged":true}')\n"""
+        allow = 'print(\'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}\', flush=True)\n'
+        for name, code, expected in (("fails", allow + "raise SystemExit(1)", "ask"), ("is killed", allow + "os.kill(os.getpid(), 9)", "ask"),
+                                     ("cannot be read", allow + "print('{')", "ask"), ("no import", "import nothing", "ask"),
+                                     ("answers", allow + judged, "allow"), ("has nothing to say", judged, None),
+                                     # Nobody has said that the call was judged, so its silence is no consent.
+                                     ("says nothing", "", "ask"), ("ends before its end", allow, "ask"),
+                                     ("goes on after its end", judged + allow, "ask"), ("is empty", None, "ask")):
+            with self.subTest(python=name):
+                folder = self.root / name
+                folder.mkdir()
+                (folder / "streams.py").write_text("" if code is None else "import os, sys\nsys.stdin.read()\n" + code)
+                program = self.bundle(name + " app", folder)
+                self.assertEqual(self.permission(self.run_program(bash("make"), program=program)), expected)
+
+    def test_a_binary_that_is_gone_or_broken_holds_the_tool_call(self):
+        """The command of settings(), run as Claude Code runs it, while the app is replaced under a running session.
+        Only status 2 stops a call; what the shell ends with for a missing program lets it pass."""
+        with patch.object(streams, "helper_dir", return_value=self.program.parent):
+            hooks = json.loads(streams.settings("t-1", "sid"))["hooks"]
+
+        def run(name):
+            command, = hooks[name][0]["hooks"]
+            return subprocess.run(["/bin/sh", "-c", command["command"]], input=json.dumps(call("Bash", dict(command="ls"), name)).encode(),
+                                  env=self.env, capture_output=True, timeout=60)
+        self.assertIn(str(self.program), hooks["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(run("PreToolUse").returncode, 0)
+        whole = self.program.read_bytes()
+
+        def broken(content, mode=0o755):
+            self.program.unlink()
+            if content is not None:
+                self.program.write_bytes(content)
+                self.program.chmod(mode)
+        for state, change in (("missing", lambda: broken(None)), ("half", lambda: (self.program.touch(), broken(whole[:len(whole) // 2]))),
+                              ("not executable", lambda: broken(whole, 0o644)), ("empty", lambda: broken(b"")),
+                              ("crashes", lambda: broken(b"#!/bin/sh\nkill -9 $$\n"))):
+            with self.subTest(binary=state):
+                change()
+                held = run("PreToolUse")
+                self.assertEqual(held.returncode, 2)
+                self.assertIn(b"Meridian could not check this tool call", held.stderr)
+                # For these a 2 would refuse the owner's prompt, and keep the agent from ending its turn.
+                self.assertNotIn(2, [run(name).returncode for name in ("UserPromptSubmit", "Stop")])
+
+    def test_a_guard_that_fails_leaves_the_call_to_the_owner(self):
+        """With the real bridge. Without its tables nobody can say whether this merge is a sub-workstream's."""
+        self.assertNotIn(b"judged", self.run_python(bash("gh pr merge 5")).stdout)  # Only `meridian hook` asks for it.
+        self.assertEqual(self.permission(self.run_program(bash("gh pr merge 5"))), None)
+        with contextlib.closing(sqlite3.connect(self.home / "activity.sqlite")) as db, db:
+            db.execute("DROP TABLE substream_links")
+        self.assertEqual(self.permission(self.run_program(bash("gh pr merge 5"))), "ask")
+        self.assertEqual(self.permission(self.run_python(bash("gh pr merge 5"))), "ask")
 
     def test_the_data_folder_is_pythons(self):
         """Without MERIDIAN_HOME, and with the folder an earlier version left."""
@@ -836,7 +1043,9 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(self.permission(self.run_program(bash("make"), "t-q", program=self.stubbed)), "deny")
         self.env["MERIDIAN_HOME"] = str(support / "Muxteroid")
         self.assertEqual(self.permission(self.run_program(bash("make"), "t-q", program=self.stubbed)), "deny")
-        self.assertEqual(self.stub_runs(), [])
+        # Only what Python has to note of them, since the tables are its own.
+        self.until(lambda: len(self.stub_runs()) == 2)
+        self.assertEqual(len(self.stub_runs()), 2)
 
 
 if __name__ == "__main__":

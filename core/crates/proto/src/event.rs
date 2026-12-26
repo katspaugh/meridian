@@ -125,7 +125,7 @@ impl Line {
 }
 
 /// The JSON text with every `\uD800`–`\uDFFF` that is not part of a pair replaced by `\uFFFD`.
-fn whole_characters(text: &str) -> String {
+pub fn whole_characters(text: &str) -> String {
     let unit = |at: usize| {
         let digits = text.get(at..at + 6)?.strip_prefix("\\u")?;
         u16::from_str_radix(digits, 16).ok()

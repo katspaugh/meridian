@@ -14,12 +14,14 @@ import time
 
 from generated_states import ReviewStatus, State
 import beads
+import effects
 import manager
 import manager_store
 import workstream_links as links
 import workstream_review
 
 LIMIT = 4
+MERGED_REASON = "Merged into the epic branch"  # The close reason that tells a merged sub-workstream from an abandoned one.
 OWNER_WINDOW = 300
 POLL_INTERVAL = 60
 ASK = "End your turn and write the question as text. Your manager workstream will answer."
@@ -161,11 +163,13 @@ def guide(bridge, key, session_start, *, metadata=None):
         return text
     text += duties(bridge, key)
     if session_start:
-        issues = beads.issues(bridge)
-        lines = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children(issues, key) if c["status"] != "closed"]
+        issues, current = beads.known(bridge)
+        lines = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children(issues or [], key) if c["status"] != "closed"]
         with bridge.database() as db:
             count = queued(db, key)
-        text += "\nOpen sub-workstreams:\n" + ("\n".join(lines) or "(none)") + f"\nQueued updates: {count}"
+        text += "\nOpen sub-workstreams:\n" + ("\n".join(lines) or "(none)" if current else "\n".join(
+            [*lines, f"The list may miss the latest changes. Check it with {command(bridge, 'substreams', key)}"]))
+        text += f"\nQueued updates: {count}"
     return text
 
 
@@ -335,10 +339,14 @@ def deliver(bridge, parent, force=False):
                    for terminal, rows in groups.items() if force or terminal != focus]  # Never paste into the owner's prompt.
     delivered = False
     for terminal, rows, text in batches:
-        if manager.tell(bridge, terminal, text):
+        events = [i for i, _, _ in rows]
+        key = f"substream-events:{events[0]}"
+        if manager.tell(bridge, terminal, text, key=key, events=events):
             delivered = True
             with bridge.database() as db:
-                db.executemany("UPDATE substream_events SET delivered=? WHERE id=?", [(time.time(), i) for i, _, _ in rows])
+                # Another process may have typed this one, before the later events were there.
+                typed = effects.message(db, key)["events"]
+                db.executemany("UPDATE substream_events SET delivered=? WHERE id=?", [(time.time(), i) for i in typed])
     return delivered
 
 
@@ -364,14 +372,20 @@ def send(bridge, parent, stream, text):
         raise ValueError("Write a message for the sub-workstream.")
     with bridge.database() as db:
         waiting = db.execute("SELECT 1 FROM substream_messages WHERE stream=? AND delivered IS NULL", (stream,)).fetchone()
+        # Queued first, so that a message whose sender is killed is typed later, or known to have been typed.
+        message_id = db.execute("INSERT INTO substream_messages (parent,stream,text,created) VALUES (?,?,?,?)",
+                                (parent, stream, text, time.time())).lastrowid
         terminal = sub_terminal(bridge, db, stream)
         busy = waiting or not terminal or focused(db, terminal)  # Never paste into a prompt the owner may be typing.
-    if not busy and manager.tell(bridge, terminal, text):
-        return "sent"
+    return "sent" if not busy and type_message(bridge, terminal, message_id, text) else "queued"
+
+
+def type_message(bridge, terminal, message_id, text):
+    if not manager.tell(bridge, terminal, text, key=f"substream-message:{message_id}"):
+        return False
     with bridge.database() as db:
-        db.execute("INSERT INTO substream_messages (parent,stream,text,created) VALUES (?,?,?,?)",
-                   (parent, stream, text, time.time()))
-    return "queued"
+        db.execute("UPDATE substream_messages SET delivered=? WHERE id=?", (time.time(), message_id))
+    return True
 
 
 def tick(bridge):
@@ -387,9 +401,7 @@ def tick(bridge):
         # One message per tick: the next waits until the agent has taken this one and stopped again.
         with bridge.database() as db:
             text, = db.execute("SELECT text FROM substream_messages WHERE id=?", (message_id,)).fetchone()
-        if manager.tell(bridge, terminal, text):
-            with bridge.database() as db:
-                db.execute("UPDATE substream_messages SET delivered=? WHERE id=?", (time.time(), message_id))
+        type_message(bridge, terminal, message_id, text)
     with bridge.database() as db:
         due = time.time() - float(manager_store.setting(db, "substream_poll_time") or 0) >= POLL_INTERVAL
         if due:
@@ -416,7 +428,7 @@ def gh(folder, *args, check=True):
 def branch_pull(folder, branch, state="all"):
     """The newest pull request whose head is `branch`."""
     out = gh(folder, "pr", "list", "--head", branch, "--state", state, "--json",
-             "number,url,state,baseRefName,headRefOid", "--limit", "1").stdout
+             "number,url,state,baseRefName,headRefOid,updatedAt", "--limit", "1").stdout
     items = json.loads(out or "[]")
     return items[0] if items else None
 
@@ -449,11 +461,19 @@ def ensure_epic_pr(bridge, parent, create=True):
         if not int(ahead.strip() or 0):
             return None
         title = issue(bridge, parent)["title"]
-        made = gh(root, "pr", "create", "--draft", "--base", default, "--head", branch, "--title", title,
-                  "--body", f"Epic for the sub-workstreams of {title}.", check=False)
-        existing = branch_pull(root, branch, "open")  # Also covers a create that lost a race.
-        if not existing:
-            raise ValueError(made.stderr.strip() or "Could not open the epic pull request.")
+        # A new one after the last one was merged or closed is another action. The last one is noted at the first attempt, so
+        # that a retry after a kill does not take the pull request which that attempt opened for an older one.
+        with bridge.database() as db:
+            noted, _, last = manager_store.setting(db, "epic_last:" + parent, "").rpartition(":")
+        if noted != branch:
+            last = (branch_pull(root, branch) or {}).get("number", 0)
+            with bridge.database() as db:
+                manager_store.set_setting(db, "epic_last:" + parent, f"{branch}:{last}")
+        made = effects.run(bridge, "github-pull-create", f"{parent}:{branch}:{last}", parent,
+                           dict(folder=root, branch=branch, base=default, after=int(last), title=title,
+                                body=f"Epic for the sub-workstreams of {title}."))
+        # An earlier attempt may have opened it, and someone closed or merged it since.
+        existing = branch_pull(root, branch, "open") or dict(made, baseRefName=default)
     if existing.get("baseRefName") != default:
         raise ValueError(f"The open pull request from {branch} targets {existing.get('baseRefName')}, not {default}. "
                          f"Retarget it to {default} to make it the epic pull request.")
@@ -495,7 +515,8 @@ def merge(bridge, parent, stream, checked=""):
     `checked` is the head commit whose changes since the review the parent has read. Nothing reviews those again, so
     without it such a pull request is refused."""
     epic = relation(bridge, parent, stream)[1]
-    meta = issue(bridge, stream)["metadata"]
+    item = issue(bridge, stream)
+    meta = item["metadata"]
     root = meta["worktreeRoot"]
     pull = branch_pull(root, meta["worktreeBranch"])
     if not pull or pull["state"] != "OPEN":
@@ -506,6 +527,12 @@ def merge(bridge, parent, stream, checked=""):
     with bridge.database() as db:
         review = settled_review(db, stream)
         busy = working(bridge, db, stream)
+    if not review and item["status"] == "closed":
+        # Nothing reviews a closed sub-workstream, so waiting would never end.
+        again = (f"Its agent gets one when it hands off again: {command(bridge, 'tell', parent)} {stream} "
+                 "\"Hand off your new work for review.\" If its terminal is closed, start a new sub-workstream."
+                 if item.get("close_reason") == MERGED_REASON else "Start a new sub-workstream for this work.")
+        raise ValueError(f"PR #{number} has no review, because this sub-workstream is closed. {again}")
     if not review:
         raise ValueError(f"PR #{number} has not finished its review. Wait for the sub-workstream's review.")
     if busy:
@@ -531,10 +558,10 @@ def merge(bridge, parent, stream, checked=""):
     if not green:
         raise ValueError(f"CI on PR #{number} is not green yet. Meridian tells you when it is.")
     # GitHub refuses the merge if anything was pushed after the reviewed head.
-    gh(root, "pr", "merge", number, "--squash", "--match-head-commit", head)
+    effects.run(bridge, "github-merge", pull["url"], stream, dict(folder=root, number=number, head=head, base=epic))
     with bridge.database() as db:
         once(db, "merged:" + pull["url"])  # The parent knows; the poll must not report it again.
-        manager_store.set_setting(db, "epic_pending:" + parent, "1")
+        want_epic_pr(db, parent)
     try:
         close_merged(bridge, stream, pull["url"])
     except Exception as error:
@@ -551,6 +578,36 @@ def merge(bridge, parent, stream, checked=""):
     return "Merged." + (" Epic pull request: " + epic_pr if epic_pr else "")
 
 
+def check_follow_up(bridge, item):
+    """Refuse a handoff from a closed workstream, unless it is a sub-workstream that its merge closed. Its agent can
+    still go on in the same terminal, and that new work gets a review of its own."""
+    with bridge.database() as db:
+        row = link(db, item["id"])
+    if not row:
+        raise ValueError("This workstream is closed. Reopen it, then hand off again.")
+    if item.get("close_reason") != MERGED_REASON:
+        raise ValueError("This sub-workstream is closed, so its new work needs a new sub-workstream.")
+    if issue(bridge, row[0])["status"] == "closed":
+        raise ValueError("The parent workstream is closed, so nobody would merge this. Reopen the parent first.")
+    check_cap(bridge, row[0])
+
+
+def check_unmerged(bridge, item, revision):
+    """Refuse a merged sub-workstream's handoff when its files, the tree `revision`, are what was merged."""
+    meta = item["metadata"]
+    pull = branch_pull(meta["worktreeRoot"], meta["worktreeBranch"])
+    if pull and pull["state"] == "MERGED" and workstream_review.head_tree(bridge, item["id"], pull["headRefOid"]) == revision:
+        raise ValueError("This code is already merged into the epic branch.")
+
+
+def close_again(bridge, stream):
+    """A handoff reopened a merged sub-workstream and then queued no review: leave it as its merge did."""
+    try:
+        bridge.bd("close", stream, "--force", "--reason", MERGED_REASON)
+    except Exception as error:
+        trace(bridge, f"sub-workstream close failed stream={stream} type={type(error).__name__}")
+
+
 def close(bridge, parent, stream, reason):
     relation(bridge, parent, stream)
     if not reason.strip():
@@ -558,7 +615,9 @@ def close(bridge, parent, stream, reason):
     meta = issue(bridge, stream)["metadata"]
     pull = branch_pull(meta["worktreeRoot"], meta["worktreeBranch"], "open")
     if pull:
-        gh(meta["worktreeRoot"], "pr", "close", str(pull["number"]))
+        # Closing it again after someone reopened it is another action, and reopening changed its time.
+        effects.run(bridge, "github-pull-close", f"{pull['url']}:{pull.get('updatedAt', '')}", stream,
+                    dict(folder=meta["worktreeRoot"], number=str(pull["number"])))
         with bridge.database() as db:
             once(db, "closed:" + pull["url"])
     bridge.bd("close", stream, "--force", "--reason", reason)
@@ -569,7 +628,7 @@ def close(bridge, parent, stream, reason):
 def guard(bridge, key, stream, sub, event):
     """Deny merges, wrong-base pull requests and pushes to the default branch outside the epic's rules."""
     tool, tool_input = event.get("tool_name") or "", event.get("tool_input") or {}
-    merges, pushes, bases, clicking = [], [], [], False
+    merges, pushes, bases, clicking, acting = [], [], [], False, False
     if MCP_MERGE.search(tool):
         owner, repo = tool_input.get("owner"), tool_input.get("repo")
         merges.append(([str(tool_input.get(name)) for name in ("pullNumber", "pull_number", "number")
@@ -590,7 +649,11 @@ def guard(bridge, key, stream, sub, event):
                 bases.append(base)
             # Pressing Meridian Lead's buttons, such as Merge, is the owner's alone.
             clicking = clicking or (any(Path(t).name == "streams.py" for t in tokens) and "manager-message" in tokens)
+            # That would merge without this check, and without those of substream-merge.
+            acting = acting or any(Path(t).name.lower() == "meridian" for t in tokens) and {"call", "effects"} <= set(tokens)
     reason = None
+    if acting:
+        reason = "Only Meridian itself runs meridian call effects. Use its commands, or gh."
     if clicking:
         reason = "Only the owner presses Meridian Lead's buttons."
     if reason is None and merges:
@@ -752,12 +815,15 @@ def duties(bridge, key):
 
 
 def offer(bridge, key, refresh=False, *, metadata=None):
-    """Whether this workstream may start sub-workstreams. Cached, so a prompt never has to run bd."""
+    """Whether this workstream may start sub-workstreams. Cached, so a prompt never has to run git. Without the
+    workstream's metadata the answer stays as it was."""
     with bridge.database() as db:
         cached = manager_store.setting(db, "substream_offer:" + key)
     if cached is not None and not refresh:
         return cached == "1"
-    meta = metadata if metadata is not None else issue(bridge, key).get("metadata") or {}
+    meta = metadata if metadata is not None else beads.known_metadata(bridge, key)
+    if meta is None:
+        return cached == "1"
     root = meta.get("worktreeRoot")
     allowed = bool(root and meta.get("worktreeBranch") and not meta.get("parentStream")
                    and links.repository(root, "origin"))
@@ -802,7 +868,7 @@ def poll_one(bridge, stream, parent, epic, meta):
         elif state == "MERGED":
             if once(db, "merged:" + url):
                 queue(db, parent, stream, "merged", pull_text("merged", url))
-                manager_store.set_setting(db, "epic_pending:" + parent, "1")
+                want_epic_pr(db, parent)
     if retarget:
         send(bridge, parent, stream, retarget)
     if state == "MERGED" and base == epic:
@@ -858,12 +924,24 @@ def route(bridge, db, parent, stream):
 
 
 def routed(bridge, db, parent):
-    """Undelivered events of a parent, grouped by the terminal each one goes to, in queue order."""
+    """Undelivered events of a parent, grouped by the terminal each one goes to, in queue order. One that a killed
+    process typed, or may have typed, leaves the queue: it is never typed again."""
+    tried = {i: state for state, about in effects.messages(db, "substream-events:") if state != "failed"
+             for i in about["events"]}
     groups = {}
     for event_id, stream, text in db.execute(
-            "SELECT id,stream,text FROM substream_events WHERE parent=? AND delivered IS NULL ORDER BY id", (parent,)):
-        groups.setdefault(route(bridge, db, parent, stream), []).append((event_id, stream, text))
+            "SELECT id,stream,text FROM substream_events WHERE parent=? AND delivered IS NULL ORDER BY id", (parent,)).fetchall():
+        if event_id not in tried:
+            groups.setdefault(route(bridge, db, parent, stream), []).append((event_id, stream, text))
+        elif tried[event_id] != "running":
+            db.execute("UPDATE substream_events SET delivered=? WHERE id=?", (time.time(), event_id))
     return groups
+
+
+def want_epic_pr(db, parent):
+    """Something was merged into the epic branch: it needs an open pull request, a new one if the last one is over."""
+    manager_store.set_setting(db, "epic_pending:" + parent, "1")
+    db.execute("DELETE FROM manager_settings WHERE key=?", ("epic_last:" + parent,))
 
 
 def retry_epic_prs(bridge):
@@ -893,7 +971,7 @@ def close_merged(bridge, stream, url):
             return
         manager_store.set_setting(db, "review_merge:" + stream, str(time.time()))
     # Open tasks stay open, as with Mark complete; the sub-workstream itself is finished.
-    bridge.bd("close", stream, "--force", "--reason", "Merged into the epic branch")
+    bridge.bd("close", stream, "--force", "--reason", MERGED_REASON)
     with bridge.database() as db:
         once(db, "closed-sub:" + url)
 

@@ -19,7 +19,7 @@ import uuid
 from generated_states import Reason, ReviewStatus, State
 import bot_profiles
 import code_graph
-import event_log
+import activity_writes
 import manager
 import manager_store
 import workstream_log as trace
@@ -379,10 +379,14 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise ValueError(f"Expected a list of {name}.")
     issue, provider = bridge.terminal_issue(owner)
-    if owner.startswith("review-") or provider not in IMPLEMENTERS or issue["status"] == "closed":
-        raise ValueError("Review handoffs belong to an open implementation terminal.")
+    if owner.startswith("review-") or provider not in IMPLEMENTERS:
+        raise ValueError("Review handoffs belong to an implementation terminal.")
     if issue["metadata"].get("kind") == "question":
         raise ValueError("Question workstreams are never reviewed.")
+    closed = issue["status"] == "closed"
+    if closed:
+        import substreams  # It imports this module.
+        substreams.check_follow_up(bridge, issue)
     with bridge.database() as db:
         used = round_used(db, issue["id"])
     if used:
@@ -400,12 +404,14 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
     if len(diff.encode()) > LIMIT:
         raise ValueError(DIFF_TOO_LARGE)
     stream = issue["id"]
+    if closed:
+        substreams.check_unmerged(bridge, issue, revision)
     rules = review_rules(bridge.ROOT, meta)
     implementer_provider, implementer_model = implementer(bridge, owner)
     directory = bridge.ROOT / "review-packets"
     directory.mkdir(mode=0o700, exist_ok=True)
     packet = Path(tempfile.mkdtemp(dir=directory))
-    keep = False
+    keep = reopened = False
     try:
         images = []
         for i, name in enumerate(payload.get("attachments", [])):
@@ -442,6 +448,9 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
                 for chunk in iter(lambda: source.read(1024 * 1024), b""):
                     fingerprint.update(chunk)
         identity = fingerprint.hexdigest()
+        if closed:
+            bridge.bd("reopen", stream)  # Before the review is queued: reviewers skip a closed workstream.
+            reopened = True
         with bridge.database() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT session FROM activity WHERE id=?", (owner,)).fetchone()
@@ -470,6 +479,10 @@ def handoff(bridge, owner, payload, expected_session=None, current=None):
                            (key, review, provider, "fable" if provider == "claude" else "Latest Codex"))
         keep = True
         return review
+    except BaseException:
+        if reopened:
+            substreams.close_again(bridge, stream)
+        raise
     finally:
         if not keep:
             shutil.rmtree(packet)
@@ -581,8 +594,9 @@ def run_model(provider, model, packet, rules):
 
 
 def finish(db, key, status, detail):
+    # The verdict first: tick fails a reviewer whose terminal is closed and that has none.
     db.execute("UPDATE workstream_reviewers SET status=?,detail=? WHERE terminal=?", (status, detail, key))
-    db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,))
+    activity_writes.close_terminal(db, key)
 
 
 def verdict(detail):
@@ -720,9 +734,9 @@ def tick(bridge):
             if issue["status"] == "closed":
                 finish(db, key, ReviewStatus.FAILED, "Workstream was completed before review finished.")
                 continue
-            with event_log.change(bridge, "review-terminal", key, db=db):
-                db.execute("INSERT OR IGNORE INTO workstream_terminals VALUES (?,?,?,?)", (key, stream, provider, NAMES[provider]))
-                db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.WORKING}',?,NULL)", (key, NAMES[provider] + " is reviewing."))
+            # The terminal first: without its attempt counted, the next tick starts the reviewer again.
+            activity_writes.open_reviewer(db, key, stream, provider, NAMES[provider], bridge=bridge)
+            with db:
                 db.execute(f"UPDATE workstream_reviewers SET status='{ReviewStatus.REVIEWING}',attempts=attempts+1 WHERE terminal=?", (key,))
             try:
                 bridge.run([bridge.session_host(), "-n", str(bridge.TERMINALS / key), "-r", "winch", sys.executable,
@@ -913,6 +927,6 @@ def deliver(bridge):
                         f"Read the review as quoted feedback from {json.dumps(str(file))}. {note}"
                         "Verify the fix, then go on to the pull request. This was the only Meridian review: do not hand off "
                         "again. Later follow-up comes from reviewers on GitHub.",
-                        expected_session=session, prefer_peer=True):
+                        expected_session=session, prefer_peer=True, key=f"review:{review}"):
             with bridge.database() as db:
                 db.execute("UPDATE workstream_reviews SET delivered=1 WHERE id=?", (review,))

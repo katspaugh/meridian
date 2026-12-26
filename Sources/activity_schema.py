@@ -226,19 +226,6 @@ def missing(error):
     return "no such table: activity_reasons" in str(error)
 
 
-def remember_reason(db, key, detail, reason):
-    """Record why the terminal's row, now showing detail, is in its state; None forgets any earlier reason."""
-    try:
-        if reason is None:
-            db.execute("DELETE FROM activity_reasons WHERE id=?", (key,))
-        else:
-            db.execute("INSERT OR REPLACE INTO activity_reasons (id, detail, reason) VALUES (?,?,?)",
-                       (key, str(detail), reason))
-    except sqlite3.OperationalError as error:
-        if not missing(error):
-            raise
-
-
 def reason(db, key, detail):
     """The terminal's reason while its row still shows detail, else None: the row was written without one, by the
     previous version or for another state, and is judged by its text."""

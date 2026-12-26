@@ -10,8 +10,14 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_binary
 import test_workstream_terminals as fixture
 import test_manager
+
+
+def setUpModule():
+    core_binary.build()
+
 
 streams = fixture.streams
 MARKER = '<!-- meridian-review {"request":"Answer the question","evidence":"Read the code"} -->'
@@ -319,7 +325,7 @@ class ReadOnlyLaunchTests(unittest.TestCase):
         self.assertEqual(args[args.index('--disallowedTools') + 1], 'Edit,Write,NotebookEdit,ExitPlanMode')
         # The hook knows it serves a question without a Beads lookup, even after /clear.
         hook = json.loads(args[args.index('--settings') + 1])['hooks']['PreToolUse'][0]['hooks'][0]['command']
-        self.assertTrue(hook.endswith(' question'))
+        self.assertIn(' question ||', hook)
         self.assertEqual(env['GIT_OPTIONAL_LOCKS'], '0')
         self.assertEqual(args[-1], 'Where does the app cache pull requests?')
         with streams.database() as db:

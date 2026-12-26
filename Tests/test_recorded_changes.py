@@ -9,8 +9,10 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -22,19 +24,11 @@ agy_session, codex_session, event_log = streams.agy_session, streams.codex_sessi
 SOURCES = Path(__file__).resolve().parents[1] / "Sources"
 
 RECORDED = ("activity", "activity_reasons", "manager_tools", "agents")
-# The other tables that move to the core. Their rows are in no line, so a new writer is only noticed here.
-LISTED = {
-    "agent_errors": {"streams.record_error", "codex_session.observe"},
-    "agent_sessions": {"subagents.discover"},
-    "codex_children": {"codex_session.observe"},
-    "agy_terminals": {"streams.agy_event", "agy_session.may_type", "agy_session.show", "agy_session.unpark",
-                      "agy_session.run"},
-    "workstream_terminals": {"streams.register_original", "streams.add_terminal", "streams.use_shell",
-                             "workstream_review.tick"},
-    "closed_terminals": {"streams.mark_terminal_closed", "streams.refresh_terminal", "workstream_review.finish"},
-}
+# The tables that move to the core together: all of them are written in one module.
+MOVING = (*RECORDED, "agent_errors", "agent_sessions", "codex_children", "agy_terminals", "workstream_terminals",
+          "closed_terminals")
 # The migration fills the new table of reasons in the transaction that creates it, so nobody has read it before.
-UNRECORDED = {"activity_schema.version_2"}
+MIGRATION = {"activity_schema.version_2"}
 # Attributes of a value the scan cannot follow that have a writer's name and are something else, by function.
 NAMESAKES = {("substreams", "trace", "record")}  # The app's log.
 VERB = r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)"
@@ -130,7 +124,7 @@ class Code:
 
     def unrecorded(self, without=None):
         return [f"{item.table}: " + " > ".join(way) for item in self.statements
-                if item.table in RECORDED and f"{item.module}.{item.function}" not in UNRECORDED
+                if item.table in RECORDED and f"{item.module}.{item.function}" not in MIGRATION
                 for way in [self.exposed(item, without)] if way]
 
 
@@ -149,15 +143,15 @@ class WriterTests(unittest.TestCase):
         for module, function, line in self.code.changes:
             with self.subTest(f"{module}.{function}:{line}"):
                 found = self.code.unrecorded(without=(module, line))
-                if (module, function) == ("manager", "review"):
-                    self.assertEqual(found, [])  # Only a hook calls it, whose Entry holds the change today.
+                if function == "reviewing":
+                    self.assertEqual(found, [])  # Only a hook calls it. That it has its own line is tested below.
                 else:
                     self.assertTrue(found)
-        self.assertEqual({(module, function) for module, function, _ in self.code.changes},
-                         {("streams", "add_terminal"), ("streams", "use_shell"), ("streams", "streams"),
-                          ("streams", "launch"), ("opencode_session", "start"), ("workstream_review", "tick"),
-                          ("manager", "review"), ("linear_workstreams", "poll_reply"), ("agy_session", "run"),
-                          ("agy_session", "watch"), ("codex_session", "observe"), ("codex_session", "run")})
+        self.assertEqual({(module, function) for module, function, _ in self.code.changes}, {
+            ("activity_writes", name) for name in (
+                "remove_terminal", "open_terminal", "to_shell", "vanished", "open_reviewer", "reviewing", "linear_reply",
+                "codex_thread", "codex_state", "codex_empty", "codex_waiting", "opencode_started", "agy_started", "agy_asks",
+                "agy_answered", "agy_canceled")})
 
     def test_no_change_starts_inside_another(self):
         """The outer one has the write lock, so an inner one with its own connection would wait for it in vain."""
@@ -171,12 +165,34 @@ class WriterTests(unittest.TestCase):
             inside |= more
         self.assertEqual(inside & {(module, function) for module, function, _ in self.code.changes}, set())
 
-    def test_the_writers_of_the_other_moving_tables(self):
-        found = collections.defaultdict(set)
-        for item in self.code.statements:
-            if item.table in LISTED:
-                found[item.table].add(f"{item.module}.{item.function}")
-        self.assertEqual(dict(found), LISTED)
+    def test_one_module_writes_the_moving_tables(self):
+        found = [f"{item.module}.{item.function}:{item.line}: {item.table}" for item in self.code.statements
+                 if item.table in MOVING and item.module != "activity_writes"
+                 and f"{item.module}.{item.function}" not in MIGRATION]
+        self.assertEqual(found, [], "make it a command of activity_writes:\n" + "\n".join(found))
+        written = {item.table for item in self.code.statements if item.module == "activity_writes"}
+        self.assertEqual(written - {"set"}, set(MOVING))  # And nothing else. "set" is from DO UPDATE SET.
+
+    def test_every_command_is_a_transaction_of_its_own(self):
+        """A function that writes is a command, or a part of commands that no other module uses."""
+        tree = self.code.trees["activity_writes"]
+        commands = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and any(getattr(item, "id", "") == "command" for item in node.decorator_list)}
+        parts = {item.function for item in self.code.statements if item.module == "activity_writes"} - commands
+        self.assertEqual(parts, {"remember_reason", "record_error", "_agy_show"})
+        for part in parts:
+            users = {(use.module, use.function) for use in self.code.uses["activity_writes", part]}
+            self.assertEqual(users - {("activity_writes", name) for name in commands | parts}, set(), part)
+        nested = {(use.function, name) for name in commands for use in self.code.uses["activity_writes", name]
+                  if use.module == "activity_writes"}
+        self.assertEqual(nested, set())  # A command commits what was written before it.
+        for node in tree.body:
+            if getattr(node, "name", None) in commands:
+                opened = [item for item in ast.walk(node) if isinstance(item, ast.With)]
+                outside = [f"{node.name}:{item.lineno}" for item in ast.walk(node) if isinstance(item, ast.Constant)
+                           and isinstance(item.value, str) and WRITE.search(item.value) and item.value != ast.get_docstring(node, False)
+                           and not any(block.lineno <= item.lineno <= block.end_lineno for block in opened)]
+                self.assertEqual(outside, [])
 
     def test_the_scan_finds_each_kind_of_writer(self):
         code = Code({
@@ -483,6 +499,35 @@ class ContinuityTests(unittest.TestCase):
         canceled = next(line for line in self.lines(key) if line["after"]["activity"][2] == "Turn interrupted.")
         self.assertEqual((canceled["before"]["tool"] is None, canceled["after"]["tool"]), (False, None))
 
+    def test_a_cancel_beside_the_next_turn_leaves_it_working(self):
+        """The next turn starts while the cancel is written, and has to wait for it."""
+        key, writes = self.add("agy"), streams.activity_writes
+        with streams.database() as db:
+            db.execute("INSERT INTO agy_terminals (id,launch,turns) VALUES (?,'launch',1)", (key,))
+            db.execute("UPDATE activity SET state='Working',detail='Antigravity: List files' WHERE id=?", (key,))
+
+        def prompt():
+            with streams.database() as other:
+                other.execute("UPDATE agy_terminals SET turns=2 WHERE id=?", (key,))
+                other.execute("UPDATE activity SET state='Working',detail='Antigravity is working on your request.' WHERE id=?",
+                              (key,))
+        next_turn = threading.Thread(target=prompt)
+
+        class Connection(sqlite3.Connection):
+            def execute(self, statement, *values):
+                if statement.startswith("UPDATE activity"):
+                    next_turn.start()
+                    next_turn.join(0.5)
+                return super().execute(statement, *values)
+        db = sqlite3.connect(self.root / "activity.sqlite", factory=Connection)
+        self.addCleanup(db.close)
+        with patch.dict(os.environ, MERIDIAN_EVENT_LOG="0"):
+            writes.agy_canceled(db, key, "launch", 1, bridge=streams)
+        next_turn.join()
+        with streams.database() as db:
+            self.assertEqual(db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone(),
+                             ("Working", "Antigravity is working on your request."))
+
     def test_a_reviewer_terminal(self):
         stream = self.env.parent["id"]
         with streams.database() as db:
@@ -497,19 +542,92 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(self.told("review-1"), [("review-terminal", "Working")])
         self.assertEqual(len(self.started), 1)
 
-    def test_a_reply_on_linear(self):
+    def question(self):
+        """A Claude terminal whose turn ended on a question that is also on Linear, where it has an answer. Returns the
+        terminal, its question's number and a call of the bridge's Linear command."""
         key, stream = self.add("claude"), self.env.parent["id"]
-        self.main("hook", key, self.lines(key)[-1]["session"], stdin=dict(
-            session_id=self.lines(key)[-1]["session"], hook_event_name="Notification", message="Which one?"))
         sid = self.lines(key)[-1]["session"]
         with streams.database() as db:
             ask = streams.manager_store.open_ask(db, stream, key, "Which one?", [], "")
-            streams.linear.remember_stopped_question(db, key, sid, "Which one?")
             db.execute("INSERT INTO linear_questions (ask,comment,url) VALUES (?,'c','https://linear.example/c')", (ask,))
         answer = dict(comment=dict(children=dict(nodes=[dict(user=dict(name="Kim"), body=self.PRIVATE)])))
-        streams.linear.command(streams, "linear-poll", [stream, str(ask)], lambda *_, **__: answer)
+        return key, ask, lambda action: streams.linear.command(streams, action, [stream, str(ask)], lambda *_, **__: answer)
+
+    def stop(self, key):
+        asks = streams.manager.Outcome(None, "Needs you", "Which one?")
+        with patch.object(streams.manager, "review", return_value=asks):
+            self.main("hook", key, self.lines(key)[-1]["session"], stdin=dict(
+                session_id=self.lines(key)[-1]["session"], hook_event_name="Stop", last_assistant_message="Which one?"))
+
+    def shown(self, key):
+        """The terminal's state and detail, and whether Linear's reply is saved."""
+        with streams.database() as db:
+            return (*db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone(),
+                    db.execute("SELECT reply FROM linear_questions").fetchone()[0] is not None)
+
+    def test_a_reply_on_linear(self):
+        key, _, linear = self.question()
+        self.stop(key)
+        # Killed between the reply and the terminal's row: the app's next look at the reply writes the row.
+        with patch.object(streams.activity_writes, "linear_reply", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            linear("linear-poll")
+        self.assertEqual(self.shown(key), ("Needs you", "Which one?", True))
+        linear("linear-deliver")
         self.check()
+        self.assertEqual(self.shown(key), ("Review", "Linear reply received.", True))
         self.assertEqual(self.told(key)[-1], ("linear-reply", "Review"))
+
+    def test_a_question_dismissed_beside_its_reply(self):
+        """Right before or after the terminal's row is written, the owner dismisses the question."""
+        write = streams.activity_writes.linear_reply
+        for first in (True, False):
+            with self.subTest(dismissed="before the row" if first else "after the row"):
+                key, ask, linear = self.question()
+                self.stop(key)
+
+                def dismiss():
+                    with streams.database() as db:
+                        streams.manager_store.resolve_asks(db, ask_id=ask)
+
+                def beside(*args, **options):
+                    if first:
+                        dismiss()
+                    write(*args, **options)
+                    if not first:
+                        dismiss()
+                with patch.object(streams.activity_writes, "linear_reply", beside):
+                    linear("linear-poll")
+                state, detail, saved = self.shown(key)
+                self.assertEqual(detail == "Linear reply received.", saved, "the terminal and the reply disagree")
+                with streams.database() as db:
+                    db.execute("DELETE FROM linear_questions")
+
+    def test_a_reply_that_comes_while_the_hook_writes_its_question(self):
+        """The poll runs between the hook's note of the question and the terminal's row."""
+        key, _, linear = self.question()
+        write = streams.activity_writes.claude_state
+
+        def between(db, *args, **options):
+            db.commit()  # The command's own first step: the note is another process's to read from here.
+            linear("linear-poll")
+            write(db, *args, **options)
+        with patch.object(streams.activity_writes, "claude_state", between):
+            self.stop(key)
+        self.assertEqual(self.shown(key), ("Review", "Linear reply received.", True))
+        self.check()
+
+    def test_a_late_reply_does_not_settle_a_newer_question(self):
+        """The agent asks again in the same words before the first answer was handed to it."""
+        key, _, linear = self.question()
+        self.stop(key)
+        with patch.object(streams.activity_writes, "linear_reply"):
+            linear("linear-poll")
+        with streams.database() as db:
+            streams.manager_store.open_ask(db, self.env.parent["id"], key, "Which one?", [], "")
+        self.stop(key)
+        linear("linear-deliver")
+        self.assertEqual(self.shown(key), ("Needs you", "Which one?", True))
 
     def test_a_question_that_is_gone_when_its_reply_comes(self):
         key, stream = self.add("claude"), self.env.parent["id"]
@@ -527,22 +645,33 @@ class ContinuityTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT reply FROM linear_questions").fetchall(), [(None,)])
         self.assertEqual(self.lines(), before)
 
-    def test_the_managers_own_line_is_part_of_the_hooks(self):
+    def test_the_managers_own_line_is_an_event_of_its_own(self):
+        """The hook goes on for as long as the Manager thinks, and the prompt's notification finds the line meanwhile."""
         key = self.add("claude")
         sid = self.lines(key)[-1]["session"]
         with streams.database() as db:
             streams.manager_store.set_setting(db, "paused", "0")
-        seen = []
+
+        def send(name, **event):
+            event.update(session_id=sid, hook_event_name=name)
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), contextlib.redirect_stdout(io.StringIO()):
+                streams.main("hook", key, sid)
 
         def consult(*_, **__):
-            with streams.database() as db:
-                seen.append(event_log.rows(db, key)["reason"][1])
+            send("Notification", notification_type="permission_prompt", message="Claude needs your permission.")
         with patch.object(streams.manager, "review", fixture.REVIEW), \
              patch.object(streams.manager.brain, "consult", consult):
-            self.main("hook", key, sid, stdin=dict(session_id=sid, hook_event_name="PermissionRequest", tool_name="Bash",
-                                                   permission_mode="auto", tool_input=dict(command=self.PRIVATE)))
-        self.assertEqual(seen, ["reviewing"])
-        self.assertEqual(self.told(key), [("open-terminal", "Ready"), ("claude event", "Needs you")])
+            send("PermissionRequest", tool_name="Bash", permission_mode="auto", tool_input=dict(command=self.PRIVATE))
+        opened, line, notification, request = self.lines(key)
+        self.assertEqual((line["provider"], line["source"], line["event"], line["session"]), ("meridian", "manager", {}, sid))
+        self.assertEqual(line["before"], opened["after"])
+        self.assertEqual((line["after"]["activity"][1], line["after"]["reason"][1]), ("Working", "reviewing"))
+        # It waits, on rows that only the line before it explains.
+        self.assertEqual((notification["before"], notification["after"]), (line["after"], line["after"]))
+        # The hook's own line still holds both of its sides.
+        self.assertEqual((request["before"], request["after"]["activity"][1]), (opened["after"], "Needs you"))
+        self.assertLess(request["time"], line["time"])
+        self.assertNotIn(self.PRIVATE, json.dumps(self.lines()))
 
 
 if __name__ == "__main__":

@@ -26,7 +26,9 @@ sys.dont_write_bytecode = True
 from generated_states import Reason, ReviewStatus, State
 import workstream_log as trace
 import activity_schema
+import activity_writes
 import beads
+import effects
 import event_log
 import workstream_links as links
 import linear_workstreams as linear
@@ -225,6 +227,7 @@ GLOB_SAFE = frozenset({"cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgre
 READ_ONLY_DENIED = ("This is a read-only question workstream. Meridian denies edits, writes, builds and tests here. "
                     "Answer from what you can read.")
 GATE_FAILED = "Meridian could not check this tool call against its read-only and Linear key guards, so it waits for you."
+HOOK_FAILED = "Meridian could not check this tool call, so it did not run. Its app may be being replaced: try again in a minute."
 READ_ONLY_NOTE = ("This question workstream is read-only. Meridian denies file edits, file writes, builds, tests and "
                   "Git changes here, so never attempt them, and do not call ExitPlanMode. You do not need a task list. "
                   "Quote revisions that contain braces, such as 'HEAD@{1}'.")
@@ -533,8 +536,7 @@ def register_original(db, issue):
     """Keep the original socket/activity ID so running pre-upgrade sessions survive."""
     provider = issue["metadata"].get("provider", "claude")
     # Another Meridian build may have started this workstream with an agent this one does not know.
-    db.execute("INSERT OR IGNORE INTO workstream_terminals VALUES (?,?,?,?)",
-               (issue["id"], issue["id"], provider, PROVIDERS.get(provider, provider)))
+    activity_writes.register(db, issue["id"], issue["id"], provider, PROVIDERS.get(provider, provider))
 
 
 def terminal_owner(key):
@@ -560,6 +562,7 @@ def terminal_issue(key, allow_closed=False, *, created=None):
     with database() as db:
         register_original(db, issue)
         provider = registered_provider(db, key, parent, allow_closed)
+        beads.remember_metadata(db, parent, issue["metadata"])
         if created is not None:
             # The first session can start before the sidebar has ever listed this workstream.
             manager_store.set_setting(db, "project:" + parent, manager_store.project_key(issue["metadata"]))
@@ -796,19 +799,17 @@ def add_terminal(parent, provider, prompt=None):
                 raise ValueError(RESTRICTED_REVIEW)
     key = "term-" + uuid.uuid4().hex[:16]
     with database() as db:
-        count = db.execute("SELECT count(*) FROM workstream_terminals WHERE stream=? AND provider=?", (parent, provider)).fetchone()[0]
-        title = PROVIDERS[provider] + (f" {count + 1}" if count else "")
-        db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,?)", (key, parent, provider, title))
+        # The prompt first: a terminal must never start without it, and a prompt without a terminal is never read.
         if prompt:
             handoff.save(db, key, prompt)
+        activity_writes.add_terminal(db, key, parent, provider, PROVIDERS[provider])
     try:
         launch(key)
     except Exception:
         # Keep a successfully started process discoverable even if launch reporting failed.
         if key not in terminals():
-            with event_log.change(sys.modules[__name__], "add-terminal", key) as db:
-                db.execute("DELETE FROM workstream_terminals WHERE id=?", (key,))
-                db.execute("DELETE FROM activity WHERE id=?", (key,))
+            with database() as db:
+                activity_writes.remove_terminal(db, key, bridge=sys.modules[__name__])
                 handoff.forget(db, key)
         raise
     return key
@@ -817,18 +818,14 @@ def add_terminal(parent, provider, prompt=None):
 def mark_terminal_closed(key, restarting=False):
     with database() as db:
         # A restart marks the terminal first, so its supervisor's own mark changes nothing and the prompt stays.
-        if db.execute("INSERT OR IGNORE INTO closed_terminals VALUES (?)", (key,)).rowcount and not restarting:
+        # The terminal first: a prompt that outlives it is never read, but an open one may still need its prompt.
+        if activity_writes.close_terminal(db, key) and not restarting:
             handoff.closed(db, key)
 
 
 def use_shell(key):
-    with event_log.change(sys.modules[__name__], "exit-terminal", key) as db:
-        if db.execute("SELECT 1 FROM closed_terminals WHERE id=?", (key,)).fetchone():
-            return False
-        db.execute("UPDATE workstream_terminals SET provider='shell',title='Terminal' WHERE id=?", (key,))
-        # Invalidates late agent hooks without deleting saved transcripts or links.
-        db.execute(f"UPDATE activity SET session=NULL,state='{State.READY}',detail='Shell is ready.' WHERE id=?", (key,))
-    return True
+    with database() as db:
+        return activity_writes.to_shell(db, key, bridge=sys.modules[__name__])
 
 
 def run_terminal(key, command):
@@ -956,23 +953,25 @@ The user owns completion of the parent. Simple questions can be answered directl
 In these examples, replace bd with the command prefix above."""
     with database() as db:
         guide += workstream_review.guide(db, key)
+    # Nothing here asks bd, which can take many seconds: the agent waits for its context.
     if event == "SessionStart" and metadata is None:
-        try:
-            metadata = json.loads(bd("show", key, "--json"))[0].get("metadata") or {}
-        except (ValueError, IndexError) as error:
-            trace.record(f"worktree guide failed type={type(error).__name__}")
-            metadata = {}
+        metadata = beads.known_metadata(sys.modules[__name__], key)
     guide += substreams.guide(sys.modules[__name__], key, event == "SessionStart", metadata=metadata)
     blockers = []
     if event == "SessionStart":
         # Include current state after startup, resume and compaction.
-        children = [] if new_stream else beads.children(sys.modules[__name__], key)
-        current = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"]
-        guide += "\nOpen child tasks at session start:\n" + ("\n".join(current[:40]) or "(none)")
-        guide += worktree_setup.guide(metadata)
+        issues, current = ([], True) if new_stream else beads.known(sys.modules[__name__])
+        children = [i for i in issues or [] if i.get("parent") == key]
+        lines = [f"{c['id']} [{c['status']}] {c['title'][:140]}" for c in children if c["status"] != "closed"][:40]
+        if issues is None:
+            lines = [f"Meridian has no saved list of the child tasks. Run bd children {key} --json to see them."]
+        elif not current:
+            lines.append(f"The list may miss the latest changes. Check it with bd children {key} --json")
+        guide += "\nOpen child tasks at session start:\n" + ("\n".join(lines) or "(none)")
+        guide += worktree_setup.guide(metadata or {})
         if shutil.which("meridian-graph") or code_graph.find_helper():
             guide += "\n" + CODE_GRAPH_GUIDE
-        blockers = blocked_children(children, children)
+        blockers = blocked_children(children, children) if current else []  # Else a statement about old statuses.
     with database() as db:
         if db.execute("SELECT 1 FROM linear_primary WHERE stream=?", (key,)).fetchone():
             command = shlex.join([sys.executable, str(Path(__file__).resolve()), "linear-context", key])
@@ -1032,35 +1031,8 @@ def blocked_reminder(blockers):
             "bd close CHILD --reason \"...\" when it is done or replaced by another task. Leave the others blocked.")
 
 
-def record_error(db, key, detail):
-    """Mark a "Needs you" written with this detail as an error the agent stopped on, not a question. agent_errors is
-    for the previous version, which reads only that."""
-    db.execute("INSERT OR REPLACE INTO agent_errors VALUES (?,?)", (key, detail))
-    activity_schema.remember_reason(db, key, detail, Reason.ERROR)
-
-
-def set_state(db, key, state, detail, reason=None, *, session=...):
-    """Write the terminal's state and detail with the reason it is in that state, or forget an earlier reason, in the
-    caller's transaction. With session, only while the row is still that session's. Returns whether it wrote."""
-    guard, values = ("", ()) if session is ... else (" AND session IS ?", (session,))
-    if not db.execute("UPDATE activity SET state=?,detail=? WHERE id=?" + guard, (state, str(detail), key, *values)).rowcount:
-        return False
-    activity_schema.remember_reason(db, key, detail, reason)
-    return True
-
-
-def reason(db, key, detail):
-    """The reason recorded with the terminal's detail, or None for a row to judge by its text."""
-    return activity_schema.reason(db, key, detail)
-
-
 # What providers show for an error without a message, also in rows written before errors were recorded.
 ERROR_DETAILS = ("Claude stopped with an error.", "Codex encountered an error.")
-# How Meridian's own lines began while it reviewed a request, in rows written without a reason.
-REVIEWING_PREFIXES = ("Meridian is ", "The manager is ")
-# The reason a Claude hook's own "Needs you" has. A manager's outcome has none, and is judged by its text as before.
-HOOK_REASONS = {"PermissionRequest": Reason.PERMISSION, "PreToolUse": Reason.QUESTION, "StopFailure": Reason.ERROR}
-NOTIFICATION_REASONS = {"permission_prompt": Reason.PERMISSION, "elicitation_dialog": Reason.QUESTION}
 
 
 def failed(state, detail, why, recorded_error):
@@ -1071,13 +1043,6 @@ def failed(state, detail, why, recorded_error):
     if why is not None:
         return why == Reason.ERROR
     return detail in ERROR_DETAILS or recorded_error == detail
-
-
-def reviewing(detail, why):
-    """Whether Meridian, not the owner, is handling the terminal's request."""
-    if why is not None:
-        return why == Reason.REVIEWING
-    return str(detail or "").startswith(REVIEWING_PREFIXES)
 
 
 def capture_handoff(key, session, detail, current=None):
@@ -1095,8 +1060,10 @@ def _capture_handoff(key, session, detail, current):
         return State.REVIEW, (found[0].strip() or "Answer ready.") if found else detail
     checkpoints.boundary(sys.modules[__name__], key, detail)
     result = workstream_review.capture(sys.modules[__name__], key, session, detail, current)
+    # A refused handoff brings no verdict, so a parent hears the reason now.
+    refused = str(result[1]).startswith(workstream_review.CAPTURE_ERROR)
     try:
-        substreams.turn_ended(sys.modules[__name__], key, str(detail), current)
+        substreams.turn_ended(sys.modules[__name__], key, str(result[1] if refused else detail), current)
     except Exception as error:
         trace.record(f"sub-workstream event failed type={type(error).__name__}")
     return result
@@ -1107,6 +1074,15 @@ def interrupted(signum, frame):
 
 
 def hook(key, sid, mode=""):
+    asked = os.environ.pop("MERIDIAN_JUDGED", None)  # Not for the programs that this one starts.
+    with activity_writes.handling(key):
+        _judged(key, sid, mode)
+    if asked:
+        # The last line, for `meridian hook`: without it nobody has judged the call, and it waits for the owner.
+        print('{"judged":true}', flush=True)
+
+
+def _judged(key, sid, mode):
     event = json.load(sys.stdin)
     # The read-only and Linear key gates hold in every session this process starts, including one after /clear.
     try:
@@ -1126,8 +1102,12 @@ def hook(key, sid, mode=""):
         if held is not None and held.output is not None:
             print(json.dumps(held.output))
         return
-    with event_log.Entry(sys.modules[__name__], "claude", key, sid, event, event_log.CLAUDE):
+    with event_log.Entry(sys.modules[__name__], "claude", key, sid, event, event_log.CLAUDE, held):
         _hook(key, sid, event, held)
+    if event.get("hook_event_name") == "Stop":
+        # Outside the event, which did not cause it.
+        with database() as db:
+            linear.answered_meanwhile(sys.modules[__name__], db, key, sid)
 
 
 def _hook(key, sid, event, held):
@@ -1136,13 +1116,8 @@ def _hook(key, sid, event, held):
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, interrupted)
     with database() as db:
-        valid = db.execute('SELECT 1 FROM activity WHERE id=? AND session=?', (key, sid)).fetchone()
-        if valid:
-            if event.get('hook_event_name') == 'PreToolUse':
-                db.execute('INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)',
-                           (key, sid, manager_store.tool_phrase(event), time.time()))
-            elif event.get('hook_event_name') in ('Stop', 'StopFailure', 'SessionStart', 'UserPromptSubmit') and not event.get('agent_id'):
-                db.execute('DELETE FROM manager_tools WHERE terminal=?', (key,))
+        valid = activity_writes.claude_tool(db, key, sid, event, manager_store.tool_phrase(event)
+                                            if event.get("hook_event_name") == "PreToolUse" else None)
     # First, with no connection open here: a review may consult the manager for minutes.
     try:
         outcome = held if held is not None else valid and scoped_rules.claude_stop(sys.modules[__name__], key, sid, event) or None
@@ -1152,7 +1127,10 @@ def _hook(key, sid, event, held):
             outcome = manager.review(sys.modules[__name__], key, sid, event)
     except Exception as error:
         trace.record(f"manager review failed type={type(error).__name__}")
-        outcome = manager.NOTHING
+        # A call that nobody judged waits for the owner. Claude itself asks them the questions and plans.
+        unjudged = event.get("hook_event_name") == "PreToolUse" and event.get("tool_name") not in manager.REVIEWED_TOOLS
+        outcome = (manager.Outcome(manager.pre_tool("ask", permissionDecisionReason=GATE_FAILED), None, None) if unjudged
+                   else manager.NOTHING)
     event_log.decided(outcome.state, outcome.detail, outcome.output)
     name = event["hook_event_name"]
     tool = event.get("tool_name", "")
@@ -1165,7 +1143,7 @@ def _hook(key, sid, event, held):
     if event.get("agent_id"):
         if waits and outcome.output is None:
             with database() as db:
-                subagents.record(db, key, sid, event)
+                activity_writes.subagent(db, key, sid, event)
     elif outcome.state or waits:
         state, detail = (outcome.state, outcome.detail or "") if outcome.state else {
             "SessionStart": (State.READY, "Claude is ready for a prompt."),
@@ -1184,25 +1162,11 @@ def _hook(key, sid, event, held):
         elif valid and name in ("UserPromptSubmit", "Stop", "StopFailure"):
             checkpoints.boundary(sys.modules[__name__], key, *([] if name == "UserPromptSubmit" else [str(detail)]))
         with database() as db:
-            # A permission prompt's notification follows it within seconds, while the manager may still settle it.
-            on_hold = False
-            if name == "Notification":
-                shown = str((db.execute("SELECT detail FROM activity WHERE id=? AND session=?", (key, sid)).fetchone()
-                             or [""])[0] or "")
-                on_hold = reviewing(shown, reason(db, key, shown))
-            if not on_hold:
-                written = str(detail) if name == "Stop" else str(detail)[:2000]
-                if db.execute("UPDATE activity SET state=?,detail=?,transcript=COALESCE(?,transcript) WHERE id=? AND session=?",
-                              (state, written, event.get("transcript_path"), key, sid)).rowcount:
-                    why = None
-                    if state == State.NEEDS_YOU and not outcome.state:
-                        why = (NOTIFICATION_REASONS.get(event.get("notification_type")) if name == "Notification"
-                               else HOOK_REASONS.get(name))
-                    activity_schema.remember_reason(db, key, written, why)
-                    if name == "StopFailure":
-                        record_error(db, key, str(detail)[:2000])
-                if name == "Stop" and outcome.state == State.NEEDS_YOU:
-                    linear.remember_stopped_question(db, key, sid, str(detail))
+            if name == "Stop" and outcome.state == State.NEEDS_YOU:
+                # Before the state: alone it matches no row, but without it a reply on Linear would not clear the state.
+                # A reply that comes between the two is seen in `hook`.
+                linear.remember_stopped_question(db, key, sid, str(detail))
+            activity_writes.claude_state(db, key, sid, event, state, detail, bool(outcome.state))
         if name in ("SessionStart", "UserPromptSubmit"):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": name, "additionalContext": agent_context(key, name)
@@ -1253,54 +1217,31 @@ def agy_event(event, result=...):
     if (event.get("rootConversationId") or conversation) != conversation:
         return result
     with database() as db:
-        row = db.execute("""SELECT l.turns,l.pid FROM workstream_terminals w JOIN agy_terminals l ON l.id=w.id
-                            WHERE w.id=? AND w.provider='agy' AND l.launch=?""", (key, launch)).fetchone()
-        # Another process, a terminal that has since become a shell, or an agy run nested inside this one, which
-        # inherits the launch token: agy runs its hooks as direct children, so only the started process counts.
-        if not row or row[1] is not None and row[1] != os.getppid():
+        tool = agy_session.tool_phrase(event) if name == "PreToolUse" else None
+        asked = None if not held else (
+            "Approve or reject the agent's command that uses Meridian's Linear key." if result.get("reason") == manager.KEY_HELD
+            else "Approve or reject the agent's command; Meridian could not check it.")
+        # Looked at before the command, because it may ask the process for its folder, and only for the terminal's own.
+        trusted = (name in ("SessionStart", "PreToolUse", "PostToolUse", "PreInvocation")
+                   and activity_writes.agy_process(db, key, launch, os.getppid()) is not None and agy_session.may_type(db, key))
+        turns = activity_writes.agy_event(db, key, launch, os.getppid(), event, tool, asked, trusted)
+        if turns is None:
             event_log.noted(skipped="event")
             return result
-        turns = row[0]
-        # The conversation the process runs now, also after the owner starts a new one in it.
-        db.execute("UPDATE activity SET session=?,transcript=COALESCE(?,transcript) WHERE id=?",
-                   (conversation, event.get("transcriptPath"), key))
-        # While agy asks whether to trust the folder, the terminal keeps showing that question, and each state
-        # below is remembered and shown once it is answered.
-        show = lambda state, detail: agy_session.show(db, key, state, detail)
-        if name == "SessionStart":
-            show(*agy_session.READY)
-            return {}
-        if name == "PreToolUse":
-            db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)",
-                       (key, conversation, agy_session.tool_phrase(event), time.time()))
-            if held:
-                show(State.NEEDS_YOU, "Approve or reject the agent's command that uses Meridian's Linear key."
-                     if result.get("reason") == manager.KEY_HELD else
-                     "Approve or reject the agent's command; Meridian could not check it.")
-                return result
-            show(State.WORKING, "Antigravity: " + agy_session.tool_phrase(event))
-            agy_session.queue_rules(ROOT, db, key, event)
-            return {}
-        if name == "PostToolUse":
-            show(State.WORKING, "Antigravity is continuing.")
+        if name == "PreToolUse" and held:
+            return result
+        if name in ("PreToolUse", "PostToolUse"):
             agy_session.queue_rules(ROOT, db, key, event)
             return {}
         if name == "PreInvocation":
             if event.get("invocationNum") != 0:
-                # The model runs again, so a held command was answered.
-                if db.execute(f"SELECT 1 FROM activity WHERE id=? AND state='{State.NEEDS_YOU}' AND detail<>?",
-                              (key, agy_session.TRUST)).fetchone():
-                    show(State.WORKING, "Antigravity is continuing.")
-                rules = scoped_rules.queued_rules(db, key, conversation)
+                rules = agy_session.queued_rules(ROOT, db, key, conversation)
                 return agy_session.inject(rules) if rules else {}
-            # The start of a turn: the owner's prompt, or a message Meridian typed for them.
-            db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
-            show(State.WORKING, "Antigravity is working on your request.")
             manager_store.note_user_prompt(db, key, str(event.get("lastUserInput") or ""))
-            db.execute("UPDATE agy_terminals SET turns=turns+1,started=? WHERE id=?", (time.time(), key))
             first = turns == 0
             marker = agy_session.turn_marker(launch, turns + 1)
-            rules = scoped_rules.queued_rules(db, key, conversation)  # Matched just before a canceled turn ended.
+            db.commit()  # The rules are claimed by another process.
+            rules = agy_session.queued_rules(ROOT, db, key, conversation)  # Matched just before a canceled turn ended.
         elif name != "Stop":
             return {}
     if name == "PreInvocation":
@@ -1312,8 +1253,7 @@ def agy_event(event, result=...):
         return agy_session.inject(guide)
     def current(db):
         # The process and turn this Stop belongs to are still the terminal's.
-        return db.execute("SELECT 1 FROM agy_terminals WHERE id=? AND launch=? AND turns=?",
-                          (key, launch, turns)).fetchone() is not None
+        return activity_writes.agy_turn(db, key, launch, turns)
     state, detail = agy_session.outcome(event, agy_session.last_reply(event.get("transcriptPath")))
     if state == State.REVIEW:
         try:
@@ -1321,7 +1261,7 @@ def agy_event(event, result=...):
                 rules = scoped_rules.handoff_rules(ROOT, db, key, conversation, detail) if current(db) else ""
                 if rules:
                     checking = State.WORKING, "Checking the project's handoff rules."
-                    agy_session.show(db, key, *checking)
+                    activity_writes.agy_checking(db, key, launch, turns, *checking, agy_session.may_type(db, key))
                     event_log.decided(*checking)  # Not the rules: they are a file's text, and no state depends on them.
                     return {"decision": "continue", "reason": rules}
         except Exception as error:
@@ -1331,13 +1271,8 @@ def agy_event(event, result=...):
         state, detail = capture_handoff(key, conversation, detail, current)
     with database() as db:
         # The terminal may have been relaunched, or have started its next turn, while the handoff was captured.
-        if not current(db):
+        if not activity_writes.agy_stopped(db, key, launch, turns, conversation, state, detail, agy_session.may_type(db, key)):
             event_log.noted(skipped="turn")
-            return {}
-        db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
-        agy_session.show(db, key, state, detail, conversation)
-        if state == State.NEEDS_YOU:
-            record_error(db, key, str(detail))
     return {}
 
 
@@ -1351,7 +1286,7 @@ def agy_hook():
     if isinstance(event, dict):
         held = agy_gate(event)
         try:
-            with event_log.Entry(sys.modules[__name__], "agy", os.environ.get("MERIDIAN_TERMINAL"),
+            with activity_writes.handling(os.environ.get("MERIDIAN_TERMINAL")), event_log.Entry(sys.modules[__name__], "agy", os.environ.get("MERIDIAN_TERMINAL"),
                                  event.get("conversationId"), event, event_log.AGY):
                 event_log.decided(None, None, held)
                 output = agy_event(event, held)
@@ -1363,14 +1298,21 @@ def agy_hook():
 
 
 def settings(key, sid, question=False):
-    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "hook", key, sid, *(["question"] if question else [])])
+    # The app's own `meridian` runs this file itself where Python has to answer. A checkout has none beside it.
+    helpers = helper_dir()
+    program = ([str(helpers / "meridian")] if helpers and os.access(helpers / "meridian", os.X_OK)
+               else [sys.executable, str(Path(__file__).resolve())])
+    command = shlex.join([*program, "hook", key, sid, *(["question"] if question else [])])
+    # Claude stops a tool call only on status 2 and lets it pass on any other error, such as the shell's own when the
+    # app is just being replaced. The shell takes an empty file for a script that ends well.
+    held = f"[ -s {shlex.quote(program[0])} ] && {command} || {{ echo {shlex.quote(HOOK_FAILED)} >&2; exit 2; }}"
     hooks = {}
     # Hooks the manager may review wait for its consult.
     timeouts = {"PermissionRequest": 180, "PermissionDenied": 180, "PreToolUse": 180, "Stop": 300}
     for event in ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PermissionDenied", "PreToolUse",
                   "Notification", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure",
                   "SubagentStart", "SubagentStop"):
-        item = {"hooks": [{"type": "command", "command": command}]}
+        item = {"hooks": [{"type": "command", "command": held if event == "PreToolUse" else command}]}
         if event in timeouts:
             item["hooks"][0]["timeout"] = timeouts[event]
         if event == "Notification":
@@ -1433,22 +1375,12 @@ def terminals():
     return live
 
 
-def mark_vanished(db, vanished):
-    """Mark Working rows Offline when their terminal is neither registered nor running, if bridge.lock is free.
-
-    `vanished` holds (terminal, session, transcript) as the caller read them, without the lock: a row, transcript or
-    terminal that is new since then stays. Only these terminals are looked at, because other commands wait meanwhile."""
-    if not db.in_transaction:
-        db.execute("BEGIN IMMEDIATE")  # Never wait for SQLite while holding bridge.lock.
+@contextlib.contextmanager
+def still_gone(rows):
+    """Those of these (terminal, session, transcript) whose terminal still does not run, for as long as no other
+    command can start one; none while bridge.lock is taken. Only they are looked at, because other commands wait."""
     with try_bridge_lock() as held:
-        if not held:
-            return
-        for key, session, transcript in vanished:
-            if not (answers(TERMINALS / key) or transcript and Path(transcript).is_file()):
-                db.execute(f"""UPDATE activity SET state='{State.OFFLINE}',detail='Terminal is no longer registered.'
-                    WHERE id=? AND session IS ? AND transcript IS ? AND state='{State.WORKING}'
-                      AND (id NOT IN (SELECT id FROM workstream_terminals)
-                           OR id IN (SELECT id FROM closed_terminals))""", (key, session, transcript))
+        yield [row for row in rows if held and not (answers(TERMINALS / row[0]) or row[2] and Path(row[2]).is_file())]
 
 
 def replace_blockers(db, started, blocked, version=None):
@@ -1524,6 +1456,7 @@ def streams(*, created=None, own=None):
                 if value and previous_root != ROOT and Path(value).is_relative_to(previous_root):
                     metadata[field] = str(ROOT / Path(value).relative_to(previous_root))
             register_original(db, issue)
+        db.execute("BEGIN IMMEDIATE")  # The reads below belong together, and some of them lead to a write.
         registry = list(db.execute("SELECT id,stream,provider,title FROM workstream_terminals ORDER BY rowid"))
         if created is not None:
             registry = [entry for entry in registry if entry[1] == created["id"]]
@@ -1585,8 +1518,7 @@ def streams(*, created=None, own=None):
                 scanned.rollback()  # watch keeps `own` open: never leave it holding the write lock.
                 raise
         if vanished:
-            with event_log.change(sys.modules[__name__], "vanished", *(row[0] for row in vanished), db=db):
-                mark_vanished(db, vanished)
+            activity_writes.vanished(db, vanished, still_gone, bridge=sys.modules[__name__])
         for issue in parents.values():
             links.collect(db, issue['id'], issue.get('external_ref') or '')
         db.commit()
@@ -1624,6 +1556,7 @@ def streams(*, created=None, own=None):
             items = artifacts.setdefault(owners.get(key, key), [])
             if not any(item['url'] == url for item in items):
                 items.append(dict(kind=kind, label=label, url=url))
+    unfinished = effects.shown(ROOT, db)
     children = {}
     for issue in issues:
         if issue.get("parent"):
@@ -1689,7 +1622,7 @@ def streams(*, created=None, own=None):
                          builtAs=issue["metadata"].get("builtAs"),
                          session=sessions.get(key), nativeView=bool(sessions.get(key) and (ROOT/"views"/sessions[key]).is_dir()),
                          parentStream=meta.get("parentStream"), epicBranch=meta.get("epicBranch"),
-                         queuedUpdates=0, codeGraph=code_graph.cached_status(ROOT, meta)))
+                         queuedUpdates=0, unfinished=unfinished.get(key, []), codeGraph=code_graph.cached_status(ROOT, meta)))
     substreams.annotate(db, rows)
     return rows
 
@@ -1867,7 +1800,7 @@ def refresh_terminal(key):
             stop_session(processes)
         finally:
             with database() as db:
-                db.execute("DELETE FROM closed_terminals WHERE id=?", (key,))
+                activity_writes.reopen_terminal(db, key)
         with database() as db:
             row = db.execute("""SELECT w.provider,a.session FROM workstream_terminals w
                                 JOIN activity a ON a.id=w.id WHERE w.id=?""", (key,)).fetchone()
@@ -2054,16 +1987,16 @@ def launch(key, *, created=None, host=None):
             env.pop(name, None)
         if provider == "shell":
             shell = os.environ.get("SHELL") or "/bin/zsh"
-            with event_log.change(sys.modules[__name__], "open-terminal", key) as db:
-                db.execute(f"INSERT OR REPLACE INTO activity VALUES (?,NULL,'{State.READY}','Shell is ready.',NULL)", (key,))
+            with database() as db:
+                activity_writes.open_terminal(db, key, "Shell is ready.", bridge=sys.modules[__name__])
             run([host, "-n", str(TERMINALS/key), "-r", "winch", sys.executable, str(Path(__file__).resolve()), "terminal-run", key, shell, "-l"],
                 cwd=folder, env=env, stdin=subprocess.DEVNULL)
             return
         if provider == "codex":
             if not shutil.which("codex") or not folder.is_dir():
                 raise ValueError("Install Codex CLI and check the workstream folder.")
-            with event_log.change(sys.modules[__name__], "open-terminal", key) as db:
-                db.execute(f"INSERT OR IGNORE INTO activity VALUES (?,NULL,'{State.READY}','Opening Codex.',NULL)", (key,))
+            with database() as db:
+                activity_writes.open_terminal(db, key, "Opening Codex.", keep=True, bridge=sys.modules[__name__])
             # A brand-new build has no tasks yet. Hand off just its metadata to the first
             # Codex process. Questions and Build this read their private prompt from Beads.
             startup = []
@@ -2090,9 +2023,9 @@ def launch(key, *, created=None, host=None):
             # Before the process starts, so a broken hooks file is reported here rather than in the terminal.
             if provider == "agy":
                 agy_session.install_hooks()
-            with event_log.change(sys.modules[__name__], "open-terminal", key) as db:
-                db.execute(f"INSERT OR IGNORE INTO activity VALUES (?,NULL,'{State.READY}',?,NULL)",
-                           (key, f"Opening {PROVIDERS[provider]}."))
+            with database() as db:
+                activity_writes.open_terminal(db, key, f"Opening {PROVIDERS[provider]}.", keep=True,
+                                              bridge=sys.modules[__name__])
             run([host, "-n", str(TERMINALS / key), "-r", "winch", sys.executable, str(Path(__file__).resolve()),
                  "terminal-run", key, sys.executable, str(Path(__file__).resolve()), provider + "-run", key],
                 cwd=folder, env=env, stdin=subprocess.DEVNULL)
@@ -2100,12 +2033,12 @@ def launch(key, *, created=None, host=None):
         claude = shutil.which("claude")
         if not folder.is_dir() or not claude:
             raise ValueError("Check the workstream folder and Claude Code installation.")
-        with event_log.change(sys.modules[__name__], "open-terminal", key) as db:
+        with database() as db:
             old = db.execute("SELECT session,transcript FROM activity WHERE id=?", (key,)).fetchone()
             resume = old and old[1] and Path(old[1]).is_file()
             sid = old[0] if resume else str(uuid.uuid4())
-            db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,?)",
-                       (key, sid, State.READY, "Opening Claude Code.", old[1] if resume else None))
+            activity_writes.open_terminal(db, key, "Opening Claude Code.", sid, old[1] if resume else None,
+                                          bridge=sys.modules[__name__])
         args = [claude, "--resume" if resume else "--session-id", sid, "--settings", settings(key, sid, question)]
         if question:
             # Plan mode first; the hook denies whatever plan mode would still let through.
@@ -2233,7 +2166,8 @@ def main(action, *args):
     if action == "settings":
         import app_settings
         verb, = args
-        payload = json.loads(sys.stdin.read(4096)) if verb in ("preferences", "save-linear") else None
+        chosen = verb in ("preferences", "save-linear", "bot-agent", "activity-owner")
+        payload = json.loads(sys.stdin.read(4096)) if chosen else None
         print(json.dumps(app_settings.perform(sys.modules[__name__], verb, payload)))
         return
     if action in ("linear-ask", "linear-share") and not called_by_app():
@@ -2340,6 +2274,11 @@ def main(action, *args):
     if action == "substream-close":
         parent, stream, reason = args
         substreams.close(sys.modules[__name__], parent, stream, reason)
+        return
+    if action == "effect-dismiss":
+        if not called_by_app():
+            raise ValueError("Only the owner dismisses an unfinished action, from the Meridian app.")
+        effects.dismiss(ROOT, *args)
         return
     if action == "substream-tick":
         return substreams.tick(sys.modules[__name__])
@@ -2554,7 +2493,7 @@ def main(action, *args):
         return
     if action == "opencode-event":
         message = json.load(sys.stdin)
-        with event_log.Entry(sys.modules[__name__], "opencode", *args[:2], message, event_log.OPENCODE):
+        with activity_writes.handling(args[0]), event_log.Entry(sys.modules[__name__], "opencode", *args[:2], message, event_log.OPENCODE):
             opencode_session.event(sys.modules[__name__], *args, message)
         return
     if action == "opencode-rules":

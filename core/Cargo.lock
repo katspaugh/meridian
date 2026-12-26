@@ -336,14 +336,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "meridian-checkpoints"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "meridian-common",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
 name = "meridian-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "meridian-checkpoints",
+ "meridian-common",
  "meridian-core",
+ "meridian-effects",
+ "meridian-pipelines",
  "meridian-proto",
+ "meridian-rules",
+ "meridian-upkeep",
+ "meridian-worktrees",
  "rusqlite",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "meridian-common"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rusqlite",
 ]
 
 [[package]]
@@ -359,12 +385,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-effects"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "meridian-common",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
 name = "meridian-host"
 version = "1.0.0"
 dependencies = [
  "libc",
  "libghostty-vt",
  "sha2",
+]
+
+[[package]]
+name = "meridian-pipelines"
+version = "0.1.0"
+dependencies = [
+ "meridian-common",
+ "serde_json",
 ]
 
 [[package]]
@@ -376,10 +420,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-rules"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "meridian-common",
+ "regex-syntax",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "meridian-state"
 version = "0.1.0"
 dependencies = [
  "meridian-proto",
+ "serde_json",
+]
+
+[[package]]
+name = "meridian-upkeep"
+version = "0.1.0"
+dependencies = [
+ "meridian-common",
+ "serde_json",
+]
+
+[[package]]
+name = "meridian-worktrees"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "meridian-common",
  "serde_json",
 ]
 
@@ -445,6 +518,12 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "ring"

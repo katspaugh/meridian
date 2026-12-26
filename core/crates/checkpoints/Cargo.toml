@@ -1,0 +1,14 @@
+[package]
+name = "meridian-checkpoints"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Checkpoints of a worktree: capture, history, rewind and fork."
+
+[dependencies]
+meridian-common = { path = "../common" }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde_json = "1"
+
+[dev-dependencies]
+libc = "0.2"

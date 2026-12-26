@@ -22,7 +22,7 @@
 
 ## Review Focus
 
-1. The core dies or hangs while a hook waits: the tool call goes on, or to the owner if it needed a decision, within 2 s.
+1. The core dies or hangs while a hook waits: the tool call goes on, or to the owner if it needed a decision. It waits for the core at most 1 s in all (Part D).
 2. Two events of one terminal arrive out of order, or a `Stop` whose handoff took minutes ends after the next prompt: the newer turn's state stays.
 3. The first snapshot with 1,300 terminals and 10 MB of rows: the app stays responsive, and later messages carry only what changed.
 4. A new session in the same terminal (`/clear`, resume, relaunch): events of the old one change nothing.
@@ -43,7 +43,7 @@ A source that does not reach the core is a permanent difference, so the plan cov
 | Manager's own line; Linear reply | `manager.py` 200; `linear_workstreams.py` 233 | Task 4 |
 | A terminal that vanished | `streams.mark_vanished` | Task 4 |
 
-An unlisted writer shows itself: a line's `before` differs from the same terminal's previous `after`. The comparison reports that as `unrecorded`, and it counts as a difference.
+Since pull request 1 of part D all of them write through `Sources/activity_writes.py`. An unlisted writer shows itself: a line's `before` differs from the same terminal's previous `after`. The comparison reports that as `unrecorded`, and it counts as a difference.
 
 ## Parts and order
 
@@ -129,20 +129,69 @@ pub fn reduce(before: &Rows, line: &Line) -> Rows;
 - [x] One line in Settings: days compared, differences.
 - [x] The real-size probe passes with the shadow running. Commit.
 
-**The shadow days start here.** Before them, `replay` runs over all events recorded so far. The core may take over after two days without an unexplained difference. Any unexplained difference starts the count again, and so does the fix of a mistake in the reducer. Python stays available as the fallback throughout: during these days it alone writes and answers, and after Task 6 the previous app version, which works without the core, can be started again on the same database.
+**The shadow days start here.** Before them, `replay` runs over all events recorded so far. The core may take over after two days without an unexplained difference. Any unexplained difference starts the count again, and so does the fix of a mistake in the reducer. (On 2026-12-25 the owner ended the two days early: the core takes over that day, if the comparison is clean when it does.) Python stays available as the fallback throughout: during these days it alone writes and answers, and after Task 6 the previous app version, which works without the core, can be started again on the same database.
+
+### Part D in four pull requests
+
+At no merged commit has a table two writers.
+
+| Pull request | What | When |
+| --- | --- | --- |
+| 1 | `Sources/activity_writes.py`: every Python write of the ten tables as a named command. Python stays the writer. | at once |
+| 2 | The core's owner mode, started by nothing | at once |
+| 3 | The switch: the commands go to the core, for all ten tables | after a clean comparison |
+| 4 | The app reads from the core | after a clean comparison |
+
+**One owner, known to all.** Hooks, observers and the core start at different times, so a file that each reads at its own start could give two writers. The present owner, `python` or `core`, is a row of `activity.sqlite`, read in the transaction of each write: `activity_writes` refuses to write while the core is the owner, and the core while Python is. The file in the data folder only asks for a switch, which the core or the app makes at its start, in one transaction.
+
+**Processes of the previous version** are the one exception. Codex and Antigravity observers that already run hold the old code in memory and write directly until their terminal ends. They must never see an error from SQLite, because they end the owner's agent on one. So the tables stay as they are, and the core keeps no rows in memory: it reads them in each transaction and notices other writers by `PRAGMA data_version`.
+
+**Time.** The limit is on waiting for the core, not on Python's decision: 1 s for the whole hook, and after the first silence it does not wait again. A decision that needs Python then runs as long as it does today, because on a loaded Mac Python alone can take seconds. If Python fails or cannot start, a call that needs a decision goes to the owner, also when only `substreams.guard` would have judged it; it never passes. An event that needs no decision is spooled, and the hook ends.
+
+**A late event**, after which a newer turn began, changes no state.
 
 ### Task 6: The core takes over the tables
 
-- [ ] `settings()` starts `meridian hook` in new sessions. Running sessions keep the Python command, which now sends its event to the core.
-- [ ] Every writer from "Event sources" sends an event or command to the core instead of writing. Python that takes a decision (`manager.review`, `capture_handoff`, `scoped_rules`) returns it. The test from Task 4 now allows no writer in Python.
-- [ ] What `PostToolUse` does besides the state (links, pipelines) runs in Python after the hook has been answered. The core asks Python for the answer only when the project has a scoped rule, as the OpenCode plugin does.
-- [ ] The core becomes the owner of the schema number. The previous app version reads and writes the database after it: checked on a copy of real data. Commit.
+Pull request 1:
+
+- [x] Each command of `activity_writes.py` is a transaction of its own and returns what its caller branches on. A step that also writes other tables says which goes first, so that a process killed in between leaves nothing that is lost or stuck. `test_recorded_changes.py` fails for a write of these tables anywhere else.
+- [x] The line "Meridian is reviewing…" is an event of its own in the log (`source` `"manager"`), although a hook writes it: that hook can run for minutes, and the prompt's notification finds the line meanwhile. `scripts/probes/reviewing_line.py` shows it.
+
+Pull request 2:
+
+- [x] `meridian serve` as the owner: the commands, an event applied once by its id, the spool read at the start and while it runs, late events, and a kill at each step. Version 4 of the schema only on top of version 3, so that Python's migrations have run. The file `activity-owner` in the data folder, `core` or `python`, asks for the switch.
+- [x] Tests: an observer of `5ecbd5b` writes while the core does; the previous app version reads and writes a copy of real data after the core (both by hand, with `scripts/probes/previous_version.py`). `core_commands.py` generates the commands' cases from Python's, and CI fails when either side changes alone (`owner_mutations.py`). Recorded events go through the owner (`owner_replay`).
+
+Pull request 3:
+
+- [x] `settings()` starts `meridian hook` in new sessions. Running sessions keep the Python command. It sends its event to the core first, as `meridian hook` does, and the core stores what the event says by itself together with it. Their settings are from before the switch, though, so where even Python cannot start, their tool calls pass, as they did before.
+- [x] The commands of `activity_writes.py` go to the core. It is the only place that may still write itself, while Python is the owner. Python that takes a decision (`manager.review`, `capture_handoff`, `scoped_rules`) returns it.
+- [x] The core asks Python for every answer that Rust does not have, and not only when the project has a scoped rule: `substreams.guard` (merges, pushes and bases of a workstream with a parent or sub-workstreams), one-off approvals (`manager_store.approved`), `AskUserQuestion` and `ExitPlanMode`, `PermissionRequest` and `PermissionDenied`, `Stop`, `SessionStart`, `UserPromptSubmit`, and the planned reminder at `PostToolUse`.
+- [x] When Python answers instead of a silent core, its event carries the hook's id, so that the spooled one is not applied again.
+- [x] A switch in both directions while hooks are writing loses and repeats nothing. No hook waits for a lock of the spool. Who leaves a file there looks at the owner again and takes it back when that is Python; the core looks into the spool again once Python owns the tables; and the core renames a file before it reads it, so only one of the two has it. Python does not write again what the core has already written for the same hook, and whoever owns the tables at a hook's end finishes its line.
+- [x] The way back needs no event that can be applied: one that fails each time is set aside as `.unreadable`. A database of version 4 without the event log, as the first core made it, gets the log.
+- [x] What could not be stored is an error to the hook, not an answer, so the hook leaves it in the spool.
+- [x] The way back is one button in the settings, “Give agent activity back to Python”: it writes the file `activity-owner` and starts the core again, which empties its spool, makes the switch and ends. The other button lets the core take over again. `scripts/probes/switch_app.py` presses both in a copy of the app while hooks write, by the new command and by that of sessions from before the core, once with a killed core, and quits and starts the app between them. It also compares the event log with the hooks that ran.
+- [x] Before the handoff, every event recorded so far goes through the running owner and the bridge's own code (`scripts/probes/owner_day.py`), with no unexplained difference from Python's rows.
+- [x] A hook program that is missing, half written or broken holds the tool call: the command in `settings()` ends with status 2, the only one that Claude Code takes as a refusal. A bridge that is missing, empty or broken holds it too: a call passes only when Python has said that it came to the end of its judgement. `scripts/probes/hook_gate_live.py` checks both with the real CLI.
+- [x] A real Claude Code session with the core as the owner, by the new command and by the old one: each event has its line, and the terminal shows the end (`scripts/probes/core_live.py`). In a terminal of a copy of the app Claude's own permission prompt is answered by keys, once yes and once no, and the buttons switch the owner three times while Claude works in a turn (`scripts/probes/owner_live.py`). After a no Claude sends only `Interrupt`, with the reason `permission_denied`. Meridian does not ask for that event, so the terminal needs the owner until the next one.
+- [x] When an event gives its state by itself (`owner::tells`), the core stores both in one transaction before it leaves the event to Python, whose checkpoint and context can take seconds. Python's repetition of that state then changes nothing; what it decides otherwise still does.
+- [x] The agent's context, the prompt's checkpoint and the Manager's note of a prompt ask no bd. They read the list that the app saved (`beads.known`), with a line that says so when it is old or missing, and the metadata that the launch kept (`beads.known_metadata`).
+
+- [x] The core writes the event log while it owns the tables, with the fields, limits and file permissions of Python's (`core/crates/core/src/log.rs`). An event's line is stored with the event in one transaction and goes to the file once it is whole, so each event has exactly one, also a `Notification`, a subagent's event, a refused call, and one whose hook or core is killed. A killed hook's line says `"failed": "Killed"`. A line that waited while no core ran is written however old it is; one is dropped only when the log cannot be written and its event is over 24 hours old. `Tests/test_core_log.py` compares the lines with those that Python writes for the same events, and `owner_day.py` checks them for every recorded event.
+- [x] A hook that is killed before its row is written loses no event that it has sent. `scripts/probes/killed_hook.py` shows what a killed hook leaves with the version before the core, which is no line and a tool or state that nothing explains, and with this one. A killed `Stop` leaves the terminal as it was, now with a line: only Python can say from the reply what the end of a turn means.
+
+One unrecorded change of the comparison stays unexplained: a tool row that the event of 2026-12-25, 08:37:57 UTC found and no line gives. On 2026-12-26 the owner accepted it as unexplained, so it no longer holds up the switch. Pull request 3 is merged only after its review, the fixes and green CI.
 
 ### Task 7: The app reads from the core
 
-- [ ] `SnapshotFeed.swift` connects to the socket. Terminal rows come from the core. The other parts of a workstream's row (tasks, reviews, links, pull requests, Manager) still come from `watch.py`, now a child of the core, until steps 4 and 5 move them; the core merges them and sends one feed.
+Pull request 4. 200 ms cannot be met through `watch.py`, which looks every 0.5 s and then builds every row. So the part of a row that depends on the activity tables moves to the core, and only that part.
+
+- [ ] `SnapshotFeed.swift` connects to the socket. The state, detail, reason, tool line and subagents of a terminal come from the core. The rest of a workstream's row (tasks, reviews, links, pull requests, Manager) still comes from `watch.py`, now a child of the core, until steps 4 and 5 move it; the core merges them and sends one feed.
+- [ ] Shared cases for the part that moves are generated from Python's answers, as `cases.jsonl` is, and fail when either side changes alone.
+- [ ] Links and pipelines run after the hook has been answered. Until then they run inside the `PostToolUse` hook, which takes as long as before the core. Its test: the work still happens when the process dies right after answering.
 - [ ] The app shows the last snapshot while it connects again, and an error only after 10 s.
-- [ ] Measured in an isolated app with real-sized data: hook p95 under 20 ms, state to sidebar p95 under 200 ms, core idle under 0.5 % of one CPU core, at a stated load. Commit.
+- [ ] Measured in an isolated app with real-sized data: hook p95 under 20 ms, state to sidebar p95 under 200 ms, core idle under 0.5 % of one CPU core, at a stated load.
 
 ## Before the installation
 

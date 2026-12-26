@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_binary
 import manager_store as store
 import scoped_rules
 import test_agy_session as agy_fixture
@@ -19,6 +20,10 @@ import test_workstream_terminals as fixture
 
 streams = fixture.streams
 OPENCODE = shutil.which("opencode")
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def scoped(text, paths=(), commands=(), phase="tool"):
@@ -78,17 +83,20 @@ class StorageTests(unittest.TestCase):
                     dict(text="x", paths="Sources"), scoped("x", paths=["a"], phase="handoff"), scoped("x", paths=["a\nb"])):
             with self.assertRaises(ValueError, msg=str(bad)):
                 store.save_rules(self.root, self.project, [bad])
+        with self.assertRaisesRegex(ValueError, r"The command pattern \(\?-x:\(\?x\)\) is not a valid regular expression: "):
+            store.save_rules(self.root, self.project, [scoped("x", commands=["(?-x:(?x))"])])
         self.assertFalse(store.rules_path(self.root, self.project).exists())
 
     def test_an_unreadable_scope_keeps_the_rule_always_on(self):
         # A hand edit that breaks the scope must not make the rule disappear.
+        store.save_rules(self.root, self.project, [SWIFT])
+        path = store.rules_path(self.root, self.project)
+        others = path.read_text()
         for header in ("<!-- meridian-scope: {oops -->", '<!-- meridian-scope: {"commands":["("]} -->',
-                       '<!-- meridian-scope: [] -->'):
+                       '<!-- meridian-scope: {"commands":["(?-x:(?x))"]} -->', '<!-- meridian-scope: [] -->'):
             block = header + "\n\nStill applies."
-            path = store.rules_path(self.root, self.project)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("\n## Standing rule\n\n" + block + "\n")
-            self.assertEqual(self.rules(), [block])
+            path.write_text(others + "\n## Standing rule\n\n" + block + "\n")
+            self.assertEqual(self.rules(), [SWIFT, block])
             self.assertIn("Still applies.", scoped_rules.session_rules(self.root, self.project, "claude"))
 
     def test_only_agents_with_hooks_start_without_the_scoped_rules(self):
@@ -205,8 +213,6 @@ class MatchTests(unittest.TestCase):
     def test_a_pattern_that_cannot_be_read_never_hides_the_other_rules(self):
         self.assertFalse(self.path("a[]b", "Sources/App.swift"))
         self.assertTrue(self.path("a[]b", "a[]b"))
-        with patch.object(scoped_rules, "triggered", side_effect=IndexError):
-            self.assertFalse(self.path("*.swift", "App.swift"))
 
     def test_brace_groups_that_multiply_stay_cheap(self):
         glob = "{a,b,c,d,e,f,g,h}" * 12  # 8^12 alternatives.
@@ -221,38 +227,29 @@ class MatchTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 5)
 
 
-class ClaimTests(unittest.TestCase):
-    def setUp(self):
-        self.db = sqlite3.connect(":memory:")
-        self.addCleanup(self.db.close)
-        scoped_rules.initialize(self.db)
-
-    def claim(self, rules, terminal="t", session="s"):
-        return [r["text"] for r in scoped_rules.claim(self.db, terminal, session, rules)]
-
-    def test_each_rule_is_claimed_once_per_session(self):
-        self.assertEqual(self.claim([SWIFT, PUSH]), [SWIFT["text"], PUSH["text"]])
-        self.assertEqual(self.claim([SWIFT, HANDOFF]), [HANDOFF["text"]])
-        self.assertEqual(self.claim([SWIFT], session="other"), [SWIFT["text"]])
-        self.assertEqual(self.claim([SWIFT], terminal="t2"), [SWIFT["text"]])
-        self.assertEqual(self.claim([dict(SWIFT, text="Edited.")]), ["Edited."])
-
-    def test_forgetting_a_session_covers_its_subagents_only(self):
-        for session in ("s", "s:agent", "s2"):
-            self.claim([SWIFT], session=session)
-        scoped_rules.forget(self.db, "t", "s")
-        self.assertEqual([bool(self.claim([SWIFT], session=s)) for s in ("s", "s:agent", "s2")], [True, True, False])
-
-    def test_rules_beyond_one_message_wait_for_the_next_match(self):
-        big = [scoped(letter * 5000) for letter in "ab"]
-        self.assertEqual(self.claim(big), ["a" * 5000])
-        self.assertEqual(self.claim(big), ["b" * 5000])
-        self.assertEqual(self.claim(big), [])
-
-
 # As many and as long triggers as a rule may have, and a text longer than one message.
 HUGE = scoped("Start. " + "x" * 9000 + " End.", paths=[f"{n:02}" + "p" * 498 for n in range(49)] + ["Sources/*.swift"],
               commands=[f"{n:02}" + "c" * 498 for n in range(50)])
+
+
+def expect_no_open_write(case):
+    """The core writes from another process: a call while this one has written and not committed waits, then fails."""
+    call, late = scoped_rules.core_client.call, []
+
+    def checked(root, group, command, *args, **options):
+        path = streams.ROOT / "activity.sqlite"
+        if path.exists():
+            other = sqlite3.connect(path, timeout=0, isolation_level=None)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                late.append(command)
+            other.close()
+        return call(root, group, command, *args, **options)
+    changed = patch.object(scoped_rules.core_client, "call", side_effect=checked)
+    changed.start()
+    case.addCleanup(lambda: case.assertEqual(late, [], "called while a write was open"))
+    case.addCleanup(changed.stop)
 
 
 class HookCase(unittest.TestCase):
@@ -271,6 +268,7 @@ class HookCase(unittest.TestCase):
             store.set_setting(db, "project:" + self.env.parent["id"], self.project)
             store.set_setting(db, "paused", "1")  # No manager consult.
         store.save_rules(self.root, self.project, ["Global rule.", SWIFT, PUSH, HANDOFF])
+        expect_no_open_write(self)
 
 
 class ClaudeHookTests(HookCase):
@@ -348,8 +346,40 @@ class ClaudeHookTests(HookCase):
     def test_a_failure_never_costs_the_answer(self):
         allow = streams.manager.Outcome(streams.manager.pre_tool("allow"), None, None)
         with patch.object(streams.substreams, "hook_outcome", return_value=allow), \
-                patch.object(scoped_rules, "claim", side_effect=sqlite3.OperationalError("locked")):
+                patch.object(scoped_rules.core_client, "call", side_effect=ValueError("database is locked")) as call:
             self.assertEqual(self.edit(), allow.output["hookSpecificOutput"])
+        call.assert_called_once()
+
+    def test_a_project_without_scoped_rules_starts_no_process(self):
+        store.save_rules(self.root, self.project, ["Global rule."])
+        with patch.object(scoped_rules.core_client, "call") as call:
+            self.edit()
+            self.edit(name="PostToolUse")
+            self.hook("Stop", last_assistant_message="Ready.\n<!-- meridian-review\nRequest: x\n-->")
+            text = self.hook("UserPromptSubmit", prompt="Go")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Global rule.", text)
+        self.assertEqual([c for c in call.call_args_list if c[0][1] == "rules"], [])
+
+    def test_how_many_calls_a_hook_makes_in_a_project_with_rules(self):
+        calls, call = [], scoped_rules.core_client.call
+
+        def count(root, group, command, **options):
+            calls.append(command)
+            return call(root, group, command, **options)
+        swift = dict(file_path=str(self.folder / "Sources/App.swift"))
+        handoff = "Ready.\n<!-- meridian-review\nRequest: x\n-->"
+        with patch.object(scoped_rules.core_client, "call", side_effect=count):
+            for expected, name, event in (
+                    (["tool"], "PreToolUse", dict(tool_name="Edit", tool_input=swift)),
+                    (["tool"], "PostToolUse", dict(tool_name="Edit", tool_input=swift)),
+                    (["handoff"], "Stop", dict(last_assistant_message=handoff)),
+                    (["document"], "UserPromptSubmit", dict(prompt="Go")),
+                    # The rules file for the agent, and after compaction the rules it no longer has.
+                    (["document", "forget"], "SessionStart", dict(source="compact")),
+                    (["document"], "SessionStart", dict(source="resume"))):
+                calls.clear()
+                self.hook(name, **event)
+                self.assertEqual([c for c in calls if c != "capture"], expected, name)
 
     def test_another_session_gets_nothing(self):
         out = self.env.run_hook(self.key, "sid", hook_event_name="PreToolUse", session_id="someone-else", tool_name="Edit",
@@ -493,6 +523,7 @@ class AntigravityTests(agy_fixture.HookEventTests):
         with streams.database() as db:
             store.set_setting(db, "project:mx-agy", project)
         store.save_rules(streams.ROOT, project, ["Global rule.", SWIFT, HANDOFF])
+        expect_no_open_write(self)
 
     def edit(self, name="PreToolUse"):
         call = dict(name="write_to_file", args=dict(TargetFile=str(self.folder / "Sources/App.swift")))
@@ -517,6 +548,22 @@ class AntigravityTests(agy_fixture.HookEventTests):
         self.invoke(0)
         self.edit()
         self.assertTrue(HUGE["text"] in self.invoke(1))
+
+    def test_a_failed_lookup_of_waiting_rules_costs_no_model_call_and_no_rule(self):
+        call = scoped_rules.core_client.call
+
+        def broken(root, group, command, **arguments):
+            if command == "queued":
+                raise ValueError("meridian is missing")
+            return call(root, group, command, **arguments)
+        for number in (1, 0):  # In a turn, and at the start of the next.
+            with self.subTest(number):
+                store.save_rules(streams.ROOT, store.project_key(self.parent["metadata"]), [dict(SWIFT, text=f"Rule {number}.")])
+                self.invoke(0)
+                self.edit()
+                with patch.object(scoped_rules.core_client, "call", side_effect=broken):
+                    self.assertNotIn(f"Rule {number}.", self.invoke(number))
+                self.assertIn(f"Rule {number}.", self.invoke(2))
 
     def test_a_failed_rule_lookup_still_captures_the_handoff(self):
         self.invoke(0)

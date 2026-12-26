@@ -12,11 +12,19 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import saved_list
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
+import core_binary
+import effects
 import substreams
 import manager_store
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def git(folder, *args):
@@ -48,6 +56,11 @@ class Beads:
             if "--force" not in args and any(i.get("parent") == args[1] and i["status"] != "closed" for i in self.issues):
                 raise ValueError(f"cannot close {args[1]}: 1 open child issue(s); close children first or use --force to override")
             self.get(args[1])["status"] = "closed"
+            self.get(args[1])["close_reason"] = args[args.index("--reason") + 1] if "--reason" in args else "Closed"
+            return ""
+        if args[0] == "reopen":
+            self.get(args[1])["status"] = "open"
+            self.get(args[1]).pop("close_reason", None)
             return ""
         if args[0] == "list":
             if "--parent" in args:
@@ -94,6 +107,7 @@ class SubstreamTestCase(unittest.TestCase):
 
     def parent(self, provider="claude"):
         key = streams.create_stream("Epic", str(self.checkout), "", provider)
+        streams.terminal_issue(key)  # As its launch does.
         folder = Path(self.beads.get(key)["metadata"]["folder"])
         (folder / "plan.txt").write_text("plan\n")
         git(folder, "add", "plan.txt")
@@ -268,11 +282,16 @@ class GuideTests(SubstreamTestCase):
         self.beads.get(second)["status"] = "closed"
         with streams.database() as db:
             substreams.queue(db, parent, first, "stopped", "Finished the turn.")
+        saved_list.save(streams)
         text = self.guide(parent, session_start=True)
         self.assertIn(f"{first} [open] First part", text)
         self.assertNotIn("Second part", text)
         self.assertIn("Queued updates: 1", text)
         self.assertNotIn("Queued updates", self.guide(parent))
+        self.assertNotIn("may miss", text)
+        saved_list.change(streams)
+        self.assertIn(f"{first} [open] First part\nThe list may miss the latest changes. Check it with "
+                      + self.command("substreams", parent), self.guide(parent, session_start=True))
 
 
 class EventCase(SubstreamTestCase):
@@ -293,9 +312,12 @@ class EventCase(SubstreamTestCase):
             # Pull requests are polled only where a test asks for it, through a fake gh.
             manager_store.set_setting(db, "substream_poll_time", str(time.time() + 3600))
 
-    def tell(self, bridge, terminal, text, user_initiated=False, expected_session=None):
+    def tell(self, bridge, terminal, text, user_initiated=False, expected_session=None, **about):
         if not self.idle:
             return False
+        if about:
+            effects.begin(bridge, stream=terminal, agent="Claude", lock="lock", **about)
+            effects.finish(bridge, about["key"], "done")
         self.told.append((terminal, text))
         self.initiated.append(user_initiated)
         return True
@@ -502,8 +524,11 @@ def find(number):
 code = 0
 if args[:2] == ["pr", "list"]:
     wanted = value("--state", "open").upper()
-    rows = [p for p in reversed(pulls) if p["headRefName"] == value("--head") and wanted in ("ALL", p["state"])]
+    rows = [p for p in reversed(pulls) if p["headRefName"] == value("--head") and wanted in ("ALL", p["state"])
+            and p["baseRefName"] == value("--base", p["baseRefName"])]
     print(json.dumps(rows[:1]))
+elif args[:2] == ["pr", "view"]:
+    print(json.dumps({key: find(args[2])[key] for key in value("--json").split(",")}))
 elif args[:2] == ["pr", "create"]:
     if any(p["headRefName"] == value("--head") and p["state"] == "OPEN" for p in pulls):
         print("a pull request already exists", file=sys.stderr); code = 1
@@ -779,6 +804,103 @@ class PullTests(PullCase):
         with self.assertRaisesRegex(ValueError, "PR #13 has not finished its review"):
             substreams.merge(streams, self.epic, self.child)
 
+    def merge_first(self):
+        """The sub-workstream's first pull request, reviewed and merged, which closes the sub-workstream."""
+        self.open_pull()
+        self.pass_review()
+        substreams.merge(streams, self.epic, self.child)
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+
+    def new_commit(self):
+        folder = Path(self.child_meta["worktreeRoot"])
+        (folder / "rows.txt").write_text("rows of the follow-up\n")
+        git(folder, "commit", "-qam", "follow-up")
+        git(folder, "push", "-q", "origin", self.child_meta["worktreeBranch"])
+
+    def follow_up(self):
+        self.new_commit()
+        self.open_follow_up()
+
+    def open_follow_up(self):
+        folder = Path(self.child_meta["worktreeRoot"])
+        state = self.gh()
+        state["pulls"].append(dict(state["pulls"][0], number=13, url="https://github.com/o/r/pull/13", state="OPEN",
+                                   headRefOid=git(folder, "rev-parse", "HEAD")))
+        self.state.write_text(json.dumps(state))
+
+    def reviewers_installed(self):
+        """On CI neither reviewer's program is installed, and a handoff then ends before anything is checked."""
+        real = streams.workstream_review.shutil.which
+        return patch.object(streams.workstream_review.shutil, "which", side_effect=lambda tool, *args, **kwargs:
+                            "/bin/" + tool if tool in ("claude", "codex") else real(tool, *args, **kwargs))
+
+    def hand_off(self, reply=None, current=None):
+        """The reply that the sub-workstream's terminal shows after its agent handed off."""
+        with self.reviewers_installed():
+            return streams.workstream_review.capture(streams, self.child, "sid-" + self.child, reply or EventTests.LABELED, current)[1]
+
+    def reviews(self):
+        with streams.database() as db:
+            return db.execute("SELECT id FROM workstream_reviews WHERE stream=? AND created>0", (self.child,)).fetchall()
+
+    def test_a_follow_up_of_a_merged_sub_gets_its_review_and_merges(self):
+        self.merge_first()
+        self.new_commit()
+        self.assertEqual(self.hand_off(), "Done.")
+        self.poll()  # The merged pull request is still the branch's newest one, and must not close the sub again.
+        self.assertEqual(self.beads.get(self.child)["status"], "open")
+        (review,), = self.reviews()
+        self.open_follow_up()
+        with self.assertRaisesRegex(ValueError, "PR #13 has not finished its review"):
+            substreams.merge(streams, self.epic, self.child)
+        with streams.database() as db:
+            db.execute("UPDATE workstream_reviewers SET status='Passed' WHERE review=?", (review,))
+        self.poll()
+        self.assertIn("PR #13", self.ready()[-1])
+        self.assertTrue(substreams.merge(streams, self.epic, self.child).startswith("Merged."))
+        self.assertEqual(self.beads.get(self.child)["status"], "closed")
+
+    def test_merge_of_an_unreviewed_follow_up_says_how_to_get_the_review(self):
+        self.merge_first()
+        self.follow_up()
+        with self.assertRaisesRegex(ValueError, f"PR #13 has no review.*closed.* tell {self.epic} {self.child} "):
+            substreams.merge(streams, self.epic, self.child)
+
+    def test_a_handoff_of_the_merged_code_is_refused(self):
+        self.merge_first()
+        self.assertIn("already merged", self.hand_off())
+        with self.reviewers_installed():
+            streams.capture_handoff(self.child, "sid-" + self.child, EventTests.LABELED)
+        self.assertRegex(self.events()[-1][1], "^Reviewer could not capture.*already merged")  # The parent hears it at once.
+        self.assertEqual((self.beads.get(self.child)["status"], self.reviews()), ("closed", []))
+
+    def test_a_handoff_refused_late_leaves_the_merged_sub_closed(self):
+        self.merge_first()
+        self.follow_up()
+        five = EventTests.LABELED.replace("-->", "Attachments:\n" + "- rows.txt\n" * 5 + "-->")
+        for refused in (self.hand_off(five), self.hand_off(current=lambda db: False)):
+            self.assertIn("could not capture", refused)
+            self.assertEqual((self.beads.get(self.child)["status"], self.reviews()), ("closed", []))
+        self.assertIn("turn changed", refused)
+        self.assertEqual(self.beads.get(self.child)["close_reason"], substreams.MERGED_REASON)
+        self.assertEqual(self.hand_off(), "Done.")  # The next handoff can still reopen it.
+
+    def test_a_follow_up_is_refused_when_it_may_not_reopen_the_sub(self):
+        self.merge_first()
+        self.follow_up()
+        def refused(reason):
+            self.assertRegex(self.hand_off(), reason)
+            self.assertEqual((self.beads.get(self.child)["status"], self.reviews()), ("closed", []))
+        with patch.object(substreams, "LIMIT", 0):
+            refused("already has 0 active sub-workstreams")
+        self.beads.get(self.epic)["status"] = "closed"
+        refused("parent workstream is closed")
+        self.beads.get(self.epic)["status"] = "open"
+        self.beads.get(self.child)["close_reason"] = "Not needed any more"  # Abandoned, or completed by the owner.
+        refused("needs a new sub-workstream")
+        with self.assertRaisesRegex(ValueError, "PR #13 has no review.*Start a new sub-workstream"):
+            substreams.merge(streams, self.epic, self.child)
+
     def test_merge_refuses_wrong_base_and_failing_checks(self):
         number = self.open_pull(base="main")
         self.pass_review()
@@ -820,6 +942,14 @@ class PullTests(PullCase):
             self.assertEqual(self.guard(self.child, "git push origin main"), "deny")
             self.assertIsNone(self.guard(self.child, "git push origin " + self.child_meta["worktreeBranch"]))
             self.assertIsNone(self.guard(self.epic, "gh pr view 12"))
+
+    def test_guard_denies_the_program_that_merges_for_meridian(self):
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            for key in (self.epic, self.child):
+                self.assertEqual(self.guard(key, "echo '{}' | /Applications/Meridian.app/Contents/Helpers/meridian call effects run"), "deny")
+                self.assertEqual(self.guard(key, "Meridian < in.json call effects run"), "deny")
+                self.assertIsNone(self.guard(key, "meridian shadow-status"))
+                self.assertIsNone(self.guard(key, "grep -rn call effects"))
 
     def test_guard_allows_epic_merge_only_after_owner_click(self):
         url = "https://github.com/o/r/pull/40"

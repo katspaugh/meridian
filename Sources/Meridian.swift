@@ -77,6 +77,12 @@ struct CodeGraphStatus: Decodable, Equatable {
     }
 }
 
+/// An action outside Meridian that failed, or that may have been done, in one plain line.
+struct UnfinishedAction: Decodable, Identifiable {
+    let key, line: String
+    var id: String { key }
+}
+
 struct Stream: Decodable, Identifiable {
     let terminals: [WorkstreamTerminal]
     let agents: [Subagent]
@@ -107,6 +113,7 @@ struct Stream: Decodable, Identifiable {
     var epicBranch: String? = nil
     /// Sub-workstream updates waiting for this workstream's agent.
     var queuedUpdates = 0
+    var unfinished: [UnfinishedAction] = []
     /// Cached code graph summary from MERIDIAN_HOME/code-graphs.
     var codeGraph: CodeGraphStatus? = nil
 
@@ -122,7 +129,7 @@ extension Stream {
         case primary, linearQuestions, lastUserMessage, reviewHistory, kind, fromQuestion, builtAs
         case terminals, agents, tasks, links, pipeline, documents, provider, session, terminalSocket
         case sourceFolder, worktreeBranch, live, nativeView, id, title, folder, reference, state, detail, created
-        case parentStream, epicBranch, queuedUpdates, codeGraph
+        case parentStream, epicBranch, queuedUpdates, unfinished, codeGraph
     }
 
     /// A pipeline or document list the app cannot read is dropped, so it never fails the stream or the list.
@@ -158,6 +165,7 @@ extension Stream {
         parentStream = try container.decodeIfPresent(String.self, forKey: .parentStream)
         epicBranch = try container.decodeIfPresent(String.self, forKey: .epicBranch)
         queuedUpdates = try container.decodeIfPresent(Int.self, forKey: .queuedUpdates) ?? 0
+        unfinished = try container.decodeIfPresent([UnfinishedAction].self, forKey: .unfinished) ?? []
         codeGraph = (try? container.decodeIfPresent(CodeGraphStatus.self, forKey: .codeGraph)) ?? nil
     }
 }
@@ -1447,6 +1455,7 @@ struct MainWindowView: View {
                                 if let target = store.rows.first(where: { $0.id == id }) { selectTerminal(target, agent: nil) }
                             },
                             deliverUpdates: { Task { _ = await store.perform(["substream-deliver", stream.id]) } },
+                            dismissAction: { key in Task { _ = await store.perform(["effect-dismiss", key]) } },
                             rewind: { _ = await store.perform(["checkpoint-rewind", stream.id, String($0.seq)]) },
                             fork: { await fork(stream, from: $0, provider: $1) }) { keepTasksOpen in
             let reopening = stream.state == .done
@@ -1798,7 +1807,7 @@ struct NewStream: View {
             if id != nil { openWindow(id: "dashboard") }
         }
         Settings {
-            SetupRequired(setup: notifications.setup) { AppSettingsView(manager: notifications.manager) }
+            SetupRequired(setup: notifications.setup) { AppSettingsView(manager: notifications.manager, process: notifications.core) }
         }
         WindowGroup("Document", id: "document", for: URL.self) { $url in
             if let url { DocumentWindow(url: url) }
