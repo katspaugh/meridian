@@ -17,7 +17,8 @@ jobs:
   python:
     # GitHub often has no macOS 27 runner for a quarter of an hour, and then cancels the job. Only swift needs one.
     runs-on: macos-26
-    timeout-minutes: 15
+    # After a change in core/ it builds meridian and meridian-host anew, up to 7.5 minutes, and the tests take as long.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the helpers
