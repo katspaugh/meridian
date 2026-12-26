@@ -525,10 +525,18 @@ impl Owner {
         Ok(())
     }
 
-    /// Write every line that is whole to the event log. A failure leaves them for the next time.
+    /// Write every line that is whole to the event log. A failure leaves them for the next time, but not those of events
+    /// older than `KEEP`: the log may not fill the disk.
     pub fn write_log(&mut self, now: f64) -> Result<()> {
         let doubtful = !std::mem::replace(&mut self.sure, false);
-        log::move_to_file(&mut self.db, &self.events, now, doubtful, self.step)?;
+        let moved = log::move_to_file(&mut self.db, &self.events, now, doubtful, self.step);
+        if moved.is_err() {
+            self.db.execute(
+                "DELETE FROM core_log WHERE time<?1 AND done IS NOT NULL",
+                [now - KEEP],
+            )?;
+        }
+        moved?;
         self.sure = true;
         Ok(())
     }
@@ -545,13 +553,14 @@ impl Owner {
             self.db
                 .execute("DELETE FROM core_applied WHERE time<?1", old)?;
         }
-        // Also a line that could not be written so long: the log may not fill the disk.
+        // Not a line that still waits for the file: no core may have run since.
         if self
             .db
-            .prepare_cached("SELECT 1 FROM core_log WHERE time<?1 LIMIT 1")?
+            .prepare_cached("SELECT 1 FROM core_log WHERE time<?1 AND line IS NULL LIMIT 1")?
             .exists(old)?
         {
-            self.db.execute("DELETE FROM core_log WHERE time<?1", old)?;
+            self.db
+                .execute("DELETE FROM core_log WHERE time<?1 AND line IS NULL", old)?;
         }
         Ok(())
     }

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 
 const MINUTE: f64 = 60.0;
+const DAYS: f64 = 24.0 * 60.0 * MINUTE;
 
 fn send(core: &mut Owner, id: &str, event: Value, now: f64) {
     let line = json!({"version": 2, "time": now, "provider": "claude", "terminal": "t-1", "session": "s", "event": event});
@@ -123,6 +124,45 @@ fn a_file_that_cannot_be_written_delays_nothing_and_gets_its_lines_later() {
     core.write_log(START).unwrap();
     core.write_log(START).unwrap();
     assert_eq!(ids(&home, DAY), ["1", "2"]);
+}
+
+#[test]
+fn a_line_that_waited_for_days_without_a_core_is_written() {
+    let home = Home::new();
+    home.bridge();
+    let mut core = home.owner();
+    notice(&mut core, "1", START);
+    // Its hook is killed together with the core.
+    let killed = format!("{START}-{}", i32::MAX);
+    send(
+        &mut core,
+        &killed,
+        json!({"hook_event_name": "Stop", "message": "2"}),
+        START,
+    );
+    drop(core);
+    let later = START + 3.0 * DAYS;
+    let mut core = Owner::open(&home.0, later).unwrap();
+    core.write_log(later).unwrap();
+    assert_eq!(ids(&home, "2026-01-05"), ["1", "2"]);
+}
+
+#[test]
+fn a_line_that_cannot_be_written_is_dropped_after_a_day() {
+    let home = Home::new();
+    let db = home.bridge();
+    let mut core = home.owner();
+    let events = home.0.join("events");
+    fs::remove_dir(&events).unwrap();
+    fs::write(&events, "in the way").unwrap();
+    notice(&mut core, "1", START);
+    for (days, left) in [(0.9, 1), (1.1, 0)] {
+        let now = START + days * DAYS;
+        core.drain(now).unwrap();
+        assert!(core.write_log(now).is_err());
+        let waiting = "SELECT count(*) FROM core_log WHERE line IS NOT NULL";
+        assert_eq!(all(&db, waiting), [json!([left])], "after {days} days");
+    }
 }
 
 #[test]
