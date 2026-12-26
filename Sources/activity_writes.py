@@ -416,14 +416,21 @@ NOTIFICATION_REASONS = {"permission_prompt": Reason.PERMISSION, "elicitation_dia
 
 def interrupted(event):
     """Whether the owner ended Claude's turn: with a No, or Esc, in its permission prompt, or with Esc or Ctrl+C while it
-    ran. After the latter Claude may go on all the same (`queued`)."""
+    ran. Claude may go on all the same (`queued`)."""
     return event.get("hook_event_name") == "Interrupt" and event.get("reason") in ("permission_denied", "stop")
 
 
+def stopped(event):
+    """Whether it was with Esc or Ctrl+C while the turn ran, and not in a permission prompt."""
+    return interrupted(event) and event["reason"] == "stop"
+
+
 def queued(db, key, event):
-    """Whether Claude may go on after this Esc or Ctrl+C, with a prompt that came while the turn ran. The event of such a
-    prompt comes when it is queued, and none comes when Claude takes it: into the running turn, or after the Interrupt."""
-    return event.get("hook_event_name") == "Interrupt" and event.get("reason") == "stop" and db.execute(
+    """Whether Claude may go on after this Interrupt, with a prompt that came while the turn ran. The event of such a
+    prompt comes when it is queued, and none comes when Claude takes it: into the running turn, or after the Interrupt.
+    After Esc or Ctrl+C the rows then stay as they are. A refusal has ended the permission prompt that they show, so
+    `streams._hook` says that Claude is at work."""
+    return interrupted(event) and db.execute(
         "SELECT 1 FROM manager_settings WHERE key=?", ("claude_queued:" + key,)).fetchone() is not None
 
 
@@ -431,6 +438,17 @@ def in_turn(db, key):
     """Whether Claude's turn goes on, by the terminal's rows. The end of a turn takes the running tool away."""
     return db.execute(f"""SELECT 1 FROM activity a WHERE id=? AND (state='{State.WORKING}' OR state='{State.NEEDS_YOU}'
                           AND EXISTS (SELECT 1 FROM manager_tools WHERE terminal=a.id))""", (key,)).fetchone() is not None
+
+
+def answered(db, key):
+    """Whether the rows show what came after the refusal: Claude does not wait for its hook. The turn has ended, or a tool
+    has begun since. A prompt that was queued after the call has taken its tool away, but not the reason that the
+    permission prompt has."""
+    if db.execute("SELECT 1 FROM manager_tools WHERE terminal=? AND started>?", (key, log_start(key)[1])).fetchone():
+        return True
+    state, detail = db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone() or (None, None)
+    asks = state == State.NEEDS_YOU and activity_schema.reason(db, key, detail or "") == Reason.PERMISSION
+    return not asks and not in_turn(db, key)
 
 
 def _compacted(db, key, event):
@@ -441,11 +459,11 @@ def _compacted(db, key, event):
 def _late(db, key, event):
     """Whether the turn that the event is of was over before it could write: an Interrupt has ended it, or the next prompt
     came before the Interrupt's own hook got here. `streams._hook` notes both times. The core has its own (`Turns::late`),
-    and neither knows the other's from before a change of the owner. Or whether Claude may go on after the Interrupt."""
+    and neither knows the other's from before a change of the owner. Or whether Claude may go on after Esc or Ctrl+C."""
     prompt = event.get("hook_event_name") == "UserPromptSubmit"  # One can come after the next one, too.
     rows = db.execute("SELECT value FROM manager_settings WHERE key IN (?,?)", (
         ("claude_prompted:" if prompt or interrupted(event) else "claude_refused:") + key, "claude_refused:" + key if prompt else None)).fetchall()
-    late = _hook is not None and _hook.key == key and any(_hook.began < float(value) for value, in rows) or queued(db, key, event)
+    late = _hook is not None and _hook.key == key and any(_hook.began < float(value) for value, in rows) or stopped(event) and queued(db, key, event)
     if late:
         event_log.noted(skipped="turn")
     return late
@@ -460,7 +478,7 @@ def claude_tool(db, key, session, event, phrase):
     if name == "PreToolUse":
         with writing(db):
             if not _late(db, key, event):
-                db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, time.time()))
+                db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, log_start(key)[1]))
     elif (name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") or interrupted(event)) and not event.get("agent_id"):
         with writing(db):
             late = _late(db, key, event)

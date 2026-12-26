@@ -7,7 +7,12 @@ Usage: claude_interrupts.py [--claude PATH] CASE...     (Haiku; each case is a s
   no, esc            the answer to Claude's own permission prompt        yes      the other answer
   no-text            No, with a text for Claude (Tab)                    question Esc in a question of Claude's
   esc-tool, ctrl-c   in a running command                                esc-text while Claude writes
-  queued-esc         Esc in a running command, with a prompt queued      queued-no the same in a permission prompt
+  queued-esc         Esc in a running command, with a prompt queued
+  queued-no, queued-refuse   No, and Esc, in a permission prompt, with a prompt queued before it
+  queued-slow        queued-no, with a hook that takes 4 seconds for the Interrupt: does Claude wait for it before it goes on?
+  queued-two         queued-no with two prompts queued     queued-again   the queued prompt asks for a permission too: No again
+  taken-no, taken-refuse     the same when Claude has taken that prompt into the running turn
+  taken-idle         taken-no, and then a wait for the notification that Claude is idle, which takes more than a minute
   agent-no, agent-esc, front-no, front-esc   the prompt of a subagent, in the background and in the foreground
   queued-text, queued-ctrl-c   the same while Claude writes, and with Ctrl+C in a running command
   taken-esc          Esc after Claude has taken the queued prompt into the running turn
@@ -62,7 +67,9 @@ class Session:
             str(self.work): dict(hasTrustDialogAccepted=True)})))
         hook = self.temp / "hook.py"
         hook.write_text("import json, os, sys, time\nat = time.time()\nevent = dict(json.load(sys.stdin), at=at)\n"
-                        f"open(f'{self.sent}/{{at}}-{{os.getpid()}}', 'w').write(json.dumps(event))\n")
+                        f"open(f'{self.sent}/{{at}}-{{os.getpid()}}', 'w').write(json.dumps(event))\n"
+                        f"if event['hook_event_name'] == 'Interrupt' and os.path.exists('{self.temp}/slow'):\n    time.sleep(4)\n"
+                        f"    open('{self.temp}/slow', 'w').write(str(time.time()))\n")
         names = EVENTS if settings is None else ("SessionStart",)
         kept = dict(hooks={name: [dict(hooks=[dict(type="command", command=f"/usr/bin/python3 {hook}")])] for name in names})
         allow = dict(permissions=dict(defaultMode="default", allow=["Bash(sleep:*)"]))
@@ -246,13 +253,41 @@ def play(it, case):
         it.ask(read if case == "compact-turn" else f"Use the Agent tool once, subagent_type general-purpose, with this prompt: '{read}'  "
                "Then answer with exactly: Parent done.")
         it.need("Stop", 70, last_assistant_message=lambda text: ("All read" if case == "compact-turn" else "Parent done") in str(text))
-    elif case == "queued-no":
+    elif case in ("taken-no", "taken-refuse", "taken-idle"):
+        it.ask("Use the Bash tool in the foreground, one command in each message: first sleep 6, then touch a.txt. Then answer with exactly: Done.")
+        it.need("PreToolUse")
+        time.sleep(1)
+        it.held("When you are done, also say the word Taken.", 1.5)
+        it.key("esc") if case == "taken-refuse" else it.no()
+        it.has("Stop", 15) if case != "taken-idle" else it.has("Notification", 80, notification_type="idle_prompt")
+    elif case in ("queued-two", "queued-again"):
+        it.ask("Use no tools yet: first write 150 words about a lighthouse. Then run with the Bash tool: touch a.txt   Then answer Done.")
+        it.need("UserPromptSubmit")
+        time.sleep(1)
+        if case == "queued-two":
+            it.ask("Run with the Bash tool, in the foreground: sleep 4   Then answer with exactly: One.")
+            it.held("Then answer with exactly: Two.", 1.5)
+        else:
+            it.held(RUN.format("touch b.txt"), 1.5)
+        it.no()
+        if case == "queued-two":
+            time.sleep(15)
+        else:
+            it.need("PermissionRequest", 30, tool_input=lambda data: "b.txt" in str(data))
+            time.sleep(1.5)
+            it.no()
+            time.sleep(8)
+    elif case in ("queued-no", "queued-refuse", "queued-slow"):
+        if case == "queued-slow":
+            (it.temp / "slow").touch()
         it.ask("Use no tools yet: first write 120 words about a lighthouse. Then run with the Bash tool: touch a.txt   Then answer Done.")
         it.need("UserPromptSubmit")
         time.sleep(1)
         it.held("Then answer with exactly: Queued.", 1.5)
-        it.key("esc")
+        it.key("esc") if case == "queued-refuse" else it.no()
         it.has("Stop", 15)
+        if case == "queued-slow":
+            time.sleep(5)
     elif case.startswith(("agent-", "front-")):
         it.held(AGENT.format("true" if case.startswith("agent-") else "false"))
         it.no() if case.endswith("-no") else it.key("esc")
@@ -280,6 +315,9 @@ def run(claude, case):
                 sessions.append(event["session_id"])
             fields = ", ".join(f"{name}={' '.join(str(event[name]).split())[:50]}" for name in SHOWN if name in event)
             out.append(f"  {event['at'] - first:7.3f} {event['hook_event_name']:18} session {sessions.index(event['session_id']) + 1} {fields}")
+        if case == "queued-slow" and first:
+            ended = (it.temp / "slow").read_text()
+            out.append(f"  {float(ended) - first:7.3f} the hook of the Interrupt has ended" if ended else "  the hook of the Interrupt never came to its end")
         it.close()
     return "\n".join(out)
 

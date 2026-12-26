@@ -4,8 +4,8 @@
 Usage: interrupt_previous.py PREVIOUS_APP NEW_APP     (two builds of Meridian.app; only read. The previous one is main's 3654dc4,
 which does not know the event Interrupt)
 
-Per owner of the tables, in a data folder of its own: the new app's hooks end a turn with a refusal, after a
-compaction and an Esc with a prompt queued, which it notes in the database. Then the previous app
+Per owner of the tables, in a data folder of its own: the new app's hooks get a compaction, an Esc and a refusal in a turn with a
+prompt queued, which it notes in the database, and then a refusal that ends the next turn. Then the previous app
 takes the folder over: its sidebar lists the terminal, and its hooks get a prompt, a permission prompt, the Interrupt that
 a session with the new settings still sends, and the next prompt. An event that it does not know must change no row and
 stop nothing. The new app then goes on with the same folder. Claude must be given the workstream's context at the compaction too,
@@ -27,10 +27,11 @@ import time
 PROMPT = dict(hook_event_name="UserPromptSubmit", prompt="Go")
 ASKS = dict(hook_event_name="PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
 NO = dict(hook_event_name="Interrupt", reason="permission_denied", source="user", via="terminal")
+CALL, FAILS = dict(ASKS, hook_event_name="PreToolUse"), dict(hook_event_name="StopFailure", error_details="Overloaded.")
 ESC, COMPACT = dict(NO, reason="stop"), dict(hook_event_name="SessionStart", source="compact")
 READY = ("Ready", "Claude is ready for a prompt.")
 WORKING, NEEDS = ("Working", "Claude is working on your request."), ("Needs you", "Permission requested for Bash.")
-ENDED = ("Ready", "Turn interrupted.")
+ENDED, FAILED = ("Ready", "Turn interrupted."), ("Needs you", "Overloaded.")
 
 
 def main(old, new):
@@ -57,7 +58,8 @@ def main(old, new):
             host.listen(100)
             with contextlib.closing(sqlite3.connect(home / "activity.sqlite", timeout=10)) as db, db:
                 db.execute("INSERT OR REPLACE INTO activity VALUES (?,'s','Ready','Claude is ready for a prompt.',NULL)", (key,))
-            for app, title, steps in ((new, "new", ((PROMPT, WORKING), (COMPACT, WORKING), (PROMPT, WORKING), (ESC, WORKING), (ASKS, NEEDS), (NO, ENDED))),
+            for app, title, steps in ((new, "new", ((PROMPT, WORKING), (COMPACT, WORKING), (PROMPT, WORKING), (ESC, WORKING), (CALL, WORKING), (ASKS, NEEDS), (NO, WORKING),
+                                                    (FAILS, FAILED), (PROMPT, WORKING), (CALL, WORKING), (ASKS, NEEDS), (NO, ENDED))),
                                       (old, "previous", ((PROMPT, WORKING), (ASKS, NEEDS), (NO, NEEDS), (PROMPT, WORKING), (ESC, WORKING), (COMPACT, READY), (PROMPT, WORKING))),
                                       (new, "new", ((ASKS, NEEDS), (NO, ENDED), (PROMPT, WORKING), (ESC, ENDED)))):
                 core = None
