@@ -1110,19 +1110,30 @@ def _judged(key, sid, mode):
             linear.answered_meanwhile(sys.modules[__name__], db, key, sid)
 
 
+WORKING = "Claude is working on your request."
+
+
 def _hook(key, sid, event, held):
     # A hook killed mid-review must still replace the "manager is reviewing" line; unwinding
     # through subprocess.run also kills the consult.
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, interrupted)
     with database() as db:
-        ends = activity_writes.interrupted(event) and not activity_writes.queued(db, key, event)
+        goes_on = activity_writes.queued(db, key, event)
+        if goes_on and not activity_writes.stopped(event) and not event.get("agent_id") and activity_writes.answered(db, key):
+            # The rows show what came of the queued prompt.
+            event_log.decided(None, None)
+            event_log.noted(skipped="turn")
+            return
+        ends = activity_writes.interrupted(event) and not (goes_on and activity_writes.stopped(event))
         if (ends or event.get("hook_event_name") == "UserPromptSubmit") and not event.get("agent_id") \
                 and db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, sid)).fetchone():
             # Before the state, so that whatever finds that finds this too (`activity_writes._late`).
             manager_store.set_later(db, ("claude_refused:" if ends else "claude_prompted:") + key, activity_writes.log_start(key)[1])
         valid = activity_writes.claude_tool(db, key, sid, event, manager_store.tool_phrase(event)
                                             if event.get("hook_event_name") == "PreToolUse" else None)
+    if goes_on and ends and not event.get("agent_id"):
+        held = manager.Outcome(None, State.WORKING, WORKING)
     # First, with no connection open here: a review may consult the manager for minutes.
     try:
         outcome = held if held is not None else valid and scoped_rules.claude_stop(sys.modules[__name__], key, sid, event) or None
@@ -1152,7 +1163,7 @@ def _hook(key, sid, event, held):
     elif outcome.state or waits:
         state, detail = (outcome.state, outcome.detail or "") if outcome.state else {
             "SessionStart": (State.READY, "Claude is ready for a prompt."),
-            "UserPromptSubmit": (State.WORKING, "Claude is working on your request."),
+            "UserPromptSubmit": (State.WORKING, WORKING),
             "PermissionRequest": (State.NEEDS_YOU, f"Permission requested for {tool}."),
             "PermissionDenied": (State.WORKING, manager.CONTINUING),
             "PreToolUse": (State.NEEDS_YOU, f"Claude is waiting for {tool}."),

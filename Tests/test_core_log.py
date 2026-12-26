@@ -59,9 +59,12 @@ SESSION = [
     ("t-1", named("Interrupt", reason="stop")),
     ("t-1", named("UserPromptSubmit", prompt="private")),
     ("t-1", named("UserPromptSubmit", prompt="private", source="private")),  # Queued: Claude may go on after the next Interrupt.
+    ("t-1", bash("make")),
     ("t-1", call("Bash", {"command": "make"}, "PermissionRequest")),
     ("t-1", named("Interrupt", reason="stop", source="user", via="terminal")),
     ("t-1", named("Interrupt", reason="permission_denied", source="user", via="terminal")),
+    ("t-1", named("Stop", last_assistant_message="Done.")),
+    ("t-1", named("Interrupt", reason="permission_denied", source="user", via="terminal")),  # Claude did not wait for its hook.
     ("t-1", named("SessionStart", source="private")),
     ("t-1", named("SessionStart", source={"compact": "private"})),
 ]

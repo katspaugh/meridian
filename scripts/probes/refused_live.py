@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""The owner refuses a permission in a terminal of a copied app, with the real Claude Code, while another prompt is queued. Does
+the terminal say that Claude goes on, and does Meridian keep its own message out of that turn?
+
+Usage: env -u MERIDIAN_HOME refused_live.py BUILD_APP [core|python new|old]
+       (BUILD_APP: build.sh's Meridian.app; without more all four at once; new: the hooks run `meridian hook`, old:
+       `streams.py hook`; Haiku, a little over a minute)
+
+Each session has a copy of the app, a HOME and a data folder of its own, as compact_live.py makes them, and its own core or
+the file that keeps the tables Python's. The app itself is not started, and nothing of the installed one is touched.
+
+1. A prompt is queued while Claude writes, and then its permission prompt is answered with No: Working at once and until the
+   answer to the queued prompt, which runs a script first, then Review. A message that the workstream's parent sends meanwhile
+   (`streams.py tell`) must wait, and the next `substream-tick` after the turn types it.
+2. The same with Esc in the permission prompt.   3. No with nothing queued: Ready, and it stays so.
+In the end the event log must have the line of each Interrupt, with the state that the terminal showed.
+Exits with 1 when anything is not as it should be.
+"""
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+from owner_live import EVENTS, REAL, Rows, Terminal, clock, short, sockets
+from switch_app import wait
+
+FIRST = "Use no tools yet: first write 70 words about a lighthouse. Then run with the Bash tool: touch {}   Then answer Done."
+QUEUED = "Run exactly this shell command once, with the Bash tool, in the foreground: ./wait.sh 3   Then answer with exactly: Queued."
+MESSAGE = "A message from the parent. Answer it with exactly: Got it."
+WORKING, ENDED = "Claude is working on your request.", ("Ready", "Turn interrupted.", None, None)
+
+
+def main(build, owner, command):
+    build, temp = Path(build).resolve(), Path(tempfile.mkdtemp(prefix="mrf.", dir="/tmp")).resolve()
+    copy, user, home, work, ours = temp / "Meridian.app", temp / "user", temp / "home", temp / "work", sockets(temp / "home")
+    if ours.exists() or any(REAL.resolve() in path.parents for path in (home, work)):
+        temp.rmdir()
+        sys.exit("REFUSED: a path of this run is in use.")
+    core = terminal = rows = key = None
+    good = True
+
+    def said(done, text):
+        nonlocal good
+        good = good and bool(done)
+        print(f"{'ok  ' if done else 'FAIL'} {text}", flush=True)
+        return done
+
+    def need(done, text):
+        if not said(done, text):
+            raise RuntimeError("Without this the rest shows nothing. The terminal ends with: " + (terminal.text()[-500:] if terminal else ""))
+    try:
+        subprocess.run(["cp", "-cR", build, copy], check=True)
+        for folder in (user / "Library", user / ".claude", home, work, temp / "sent"):
+            folder.mkdir(parents=True, mode=0o700)
+        (user / "Library/Keychains").symlink_to(Path.home() / "Library/Keychains")
+        (user / ".claude.json").write_text(json.dumps(dict(hasCompletedOnboarding=True, theme="dark", projects={
+            str(work): dict(hasTrustDialogAccepted=True)})))
+        keep = f"f=$(mktemp {temp}/sent/XXXXXXXX) && cat > \"$f\""
+        (user / ".claude/settings.json").write_text(json.dumps(dict(
+            permissions=dict(defaultMode="default", allow=["Bash(./wait.sh:*)"]),
+            hooks={name: [dict(hooks=[dict(type="command", command=keep)])] for name in EVENTS})))
+        (work / "wait.sh").write_text("#!/bin/sh\nsleep \"$1\"\n")
+        (work / "wait.sh").chmod(0o755)
+        resources, program = copy / "Contents/Resources", copy / "Contents/Helpers/meridian"
+        if command == "old":
+            # The command of sessions from before the core. All else that the bridge asks of the program goes to it.
+            program = Path(shutil.move(program, temp / "meridian"))
+            helper = copy / "Contents/Helpers/meridian"
+            helper.write_text(f"""#!/bin/sh\n[ "$1" = hook ] && exec /usr/bin/python3 {resources}/streams.py "$@"\nexec {program} "$@"\n""")
+            helper.chmod(0o755)
+        env = dict(HOME=str(user), MERIDIAN_HOME=str(home), SHELL="/bin/sh", TMPDIR=os.environ.get("TMPDIR", "/tmp"), USER=os.environ["USER"],
+                   LANG="en_US.UTF-8", TERM="xterm-256color", PYTHONDONTWRITEBYTECODE="1", ANTHROPIC_MODEL="haiku", DISABLE_AUTOUPDATER="1",
+                   PATH=f"/usr/bin:/bin:/usr/sbin:{Path(shutil.which('claude')).parent}")
+
+        def bridge(*args):
+            done = subprocess.run(["/usr/bin/python3", resources / "streams.py", *args], env=env, cwd=work, capture_output=True, text=True, timeout=120)
+            if done.returncode:
+                raise RuntimeError(f"{args[0]}: {done.stderr[-800:]}")
+            return done.stdout.strip()
+
+        def sent(since, *names):
+            """The events of Claude's main agent since then, with their times."""
+            found = []
+            for path in (temp / "sent").iterdir():
+                at = path.stat().st_mtime
+                if at >= since:
+                    with contextlib.suppress(ValueError):  # It is being written.
+                        event = json.loads(path.read_text())
+                        if not event.get("agent_id") and (not names or event["hook_event_name"] in names):
+                            found.append((at, event))
+            return sorted(found, key=lambda one: one[0])
+
+        def show(since):
+            for at, event in sent(since):
+                print(f"  {clock(at)} event   {event['hook_event_name']} " + ", ".join(
+                    f"{name}={short(event[name], 50)}" for name in ("reason", "tool_name", "notification_type", "prompt", "last_assistant_message") if name in event))
+
+        def answered(since, text):
+            return next((at for at, event in sent(since, "Stop") if text in str(event.get("last_assistant_message"))), None)
+
+        def refuse(how):
+            if how == "Esc":
+                terminal.key("\x1b")
+            else:
+                terminal.key(re.findall(r"(\d)\.\s*No\b", terminal.text())[-1])
+            return time.time()
+
+        key = bridge("create", "Probe", str(work), "", "claude")
+        bridge("list")  # Makes the database.
+        if owner == "python":
+            (home / "activity-owner").write_text("python\n")
+        else:
+            core = subprocess.Popen([program, "serve"], env=env, stdin=subprocess.PIPE)
+        db = sqlite3.connect(home / "activity.sqlite", timeout=20, isolation_level=None)
+        db.execute("INSERT INTO substream_links (stream,parent,epic,terminal,title) VALUES (?,'parent','epic','','Probe')", (key,))
+        db.execute("INSERT OR REPLACE INTO manager_settings VALUES ('substream_poll_time',?)", (str(time.time() + 9999),))  # No pull requests.
+
+        def owned():
+            with contextlib.suppress(sqlite3.OperationalError):
+                return db.execute("SELECT owner FROM activity_owner").fetchone()[0]
+            return "python"
+        need(wait(lambda: owned() == owner, 20), f"the tables are {owner}'s")
+        if owner == "python":
+            db.execute("CREATE TABLE IF NOT EXISTS activity_owner (owner TEXT)")  # Only for `Rows`, which reads it.
+            db.execute("INSERT INTO activity_owner SELECT 'python' WHERE NOT EXISTS (SELECT 1 FROM activity_owner)")
+        bridge("open", key)
+        rows = Rows(home / "activity.sqlite", key)
+        rows.start()
+        terminal = Terminal(["/usr/bin/python3", str(resources / "streams.py"), "attach", key], env)
+        need(wait(lambda: rows.now and "Claude is ready" in (rows.now[2] or ""), 40), "Claude is ready in the terminal of the copy")
+        time.sleep(2)
+
+        for number, how in ((1, "No"), (2, "Esc")):
+            print(f"\n{number}. {how} in a permission prompt, with a prompt queued")
+            began = time.time()
+            terminal.ask(FIRST.format(f"{how.lower()}.txt"))
+            need(wait(lambda: sent(began, "UserPromptSubmit"), 10), "Claude works on the first prompt")
+            terminal.ask(QUEUED)
+            need(wait(lambda: sent(began, "PermissionRequest"), 40), "Claude asks for the permission")
+            if number == 1:  # Once is enough: it comes after six seconds.
+                said(wait(lambda: sent(began, "Notification"), 12), "Claude's own notification of the prompt has come")
+            time.sleep(1.5)
+            said(len(sent(began, "UserPromptSubmit")) == 2 and rows.now[1] == "Needs you", f"the second prompt is queued, and the terminal says {rows.now[1]}")
+            pressed = refuse(how)
+            wait(lambda: rows.now[1] != "Needs you", 5)
+            said(rows.now[1:] == ("Working", WORKING, None, None), f"{time.time() - pressed:.1f} s after {how} the terminal is {rows.shown()}")
+            if number == 1:
+                answer = bridge("tell", "parent", key, MESSAGE)
+                print(f"  {clock(time.time())} streams.py tell parent {key} …: {answer}")
+                bridge("substream-tick")
+            need(wait(lambda: answered(pressed, "Queued"), 40), "Claude goes on with the queued prompt and answers it")
+            ended = answered(pressed, "Queued")
+            wait(lambda: rows.now[1] == "Review", 5)
+            show(began)
+            states = [found[1] for at, found in rows.all if pressed + 0.05 < at]
+            said(states and set(states[:-1]) == {"Working"} and states[-1] == "Review", f"from the refusal to that answer, {ended - pressed:.1f} s, only Working, then Review: {states}")
+            typed = [at for at, event in sent(began, "UserPromptSubmit") if "from the parent" in event.get("prompt", "") and at < ended]
+            said(not sent(pressed, "UserPromptSubmit"), "Claude has sent no prompt's event after the refusal")
+            if number == 1:
+                said(not typed and answer.startswith("Queued"), f"Meridian {'TYPED the message into the running turn' if typed or not answer.startswith('Queued') else 'has typed nothing into the turn'}")
+                bridge("substream-tick")
+                said(wait(lambda: answered(ended, "Got it"), 30), "the next tick types it, and Claude answers")
+                wait(lambda: rows.now[1] == "Review" and "Got it" in rows.now[2], 5)
+            time.sleep(1)
+
+        print("\n3. No in a permission prompt, with nothing queued")
+        began = time.time()
+        terminal.ask("Run exactly this shell command once, with the Bash tool: touch alone.txt   Then answer with exactly: Done.")
+        need(wait(lambda: sent(began, "PermissionRequest"), 40), "Claude asks for the permission")
+        time.sleep(1.5)
+        pressed = refuse("No")
+        wait(lambda: rows.now[1] != "Needs you", 5)
+        said(rows.now[1:] == ENDED, f"{time.time() - pressed:.1f} s after No the terminal is {rows.shown()}")
+        time.sleep(3)
+        show(began)
+        said(rows.now[1:] == ENDED and sent(pressed)[-1][1]["hook_event_name"] == "Interrupt", f"3 s later Claude has sent nothing more, and it is {rows.now[1]}")
+        said(not list(work.glob("*.txt")), "no refused command has run")
+
+        time.sleep(1)
+        log = [json.loads(line) for path in sorted((home / "events").glob("*.jsonl")) for line in path.open()]
+        told = [line for line in log if line["event"].get("hook_event_name") == "Interrupt"]
+        found = [(line["event"]["reason"], line["before"]["activity"][1], line["after"]["activity"][1], "skipped" in line) for line in told]
+        print()
+        said(found == [("permission_denied", "Needs you", state, False) for state in ("Working", "Working", "Ready")], f"the event log has the line of each Interrupt: {found}")
+        said(not [line for line in log if "failed" in line], "no line says that a hook failed")
+    except (RuntimeError, IndexError) as error:
+        said(False, str(error))
+    finally:
+        if rows:
+            rows.ended = True
+        if key and ours.exists():
+            subprocess.run(["/usr/bin/python3", copy / "Contents/Resources/streams.py", "close-terminal", key],
+                           env=dict(os.environ, HOME=str(user), MERIDIAN_HOME=str(home)), capture_output=True)
+            time.sleep(1)
+        if terminal:
+            terminal.close()
+        if core:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                core.communicate(timeout=15)
+            core.poll() is None and core.kill()
+        # What is left of the session runs from the copy or in its folder.
+        for line in subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout.splitlines():
+            pid, running = line.split(None, 1)
+            if str(temp) in running and int(pid) != os.getpid():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid), signal.SIGTERM)
+        with contextlib.suppress(FileNotFoundError):
+            (user / "Library/Keychains").unlink()  # The link, not the folder.
+        shutil.rmtree(temp, ignore_errors=True)
+        if ours.is_dir() and not ours.is_symlink():
+            shutil.rmtree(ours, ignore_errors=True)
+    print("PASS" if good else "FAIL")
+    return 0 if good else 1
+
+
+def every(build):
+    """The four sessions at once, each a process of its own, and their output one after another."""
+    top = Path(__file__).resolve().parents[2]
+    head, dirty = (subprocess.run(["git", *what], cwd=top, capture_output=True, text=True).stdout.strip()
+                   for what in (("rev-parse", "HEAD"), ("status", "--porcelain", "Sources", "core")))
+    unlike = [path.name for path in (Path(build) / "Contents/Resources").glob("*.py") if path.read_bytes() != (top / "Sources" / path.name).read_bytes()]
+    print(f"checkout {head}{' with changes in Sources or core' if dirty else ''}; modules of the build unlike it: {', '.join(unlike) or 'none'}; "
+          + subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip(), flush=True)
+    runs = [(owner, command, subprocess.Popen([sys.executable, __file__, build, owner, command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+            for owner in ("core", "python") for command in ("new", "old")]
+    for owner, command, run in runs:
+        print(f"\n==== the tables are {owner}'s; the hooks run {'streams.py hook' if command == 'old' else 'meridian hook'}\n{run.communicate()[0]}", end="", flush=True)
+    return max(run.returncode for *_, run in runs)
+
+
+if __name__ == "__main__":
+    chosen = os.environ.get("MERIDIAN_HOME")
+    if chosen and Path(chosen).expanduser().resolve() == REAL.resolve():
+        sys.exit("REFUSED: MERIDIAN_HOME is the installed app's data folder. Run it with `env -u MERIDIAN_HOME`.")
+    if len(sys.argv) == 2:
+        sys.exit(every(sys.argv[1]))
+    if len(sys.argv) != 4 or sys.argv[2] not in ("core", "python") or sys.argv[3] not in ("new", "old"):
+        sys.exit(__doc__)
+    sys.exit(main(*sys.argv[1:]))

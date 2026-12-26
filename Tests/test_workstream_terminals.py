@@ -1100,7 +1100,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)
 
     def test_a_refused_permission_ends_the_turn(self):
-        key = self.register(provider="claude", state="Working", sid="sid")
+        key = self.register(provider="claude", state="Ready", sid="sid")
 
         def at(began, name, **event):
             with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
@@ -1175,6 +1175,65 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertEqual(after(prompt, esc), ended)
         self.assertEqual(after(prompt, prompt, esc), working)
         self.assertEqual(after(dict(hook_event_name="Stop", last_assistant_message="Done."), prompt, esc), ended)
+
+    def test_a_refusal_with_a_prompt_queued_leaves_claude_at_work(self):
+        key = self.register(provider="claude", state="Ready", sid="sid")
+        ask, no = dict(tool_name="Bash", tool_input={"command": "ls"}), dict(reason="permission_denied")
+        notice = dict(notification_type="permission_prompt", message="Claude needs your permission")
+        working, ended = ("Working", "Claude is working on your request."), ("Ready", "Turn interrupted.")
+
+        def at(began, name, **event):
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(key, "sid", hook_event_name=name, **event)
+            return self.activity(key)
+        at(10, "UserPromptSubmit", prompt="Go")
+        at(11, "UserPromptSubmit", prompt="Then this")
+        at(12, "PreToolUse", **ask)
+        needs = at(13, "PermissionRequest", **ask)
+        self.assertEqual(needs, ("Needs you", "Permission requested for Bash."))
+        self.assertEqual(at(14, "Interrupt", agent_id="a1", **no), needs)
+        self.assertEqual(at(15, "Interrupt", **no), working)
+        self.assertIsNone(self.reason_of(key))
+        self.assertEqual(self.rows_of("SELECT phrase FROM manager_tools WHERE terminal=?", key), [])
+        # What began before the answer comes after it.
+        for name, event in (("Notification", notice), ("PermissionRequest", ask), ("PreToolUse", ask)):
+            self.assertEqual(at(14.9, name, **event), working, name)
+        self.assertEqual(self.rows_of("SELECT phrase FROM manager_tools WHERE terminal=?", key), [])
+        # Claude has done the queued prompt. The next turn has none, so its refusal ends it.
+        self.assertEqual(at(16, "Stop", last_assistant_message="Done."), ("Review", "Done."))
+        at(20, "UserPromptSubmit", prompt="Go on")
+        needs = at(21, "PermissionRequest", **ask)
+        self.assertEqual(at(15.5, "Interrupt", **no), needs)  # One from before this turn says nothing about it.
+        self.assertEqual(at(22, "Interrupt", **no), ended)
+
+    def test_a_prompt_queued_between_the_call_and_its_permission_prompt_is_gone_on_with(self):
+        """It takes the tool's line away, as when Meridian still judges the request while the owner types."""
+        key = self.register(provider="claude", state="Ready", sid="sid")
+        ask = dict(tool_name="Bash", tool_input={"command": "ls"})
+        for name, event in (("UserPromptSubmit", dict(prompt="Go")), ("PreToolUse", ask), ("UserPromptSubmit", dict(prompt="Then this")),
+                            ("PermissionRequest", ask), ("Interrupt", dict(reason="permission_denied"))):
+            self.run_hook(key, "sid", hook_event_name=name, **event)
+        self.assertEqual(self.activity(key), ("Working", "Claude is working on your request."))
+
+    def test_a_refusal_that_comes_after_the_queued_prompts_answer_leaves_it(self):
+        """Claude does not wait for the hook of the Interrupt."""
+        key = self.register(provider="claude", state="Ready", sid="sid")
+        ask, done = dict(tool_name="Bash", tool_input={"command": "ls"}), ("Review", "Queued.")
+        for began, name, event in ((10, "UserPromptSubmit", dict(prompt="Go")), (11, "UserPromptSubmit", dict(prompt="Then this")), (12, "PreToolUse", ask),
+                                   (13, "PermissionRequest", ask), (15, "Stop", dict(last_assistant_message="Queued.")), (14, "Interrupt", dict(reason="permission_denied"))):
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(key, "sid", hook_event_name=name, **event)
+        self.assertEqual(self.activity(key), done)
+
+    def test_a_refusal_after_claude_took_the_queued_prompt_still_says_working(self):
+        """Known to be wrong: Claude stops then, but no event that Meridian gets says that it has taken the prompt. Ready
+        would let Meridian type into a running turn whenever it has not."""
+        key = self.register(provider="claude", state="Ready", sid="sid")
+        ask = dict(tool_name="Bash", tool_input={"command": "ls"})
+        for name, event in (("UserPromptSubmit", dict(prompt="Go")), ("PreToolUse", ask), ("UserPromptSubmit", dict(prompt="Also this")),
+                            ("PostToolUse", ask), ("PreToolUse", ask), ("PermissionRequest", ask), ("Interrupt", dict(reason="permission_denied"))):
+            self.run_hook(key, "sid", hook_event_name=name, **event)
+        self.assertEqual(self.activity(key), ("Working", "Claude is working on your request."))
 
     def rows_of(self, query, *values):
         with streams.database() as db:

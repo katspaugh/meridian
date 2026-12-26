@@ -225,6 +225,16 @@ def turns():
     # The hook of a prompt comes after the next prompt's, with a tool noted, and after the turn has ended.
     yield (10, prompt), (13, prompt), (14, calls), (12, prompt), (15, esc), (16, named("Stop")), (12, prompt), (20, prompt), (21, esc), (19, prompt)
     yield (10, prompt), (11, calls), (12, asks), (13, prompt), (14, esc), (15, named("StopFailure")), (20, prompt), (21, esc)
+    # Claude goes on with a queued prompt after a refusal too. The refused prompt's own events come late, and so may the refusal.
+    yield (10, prompt), (11, prompt), (12, calls), (13, asks), (15, no), (14, notice), (14.5, calls), (16, done), (17, named("Stop")), (20, prompt), (21, asks), (22, no)
+    yield (10, prompt), (11, calls), (12, prompt), (13, notice), (20, prompt), (19, no), (21, asks), (22, no), (21.5, asks)
+    # The queued prompt takes the line of the tool away whose permission prompt comes after it.
+    yield (10, prompt), (11, calls), (12, prompt), (13, asks), (14, no), (15, named("StopFailure")), (14.5, no)
+    # Known to be wrong: Claude had taken the prompt into the turn and stops after the refusal, but nothing says so. The next
+    # prompt looks queued too, until a turn ends.
+    yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (15, asks), (16, no), (20, prompt), (21, calls), (22, asks), (23, no), (24, named("Stop")), (30, prompt), (31, asks), (32, no)
+    # Claude does not wait for the refusal's hook, which comes after the end of the queued prompt.
+    yield (10, prompt), (11, prompt), (12, calls), (13, asks), (15, named("Stop")), (14, no), (20, prompt), (21, asks), (22, no)
     # Claude compacts its context in a turn, at its start and while a prompt waits, and by /compact after one.
     yield (10, prompt), (11, compacted), (12, calls), (13, done), (14, compacted), (15, prompt), (16, compacted), (17, named("Stop")), (18, compacted)
     yield (10, prompt), (11, calls), (12, notice), (13, compacted), (14, no), (15, compacted), (16, named("SessionStart", source="resume"))

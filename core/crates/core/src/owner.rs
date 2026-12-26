@@ -16,8 +16,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use meridian_proto::{Activity, Agent, Line, Provider, Reason, Rows, Skipped, State};
-use meridian_state::{compacted, compare, in_turn, interrupted, reduce, stopped};
+use meridian_proto::{Activity, Agent, Decision, Line, Provider, Reason, Rows, Skipped, State};
+use meridian_state::{
+    WORKING, answered, compacted, compare, in_turn, interrupted, reduce, stopped,
+};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -401,10 +403,10 @@ impl Owner {
                 log: logged,
                 hidden: Cell::default(),
             };
-            let (before, over) = follow(&write, line)?;
+            let mut shown = line.clone();
+            let (before, over) = follow(&write, &mut shown)?;
             let told = !spooled && !settles(line);
             let by = if told { By::Python } else { By::Core };
-            let mut shown = line.clone();
             if over
                 && !told
                 && line.provider == Provider::Claude
@@ -758,25 +760,42 @@ impl Turns<'_> {
         Ok(())
     }
 
-    /// Whether the event is not of the turn that the terminal shows: it is late, or an Interrupt after which Claude may
-    /// go on with a prompt that came while the turn ran (`activity_writes.queued`).
-    pub fn over(&self, key: &str, event: &Value) -> Result<bool> {
+    /// Whether Claude may go on after this Interrupt, with a prompt that came while the turn ran:
+    /// `activity_writes.queued`.
+    fn queued(&self, key: &str, event: &Value) -> Result<bool> {
         let sql = "SELECT 1 FROM manager_settings WHERE key='claude_queued:'||?1";
-        Ok(
-            self.late(key)?
-                || stopped(event) && self.0.change.prepare_cached(sql)?.exists([key])?,
-        )
+        Ok(interrupted(event) && self.0.change.prepare_cached(sql)?.exists([key])?)
+    }
+
+    /// Whether the event is not of the turn that the terminal shows: it is late, or an Esc or Ctrl+C after which Claude
+    /// may go on.
+    pub fn over(&self, key: &str, event: &Value) -> Result<bool> {
+        Ok(self.late(key)? || stopped(event) && self.queued(key, event)?)
     }
 }
 
 /// Write what the reducer makes of the event. Returns the rows it found, and whether its turn was over (`Turns::over`).
-fn follow(write: &Write, line: &Line) -> Result<(Rows, bool)> {
-    let key = line.terminal.as_str();
-    let about = compare::subagent(line);
-    let before = rows(write.change, key, about.as_ref())?;
-    let mut after = reduce(&before, line);
+/// After a refusal Claude may go on with a queued prompt. The line then gets the decision that it is at work, as
+/// `streams._hook` takes it.
+fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
     let turns = Turns(write);
-    let late = line.provider != Provider::Meridian && turns.over(key, &line.event)?;
+    let about = compare::subagent(line);
+    let before = rows(write.change, &line.terminal, about.as_ref())?;
+    let goes_on = about.is_none()
+        && line.provider == Provider::Claude
+        && !stopped(&line.event)
+        && turns.queued(&line.terminal, &line.event)?;
+    let answered = goes_on && answered(&before);
+    if goes_on && !answered {
+        line.decision = Some(Decision {
+            state: Some(State::Working),
+            detail: Some(WORKING.to_owned()),
+            output: None,
+        });
+    }
+    let key = line.terminal.as_str();
+    let mut after = reduce(&before, line);
+    let late = answered || line.provider != Provider::Meridian && turns.over(key, &line.event)?;
     if late {
         // A subagent has its own row, which no turn of the terminal replaces.
         after = Rows {
