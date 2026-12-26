@@ -7,6 +7,10 @@ A made-up transcript of each size, half of it one line of 4 KB after another and
 Interrupt: to `meridian hook` with a core and to `streams.py hook` while the tables are Python's, in a data folder of its own. The
 file has been read before, so the disk is not measured. "no note": no prompt came in the turn, so the file is not read. Each time is
 the median of 7. The state after it is Ready when the transcript was read to its end, and Working when it was too large or too slow.
+
+Then the hook of a prompt that comes in a turn, 60 times for each: how long it still runs after the time that the note gets. Claude
+lets the prompt into its queue when the hook has ended (claude_queued.py, slow-prompt and flight), and its transcript cuts that time
+to a millisecond. So more than one millisecond here means that no prompt can enter before the time of its own note.
 """
 import contextlib
 import json
@@ -80,6 +84,21 @@ def main(app):
                     name = "meridian hook, the core's tables " if owner == "core" else "streams.py hook, Python's tables "
                     print(f"{path.stat().st_size / 1e6:6.1f} MB  {name} {'a prompt noted' if noted else 'no note       '}  "
                           f"{statistics.median(times) * 1000:6.1f} ms (at most {max(times) * 1000:.1f})  {'/'.join(sorted(states))}", flush=True)
+        for owner, command in (("core", [program]), ("python", ["/usr/bin/python3", resources / "streams.py"])):
+            home, env = homes[owner]
+            left = []
+            for _ in range(60):
+                with contextlib.closing(sqlite3.connect(home / "activity.sqlite", timeout=10)) as db, db:
+                    db.execute("UPDATE activity SET state='Working',detail='Busy'")
+                    db.execute("DELETE FROM manager_settings WHERE key LIKE 'claude_%'")
+                event = dict(session_id="s", hook_event_name="UserPromptSubmit", prompt="Also this.")
+                subprocess.run([*command, "hook", KEY, "s"], input=json.dumps(event).encode(), env=env, check=True, capture_output=True)
+                ended = time.time()
+                with contextlib.closing(sqlite3.connect(home / "activity.sqlite", timeout=10)) as db:
+                    note, = db.execute("SELECT value FROM manager_settings WHERE key=?", ("claude_queued:" + KEY,)).fetchone()
+                left.append((ended - float(note.split()[2])) * 1000)
+            name = "meridian hook, the core's tables " if owner == "core" else "streams.py hook, Python's tables "
+            print(f"{name} a queued prompt's hook ends {min(left):.1f} ms at least after the time of its note, the median is {statistics.median(left):.1f}", flush=True)
     finally:
         if core:
             core.communicate(timeout=15)

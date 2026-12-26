@@ -273,7 +273,8 @@ def main(build, owner, command, cases):
             print("\n10. Esc in a running command, while a prompt waits")
             began = time.time()
             terminal.ask("Run exactly this shell command once, with the Bash tool, in the foreground: ./wait.sh 25   Then answer with exactly: Done.")
-            need(wait(lambda: sent(began, "PreToolUse"), 30), "a command runs")
+            if not wait(lambda: sent(began, "PreToolUse"), 30):
+                raise NotTheCase([event["hook_event_name"] for _, event in sent(began)])
             terminal.ask(QUEUED)
             need(wait(lambda: len(sent(began, "UserPromptSubmit")) == 2, 5), "the second prompt is queued")
             time.sleep(1.5)
