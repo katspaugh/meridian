@@ -695,13 +695,15 @@ def histories(db, streams):
             path = Path(packet)
             handoff = _handoff(path)
             statuses = [r["status"] for r in rows]
-            awaiting = (owner not in owners and not delivered and ReviewStatus.CHANGES_REQUESTED in statuses
-                        and not any(s in ACTIVE for s in statuses)
+            # Whose finished turn the findings wait for: `meridian feed` looks again whether it is one.
+            awaits = ([owner, session] if owner not in owners and not delivered and ReviewStatus.CHANGES_REQUESTED in statuses
+                      and not any(s in ACTIVE for s in statuses) else None)
+            awaiting = (awaits is not None
                         and db.execute(f"""SELECT 1 FROM activity a WHERE a.id=? AND a.session=? AND a.state='{State.REVIEW}'
                                        AND NOT EXISTS (SELECT 1 FROM closed_terminals WHERE id=a.id)""",
                                        (owner, session)).fetchone() is not None)
             owners.add(owner)
-            entries.append(dict(id=i, revision=revision, rules=rules, awaitingDelivery=awaiting,
+            entries.append(dict(id=i, revision=revision, rules=rules, awaitingDelivery=awaiting, awaits=awaits,
                                 delivered=delivered == 1, merged=created < merged,
                                 status=ReviewStatus.PREVIOUS_REVISION if delivered == 2 else stage(statuses),
                                 request=handoff["request"], evidence=handoff["evidence"], diff=str(path / "change.diff"),

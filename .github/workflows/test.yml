@@ -44,6 +44,7 @@ jobs:
         run: |
           /usr/bin/python3 scripts/probes/core_cases.py --check
           /usr/bin/python3 scripts/probes/core_commands.py --check
+          /usr/bin/python3 scripts/probes/feed_cases.py --check
 
   swift:
     runs-on: xcode-27

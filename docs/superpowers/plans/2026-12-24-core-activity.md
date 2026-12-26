@@ -185,13 +185,19 @@ One unrecorded change of the comparison stays unexplained: a tool row that the e
 
 ### Task 7: The app reads from the core
 
-Pull request 4. 200 ms cannot be met through `watch.py`, which looks every 0.5 s and then builds every row. So the part of a row that depends on the activity tables moves to the core, and only that part.
+Pull request 4. 200 ms cannot be met through `watch.py`, which looks every 0.5 s and then builds every row. So the part of a row that depends on the activity tables moves to Rust, and only that part.
 
-- [ ] `SnapshotFeed.swift` connects to the socket. The state, detail, reason, tool line and subagents of a terminal come from the core. The rest of a workstream's row (tasks, reviews, links, pull requests, Manager) still comes from `watch.py`, now a child of the core, until steps 4 and 5 move it; the core merges them and sends one feed.
-- [ ] Shared cases for the part that moves are generated from Python's answers, as `cases.jsonl` is, and fail when either side changes alone.
-- [ ] Links and pipelines run after the hook has been answered. Until then they run inside the `PostToolUse` hook, which takes as long as before the core. Its test: the work still happens when the process dies right after answering.
-- [ ] The app shows the last snapshot while it connects again, and an error only after 10 s.
-- [ ] Measured in an isolated app with real-sized data: hook p95 under 20 ms, state to sidebar p95 under 200 ms, core idle under 0.5 % of one CPU core, at a stated load.
+Built is `meridian feed`, a child of the app, and not yet a feed of the core over its socket. It runs `watch.py` as its own child and passes its lines on. It looks every 50 ms whether the database has changed (`PRAGMA data_version`), and then puts the state, detail, reason, tool line and subagents from the tables into the rows and sends those that changed. This way the sidebar needs neither a running core nor the core as the owner: it stays as fast when the tables are given back to Python, when the core is dead, and while it starts. Without the program the app runs `watch.py` itself, as before.
+
+What that costs: the app does not connect to `core.sock` yet, and a second process reads the database. The rules are a crate of their own, `meridian-feed`. In part L or M `meridian serve` uses it, and in the app only the source of the lines changes.
+
+- [x] `SnapshotFeed.swift` runs `meridian feed`. The state, detail, reason, tool line and subagents of a terminal come from the tables. The rest of a workstream's row (tasks, reviews, links, pull requests, Manager) still comes from `watch.py` until steps 4 and 5 move it. Each of its rows gets the tables' part anew, so a late one brings back no older state.
+- [x] Shared cases for the part that moves are generated from Python's answers, as `cases.jsonl` is (`feed_cases.py`), and fail when either side changes alone (`feed_mutations.py`).
+- [ ] Links and pipelines run after the hook has been answered. Until then they run inside the `PostToolUse` hook, which takes as long as before the core. Its test: the work still happens when the process dies right after answering. Left for parts I and J.
+- [x] The app shows the last snapshot while the feed comes back, and an error only after 10 s.
+- [x] Measured in an isolated app with real-sized data (`feed_app.py`): state to sidebar p95 under 200 ms, core idle under 0.5 % of one CPU core, hook p95 under 20 ms for the events that the core settles alone.
+  Seen so far only in that copy, with made-up hook events. The installed app, real agents and the notifications are not tried yet: see the steps below.
+- [ ] Hook p95 under 20 ms for `PreToolUse` and `PostToolUse`. Not met: Python judges them until parts I and J.
 
 ## Before the installation
 
