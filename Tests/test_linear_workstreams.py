@@ -1,12 +1,15 @@
-"""Exercise the desktop bridge with a private database and an in-memory Linear API."""
+"""Exercise the desktop bridge with a private database and a fake Linear on a local port."""
 import contextlib
 import copy
 import json
 import sqlite3
 import sys
+import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 import core_binary
@@ -21,10 +24,10 @@ def setUpModule():
 
 class Workspace:
     __file__ = "/test app/streams.py"
-    ROOT = Path("/test home without a Beads store")
 
-    def __init__(self):
-        self.db = sqlite3.connect(":memory:")
+    def __init__(self, root):
+        self.ROOT = root  # Without a Beads store.
+        self.db = sqlite3.connect(root / "activity.sqlite")
         linear.initialize(self.db)
         manager_store.initialize(self.db)
         workstream_links.initialize(self.db)
@@ -62,7 +65,9 @@ class Workspace:
 
 class LinearFlowTests(unittest.TestCase):
     def setUp(self):
-        self.workspace = Workspace()
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.workspace = Workspace(Path(home.name))
         self.db = self.workspace.db
         self.addCleanup(self.db.close)
         self.raw = dict(id="issue-uuid", identifier="ENG-7", url="https://linear.app/team/issue/ENG-7/retry",
@@ -71,13 +76,44 @@ class LinearFlowTests(unittest.TestCase):
                             dict(body="Keep the retry button", user={"name": "Kim"})]})
         self.comments = {}
         self.attachments = {}
-        self.api = Mock(side_effect=self.graphql)
+        self.api = Mock(side_effect=self.graphql, key="made-up key")
+        self.lost = False  # Whether the answers to what `meridian` posts are lost.
+        self.serve()
+
+    def serve(self):
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert self.headers["Authorization"] == "made-up key"
+                try:
+                    answer = dict(data=test.graphql(asked["query"], **asked["variables"]))
+                except ValueError as error:
+                    answer = dict(errors=[dict(message=str(error))])
+                body = json.dumps(answer).encode()
+                self.send_response(502 if test.lost and "mutation" in asked["query"] else 200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        endpoint = patch.object(linear, "ENDPOINT", f"http://127.0.0.1:{server.server_port}/graphql")
+        endpoint.start()
+        self.addCleanup(endpoint.stop)
 
     def graphql(self, query, **params):
         if query == linear.ISSUE_QUERY:
             return {"issue": copy.deepcopy(self.raw)}
         if query == linear.COMMENT:
             return {"comment": self.comments[params["id"]]}
+        if "comments(first: 1" in query:
+            return {"comments": {"nodes": [self.comments[params["id"]]] if params["id"] in self.comments else []}}
         item = params["input"]
         if "commentCreate" in query:
             comment = item["id"]
@@ -163,12 +199,7 @@ class LinearFlowTests(unittest.TestCase):
 
     def test_post_retry_recovers_lost_response_and_reads_only_its_thread(self):
         key, ask = self.question()
-        def lost_response(query, **params):
-            result = self.graphql(query, **params)
-            if "commentCreate" in query:
-                raise ValueError("Timed out")
-            return result
-        self.api.side_effect = lost_response
+        self.lost = True
         self.command("ask", key, ask)
         self.command("ask", key, ask)
         self.assertEqual(len(self.comments), 1)
@@ -187,6 +218,17 @@ class LinearFlowTests(unittest.TestCase):
         self.workspace.manager.tell.assert_called_once()
         self.assertNotIn("Keep it", self.workspace.manager.tell.call_args.args[-1])
         self.assertFalse(self.command("context", key)["questions"][0]["pending"])
+
+    def test_a_question_posted_after_its_process_was_killed_is_followed(self):
+        key, ask = self.question()
+        self.command("ask", key, ask)
+        self.db.execute("UPDATE linear_questions SET url=NULL")  # The kill came before this was noted.
+        self.assertEqual(self.command("context", key)["questions"], [])
+        linear.posted(self.db)
+        self.assertEqual(self.command("context", key)["questions"][0]["url"], next(iter(self.comments.values()))["url"])
+        self.db.execute("UPDATE linear_questions SET url=NULL")
+        self.command("ask", key, ask)  # Or the owner asks again.
+        self.assertEqual(len(self.comments), 1)
 
     def test_stop_question_wakes_its_idle_terminal_when_the_thread_is_answered(self):
         key, ask = self.question()

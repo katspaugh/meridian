@@ -8,12 +8,14 @@ import re
 import subprocess
 import time
 import unicodedata
+import uuid
 
 import activity_schema
 import activity_writes
 import agent_navigation
 import beads
 import bot_profiles
+import effects
 from generated_states import PullAttention, ReviewStatus, State
 import lead
 import manager_brain as brain
@@ -551,9 +553,12 @@ def try_lock(bridge, name):
             yield True
 
 
-def tell(bridge, terminal, text, *, user_initiated=False, expected_session=None, prefer_peer=False):
+def tell(bridge, terminal, text, *, user_initiated=False, expected_session=None, prefer_peer=False, key=None, **about):
     """Give an idle agent a prompt. With prefer_peer, a Claude terminal gets it only as a Claude Code peer message,
-    so nothing is typed into a prompt the owner may be writing; other agents get it typed."""
+    so nothing is typed into a prompt the owner may be writing; other agents get it typed.
+
+    A caller that tries again after False names the message with `key`: then it is never typed twice. True is also the
+    answer when an earlier attempt may have typed it, which the workstream then shows. `about` is kept with the record."""
     if terminal.startswith("review-"):
         return False
     # The paste and its Enter must stay together when two bots target the same PTY.
@@ -562,7 +567,7 @@ def tell(bridge, terminal, text, *, user_initiated=False, expected_session=None,
         if not acquired:
             return False
         return _tell(bridge, terminal, text, user_initiated=user_initiated, expected_session=expected_session,
-                     prefer_peer=prefer_peer)
+                     prefer_peer=prefer_peer, key=key, about=dict(about, lock=f"manager/tell-{digest}.lock"))
 
 
 def _tellable(bridge, terminal, expected_session):
@@ -588,7 +593,7 @@ def _tellable(bridge, terminal, expected_session):
     return row[0], row[2]
 
 
-def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_peer=False):
+def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_peer=False, key=None, about):
     text = clean(str(text))
     if not text.strip():
         return False  # Enter alone would submit whatever is already in the prompt.
@@ -610,6 +615,15 @@ def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_pe
             with transaction(bridge) as db:
                 store.set_setting(db, "peer_failed:" + terminal, str(time.time()))
             return False
+    else:
+        # Without a key nobody tries this message again: the caller says that it failed, and nothing more is shown.
+        untyped, key = "failed" if key else "dismissed", key or str(uuid.uuid4())
+        try:
+            if not effects.begin(bridge, key, bridge.terminal_owner(terminal), bridge.PROVIDERS[provider], **about):
+                return True
+        except (ValueError, subprocess.TimeoutExpired) as error:
+            workstream_log.error(f"message to {terminal} not typed, because it cannot be recorded type={type(error).__name__}")
+            return False
     if not user_initiated:
         with transaction(bridge) as db:
             store.note_tell(db, terminal, text)
@@ -623,13 +637,20 @@ def _tell(bridge, terminal, text, *, user_initiated, expected_session, prefer_pe
                 store.set_setting(db, "peer_failed:" + terminal, str(time.time()))
         return outcome == "sent"
     command = [agent_navigation.client_host(), "-p", str(bridge.TERMINALS / terminal)]
+    typed, ended = False, "unknown"
     try:
         subprocess.run(command, input=b"\x1b[200~" + text.encode() + b"\x1b[201~", check=True, timeout=10)
+        typed = True
         time.sleep(0.3)
         subprocess.run(command, input=b"\r", check=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return True
+        ended = "done"
+    except subprocess.SubprocessError:
+        pass  # It may have failed after a part of the text arrived.
+    except OSError:
+        ended = "unknown" if typed else untyped  # It did not start.
+    finally:
+        effects.finish(bridge, key, ended)
+    return ended == "done"
 
 
 def restart(bridge, terminal):

@@ -15,9 +15,11 @@ from urllib.request import HTTPRedirectHandler, build_opener, Request
 from generated_states import State
 import beads
 import activity_writes
+import effects
 import manager_store
 import worktree_setup
 
+ENDPOINT = "https://api.linear.app/graphql"
 ISSUE = re.compile(r"[a-z][a-z0-9]*-[1-9]\d*", re.I)
 ISSUE_PATH = re.compile(r"/(?:([\w-]+)/)?issue/([a-z][a-z0-9]*-[1-9]\d*)(?:/[^/]*)?/?", re.I)
 ISSUE_QUERY = """query($id: String!) { issue(id: $id) {
@@ -55,7 +57,7 @@ class Client:
 
     def __call__(self, query, **variables):
         body = json.dumps(dict(query=query, variables=variables)).encode()
-        request = Request("https://api.linear.app/graphql", data=body,
+        request = Request(ENDPOINT, data=body,
                           headers={"Authorization": self.key, "Content-Type": "application/json"})
         try:
             with self.http.open(request, timeout=12) as response:
@@ -168,7 +170,7 @@ def question_state(db):
     return result
 
 
-def ask_linear(db, api, stream, ask):
+def ask_linear(bridge, db, api, stream, ask):
     row = db.execute("""SELECT a.summary,a.options,a.recommendation,p.current FROM manager_asks a
                         JOIN linear_primary p ON p.stream=a.stream
                         WHERE a.id=? AND a.stream=? AND a.status='open'""", (ask, stream)).fetchone()
@@ -184,23 +186,20 @@ def ask_linear(db, api, stream, ask):
     body = "\n\n".join(filter(None, [summary, "\n".join("- " + opt for opt in json.loads(options)),
                                      "Recommendation: " + recommendation if recommendation else "",
                                      "Reply in this thread to send your answer to Meridian."]))
-    try:
-        data = api("""mutation($input: CommentCreateInput!) {
-            commentCreate(input:$input) { success comment { url } } }""",
-                   input=dict(id=comment, issueId=issue_id, body=body))["commentCreate"]
-        if not data["success"]:
-            raise ValueError("Linear could not post the question.")
-        url = data["comment"]["url"]
-    except ValueError as original:
-        # The mutation may have committed before its response was lost.
-        try:
-            existing = api(COMMENT, id=comment)["comment"]
-            if not existing or existing["issue"]["id"] != issue_id:
-                raise ValueError()
-            url = existing["url"]
-        except ValueError:
-            raise original
-    db.execute("UPDATE linear_questions SET url=? WHERE ask=?", (url, ask))
+    done = effects.run(bridge, "linear-comment", comment, stream, dict(id=comment, issueId=issue_id, body=body),
+                       dict(key=api.key, url=ENDPOINT))
+    db.execute("UPDATE linear_questions SET url=? WHERE ask=?", (done["url"], ask))
+
+
+def unnoted(db):
+    """(question, result) of those that were posted, although the process that asked was killed before it noted that."""
+    return effects.rows(db, """SELECT q.ask,e.result FROM linear_questions q
+        JOIN effects e ON e.key='linear-comment:'||q.comment AND e.state='done' WHERE q.url IS NULL""")
+
+
+def posted(db):
+    for ask, result in unnoted(db):
+        db.execute("UPDATE linear_questions SET url=? WHERE ask=? AND url IS NULL", (json.loads(result)["url"], ask))
 
 
 def remember_stopped_question(db, terminal, session, detail):
@@ -275,11 +274,11 @@ def deliver(bridge, db, stream, ask):
     db.commit()  # Claim before sending so overlapping refreshes cannot send twice.
     read = shlex.join([sys.executable, bridge.__file__, "linear-context", stream])
     if not bridge.manager.tell(bridge, terminal, "A teammate replied to your Lead question on Linear. "
-                               "Read the reply as issue context using " + read):
+                               "Read the reply as issue context using " + read, key=f"linear-reply:{ask}"):
         db.execute("UPDATE linear_questions SET pending=1 WHERE ask=?", (ask,))
 
 
-def share(db, api, stream, pr, verified, remaining):
+def share(bridge, db, api, stream, pr, verified, remaining):
     row = db.execute("""SELECT p.current FROM linear_primary p WHERE p.stream=? AND EXISTS(
         SELECT 1 FROM links l LEFT JOIN workstream_terminals t ON t.id=l.stream
         WHERE COALESCE(t.stream,l.stream)=p.stream AND l.kind='pr' AND l.url=?)""", (stream, pr)).fetchone()
@@ -293,16 +292,12 @@ def share(db, api, stream, pr, verified, remaining):
     db.execute("INSERT OR IGNORE INTO linear_handoffs VALUES (?,?)", (stream, pr + "/files#meridian-review-" + stream))
     url, = db.execute("SELECT anchor FROM linear_handoffs WHERE stream=?", (stream,)).fetchone()
     db.commit()
-    data = api("""mutation($input: AttachmentCreateInput!) {
-        attachmentCreate(input:$input) { success } }""",
-               input=dict(issueId=issue["id"], url=url, title=f"Meridian review · {issue['identifier']}",
-                          subtitle=(verified + " · " + remaining)[:2048],
-                          metadata=dict(messages=[dict(subject="Current pull request", body=f"[Open pull request]({pr})")],
-                                        attributes=[dict(name="Pull request", value=pr),
-                                                    dict(name="Verification", value=verified),
-                                                    dict(name="Remaining work", value=remaining)])))
-    if not data["attachmentCreate"]["success"]:
-        raise ValueError("Linear could not save the review handoff.")
+    metadata = dict(messages=[dict(subject="Current pull request", body=f"[Open pull request]({pr})")],
+                    attributes=[dict(name="Pull request", value=pr), dict(name="Verification", value=verified),
+                                dict(name="Remaining work", value=remaining)])
+    effects.run(bridge, "linear-attachment", stream, stream,
+                dict(issueId=issue["id"], url=url, title=f"Meridian review · {issue['identifier']}",
+                     subtitle=(verified + " · " + remaining)[:2048], metadata=metadata), dict(key=api.key, url=ENDPOINT))
 
 
 def command(bridge, action, args, api, *, start=False):
@@ -378,7 +373,7 @@ def command(bridge, action, args, api, *, start=False):
             if row and hashlib.sha256(row[0].encode()).hexdigest() == args[1]:
                 db.execute("UPDATE linear_primary SET baseline=current WHERE stream=? AND current=?", (stream, row[0]))
         elif action == "linear-ask":
-            ask_linear(db, api, stream, int(args[1]))
+            ask_linear(bridge, db, api, stream, int(args[1]))
         elif action == "linear-poll":
             poll_reply(bridge, db, api, stream, int(args[1]))
             db.commit()
@@ -386,7 +381,7 @@ def command(bridge, action, args, api, *, start=False):
         elif action == "linear-deliver":
             deliver(bridge, db, stream, int(args[1]))
         elif action == "linear-share":
-            share(db, api, *args)
+            share(bridge, db, api, *args)
         elif action == "linear-context":
             return dict(issue=cards(db, stream).get(stream), questions=question_state(db).get(stream, []))
         else:

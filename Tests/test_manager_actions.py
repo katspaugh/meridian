@@ -94,6 +94,10 @@ class Fixture(unittest.TestCase):
         self.addCleanup(head.stop)
         for p in patches:
             self.addCleanup(p.stop)
+        # What is recorded around the typing is tested in test_effects.py, with the real program.
+        effects = patch.object(manager, "effects")
+        self.effects = effects.start()
+        self.addCleanup(effects.stop)
 
     def stream(self, id="w1", state="Working", terminals=(), tasks=None, title="Checkout flow", folder=None):
         tasks = [dict(id=id + ".1", title="Wire payments", status="open", blockedReason=None, unblockAction=None)] \
@@ -289,8 +293,12 @@ class TellTests(Fixture):
         for error in (subprocess.CalledProcessError(1, "dtach"), FileNotFoundError("dtach")):
             self.run.side_effect = error
             self.assertFalse(manager.tell(self.bridge, "t1", "Go on."))
+        self.assertFalse(manager.tell(self.bridge, "t1", "Go on.", key="message:1"))
         self.run.side_effect = [None, subprocess.CalledProcessError(1, "dtach")]
         self.assertFalse(manager.tell(self.bridge, "t1", "Go on."))
+        # A program that failed may have typed a part. One that did not start typed nothing, which only a message that is
+        # tried again keeps. The last one typed the text without its Enter.
+        self.assertEqual([c.args[2] for c in self.effects.finish.call_args_list], ["unknown", "dismissed", "failed", "unknown"])
 
     def test_a_hung_dtach_times_out_as_a_refused_tell(self):
         self.run.side_effect = subprocess.TimeoutExpired("dtach", 10)
@@ -298,6 +306,16 @@ class TellTests(Fixture):
         self.run.side_effect = None
         self.assertTrue(manager.tell(self.bridge, "t1", "Go on."))
         self.assertEqual([c.kwargs["timeout"] for c in self.run.call_args_list[1:]], [10, 10])
+        self.assertEqual([c.args[2] for c in self.effects.finish.call_args_list], ["unknown", "done"])
+
+    def test_a_message_that_may_have_been_typed_is_not_typed_again(self):
+        self.effects.begin.return_value = False
+        self.assertTrue(manager.tell(self.bridge, "t1", "Go on.", key="message:1"))  # So its queue goes on.
+        self.effects.begin.side_effect = ValueError("The database is locked.")
+        self.assertFalse(manager.tell(self.bridge, "t1", "Go on.", key="message:1"))
+        self.run.assert_not_called()
+        with self.db() as db:
+            self.assertIsNone(db.execute("SELECT tell_text FROM manager_terminals WHERE terminal='t1'").fetchone())
 
 
 class RestartTests(Fixture):

@@ -18,6 +18,7 @@ with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
 import core_binary
+import effects
 import substreams
 import manager_store
 
@@ -311,9 +312,12 @@ class EventCase(SubstreamTestCase):
             # Pull requests are polled only where a test asks for it, through a fake gh.
             manager_store.set_setting(db, "substream_poll_time", str(time.time() + 3600))
 
-    def tell(self, bridge, terminal, text, user_initiated=False, expected_session=None):
+    def tell(self, bridge, terminal, text, user_initiated=False, expected_session=None, **about):
         if not self.idle:
             return False
+        if about:
+            effects.begin(bridge, stream=terminal, agent="Claude", lock="lock", **about)
+            effects.finish(bridge, about["key"], "done")
         self.told.append((terminal, text))
         self.initiated.append(user_initiated)
         return True
@@ -520,8 +524,11 @@ def find(number):
 code = 0
 if args[:2] == ["pr", "list"]:
     wanted = value("--state", "open").upper()
-    rows = [p for p in reversed(pulls) if p["headRefName"] == value("--head") and wanted in ("ALL", p["state"])]
+    rows = [p for p in reversed(pulls) if p["headRefName"] == value("--head") and wanted in ("ALL", p["state"])
+            and p["baseRefName"] == value("--base", p["baseRefName"])]
     print(json.dumps(rows[:1]))
+elif args[:2] == ["pr", "view"]:
+    print(json.dumps({key: find(args[2])[key] for key in value("--json").split(",")}))
 elif args[:2] == ["pr", "create"]:
     if any(p["headRefName"] == value("--head") and p["state"] == "OPEN" for p in pulls):
         print("a pull request already exists", file=sys.stderr); code = 1
@@ -935,6 +942,14 @@ class PullTests(PullCase):
             self.assertEqual(self.guard(self.child, "git push origin main"), "deny")
             self.assertIsNone(self.guard(self.child, "git push origin " + self.child_meta["worktreeBranch"]))
             self.assertIsNone(self.guard(self.epic, "gh pr view 12"))
+
+    def test_guard_denies_the_program_that_merges_for_meridian(self):
+        with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+            for key in (self.epic, self.child):
+                self.assertEqual(self.guard(key, "echo '{}' | /Applications/Meridian.app/Contents/Helpers/meridian call effects run"), "deny")
+                self.assertEqual(self.guard(key, "Meridian < in.json call effects run"), "deny")
+                self.assertIsNone(self.guard(key, "meridian shadow-status"))
+                self.assertIsNone(self.guard(key, "grep -rn call effects"))
 
     def test_guard_allows_epic_merge_only_after_owner_click(self):
         url = "https://github.com/o/r/pull/40"
