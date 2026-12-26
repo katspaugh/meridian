@@ -48,6 +48,9 @@ HERE = Path(__file__).resolve().parent
 REAL = Path.home() / "Library/Application Support/Meridian"
 EVENTS = ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PermissionDenied", "PreToolUse", "Notification", "PostToolUse",
           "PostToolUseFailure", "Stop", "StopFailure", "SubagentStart", "SubagentStop")
+# Claude has hooks for more events than Meridian asks for. They show what it could have told Meridian.
+OTHERS = ("Interrupt", "PostToolBatch", "UserPromptExpansion", "Elicitation", "ElicitationResult", "TaskCreated", "TaskCompleted",
+          "TeammateIdle", "CwdChanged", "PreCompact", "PostCompact", "SessionEnd")
 STEPS = 24
 ALLOWED = "Run exactly this shell command once, with the Bash tool: touch allowed.txt   Then answer with exactly: First done."
 DENIED = "Run exactly this shell command once, with the Bash tool: touch denied.txt   Then answer with exactly: Second done."
@@ -178,7 +181,7 @@ def main(build):
         (user / ".claude/settings.json").write_text(json.dumps(dict(
             permissions=dict(defaultMode="default", allow=["Bash(./step.sh:*)"]),  # New sessions are in auto mode, which seldom asks.
             hooks={name: [dict({"matcher": "permission_prompt|elicitation_dialog"} if name == "Notification" else {},
-                               hooks=[dict(type="command", command=keep)])] for name in EVENTS})))
+                               hooks=[dict(type="command", command=keep)])] for name in EVENTS + OTHERS})))
         (work / "step.sh").write_text("#!/bin/sh\necho \"$1\" >> steps.txt\nsleep 1\necho \"step $1 is done\"\n")
         (work / "step.sh").chmod(0o755)
         setup = temp / "bin/claude"  # The app's setup check asks it. It is not in the terminal's PATH.
@@ -277,13 +280,15 @@ def main(build):
         said(len(mine) == 1 and f"{program} hook {key}" in mine[0], f"Claude's settings call {program} hook {key} …")
         time.sleep(2)
 
-        def turn(since):
-            """The events that Claude has sent since then."""
+        def turn(since, names=EVENTS):
+            """The events that Claude has sent since then, of those that Meridian asks for or of others."""
             found = []
             for path in sorted((temp / "sent").iterdir(), key=lambda path: path.stat().st_mtime_ns):
                 if path.stat().st_mtime >= since:
                     with contextlib.suppress(ValueError):
-                        found.append((path.stat().st_mtime, json.loads(path.read_text())))
+                        event = json.loads(path.read_text())
+                        if event["hook_event_name"] in names:
+                            found.append((path.stat().st_mtime, event))
             return found
 
         def lines():
@@ -333,7 +338,10 @@ def main(build):
                 left = [short(line, 110) for line in terminal.text(mark).splitlines() if re.search(r"interrupt|reject|instead", line, re.I)]
                 print("\n".join("    | " + line for line in dict.fromkeys(left)))
                 names = [event["hook_event_name"] for _, event in turn(began)]
-                print(f"  Claude's events of this turn: {', '.join(names)}")
+                print(f"  Claude's events of this turn that Meridian asks for: {', '.join(names)}")
+                others = [f"{clock(at)} {event['hook_event_name']}" + (f" (reason: {event['reason']})" if "reason" in event else "")
+                          for at, event in turn(began, OTHERS)]
+                print(f"  Its events that Meridian does not ask for: {', '.join(others) or 'none'}")
                 print(f"\nTHE NEXT EVENT: {AFTER}")
                 terminal.ask(AFTER)
                 said(wait(lambda: rows.now[1] == "Review" and "Third" in rows.now[2], 60), "the next turn ends")
@@ -405,12 +413,14 @@ def main(build):
             event, name = line["event"], line["event"]["hook_event_name"]
             if name == "PreToolUse":
                 whole["tool", (event.get("tool_input") or {}).get("description") or "Running a command"] += 1
-            elif line["before"]["activity"] == line["after"]["activity"] and any(abs(at - line["time"]) < 0.0005 for at in ids):
+                continue
+            says = {"SessionStart": "Claude is ready for a prompt.", "UserPromptSubmit": "Claude is working on your request.",
+                    "PermissionRequest": f"Permission requested for {event.get('tool_name')}.", "Notification": event.get("message"),
+                    "PostToolUse": "Claude is continuing.", "Stop": event.get("last_assistant_message")}.get(name)
+            if says in (line["before"]["activity"] or ()) and any(abs(at - line["time"]) < 0.0005 for at in ids):
                 same += 1  # The core does not write a row that says so already. Python does.
             else:
-                whole["state", {"SessionStart": "Claude is ready for a prompt.", "UserPromptSubmit": "Claude is working on your request.",
-                                "PermissionRequest": f"Permission requested for {event.get('tool_name')}.", "Notification": event.get("message"),
-                                "PostToolUse": "Claude is continuing.", "Stop": event.get("last_assistant_message")}.get(name)] += 1
+                whole["state", says] += 1
         made = written
         said(made == whole, f"{sum(whole.values())} writes expected, one for each event but {same} of the core's whose row said the same already: "
              f"{sum((whole - made).values())} missing, {sum((made - whole).values())} too many")
