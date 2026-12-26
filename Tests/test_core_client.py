@@ -54,6 +54,19 @@ class CoreClientTests(unittest.TestCase):
                 self.assertEqual(core_client.program(), expected)
 
 
+class BeforeTheCoreTests(unittest.TestCase):
+    def test_a_state_is_written_without_the_cores_tables(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(streams, "ROOT", Path(folder)), \
+                patch.dict(os.environ, MERIDIAN_HOME=folder), contextlib.closing(streams.database()) as db:
+            schema = "SELECT name,sql FROM sqlite_master ORDER BY name"
+            before = db.execute(schema).fetchall()
+            self.assertNotIn("core_turns", [name for name, _ in before])
+            activity_writes.open_terminal(db, "t", "Ready.", "s", bridge=streams)
+            activity_writes.claude_state(db, "t", "s", dict(hook_event_name="PostToolUse"), "Working", "Busy.", False)
+            self.assertEqual(db.execute("SELECT state,detail FROM activity").fetchall(), [("Working", "Busy.")])
+            self.assertEqual((db.execute(schema).fetchall(), db.execute("PRAGMA user_version").fetchone()), (before, (3,)))
+
+
 class CommandTests(unittest.TestCase):
     """The commands of activity_writes.py while the core owns the tables: with a core that runs, with none, and with one
     that cannot even stand in."""
@@ -182,6 +195,134 @@ class CommandTests(unittest.TestCase):
     def to_python(self):
         with self.db:
             self.db.execute("UPDATE activity_owner SET owner='python'")
+
+    def left_by_a_killed_core(self, now=("Working", "Claude is continuing.")):
+        """An agent's event came just before the core gave the tables back, and that core was killed before it looked into
+        the spool again. The terminal shows `now`."""
+        self.stop()
+        with self.db:
+            self.db.execute("UPDATE activity SET state=?,detail=? WHERE id='t'", now)
+        made = time.time()
+        self.start("python")
+        event = dict(hook_event_name="StopFailure", error_details="It waited.")
+        line = dict(version=2, time=made, seconds=0.1, provider="claude", terminal="t", session="s", event=event)
+        (self.root / "spool").mkdir(mode=0o700, exist_ok=True)
+        (self.root / "spool/1-2.json").write_text(json.dumps(dict(id="1-2", hook=line)))
+
+    def start(self, owner):
+        """The next core, which gives the tables back when Python shall own them, or takes them."""
+        (self.root / "activity-owner").write_text(owner + "\n")
+        if owner == "core":
+            return self.serve()
+        done = subprocess.run([core_client.program(), "serve"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.assertIn("Python writes the activity tables", done.stderr)
+        self.assertFalse(activity_writes.core_owns(self.db))
+
+    def shown_after(self, owner):
+        """What the terminal shows once the next core has the event."""
+        self.start(owner)
+        end = time.monotonic() + 20
+        while list((self.root / "spool").iterdir()):
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.01)
+        self.assertEqual(self.ids(), 1)
+        self.stop()
+        self.db.execute("DELETE FROM core_applied")
+        self.db.execute("DELETE FROM core_turns")
+        self.db.commit()
+        return self.db.execute("SELECT state,detail FROM activity WHERE id='t'").fetchone()
+
+    def hook(self, name, **fields):
+        event = dict(hook_event_name=name, session_id="s", **fields)
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), contextlib.redirect_stdout(io.StringIO()):
+            streams.hook("t", "s")
+
+    def test_an_event_that_waited_replaces_no_newer_state_of_pythons(self):
+        asks = dict(message="May I?", notification_type="permission_prompt")
+        for owner in ("python", "core"):
+            with self.subTest(owner=owner):
+                self.left_by_a_killed_core()
+                self.hook("Notification", **asks)
+                self.assertEqual(self.shown_after(owner), ("Needs you", "May I?"))
+            with self.subTest(owner=owner, same="words"):
+                self.left_by_a_killed_core()
+                self.hook("PostToolUse", tool_name="Read", tool_input={}, tool_response="")
+                self.assertEqual(self.shown_after(owner), ("Working", "Claude is continuing."))
+
+    def test_an_event_that_waited_counts_when_python_wrote_no_state_meanwhile(self):
+        def nothing():
+            pass
+        for what in (nothing, lambda: self.hook("PreToolUse", tool_name="Read", tool_input={"file_path": "a"}),
+                     lambda: self.hook("SubagentStart", agent_id="a", agent_type="Explore"),
+                     lambda: self.hook("PostToolUse", agent_id="a", tool_name="Read", tool_input={}, tool_response="")):
+            for owner in ("python", "core"):
+                with self.subTest(owner=owner, line=what.__code__.co_firstlineno):
+                    self.left_by_a_killed_core()
+                    what()
+                    self.assertEqual(self.shown_after(owner), ("Needs you", "It waited."))
+
+    def test_python_notes_the_time_of_a_state_it_writes_as_the_core_does(self):
+        self.stop()
+        self.start("python")
+        db, writes = self.db, activity_writes
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS manager_settings (key TEXT PRIMARY KEY, value TEXT)")
+            for key, provider in (("o", "opencode"), ("a", "agy")):
+                db.execute("INSERT INTO workstream_terminals VALUES (?,?,?,'Title')", (key, key, provider))
+                db.execute("INSERT INTO activity VALUES (?,'s','Working','Busy.',NULL)", (key,))
+            db.execute("INSERT INTO manager_settings VALUES ('opencode_launch:o','launch')")
+            db.execute("INSERT INTO agy_terminals (id,launch,pid,turns) VALUES ('a','launch',1,0)")
+            db.execute("UPDATE activity SET state='Working',detail='Busy.' WHERE id='t'")
+            db.execute("DELETE FROM core_turns")
+
+        def claude(name, session="s", state="Working", **fields):
+            return lambda: writes.claude_state(db, "t", session, dict(hook_event_name=name, **fields), state, "Busy.", False)
+
+        def agy(name, **fields):
+            event = dict(conversationId="s", hookEventName=name, **fields)
+            return lambda: writes.agy_event(db, "a", "launch", 1, event, "a tool", None, True)
+        for noted, key, what in (
+                (True, "t", claude("PostToolUse")),  # The same words as before.
+                (False, "t", claude("PostToolUse", session="another")),
+                (False, "t", claude("SessionStart", source="compact", state="Ready")),
+                (False, "t", lambda: writes.claude_tool(db, "t", "s", dict(hook_event_name="PreToolUse"), "Reading a")),
+                (False, "t", lambda: writes.subagent(db, "t", "s", dict(hook_event_name="SubagentStart", agent_id="a"))),
+                (False, "t", lambda: writes.agent_session(db, "t", "s", "transcript")),
+                (False, "t", lambda: writes.close_terminal(db, "t")),
+                (True, "t", lambda: writes.reviewing(db, "t", "s", "Meridian is looking.", bridge=streams)),
+                (True, "o", lambda: writes.opencode_state(db, "o", "s", "launch", "Working", "Busy.", False)),
+                (True, "a", agy("PostToolUse")),
+                (False, "a", agy("PreInvocation", invocationNum=1)),
+                (True, "a", agy("PreInvocation", invocationNum=0)),
+                (True, "o", lambda: writes.open_terminal(db, "o", "Ready.", "s", bridge=streams))):
+            with self.subTest(line=what.__code__.co_firstlineno, key=key, noted=noted):
+                before = time.time()
+                what()
+                rows = db.execute("SELECT * FROM core_turns").fetchall()
+                self.assertEqual([row[:2] for row in rows], [(key, 0)] if noted else [])
+                for _, _, shown in rows:
+                    self.assertAlmostEqual(shown, before, delta=5)
+                    self.assertGreaterEqual(shown, before - 0.001)  # SQLite's clock has milliseconds.
+                with db:
+                    db.execute("DELETE FROM core_turns")
+
+    def test_the_note_is_there_only_with_the_state_and_keeps_when_the_turn_began(self):
+        self.stop()
+        self.start("python")
+        with self.db:
+            self.db.execute("DELETE FROM core_turns")
+            self.db.execute("INSERT INTO core_turns VALUES ('t',5,6)")
+        event = dict(hook_event_name="StopFailure")
+
+        def rows():
+            with contextlib.closing(sqlite3.connect(self.root / "activity.sqlite")) as other:
+                return (other.execute("SELECT detail FROM activity WHERE id='t'").fetchone()[0],
+                        *other.execute("SELECT began,shown>6 FROM core_turns").fetchone())
+        with patch.object(activity_writes, "record_error", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            activity_writes.claude_state(self.db, "t", "s", event, "Needs you", "Failed.", False)
+        self.assertEqual(rows(), ("Ready.", 5, 0))
+        activity_writes.claude_state(self.db, "t", "s", event, "Needs you", "Failed.", False)
+        self.assertEqual(rows(), ("Failed.", 5, 1))
 
     def test_a_command_is_the_cores_when_the_owner_cannot_be_read_after_it_was_left(self):
         with self.third_look(self.unreadable):

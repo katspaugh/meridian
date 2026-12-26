@@ -10,8 +10,9 @@ taken them over. `writing` reads it in the transaction of each write. While the 
 and is sent to the core, which has the same commands (core/crates/core/src/command.rs) and gives the same answer.
 
 A command is a transaction of its own, because another process cannot share the caller's: what the caller has written on
-the connection is committed first, and a command never writes another table. Where a step also writes other tables, its
-caller says which of the two goes first, and why that is right when the process is killed in between.
+the connection is committed first, and a command never writes another table, but for the time of a terminal's state, which
+it notes for the core (`_note_states`). Where a step also writes other tables, its caller says which of the two goes
+first, and why that is right when the process is killed in between.
 
 When the core does not answer, nothing is written past it:
 - An agent's hook waits for one second in all, whatever number of commands it has (`handling`), and any other caller ten
@@ -69,9 +70,24 @@ def writing(db):
         db.execute("BEGIN IMMEDIATE")
         if core_owns(db):
             raise CoreOwns
+        _note_states(db)
         yield
         if _repeats(db):
             db.rollback()  # The caller needs only the command's answer.
+
+
+def _note_states(db):
+    """From now on each write of a terminal's state on this connection notes its time for the core, as `Turns::shown` does
+    there, also when the words stay the same. An event that a killed core has left in the spool then replaces no newer
+    state (`Turns::late`). When the turn began stays the core's to say. A trigger, because a command with a `bridge` has
+    committed before `writing` goes on; only this connection has it, so the database's schema stays as it is."""
+    if not db.execute("SELECT 1 FROM main.sqlite_master WHERE name='core_turns'").fetchone():
+        return  # No core has owned the tables yet.
+    for name, write in (("core_shown", "UPDATE OF state,detail"), ("core_opened", "INSERT")):
+        # No ON CONFLICT: that of the statement around it would hold here, too.
+        db.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {write} ON main.activity BEGIN
+            INSERT INTO core_turns SELECT NEW.id,0,0 WHERE NOT EXISTS (SELECT 1 FROM core_turns WHERE terminal=NEW.id);
+            UPDATE core_turns SET shown=max(shown,(julianday('now')-2440587.5)*86400) WHERE terminal=NEW.id; END""")
 
 
 def _repeats(db):

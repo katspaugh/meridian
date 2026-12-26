@@ -753,7 +753,8 @@ impl Turns<'_> {
 
     /// Whether a newer turn has begun since the event did. For one that waited, also whether a newer state was written
     /// since it was made, or the tables were Python's then, whose turns are not known here. What was made while an earlier
-    /// core owned them is not late because that one was killed before it had applied it (`switch_in`).
+    /// core owned them is not late because that one was killed before it had applied it (`switch_in`). Python has
+    /// noted here when it wrote a newer state since (`activity_writes._note_states`).
     pub fn late(&self, key: &str) -> Result<bool> {
         let Write { event, made, .. } = *self.0;
         let Some(began) = event.or(made) else {
