@@ -11,9 +11,11 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
+import core_binary
 import manager_store
 import workflow_data
 import workflow_scores as scores
@@ -21,6 +23,10 @@ import workflow_scores as scores
 NOW = 1_800_000_000.0
 DAY = 86400.0
 C, P, F = "Changes requested", "Passed", "Failed"
+
+
+def setUpModule():
+    core_binary.build()
 
 
 def iso(seconds):
@@ -164,6 +170,7 @@ class ScoreTests(unittest.TestCase):
         with self.bridge.database() as db:
             manager_store.set_setting(db, "github_login", "me")
             db.execute("INSERT INTO review_streams VALUES ('mx-review')")
+            db.commit()  # The merges are written by another process.
             workflow_data.record_merge(db, "mx-a", "https://github.com/o/r/pull/1", "me", NOW - DAY)
             workflow_data.record_merge(db, "mx-a", "https://github.com/o/r/pull/2", "me", NOW - 2 * DAY)
             workflow_data.record_merge(db, "mx-review", "https://github.com/o/r/pull/3", "me", NOW - DAY)

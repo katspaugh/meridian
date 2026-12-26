@@ -1,11 +1,39 @@
 //! Claude Code's hooks: `streams._hook`, `subagents.record` and `manager_store.tool_phrase`.
 
 use crate::{failed, filled, first, phrase, show, text};
-use meridian_proto::{Agent, Line, Reason, Rows, State};
+use meridian_proto::{Agent, Line, Reason, Rows, Skipped, State};
 use serde_json::Value;
 
 /// How Meridian's own lines began while it reviewed a request, in rows written without a reason.
 const REVIEWING: [&str; 2] = ["Meridian is ", "The manager is "];
+
+/// Whether the owner ended Claude's turn: `activity_writes.interrupted`. The line of an Interrupt after which Claude may
+/// go on says that it was skipped.
+pub fn interrupted(event: &Value) -> bool {
+    stopped(event)
+        || text(event, "hook_event_name") == Some("Interrupt")
+            && text(event, "reason") == Some("permission_denied")
+}
+
+/// Whether it was with Esc or Ctrl+C while the turn ran, and not in a permission prompt.
+pub fn stopped(event: &Value) -> bool {
+    text(event, "hook_event_name") == Some("Interrupt") && text(event, "reason") == Some("stop")
+}
+
+/// Whether Claude's turn goes on, by the terminal's rows: `activity_writes.in_turn`. The end of a turn takes the running
+/// tool away.
+pub fn in_turn(rows: &Rows) -> bool {
+    rows.activity.as_ref().is_some_and(|row| {
+        row.state == State::Working || row.state == State::NeedsYou && rows.tool.is_some()
+    })
+}
+
+/// Whether Claude has only compacted its context, by itself, in a turn that goes on. After /compact none does.
+pub fn compacted(rows: &Rows, event: &Value) -> bool {
+    text(event, "hook_event_name") == Some("SessionStart")
+        && text(event, "source") == Some("compact")
+        && in_turn(rows)
+}
 
 pub fn follow(rows: &mut Rows, line: &Line) {
     let event = &line.event;
@@ -18,7 +46,9 @@ pub fn follow(rows: &mut Rows, line: &Line) {
     let current = rows
         .activity
         .as_ref()
-        .is_some_and(|row| row.session.is_some() && row.session == line.session);
+        .is_some_and(|row| row.session.is_some() && row.session == line.session)
+        && line.skipped != Some(Skipped::Turn)
+        && !compacted(rows, event);
     if current {
         match name {
             "PreToolUse" => {
@@ -30,11 +60,16 @@ pub fn follow(rows: &mut Rows, line: &Line) {
             "Stop" | "StopFailure" | "SessionStart" | "UserPromptSubmit" if !subagent => {
                 rows.tool = None
             }
+            "Interrupt" if interrupted(event) && !subagent => rows.tool = None,
             _ => {}
         }
     }
     // PreToolUse comes for every tool; only questions and plans wait for the owner.
-    let waits = name != "PreToolUse" || matches!(tool, "AskUserQuestion" | "ExitPlanMode");
+    let waits = match name {
+        "PreToolUse" => matches!(tool, "AskUserQuestion" | "ExitPlanMode"),
+        "Interrupt" => interrupted(event),
+        _ => true,
+    };
     if subagent {
         // Its row is kept by the event's session, whatever conversation the terminal is in now.
         if waits && decision.output.is_none() {
@@ -106,6 +141,7 @@ fn says(event: &Value, name: &str, tool: &str) -> Option<(State, String)> {
             State::NeedsYou,
             filled(event, "error_details").unwrap_or("Claude stopped with an error."),
         ),
+        "Interrupt" => (State::Ready, "Turn interrupted."),
         _ => return None,
     };
     Some((state, detail.to_owned()))

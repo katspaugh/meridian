@@ -74,6 +74,7 @@ def worlds():
     yield world(State.NEEDS_YOU, "Overloaded.", reason=Reason.PERMISSION)
     yield world(State.READY, None, session=None)
     yield world(session="old")
+    yield world(manager_settings=[["claude_queued:" + KEY, "1"]])
     yield world(closed_terminals=[[KEY], ["other"]])
     yield world(workstream_terminals=[["third", "stream", "codex", "Codex"], ["fourth", "stream", "codex", "Codex 2"]])
     for state in (State.WORKING, State.NEEDS_YOU, State.FINISHED):
@@ -165,6 +166,14 @@ def claude_calls():
     yield "subagent", (KEY, SESSION, dict(hook_event_name="SubagentStop"))
     yield "subagent", (KEY, SESSION, dict(hook_event_name="SubagentStop", agent_id="a1", agent_type="Plan",
                                           agent_transcript_path="now-a1.jsonl", last_assistant_message=LONG))
+    start = dict(hook_event_name="SessionStart", source="compact")
+    yield "claude_tool", (KEY, SESSION, start, None)
+    yield "claude_state", (KEY, SESSION, start, State.READY, "Claude is ready for a prompt.", False)
+    for reason in ("permission_denied", "stop"):
+        event = dict(hook_event_name="Interrupt", reason=reason)
+        for one in (event, dict(event, agent_id="a1")):
+            yield "claude_tool", (KEY, SESSION, one, None)
+        yield "claude_state", (KEY, SESSION, event, State.READY, "Turn interrupted.", False)
     for kind in ("permission_prompt", "elicitation_dialog", "other"):
         event = dict(hook_event_name="Notification", notification_type=kind)
         yield "claude_state", (KEY, SESSION, event, State.NEEDS_YOU, "Claude needs you.", False)

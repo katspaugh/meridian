@@ -170,7 +170,8 @@ class WriterTests(unittest.TestCase):
                  if item.table in MOVING and item.module != "activity_writes"
                  and f"{item.module}.{item.function}" not in MIGRATION]
         self.assertEqual(found, [], "make it a command of activity_writes:\n" + "\n".join(found))
-        written = {item.table for item in self.code.statements if item.module == "activity_writes"}
+        written = {item.table for item in self.code.statements if item.module == "activity_writes"
+                   and (item.function, item.table) != ("claude_tool", "manager_settings")}  # The note that a prompt was queued.
         self.assertEqual(written - {"set"}, set(MOVING))  # And nothing else. "set" is from DO UPDATE SET.
 
     def test_every_command_is_a_transaction_of_its_own(self):

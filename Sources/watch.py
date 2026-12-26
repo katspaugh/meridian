@@ -12,10 +12,16 @@ fresh. It writes one JSON object per line to stdout:
     {"type": "alive"}                                                                    at least every ALIVE seconds
     {"type": "error", "source": "streams" | "manager", "message": "..."}                 and it keeps going
 
+`meridian feed` runs it for the app and puts what the activity tables say into the rows anew (core/crates/cli/src/feed.rs).
+Without that program the app runs it itself, and shows the rows as they are here.
+
 `order` holds the ID of every row, and `streams` only the rows that changed since the process's last snapshot, or all
 of them in the first one and after an error: all rows together can be more than ten megabytes.
 
 `built` is the time before the build read anything, so everything in the snapshot is at least that new.
+
+What the app writes to stdin, one line, asks for a build at the next look, and for a snapshot also when nothing changed:
+its `built` tells the app that what it did before is in the rows.
 
 The signals are taken before each build. A change that lands during a build shows on the next look, so it leads to
 exactly one more build however many changes came meanwhile.
@@ -55,6 +61,7 @@ class Watch:
         self.bridge, self.out = bridge, out
         self.clock, self.monotonic, self.sleep, self.exit = clock, monotonic, sleep, exit
         self.write_lock = threading.Lock()
+        self.asked = threading.Event()
         self.last_line = self.progress = monotonic()
         self.sent = self.seen = self.rebuilt = None
         self.signal_db = self.resuming = self.resumed = None
@@ -84,8 +91,8 @@ class Watch:
             sockets = None
         return beads.signature(self.bridge.ROOT / ".beads"), version, sockets
 
-    def build(self):
-        """Emit a snapshot if the rows or the Manager state changed since the last one."""
+    def build(self, asked=False):
+        """Emit a snapshot if the rows or the Manager state changed since the last one, or the app asked for one."""
         built = self.clock()
         try:
             # The blocked tasks' bookkeeping is written through signal_db, which does not see its own commits.
@@ -99,7 +106,7 @@ class Watch:
             self.error("manager", error)
             manager = None
         content = (rows, manager)
-        if content != self.sent:
+        if content != self.sent or asked:
             before = {row["id"]: row for row in self.sent[0]} if self.sent else {}
             self.sent = content
             self.emit(dict(type="snapshot", version=VERSION, built=built, order=[row["id"] for row in rows],
@@ -136,8 +143,8 @@ class Watch:
             self.emit(dict(type="alive"))
 
     def follow_stdin(self, stdin):
-        while stdin.read(4096):
-            pass
+        while stdin.readline(4096):
+            self.asked.set()
         self.exit(0)
 
     def resume(self, now):
@@ -167,11 +174,13 @@ class Watch:
                 self.exit(0)
                 return
             self.progress = now = self.monotonic()
-            current = self.signals()
-            if current != self.seen or self.rebuilt is None or now - self.rebuilt >= self.period():
+            current, asked = self.signals(), self.asked.is_set()
+            if current != self.seen or asked or self.rebuilt is None or now - self.rebuilt >= self.period():
                 # Taken before the build, so what changes during it is seen next time: one more build, not a queue.
+                if asked:  # One that came since is answered by the next build.
+                    self.asked.clear()
                 self.seen, self.rebuilt = current, now
-                self.build()
+                self.build(asked)
             self.resume(now)
             self.sleep(POLL)
 

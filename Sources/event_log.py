@@ -31,7 +31,10 @@ TEXT_LIMIT = 4000
 OUTPUT_LIMIT = 100  # For an answer to the agent, which can hold rules or reports. Its state and detail are kept apart.
 # What the reducer and the gates read. A tool's response is left out: only links and pipelines use it.
 CLAUDE = ("hook_event_name", "session_id", "agent_id", "agent_type", "tool_name", "tool_input", "message",
-          "notification_type", "error_details", "last_assistant_message", "transcript_path", "agent_transcript_path")
+          "notification_type", "error_details", "last_assistant_message", "transcript_path", "agent_transcript_path",
+          "reason",  # Only an Interrupt's: another event's can quote a command.
+          "source")  # Only a SessionStart's, and only one of SOURCES.
+SOURCES = ("startup", "resume", "clear", "compact")
 AGY = ("hookEventName", "conversationId", "rootConversationId", "invocationNum", "transcriptPath", "toolCall",
        "terminationReason", "error", "fullyIdle")
 
@@ -59,6 +62,11 @@ def told(event, fields):
     """The event's fields, with only the parts of a tool call that its "now" line is made of (`tool_phrase`). Commands
     and file contents can hold passwords and keys, and no state depends on them."""
     kept = {name: event[name] for name in fields if name in event}
+    for name, owner in (("reason", "Interrupt"), ("source", "SessionStart")):
+        if event.get("hook_event_name") != owner:
+            kept.pop(name, None)
+    if kept.get("source") not in SOURCES:
+        kept.pop("source", None)
     if "tool_input" in kept:
         data = kept["tool_input"] if isinstance(kept["tool_input"], dict) else {}
         kept["tool_input"] = {name: Path(str(data[name])).name if name != "description" else data[name]

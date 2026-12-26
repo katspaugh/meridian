@@ -22,6 +22,7 @@ import linear_workstreams as linear
 import manager_brain as brain
 import manager_store as store
 import peer_message
+import pipeline_tracker as tracker
 import workstream_log
 
 Outcome = collections.namedtuple("Outcome", "output state detail")
@@ -225,7 +226,7 @@ def review(bridge, key, sid, event):
         if not subagent:
             activity_writes.reviewing(db, key, sid, REVIEWING[trigger].format(tool=tool), bridge=bridge)
     # Only the snapshot is taken under the bridge lock; the consult runs without it.
-    with bridge.bridge_lock():
+    with bridge.bridge_lock(), tracker.unread():
         rows = bridge.streams()
     row = next((r for r in rows if r.get("id") == stream), {})
     # The interim line has been written; a denial with no decision must still clear it.
@@ -1310,7 +1311,7 @@ def planned_reminder(bridge, key, sid):
             return False  # A question keeps no task list.
         if not db.execute(f"SELECT 1 FROM activity WHERE id=? AND session=? AND state='{State.WORKING}'", (key, sid)).fetchone():
             return False
-    with bridge.bridge_lock():
+    with bridge.bridge_lock(), tracker.unread():
         rows = bridge.streams()
     row = next((r for r in rows if r.get('id') == bridge.terminal_owner(key)), None)
     if row is None or row.get('state') == State.DONE or len([t for t in row.get('tasks', []) if t.get('status') != 'closed']) > 1:

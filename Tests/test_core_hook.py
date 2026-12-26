@@ -4,7 +4,7 @@ The gates are compared in two ways. A few hundred calls go through the built pro
 of generated ones go through the same Rust function in one process (core/crates/cli/examples/gates.rs) and through the
 Python functions. An answer that lets through more than Python's is reported first and on its own.
 
-The programs are built here with cargo. Without cargo the module is skipped, except on CI, where it fails.
+core_binary.py builds the programs with cargo. Without cargo the module is skipped, except on CI, where it fails.
 """
 import collections
 import concurrent.futures
@@ -28,6 +28,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_binary
 import test_manager
 import test_researcher
 import test_workstream_terminals as fixture
@@ -44,15 +45,7 @@ PROGRAM = GATES = HOME = None
 
 def setUpModule():
     global PROGRAM, GATES, HOME
-    cargo = shutil.which("cargo") or shutil.which("cargo", path=str(Path.home() / ".cargo/bin"))
-    if not cargo:
-        if os.environ.get("CI"):
-            raise RuntimeError("CI must compare the two programs, and cargo is missing.")
-        raise unittest.SkipTest("cargo is not installed")
-    built = subprocess.run([cargo, "build", "--locked", "-j", "4", "-p", "meridian-cli", "--bins", "--examples"],
-                           cwd=ROOT / "core", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if built.returncode:
-        raise RuntimeError(built.stdout)
+    core_binary.build()
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "core/target") / "debug"
     PROGRAM, GATES, HOME = target / "meridian", target / "examples/gates", target / "examples/home"
 
@@ -891,6 +884,7 @@ streams.main(*sys.argv[1:])
         events = [dict(session_id="sid", hook_event_name=name, message="m", error_details="e", agent_type="x",
                        **({"agent_id": "a"} if name.startswith("Subagent") else {}))
                   for name in ("Notification", "SubagentStart", "SubagentStop")]
+        events += [dict(session_id="sid", hook_event_name="Interrupt", reason=reason) for reason in ("permission_denied", "stop")]
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             for event, result in zip(events, pool.map(self.run_python, events)):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""), event)

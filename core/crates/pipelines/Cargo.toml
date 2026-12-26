@@ -7,4 +7,9 @@ description = "What each workstream's pipeline has done, and the scores made fro
 
 [dependencies]
 meridian-common = { path = "../common" }
-serde_json = "1"
+meridian-rules = { path = "../rules" }
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+# Python compares times for equality with the ones read back from its JSON.
+serde_json = { version = "1", features = ["float_roundtrip"] }

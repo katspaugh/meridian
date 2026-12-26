@@ -33,14 +33,15 @@ fn key() -> String {
 /// Kills its caller before or after it acts, and in the first case acts later, when its caller is long dead.
 const GH: &str = r#"#!/bin/sh
 cd "$FAKE" || exit 9
-base= state=open last=
-for arg; do case "$last" in --base) base=$arg;; --state) state=$arg;; esac; last=$arg; done
+base= state=open limit=30 json= last=
+for arg; do case "$last" in --base) base=$arg;; --state) state=$arg;; --limit) limit=$arg;; --json) json=$arg;; esac; last=$arg; done
 if [ -f hold ]; then : > looking; while [ -f hold ]; do sleep 0.02; done; fi
 case "$1 $2" in
 "pr view") printf '{"state":"%s","url":"u","baseRefName":"%s"}' "$(cat state)" "$(cat base)"; exit;;
-"pr list") sort -rn pulls | awk -v state="$state" -v base="$base" 'BEGIN { printf "[" }
-    (state == "all" || tolower($2) == state) && (base == "" || $3 == base) {
-        printf "%s{\"number\":%s,\"state\":\"%s\",\"url\":\"u%s\"}", comma, $1, $2, $1; comma = "," }
+"pr list") sort -rn pulls | awk -v state="$state" -v base="$base" -v limit="$limit" -v json="$json" 'BEGIN { printf "[" }
+    (state == "all" || tolower($2) == state) && (base == "" || $3 == base) && n++ < limit {
+        fork = json ~ /isCrossRepository/ && $4 != "unsaid" ? ",\"isCrossRepository\":" ($4 == "fork" ? "true" : "false") : ""
+        printf "%s{\"number\":%s,\"state\":\"%s\",\"url\":\"u%s\"%s}", comma, $1, $2, $1, fork; comma = "," }
     END { print "]" }'; exit;;
 esac
 echo "$2" >> asked
@@ -90,7 +91,7 @@ impl World {
         fs::set_permissions(folder.join("bin/gh"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(folder.join("state"), "OPEN").unwrap();
         fs::write(folder.join("base"), "epic").unwrap();
-        // The pull requests of the branch: number, state and base.
+        // The pull requests of the branch: number, state, base, and `fork` for one from there or `unsaid`.
         fs::write(folder.join("pulls"), "").unwrap();
         // Python creates it.
         let db = Connection::open(folder.join("home/activity.sqlite")).unwrap();
@@ -592,8 +593,32 @@ fn a_pull_request_that_was_opened_is_found_whatever_became_of_it() {
 }
 
 #[test]
+fn newer_pull_requests_from_a_fork_do_not_hide_the_one_that_was_opened() {
+    let world = World::new();
+    let create = ask(&world, "github-pull-create");
+    assert_eq!(world.command("run", create, 0, "after"), End::Killed);
+    let forks: String = (101..251)
+        .map(|n| format!("{n} OPEN main fork\n"))
+        .collect();
+    fs::write(
+        world.folder.join("pulls"),
+        format!("100 OPEN main\n{forks}"),
+    )
+    .unwrap();
+    let again = world.command("run", ask(&world, "github-pull-create"), 0, "");
+    assert_eq!(again.ok()["url"], "u100");
+    assert_eq!(world.happened("github-pull-create"), 1);
+}
+
+#[test]
 fn another_pull_request_of_the_branch_is_not_taken_for_it() {
-    for other in ["100 OPEN other", "6 CLOSED main"] {
+    for other in [
+        "100 OPEN other",
+        "6 CLOSED main",
+        "100 OPEN main fork",
+        "100 MERGED main fork",
+        "100 OPEN main unsaid",
+    ] {
         let world = World::new();
         let mut create = ask(&world, "github-pull-create");
         create["payload"]["after"] = json!(6);

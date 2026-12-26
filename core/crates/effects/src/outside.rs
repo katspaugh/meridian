@@ -140,12 +140,16 @@ impl Action {
                     "--state",
                     "all",
                     "--json",
-                    "url,number,state",
+                    "url,number,state,isCrossRepository",
+                    "--limit",
+                    "1000",
                 ];
                 let found = parsed(&gh(folder, &args, LOOK, claim)?)?;
-                // One that was closed or merged since was opened too.
+                // One that was closed or merged since was opened too. gh compares only the branch's name, so a fork's
+                // is among them, and one that does not say where it is from counts as a fork's.
                 let ours = |pull: &&Value| {
-                    pull["state"] == "OPEN" || pull["number"].as_i64() > Some(*after)
+                    pull["isCrossRepository"] == false
+                        && (pull["state"] == "OPEN" || pull["number"].as_i64() > Some(*after))
                 };
                 Ok(found.as_array().into_iter().flatten().find(ours).cloned())
             }

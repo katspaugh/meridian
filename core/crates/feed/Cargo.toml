@@ -1,0 +1,12 @@
+[package]
+name = "meridian-feed"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The sidebar's rows: the bridge's, with what the activity tables say of each terminal put in anew."
+
+[dependencies]
+meridian-proto = { path = "../proto" }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }

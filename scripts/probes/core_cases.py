@@ -11,6 +11,9 @@ texts are made up. --check writes nothing and exits with 1 when FILE is not what
 FILE has two kinds of lines. {"start":N,"rows":{…}} is one set of rows an event may find. {"line":{…},"outcomes":[…]}
 is an event as the log records it, without its rows; each outcome names the starts ("0-3,7") and the rows that changed,
 null for a row that went. No outcomes: a gate refused the call before any row was read.
+
+core/crates/core/tests/turns.jsonl is written with it. Each of its lines is a few events of one terminal in the order in
+which their hooks came, with the second at which each began and the rows after it.
 """
 import argparse
 import collections
@@ -27,6 +30,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ROOT / "core/crates/state/tests/cases.jsonl"
+TURNS = ROOT / "core/crates/core/tests/turns.jsonl"
 JOBS = 3
 KEY, SESSION, AGENT, LAUNCH = "t-1", "s", "a1", "launch"
 
@@ -120,7 +124,7 @@ class Bench:
             self.tables = [name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' "
                                                         "AND name NOT LIKE 'sqlite_%'")]
 
-    def reset(self, rows, provider, trusted=True, launch=LAUNCH, pid=None, closed=False):
+    def reset(self, rows, provider, trusted=True, launch=LAUNCH, pid=None, closed=False, over=None):
         with self.bridge.database() as db:
             for table in self.tables:
                 db.execute(f"DELETE FROM {table}")
@@ -136,13 +140,18 @@ class Bench:
             if closed:
                 db.execute("INSERT INTO closed_terminals VALUES (?)", (KEY,))
             self.bridge.manager_store.set_setting(db, "opencode_launch:" + KEY, launch)
+            if over:
+                self.bridge.manager_store.set_setting(db, over + KEY, "9e9")
             db.execute("INSERT INTO agy_terminals (id,launch,pid,turns,folder) VALUES (?,?,?,1,?)",
                        (KEY, launch, os.getppid() if pid is None else pid, str(self.home / ("" if trusted else "new"))))
 
     def run(self, case, rows):
         """Handle the case's event on these rows. Returns its line from the event log."""
         bridge, self.lines[:] = self.bridge, []
-        self.reset(rows, case["provider"], **case.get("terminal", {}))
+        if rows:  # Else it goes on from the last case.
+            self.reset(rows, case["provider"], **case.get("terminal", {}))
+        if "at" in case:
+            os.environ["MERIDIAN_HOOK"] = f"{case['at']}-1 {case['at']} 1"  # As `meridian hook` says when it began.
         outcome = case.get("decision")
         bridge.manager.review = (lambda *_: bridge.manager.Outcome(*outcome)) if outcome else self.review
         reply = case.get("consult")
@@ -193,6 +202,48 @@ class Bench:
         return dict(line, time=0)
 
 
+def turns():
+    """Hooks that came in another order than they began: (second, event)."""
+    def named(name, **more):
+        return dict(more, hook_event_name=name, session_id=SESSION)
+    prompt, no = named("UserPromptSubmit"), named("Interrupt", reason="permission_denied")
+    calls, asks = named("PreToolUse", tool_name="Read", tool_input={}), named("PermissionRequest", tool_name="Read")
+    notice = named("Notification", notification_type="permission_prompt", message="Claude needs your permission.")
+    # The refusal of the turn before comes late, and may not let in what the newest refusal keeps out.
+    yield (20, prompt), (21, calls), (22, asks), (24, no), (19, no), (23, notice), (23.5, calls)
+    # It comes after the next prompt, which has asked again.
+    yield (10, prompt), (11, asks), (20, prompt), (21, calls), (22, notice), (19, no), (24, no)
+    # A prompt's own hook comes late, and may not let in a refusal from before the newest prompt.
+    yield (20, prompt), (18, prompt), (21, asks), (19, no), (23, notice), (24, named("Interrupt", reason="stop"))
+    esc, compacted, done = named("Interrupt", reason="stop"), named("SessionStart", source="compact"), named("PostToolUse", tool_name="Read")
+    # Esc ends the turn, and what began before it comes late. The next turn is its own, also when Esc comes after its prompt.
+    yield (10, prompt), (11, calls), (13, esc), (12, done), (12.5, calls), (20, prompt), (19, esc), (21, calls), (22, esc)
+    # A prompt that came while the turn ran may go on after Esc, so nothing changes, until a turn that began with none.
+    yield (10, prompt), (11, calls), (12, prompt), (13, esc), (14, done), (15, esc), (16, named("Stop")), (20, prompt), (21, esc)
+    # Claude had taken the prompt into the turn, so Esc did end it: the next prompt looks queued too, until a turn ends.
+    yield (10, prompt), (11, calls), (12, prompt), (13, esc), (14, prompt), (15, esc), (16, prompt), (17, named("Stop")), (18, prompt), (19, esc)
+    # The hook of a prompt comes after the next prompt's, with a tool noted, and after the turn has ended.
+    yield (10, prompt), (13, prompt), (14, calls), (12, prompt), (15, esc), (16, named("Stop")), (12, prompt), (20, prompt), (21, esc), (19, prompt)
+    yield (10, prompt), (11, calls), (12, asks), (13, prompt), (14, esc), (15, named("StopFailure")), (20, prompt), (21, esc)
+    # Claude compacts its context in a turn, at its start and while a prompt waits, and by /compact after one.
+    yield (10, prompt), (11, compacted), (12, calls), (13, done), (14, compacted), (15, prompt), (16, compacted), (17, named("Stop")), (18, compacted)
+    yield (10, prompt), (11, calls), (12, notice), (13, compacted), (14, no), (15, compacted), (16, named("SessionStart", source="resume"))
+
+
+def lines_of_turns():
+    lines = []
+    with tempfile.TemporaryDirectory(prefix="core-cases-") as home:
+        bench = Bench(home)
+        for events in turns():
+            rows, steps = dict(activity=[SESSION, State.READY, "Claude is ready for a prompt.", None], reason=None, tool=None), []
+            for at, event in events:
+                line = bench.run(dict(provider="claude", event=event, at=at), rows)
+                rows = None
+                steps.append(dict(at=at, event=line["event"], after=line["after"]))
+            lines.append(dump(steps) + "\n")
+    return "".join(lines)
+
+
 def failing(*_):
     raise RuntimeError
 
@@ -202,6 +253,7 @@ def claude_cases():
     # The first of each name meets every decision; the others are the texts that may be missing, empty or long.
     events = [
         dict(hook_event_name="SessionStart"), dict(hook_event_name="SessionStart", transcript_path="now.jsonl"),
+        *(dict(hook_event_name="SessionStart", source=source, transcript_path="now.jsonl") for source in ("compact", "resume")),
         dict(hook_event_name="UserPromptSubmit"),
         dict(hook_event_name="PermissionRequest", tool_name="Write"), dict(hook_event_name="PermissionRequest"),
         dict(hook_event_name="PermissionRequest", tool_name="AskUserQuestion"),
@@ -226,6 +278,8 @@ def claude_cases():
              last_assistant_message="Found it all."),
         dict(hook_event_name="SubagentStop", agent_type="", agent_transcript_path="", last_assistant_message=""),
         dict(hook_event_name="SubagentStop", last_assistant_message=LONG),
+        dict(hook_event_name="Interrupt", reason="permission_denied", transcript_path="now.jsonl"),
+        dict(hook_event_name="Interrupt", reason="stop"), dict(hook_event_name="Interrupt"),
         dict(hook_event_name="PreCompact"),  # Not one of ours: the hook fails.
     ]
     decisions = [None, ({"decision": "block", "reason": "Go on."}, State.WORKING, "Sent back to work."),
@@ -247,6 +301,14 @@ def claude_cases():
                            starts=SUBAGENT if agent else MAIN, fails="KeyError" if unknown else None,
                            event=dict(dict(event, session_id=SESSION), **(dict(agent_id=AGENT) if agent else {})))
         seen.add(name)
+    # Late: the owner's next prompt, or the Interrupt that ended the turn, is newer than the event. Or a prompt was queued.
+    for over, name, more in (("claude_prompted:", "Interrupt", dict(reason="permission_denied")),
+                             ("claude_prompted:", "Interrupt", dict(reason="stop")), ("claude_queued:", "Interrupt", dict(reason="stop")),
+                             ("claude_queued:", "Interrupt", dict(reason="permission_denied")),
+                             ("claude_refused:", "Notification", dict(notification_type="permission_prompt", message="Allow?")),
+                             ("claude_refused:", "PermissionRequest", dict(tool_name="Write")),
+                             ("claude_refused:", "PreToolUse", dict(tool_name="Read", tool_input={}))):
+        yield dict(provider="claude", starts=MAIN, terminal=dict(over=over), event=dict(more, hook_event_name=name, session_id=SESSION))
     # Every tool line, and the owner's gates. The first of the starts are enough: the tool line hangs on the session only.
     few = [*MAIN[:8], *MAIN[-8:]]
     path, call = dict(file_path="/x/a.md"), dict(hook_event_name="PreToolUse", session_id=SESSION)
@@ -380,7 +442,9 @@ def work(share):
 
 
 def generate():
-    with concurrent.futures.ProcessPoolExecutor(JOBS) as pool:
+    # The turns in a process of their own: a second Bench would take the first one's replacements for the bridge's functions.
+    with concurrent.futures.ProcessPoolExecutor(JOBS) as pool, concurrent.futures.ProcessPoolExecutor(1) as apart:
+        ordered = apart.submit(lines_of_turns)
         runs = sorted(itertools.chain(*pool.map(work, range(JOBS))))
     results, order = {}, collections.OrderedDict()
     hidden = collections.OrderedDict()
@@ -408,7 +472,7 @@ def generate():
         outcomes = [dict(starts=ranges(numbers), changed=json.loads(changed))
                     for changed, numbers in sorted(found.items(), key=lambda item: min(item[1]))]
         lines.append(dump(dict(line=json.loads(line), outcomes=outcomes)))
-    return "".join(line + "\n" for line in lines), len(runs)
+    return "".join(line + "\n" for line in lines), len(runs), ordered.result()
 
 
 def main():
@@ -416,14 +480,19 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("file", nargs="?", type=Path, default=CASES)
     options = parser.parse_args()
-    text, count = generate()
+    text, count, ordered = generate()
+    files = [(options.file, text)] + ([(TURNS, ordered)] if options.file == CASES else [])
     if options.check:
-        if options.file.read_text(encoding="utf-8") != text:
-            sys.exit(f"{options.file.name} is not what the bridge does today. Run scripts/probes/core_cases.py, look at the "
-                     "difference, and change the reducer in core/crates/state with it.")
+        for file, today in files:
+            if file.read_text(encoding="utf-8") == today:
+                continue
+            sys.exit(f"{file.name} is not what the bridge does today. Run scripts/probes/core_cases.py, look at the "
+                     "difference, and change the core with it.")
     else:
-        options.file.write_text(text, encoding="utf-8")
-    print(f"{count} runs of the bridge, {len(text.splitlines()) - len(STARTS)} events, {len(STARTS)} starting rows, {len(text) // 1024} KB")
+        for file, today in files:
+            file.write_text(today, encoding="utf-8")
+    print(f"{count} runs of the bridge, {len(text.splitlines()) - len(STARTS)} events, {len(STARTS)} starting rows, {len(text) // 1024} KB; "
+          f"{len(ordered.splitlines())} turns")
 
 
 if __name__ == "__main__":

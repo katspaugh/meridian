@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "aws-lc-rs"
 version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -354,6 +363,7 @@ dependencies = [
  "meridian-common",
  "meridian-core",
  "meridian-effects",
+ "meridian-feed",
  "meridian-pipelines",
  "meridian-proto",
  "meridian-rules",
@@ -395,6 +405,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-feed"
+version = "0.1.0"
+dependencies = [
+ "meridian-proto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "meridian-host"
 version = "1.0.0"
 dependencies = [
@@ -408,6 +428,10 @@ name = "meridian-pipelines"
 version = "0.1.0"
 dependencies = [
  "meridian-common",
+ "meridian-rules",
+ "regex",
+ "rusqlite",
+ "serde",
  "serde_json",
 ]
 
@@ -518,6 +542,29 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
+]
 
 [[package]]
 name = "regex-syntax"

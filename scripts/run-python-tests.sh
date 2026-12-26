@@ -14,6 +14,14 @@ LOGS=${1:-$(mktemp -d)}
 export LOGS
 mkdir -p "$LOGS"
 rm -f "$LOGS"/test_*.log "$LOGS"/test_*.failed
+# Built once here, and no module builds again beside the others (Tests/core_binary.py). 75: there is no cargo.
+unset MERIDIAN_TESTS_BUILT
+/usr/bin/python3 Tests/core_binary.py
+case $? in
+    0) export MERIDIAN_TESTS_BUILT=1 ;;
+    75) ;;
+    *) exit 1 ;;
+esac
 # The largest files take longest, so they start first.
 ls -S Tests | grep '^test_.*\.py$' | xargs -P "${JOBS:-5}" -n 1 sh -c '
     /usr/bin/python3 -m unittest discover -s Tests -p "$0" > "$LOGS/$0.log" 2>&1 || : > "$LOGS/$0.failed"' || {

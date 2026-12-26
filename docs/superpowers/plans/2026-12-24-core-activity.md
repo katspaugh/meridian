@@ -174,7 +174,7 @@ Pull request 3:
 - [x] The way back is one button in the settings, “Give agent activity back to Python”: it writes the file `activity-owner` and starts the core again, which empties its spool, makes the switch and ends. The other button lets the core take over again. `scripts/probes/switch_app.py` presses both in a copy of the app while hooks write, by the new command and by that of sessions from before the core, once with a killed core, and quits and starts the app between them. It also compares the event log with the hooks that ran.
 - [x] Before the handoff, every event recorded so far goes through the running owner and the bridge's own code (`scripts/probes/owner_day.py`), with no unexplained difference from Python's rows.
 - [x] A hook program that is missing, half written or broken holds the tool call: the command in `settings()` ends with status 2, the only one that Claude Code takes as a refusal. A bridge that is missing, empty or broken holds it too: a call passes only when Python has said that it came to the end of its judgement. `scripts/probes/hook_gate_live.py` checks both with the real CLI.
-- [x] A real Claude Code session with the core as the owner, by the new command and by the old one: each event has its line, and the terminal shows the end (`scripts/probes/core_live.py`). In a terminal of a copy of the app Claude's own permission prompt is answered by keys, once yes and once no, and the buttons switch the owner three times while Claude works in a turn (`scripts/probes/owner_live.py`). After a no Claude sends only `Interrupt`, with the reason `permission_denied`. Meridian does not ask for that event, so the terminal needs the owner until the next one.
+- [x] A real Claude Code session with the core as the owner, by the new command and by the old one: each event has its line, and the terminal shows the end (`scripts/probes/core_live.py`). In a terminal of a copy of the app Claude's own permission prompt is answered by keys, once yes and once no, and the buttons switch the owner three times while Claude works in a turn (`scripts/probes/owner_live.py`). After a no Claude sends only `Interrupt`, with the reason `permission_denied`. Meridian asks for that event from Claude Code 2.1.335 on, and the terminal is then Ready: “Turn interrupted.” So it is after Esc or Ctrl+C in a running turn (the reason `stop`), unless a prompt came while the turn ran: Claude may go on with that one, and no event says so. A `SessionStart` with the source `compact` in a turn changes nothing; `scripts/probes/compact_live.py` shows both in a copy of the app.
 - [x] When an event gives its state by itself (`owner::tells`), the core stores both in one transaction before it leaves the event to Python, whose checkpoint and context can take seconds. Python's repetition of that state then changes nothing; what it decides otherwise still does.
 - [x] The agent's context, the prompt's checkpoint and the Manager's note of a prompt ask no bd. They read the list that the app saved (`beads.known`), with a line that says so when it is old or missing, and the metadata that the launch kept (`beads.known_metadata`).
 
@@ -185,13 +185,19 @@ One unrecorded change of the comparison stays unexplained: a tool row that the e
 
 ### Task 7: The app reads from the core
 
-Pull request 4. 200 ms cannot be met through `watch.py`, which looks every 0.5 s and then builds every row. So the part of a row that depends on the activity tables moves to the core, and only that part.
+Pull request 4. 200 ms cannot be met through `watch.py`, which looks every 0.5 s and then builds every row. So the part of a row that depends on the activity tables moves to Rust, and only that part.
 
-- [ ] `SnapshotFeed.swift` connects to the socket. The state, detail, reason, tool line and subagents of a terminal come from the core. The rest of a workstream's row (tasks, reviews, links, pull requests, Manager) still comes from `watch.py`, now a child of the core, until steps 4 and 5 move it; the core merges them and sends one feed.
-- [ ] Shared cases for the part that moves are generated from Python's answers, as `cases.jsonl` is, and fail when either side changes alone.
-- [ ] Links and pipelines run after the hook has been answered. Until then they run inside the `PostToolUse` hook, which takes as long as before the core. Its test: the work still happens when the process dies right after answering.
-- [ ] The app shows the last snapshot while it connects again, and an error only after 10 s.
-- [ ] Measured in an isolated app with real-sized data: hook p95 under 20 ms, state to sidebar p95 under 200 ms, core idle under 0.5 % of one CPU core, at a stated load.
+Built is `meridian feed`, a child of the app, and not yet a feed of the core over its socket. It runs `watch.py` as its own child and passes its lines on. It looks every 50 ms whether the database has changed (`PRAGMA data_version`), and then puts the state, detail, reason, tool line and subagents from the tables into the rows and sends those that changed. This way the sidebar needs neither a running core nor the core as the owner: it stays as fast when the tables are given back to Python, when the core is dead, and while it starts. Without the program the app runs `watch.py` itself, as before.
+
+What that costs: the app does not connect to `core.sock` yet, and a second process reads the database. The rules are a crate of their own, `meridian-feed`. In part L or M `meridian serve` uses it, and in the app only the source of the lines changes.
+
+- [x] `SnapshotFeed.swift` runs `meridian feed`. The state, detail, reason, tool line and subagents of a terminal come from the tables. The rest of a workstream's row (tasks, reviews, links, pull requests, Manager) still comes from `watch.py` until steps 4 and 5 move it. Each of its rows gets the tables' part anew, so a late one brings back no older state.
+- [x] Shared cases for the part that moves are generated from Python's answers, as `cases.jsonl` is (`feed_cases.py`), and fail when either side changes alone (`feed_mutations.py`).
+- [ ] Links and pipelines run after the hook has been answered. Until then they run inside the `PostToolUse` hook, which takes as long as before the core. Its test: the work still happens when the process dies right after answering. Left for parts I and J.
+- [x] The app shows the last snapshot while the feed comes back, and an error only after 10 s.
+- [x] Measured in an isolated app with real-sized data (`feed_app.py`): state to sidebar p95 under 200 ms, core idle under 0.5 % of one CPU core, hook p95 under 20 ms for the events that the core settles alone.
+  Seen so far only in that copy, with made-up hook events. The installed app, real agents and the notifications are not tried yet: see the steps below.
+- [ ] Hook p95 under 20 ms for `PreToolUse` and `PostToolUse`. Not met: Python judges them until parts I and J.
 
 ## Before the installation
 

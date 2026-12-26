@@ -8,6 +8,7 @@ Every skipped test is listed at the end with its reason.
 """
 import argparse
 import concurrent.futures
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -60,11 +61,13 @@ def main():
     missing = [module for module in modules if not (ROOT / "Tests" / (module + ".py")).is_file()]
     if missing:
         parser.error("no such test module: " + ", ".join(missing))
-    # Built once here, because most modules reach commands that moved to Rust.
+    # Built once here, because most modules reach commands that moved to Rust. None builds again beside the others.
     sys.path.insert(0, str(ROOT / "Tests"))
     import core_binary
+    os.environ.pop(core_binary.BUILT, None)
     try:
         core_binary.build()
+        os.environ[core_binary.BUILT] = "1"
     except unittest.SkipTest as reason:
         print(f"meridian was not built: {reason}")
     with concurrent.futures.ThreadPoolExecutor(options.j) as pool:

@@ -388,6 +388,36 @@ class WatchTests(Fixture):
         self.assertEqual(len(builds), 2)
         self.assertEqual(self.snapshots(out)[-1]["streams"][0]["detail"], "Step 4")
 
+    def test_the_app_gets_a_snapshot_when_it_asks_although_nothing_changed(self):
+        clock = Clock()
+        watcher, out = self.watcher(clock)
+        watcher.loop(iterations=4)
+        before = len(self.snapshots(out))
+        asked = clock.now
+        watcher.follow_stdin(io.BytesIO(b"\n\n"))
+        self.assertEqual(watcher.exits, [0])  # The app closed it after that.
+        watcher.loop(iterations=4)
+        lines = self.snapshots(out)
+        self.assertEqual(len(lines), before + 1)  # Asked twice at once: one build answers both.
+        self.assertGreaterEqual(lines[-1]["built"], asked)
+        self.assertEqual((lines[-1]["streams"], lines[-1]["order"]), ([], ["mx-1", "mx-2"]))
+
+    def test_an_ask_that_comes_as_a_build_begins_is_answered(self):
+        class Late(threading.Event):
+            """The app asks just after the loop has looked."""
+            looks = 0
+
+            def is_set(self):
+                before = super().is_set()
+                self.looks += 1
+                if self.looks == 1:
+                    self.set()
+                return before
+        watcher, out = self.watcher()
+        watcher.asked = Late()
+        watcher.loop(iterations=4)
+        self.assertEqual([len(line["streams"]) for line in self.snapshots(out)], [2, 0])
+
     def test_alive_line_when_idle(self):
         watcher, out = self.watcher()
         watcher.loop(iterations=1)

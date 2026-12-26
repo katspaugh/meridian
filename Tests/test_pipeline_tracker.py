@@ -4,21 +4,48 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 with tempfile.TemporaryDirectory() as home:
     with patch.dict(os.environ, MERIDIAN_HOME=home):
         import streams
+import core_binary
+import core_client
+import manager
 import pipeline
 import pipeline_tracker as tracker
 import workstream_log as trace
+
+
+def setUpModule():
+    core_binary.build()
+
+
+def store(db, stream, run):
+    """A run as an earlier event left it."""
+    db.execute("INSERT OR REPLACE INTO pipeline_runs VALUES (?,?)", (stream, json.dumps(run)))
+    db.commit()
+
+
+def program(test, name, text):
+    """A program that comes first on PATH until the test ends, or the context does."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    path = Path(folder.name) / name
+    path.write_text(text)
+    path.chmod(0o755)
+    return patch.dict(os.environ, PATH=folder.name + os.pathsep + os.environ['PATH'])
+
+
+NO_PROCESS = dict(side_effect=AssertionError('a process was started'))
 
 
 class TrackerTests(unittest.TestCase):
@@ -143,11 +170,10 @@ class TrackerTests(unittest.TestCase):
                    dict(good, pr='12'), dict(good, prUrl=12), dict(good, ciDetail=['x']), dict(good, currentTask=1.5),
                    dict(good, ledgerMtime='x')]
         with streams.database() as db:
-            tracker.update(db, 'mx-example', lambda run: dict(good, tasks=[task], pr=12, currentTask=1, ledgerMtime=3.0))
+            store(db, 'mx-example', dict(good, tasks=[task], pr=12, currentTask=1, ledgerMtime=3.0))
             self.assertIsNotNone(tracker.load(db, 'mx-example'))
             for run in spoiled:
-                db.execute("UPDATE pipeline_runs SET run=? WHERE stream='mx-example'", (json.dumps(run),))
-                db.commit()
+                store(db, 'mx-example', run)
                 self.assertIsNone(tracker.load(db, 'mx-example'), run)
         self.post('mx-example', 'Skill', {'skill': 'superpowers:brainstorming'})
         run = self.run_state()
@@ -197,29 +223,104 @@ class TrackerTests(unittest.TestCase):
         self.post('term-extra', 'Skill', {'skill': 'superpowers:writing-plans'})
         self.assertEqual(self.run_state()['phases']['plan']['status'], 'running')
 
-    def test_a_skill_without_a_run_takes_no_write_lock_unless_it_starts_one(self):
-        with streams.database() as db, patch.object(tracker, 'update', side_effect=AssertionError('write lock taken')):
-            statements = []
-            db.set_trace_callback(statements.append)
+    def test_a_skill_without_a_run_starts_no_process_unless_it_starts_one(self):
+        with streams.database() as db, patch.object(core_client, 'call', **NO_PROCESS):
             tracker.tool_event(db, 'mx-example', 'Skill', {'skill': 'superpowers:verification-before-completion'}, '', 1.0)
             tracker.tool_event(db, 'mx-example', 'Skill', {'skill': 'commit-commands:commit'}, '', 1.0)
-            db.set_trace_callback(None)
-            self.assertFalse(db.in_transaction)
-        self.assertEqual([s for s in statements if not s.lstrip().upper().startswith('SELECT')], [])
         self.post('mx-example', 'Skill', {'skill': 'brainstorming'})
         self.assertEqual(self.run_state()['phases']['brainstorm']['status'], 'running')
-
-    def test_a_plain_command_in_a_live_run_takes_no_write_lock(self):
+    def test_a_plain_tool_in_a_live_run_starts_no_process(self):
         self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
-        with streams.database() as db, patch.object(tracker, 'update', side_effect=AssertionError('write lock taken')):
-            statements = []
-            db.set_trace_callback(statements.append)
-            tracker.tool_event(db, 'mx-example', 'Bash', {'command': 'ls'}, {'stdout': 'a\n'}, 1.0)
-            tracker.command_event(db, 'term-extra', 'git status', '', 1.0)
-            db.set_trace_callback(None)
-            self.assertFalse(db.in_transaction)
-        self.assertEqual([s for s in statements if not s.lstrip().upper().startswith('SELECT')], [])
+        with patch.object(core_client, 'call', **NO_PROCESS):
+            self.post('mx-example', 'Bash', {'command': 'ls'}, {'stdout': 'a\n'})
+            self.post('mx-example', 'Skill', {'skill': 'commit-commands:commit'})
+            self.post('mx-example', 'Edit', {'file_path': str(self.folder / 'README.md')})
+            self.post('mx-example', 'mcp__plugin_github_github__list_issues', {'owner': 'o'})
+            with streams.database() as db:
+                tracker.command_event(db, 'term-extra', 'git status', '', 1.0)
 
+    def test_a_hook_makes_one_call_after_the_state_is_written(self):
+        real, seen = core_client.call, []
+        def call(*args, **arguments):
+            with streams.database() as db:
+                seen.append((args[1:], db.execute("SELECT detail FROM activity WHERE id='mx-example'").fetchone()[0]))
+            return real(*args, **arguments)
+        with patch.object(core_client, 'call', side_effect=call):
+            self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
+            self.post('mx-example', 'Bash', {'command': 'gh pr create'}, {'stdout': 'https://github.com/o/r/pull/12'})
+        self.assertEqual(seen, [(('pipelines', 'tool'), 'Claude is continuing.')] * 2)
+
+    def test_what_cannot_change_a_pipeline_starts_no_process(self):
+        with streams.database() as db:
+            db.execute("INSERT INTO pipeline_closed VALUES ('mx-example')")
+        plans = self.folder / 'docs/superpowers/plans'
+        with patch.object(core_client, 'call', **NO_PROCESS), streams.database() as db:
+            for name in ('notes.txt', 'folder/notes.md'):
+                self.assertFalse(tracker.concerns(db, 'mx-other', 'Write', {'file_path': str(plans / name)}))
+            self.assertTrue(tracker.concerns(db, 'mx-other', 'Write', {'file_path': str(plans / 'notes.md')}))
+            # Of a completed workstream nothing is followed, from any of its terminals.
+            for key in ('mx-example', 'term-extra'):
+                tracker.tool_event(db, key, 'Skill', {'skill': 'brainstorming'}, '', 1.0)
+                tracker.tool_event(db, key, 'Write', {'file_path': str(plans / 'notes.md')}, '', 1.0)
+
+    def test_the_hook_has_answered_before_its_call(self):
+        self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
+        written, before, real = io.BytesIO(), [], core_client.call
+        def call(*args, **arguments):
+            before.append(written.getvalue())
+            return real(*args, **arguments)
+        answer = manager.Outcome({'answer': 'An answer.'}, None, None)
+        with patch.object(sys, 'stdout', io.TextIOWrapper(written)), patch.object(manager, 'review', return_value=answer), \
+                patch.object(core_client, 'call', side_effect=call) as called:
+            self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
+            sys.stdout.flush()
+            self.assertEqual(called.call_count, 1)
+            self.assertEqual(before, [written.getvalue()])  # All that the hook wrote.
+            self.assertEqual(json.loads(before[0]), {'answer': 'An answer.'})
+
+    def test_a_connection_to_another_database_is_refused(self):
+        with streams.database() as db:
+            store(db, 'mx-example', pipeline.new_run(1.0))
+        copy = sqlite3.connect(self.root / 'copy.sqlite')
+        memory = sqlite3.connect(':memory:')
+        for db in (copy, memory):
+            self.addCleanup(db.close)
+            self.assertRaises(ValueError, tracker.reset, db, 'mx-example')
+        self.assertIsNotNone(self.run_state())
+
+    def test_text_that_is_not_whole_is_still_followed(self):
+        self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
+        self.post('mx-example', 'Bash', {'command': 'gh pr create # \ud83d'}, {'stdout': '\udc80 https://github.com/o/r/pull/12'})
+        self.assertEqual(self.run_state()['pr'], 12)
+
+    def test_a_hook_of_the_lead_reads_the_list_without_a_call(self):
+        with streams.database() as db:
+            manager.store.record_user_prompt_time(db, 'mx-example', 'Go on.', now=time.time() - 600)
+            manager.store.set_setting(db, 'bot_paused:manager', '0')
+        event = dict(hook_event_name='Stop', session_id='s-mx-example', last_assistant_message='Done.')
+        with patch.object(core_client, 'call', **NO_PROCESS), patch.object(tracker.trace, 'error') as error, \
+                patch.object(streams, 'streams', side_effect=streams.streams) as lists, \
+                patch.object(manager.brain, 'consult', return_value=dict(verdict='stop', summary='Done.', message='')) as consult:
+            manager.planned_reminder(streams, 'mx-example', 's-mx-example')
+            self.assertEqual(lists.call_count, 1)
+            manager.review(streams, 'mx-example', 's-mx-example', event)
+        self.assertEqual((lists.call_count, consult.call_count, error.call_args_list), (2, 1, []))
+
+    def test_one_odd_workstream_leaves_the_others_their_documents(self):
+        self.plan_file()
+        row = dict(stream='mx-example', root=str(self.folder), created='\ud83d', own_worktree=False, closed=False, waiting=False, active_agents=0)
+        with streams.database() as db, patch.object(tracker.trace, 'error') as error:
+            found = tracker.snapshots(db, [dict(row, stream='mx-odd', created=[]), row], time.time())
+        self.assertEqual((found[0], [d['title'] for d in found[1][1]]), ((None, []), ['Demo Implementation Plan']))
+        with streams.database() as db, tracker.unread():
+            first, second = tracker.snapshots(db, [row, row], time.time())
+        self.assertIsNot(first[1], second[1])
+        error.assert_called_once_with('pipeline failed type=Error in=snapshot')
+
+    def test_no_call_waits_for_the_callers_own_transaction(self):
+        with streams.database() as db, patch.object(core_client, 'call', **NO_PROCESS):
+            db.execute("DELETE FROM pipeline_scans")
+            self.assertRaises(RuntimeError, tracker.reset, db, 'mx-example')
     def test_a_symlink_to_a_file_that_is_not_markdown_is_not_a_document(self):
         target = self.folder / 'script.sh'
         target.write_text('# not markdown\n')
@@ -265,16 +366,15 @@ class TrackerTests(unittest.TestCase):
         with streams.database() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM pipeline_runs').fetchone()[0], 0)
 
-    def test_commands_without_a_run_take_no_write_lock(self):
-        with patch.object(tracker, 'update', side_effect=AssertionError('write lock taken')):
+    def test_commands_without_a_run_start_no_process(self):
+        with patch.object(core_client, 'call', **NO_PROCESS):
             self.post('mx-example', 'Bash', {'command': 'gh pr create'}, {'stdout': 'https://github.com/o/r/pull/12'})
             self.post('mx-example', 'Bash', {'command': 'bash x/task-brief docs/superpowers/plans/p.md 1'}, {'stdout': 'wrote'})
+            self.post('mx-example', 'mcp__plugin_github_github__create_pull_request', {}, 'https://github.com/o/r/pull/12')
             with streams.database() as db:
                 tracker.command_event(db, 'mx-example', 'gh pr merge 12', '', 1.0)
-                self.assertFalse(db.in_transaction)
         with streams.database() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM pipeline_runs').fetchone()[0], 0)
-
     def test_malformed_tool_input_is_ignored(self):
         with streams.database() as db:
             for name, args in [('Skill', 'superpowers:brainstorming'), ('Skill', None), ('Skill', {'skill': ['superpowers:brainstorming']}),
@@ -291,21 +391,6 @@ class TrackerTests(unittest.TestCase):
         self.assertIsNone(self.run_state())
         with streams.database() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM pipeline_docs').fetchone()[0], 1)
-
-    def test_concurrent_updates_keep_every_event(self):
-        def bump(run):
-            run = run or pipeline.new_run(0.0)
-            count = run.get('count', 0)
-            time.sleep(0.01)
-            run['count'] = count + 1
-            return run
-        def work():
-            with streams.database() as db:
-                tracker.update(db, 'mx-example', bump)
-        threads = [threading.Thread(target=work) for _ in range(8)]
-        for t in threads: t.start()
-        for t in threads: t.join()
-        self.assertEqual(self.run_state()['count'], 8)
 
     def test_list_rows_carry_pipeline_and_documents(self):
         row = streams.streams()[0]
@@ -326,69 +411,103 @@ class TrackerTests(unittest.TestCase):
         self.post('mx-example', 'Write', {'file_path': str(linked / plan.relative_to(self.folder))})
         with streams.database() as db:
             # Executing, so a second "new" sighting of the plan would start another run.
-            launched = tracker.update(db, 'mx-example', lambda run: pipeline.advance_to(run, 'execute', 1.0))['launchedAt']
+            run = pipeline.advance_to(tracker.load(db, 'mx-example'), 'execute', 1.0)
+            store(db, 'mx-example', run)
         row = streams.streams()[0]
-        self.assertEqual(([d['path'] for d in row['documents']], row['pipeline']['startedAt']), ([str(plan)], launched))
+        self.assertEqual(([d['path'] for d in row['documents']], row['pipeline']['startedAt']), ([str(plan)], run['launchedAt']))
         with streams.database() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM pipeline_docs').fetchone()[0], 1)
 
     def test_a_failing_snapshot_leaves_the_list_working(self):
         with patch.object(tracker, 'guarded', self.real_guarded), patch.object(tracker.trace, 'error') as error, \
-                patch.object(tracker, 'snapshot', side_effect=RuntimeError('boom')):
+                patch.object(tracker, 'snapshots', side_effect=RuntimeError('boom')):
             row = streams.streams()[0]
         error.assert_called_once()
         self.assertEqual((row['id'], row['pipeline'], row['documents']), ('mx-example', None, []))
 
+    def fail_for(self, stream):
+        """Every later write of the stream's run fails."""
+        with streams.database() as db:
+            db.execute(f"""CREATE TRIGGER fail BEFORE INSERT ON pipeline_runs WHEN NEW.stream='{stream}'
+                           BEGIN SELECT RAISE(ABORT, 'boom'); END""")
+
+    def test_one_call_serves_the_whole_list_and_a_failing_workstream_stays_alone(self):
+        self.plan_file()
+        other = self.root / 'other'
+        spec = other / 'docs/superpowers/specs/2026-11-10-fine-design.md'
+        spec.parent.mkdir(parents=True)
+        spec.write_text('# Fine\n')
+        second = dict(self.parent, id='mx-other', metadata=dict(folder=str(other), provider='claude'))
+        self.fail_for('mx-example')
+        with patch.object(streams, 'bd', side_effect=lambda *a: json.dumps([self.parent, second])), \
+                patch.object(core_client, 'call', side_effect=core_client.call) as call, \
+                patch.object(tracker.trace, 'error') as error:
+            rows = {row['id']: row for row in streams.streams()}
+        self.assertEqual([args.args[1:] for args in call.call_args_list], [('pipelines', 'snapshots')])
+        self.assertEqual((rows['mx-example']['pipeline'], rows['mx-example']['documents']), (None, []))
+        self.assertEqual((rows['mx-other']['pipeline']['name'], rows['mx-other']['documents'][0]['title']), ('fine', 'Fine'))
+        error.assert_called_once_with('pipeline failed type=SQLite.ConstraintViolation in=snapshot')
     def at_ci(self):
         self.post('mx-example', 'Skill', {'skill': 'superpowers:executing-plans'})
         self.post('mx-example', 'Bash', {'command': 'gh pr create'}, {'stdout': 'https://github.com/o/r/pull/12'})
 
+    def gh(self, views):
+        """A gh that answers with the view of each URL, notes the URL, and fails when it cannot take the write lock: hooks
+        are not kept waiting while it runs."""
+        self.asked = self.root / 'asked'
+        self.asked.write_text('')
+        return program(self, 'gh', f"""#!{sys.executable}
+import json, sqlite3, sys
+assert sys.argv[1:3] == ['pr', 'view'] and sys.argv[4:] == ['--json', 'state,statusCheckRollup']
+with open({str(self.asked)!r}, 'a') as file:
+    print(sys.argv[3], file=file)
+sqlite3.connect({str(self.root / 'activity.sqlite')!r}, timeout=0).execute('BEGIN IMMEDIATE')
+view = {views!r}[sys.argv[3]]
+print(view if isinstance(view, str) else json.dumps(view))
+""")
+
     def test_poll_applies_the_pull_request_view(self):
         self.at_ci()
-        seen = []
-        def view(url):
-            seen.append(url)
-            # gh runs with the write lock free, so hooks are not kept waiting.
-            with contextlib.closing(streams.sqlite3.connect(streams.ROOT / 'activity.sqlite', timeout=0)) as probe:
-                probe.execute('BEGIN IMMEDIATE')
-                probe.rollback()
-            return {'state': 'OPEN', 'statusCheckRollup': [{'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}
-        with patch.object(tracker, 'pr_view', side_effect=view):
+        with self.gh({'https://github.com/o/r/pull/12':
+                      {'state': 'OPEN', 'statusCheckRollup': [{'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}}):
             streams.main('pipeline-poll', 'mx-example', 'mx-unknown')
         run = self.run_state()
-        self.assertEqual(seen, ['https://github.com/o/r/pull/12'])
+        self.assertEqual(self.asked.read_text(), 'https://github.com/o/r/pull/12\n')
         self.assertEqual((run['phases']['ci']['status'], run['phases']['merge']['status'], run['ciDetail']), ('done', 'running', '1 passed'))
+
+    def poll(self, *keys):
+        with streams.database() as db:
+            tracker.poll_pull_requests(db, keys, 5.0)
 
     def test_poll_leaves_the_run_alone_when_gh_fails_or_the_run_is_finished(self):
         self.at_ci()
         before = self.run_state()
-        with streams.database() as db:
-            tracker.poll_pull_requests(db, ['mx-example'], 5.0, view=lambda url: None)
+        for views in ({}, {before['prUrl']: 'not json'}, {before['prUrl']: '[]'}):  # Without the URL it exits with 1.
+            with self.gh(views):
+                self.poll('mx-example')
+            self.assertEqual((self.run_state(), len(self.asked.read_text().split())), (before, 1))
+        with patch.dict(os.environ, PATH='/nowhere'):
+            self.poll('mx-example')
         self.assertEqual(self.run_state(), before)
         with streams.database() as db:
-            tracker.update(db, 'mx-example', lambda run: pipeline.complete_phase(run, 'merge', 6.0))
-            tracker.poll_pull_requests(db, ['mx-example'], 7.0, view=lambda url: self.fail('polled a finished run'))
+            store(db, 'mx-example', pipeline.complete_phase(before, 'merge', 6.0))
+        with self.gh({}):
+            self.poll('mx-example')
+        self.assertEqual(self.asked.read_text(), '')
 
     def test_one_failing_workstream_does_not_stop_the_poll(self):
         self.at_ci()
         with streams.database() as db:
-            tracker.update(db, 'mx-other', lambda run: pipeline.pull_request_created(
+            store(db, 'mx-other', pipeline.pull_request_created(
                 pipeline.advance_to(pipeline.new_run(1.0), 'pr', 1.0), 'https://github.com/o/r/pull/5', 1.0))
-        def view(url):
-            if url.endswith('/12'):
-                raise RuntimeError('boom')
-            return {'state': 'MERGED'}
-        with patch.object(tracker, 'guarded', self.real_guarded), patch.object(tracker.trace, 'error') as error:
-            with streams.database() as db:
-                tracker.poll_pull_requests(db, ['mx-example', 'mx-other'], 5.0, view=view)
-                self.assertFalse(db.in_transaction)
-                self.assertEqual(tracker.load(db, 'mx-other')['phases']['merge']['status'], 'done')
-        error.assert_called_once_with('pipeline failed type=RuntimeError in=poll_pull_request')
+        self.fail_for('mx-example')
+        with self.gh({f'https://github.com/o/r/pull/{number}': {'state': 'MERGED'} for number in (5, 12)}), \
+                patch.object(tracker.trace, 'error') as error:
+            self.poll('mx-example', 'mx-other')
+        with streams.database() as db:
+            self.assertEqual(tracker.load(db, 'mx-other')['phases']['merge']['status'], 'done')
+        error.assert_called_once_with('pipeline failed type=SQLite.ConstraintViolation in=poll_pull_request')
         self.assertEqual(self.run_state()['phases']['merge']['status'], 'todo')
-
-    def test_pr_view_survives_a_missing_gh(self):
-        with patch.object(tracker.subprocess, 'run', side_effect=FileNotFoundError):
-            self.assertIsNone(tracker.pr_view('https://github.com/o/r/pull/12'))
 
     def codex(self, threads):
         """A fake Codex app-server. threads maps an id to [parent, status type, turn id or None, command output]."""
@@ -462,23 +581,19 @@ class SnapshotTests(unittest.TestCase):
                               capture_output=True, text=True).stdout.strip()
 
     def snap(self, root=None, now=2_000_000_000.0, reads_only=False, **options):
-        """reads_only also asserts the snapshot ran no Git, updated no run and wrote nothing."""
+        """reads_only also asserts the snapshot ran no Git and wrote nothing."""
         settings = dict(created=0.0, own_worktree=True, closed=False, waiting=False, active_agents=0)
         settings.update(options)
-        statements = []
+        called = self.root / 'git called'
         with contextlib.ExitStack() as stack:
             if reads_only:
-                stack.enter_context(patch.object(tracker, 'update', side_effect=AssertionError('run updated')))
-                stack.enter_context(patch.object(tracker.subprocess, 'run', side_effect=AssertionError('git called')))
+                stack.enter_context(program(self, 'git', f'#!/bin/sh\ntouch "{called}"\nexit 1\n'))
             db = stack.enter_context(streams.database())
-            db.set_trace_callback(statements.append)
+            version = db.execute('PRAGMA data_version').fetchone()
             result = tracker.snapshot(db, 'mx-s', str(root or self.repo), now=now, **settings)
-            db.set_trace_callback(None)
             if reads_only:
-                self.assertFalse(db.in_transaction)
-        if reads_only:
-            self.assertTrue(statements)
-            self.assertEqual([s for s in statements if not s.lstrip().upper().startswith('SELECT')], [])
+                # It changes with every commit of another connection.
+                self.assertEqual((db.execute('PRAGMA data_version').fetchone(), called.exists()), (version, False))
         return result
 
     def write(self, relative, text, root=None):
@@ -510,7 +625,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_git_failure_adopts_nothing_and_is_retried_after_a_minute(self):
         self.write('docs/superpowers/specs/2026-11-10-a-design.md', '# A\n')
-        with patch.object(tracker.subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 4)):
+        with program(self, 'git', '#!/bin/sh\nexit 1\n'):
             self.assertEqual(self.snap(now=1000.0), (None, []))
         self.assertEqual(self.snap(now=1059.0, reads_only=True), (None, []))
         self.assertEqual(len(self.snap(now=1061.0)[1]), 1)
@@ -519,31 +634,11 @@ class SnapshotTests(unittest.TestCase):
         spec = self.write('docs/superpowers/specs/2026-11-10-café-design.md', '# Café\n')
         self.assertEqual(self.snap()[1], [{'kind': 'spec', 'title': 'Café', 'path': str(spec)}])
 
-    def test_a_run_started_while_the_ledger_is_read_is_left_alone(self):
-        self.write('docs/superpowers/plans/2026-11-10-a.md', '# A Plan\n### Task 1: One\n')
-        self.snap(now=100.0)
-        self.write('.superpowers/sdd/2026-11-10-a/plan-path', 'docs/superpowers/plans/2026-11-10-a.md\n')
-        self.write('.superpowers/sdd/2026-11-10-a/progress.md', '# SDD ledger\nTask 1: complete\n')
-        real_read = tracker._read
-        def read_while_a_hook_starts_a_run(path):
-            with streams.database() as other:
-                tracker.update(other, 'mx-s', lambda run: pipeline.advance_to(pipeline.new_run(150.0), 'brainstorm', 150.0))
-            return real_read(path)
-        with patch.object(tracker, '_read', side_effect=read_while_a_hook_starts_a_run):
-            self.snap(now=200.0)
-        with streams.database() as db:
-            run = tracker.load(db, 'mx-s')
-        self.assertEqual((run['launchedAt'], run['phases']['execute']['status'], run['tasks']), (150.0, 'todo', []))
-        self.assertNotIn('ledgerMtime', run)
-
     def test_malformed_run_paths_still_list_the_pipeline_and_documents(self):
         self.write('docs/superpowers/specs/2026-11-10-a-design.md', '# A\n')
         self.snap()
-        def spoil(run):
-            run.update(workspace=7, planPath=['not', 'a', 'path'])
-            return run
         with streams.database() as db:
-            tracker.update(db, 'mx-s', spoil)
+            store(db, 'mx-s', dict(tracker.load(db, 'mx-s'), workspace=7, planPath=['not', 'a', 'path']))
         view, documents = self.snap()
         self.assertEqual((view['name'], [d['title'] for d in documents]), ('a', ['A']))
 
@@ -560,7 +655,7 @@ class SnapshotTests(unittest.TestCase):
         tasks = next(p for p in view['phases'] if p['id'] == 'execute')['tasks']
         self.assertEqual([t['mark'] for t in tasks], ['done', 'running'])
         with streams.database() as db:
-            tracker.update(db, 'mx-s', lambda run: pipeline.complete_phase(run, 'merge', 400.0))
+            store(db, 'mx-s', pipeline.complete_phase(tracker.load(db, 'mx-s'), 'merge', 400.0))
         plan.write_text(plan.read_text() + '\n### Task 3: Three\n')            # editing an old plan starts nothing
         self.assertEqual(self.snap(now=500.0)[0]['finished'], 'merged')
         self.write('docs/superpowers/plans/2026-11-12-b.md', '# B Plan\n### Task 1: One\n')
@@ -588,12 +683,6 @@ class SnapshotTests(unittest.TestCase):
         (self.repo / 'docs/superpowers/plans/bad.md').write_bytes(b'\xff\xfe')
         self.assertEqual(self.snap(), (None, []))
 
-    def test_unchanged_files_cost_no_subprocess(self):
-        self.write('docs/superpowers/specs/2026-11-10-a-design.md', '# A\n')
-        self.snap()
-        with patch.object(tracker.subprocess, 'run', side_effect=AssertionError('git called')):
-            self.assertEqual(len(self.snap()[1]), 1)
-
     def test_an_unchanged_refresh_writes_nothing(self):
         self.write('docs/superpowers/specs/2026-11-10-a-design.md', '# A\n')
         self.write('docs/superpowers/plans/2026-11-10-a.md', '# A Plan\n### Task 1: One\n### Task 2: Two\n')
@@ -611,14 +700,6 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.snap(closed=True, reads_only=True), first)
         self.snap()
         self.assertEqual(self.snap(reads_only=True)[1], first[1])
-
-    def test_a_run_that_cannot_be_rendered_keeps_its_documents(self):
-        self.write('docs/superpowers/specs/2026-11-10-a-design.md', '# A\n')
-        with patch.object(tracker.pipeline, 'render', side_effect=KeyError('tasks')), \
-                patch.object(tracker.trace, 'error') as error:
-            view, documents = self.snap()
-        error.assert_called_once_with('pipeline failed type=KeyError in=render')
-        self.assertEqual((view, [d['title'] for d in documents]), (None, ['A']))
 
     def test_timestamp(self):
         self.assertEqual(tracker.timestamp('2026-11-10T05:41:25Z'), 1794289285.0)

@@ -260,7 +260,12 @@ enum Bridge {
     @Published var loadError = ""
     @Published var pulls = [String: PullRequest]()
     /// When the shown rows were built: `list` calls and watch's snapshots both apply only if they are newer.
-    private var rowsBuilt = -Double.infinity
+    private(set) var rowsBuilt = -Double.infinity
+    /// Has the feed show rows built from now on. False when they did not come, and nil while it does not run.
+    var askFeed: (() async -> Bool?)?
+    /// What has kept rows from coming, and since when. The last ones stay, and it shows only after `patience`.
+    private var failing: (since: Double, message: String)?
+    static let patience = 10.0
     /// Workstreams created in this app, with when: an answer built before then cannot know them yet.
     private var created = [String: Double]()
     private let run: ([String], Bool) async throws -> Data
@@ -288,12 +293,23 @@ enum Bridge {
             }
         }
         self.rows = shown
+        failing = nil
         loadError = ""
         return true
     }
 
-    /// An error from watch, shown like a failed `list` until rows come again.
-    func showError(_ message: String) { loadError = message }
+    /// An error from watch or `list`. It shows until rows come again, and not before they have been missing for `patience`,
+    /// unless there are none to show meanwhile.
+    func showError(_ message: String) {
+        failing = (failing?.since ?? clock(), message)
+        showOldError()
+    }
+
+    func showOldError() {
+        guard let failing, loadError != failing.message,
+              rowsBuilt == -.infinity || clock() - failing.since >= Self.patience else { return }
+        loadError = failing.message
+    }
 
     /// Merged pull requests no longer change, so only the others are looked up again.
     func refreshPulls(_ urls: [URL]) async {
@@ -306,11 +322,15 @@ enum Bridge {
         pulls.merge(found) { _, new in new }
     }
     func refresh(traced: Bool = false) async {
+        let asked = await askFeed?() ?? nil
+        if asked == true { return }
         let built = clock()
         do {
             let data = try await run(["list"], traced)
+            // The feed came up meanwhile, and may have shown newer states.
+            if asked == nil, await askFeed?() ?? nil == true { return }
             apply(try JSONDecoder().decode([Stream].self, from: data), built: built)
-        } catch { if built >= rowsBuilt { loadError = error.localizedDescription } }
+        } catch { if built >= rowsBuilt { showError(error.localizedDescription) } }
     }
     func perform(_ args: [String]) async -> String? {
         guard !busy else { return nil }

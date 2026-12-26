@@ -5,11 +5,12 @@
 use std::cell::Cell;
 
 use meridian_proto::{Line, Reason, State};
+use meridian_state::{compacted, interrupted};
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::owner::Turns;
+use crate::owner::{Turns, rows};
 use crate::{Result, log};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -755,7 +756,12 @@ fn claude_tool(
     )? {
         return Ok(json!(false));
     }
-    if !w.turns().late(key)? {
+    let before = rows(w.change, key, None)?;
+    let over = w.turns().over(key, event)?;
+    if text(event, "hook_event_name") == Some("UserPromptSubmit") && subagent(event).is_none() {
+        w.turns().prompted(key, &before, over)?;
+    }
+    if !over && !compacted(&before, event) {
         match text(event, "hook_event_name").unwrap_or_default() {
             "PreToolUse" => {
                 w.run(
@@ -771,6 +777,10 @@ fn claude_tool(
                     w.turns().began(key, w.event.unwrap_or(w.now))?;
                 }
             }
+            _ if interrupted(event) && subagent(event).is_none() => {
+                w.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
+                w.turns().began(key, w.event.unwrap_or(w.now))?;
+            }
             _ => {}
         }
     }
@@ -785,7 +795,7 @@ fn claude_state(
     (state, detail): (&str, &str),
     decided: bool,
 ) -> Result<()> {
-    if w.turns().late(key)? {
+    if w.turns().over(key, event)? || compacted(&rows(w.change, key, None)?, event) {
         return Ok(());
     }
     let name = text(event, "hook_event_name").ok_or("The event has no name.")?;
@@ -839,7 +849,7 @@ fn claude_state(
     if name == "StopFailure" {
         w.error(key, written)?;
     }
-    if name == "UserPromptSubmit" {
+    if name == "UserPromptSubmit" || interrupted(event) {
         w.turns().began(key, w.event.unwrap_or(w.now))?;
     }
     w.turns().shown(key, w.now)
