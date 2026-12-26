@@ -97,6 +97,15 @@ class ProactiveTests(Fixture):
             db.execute('INSERT INTO manager_ask_reads VALUES (?)', (ask,))
             self.assertEqual(store.state(db)['unread'], 1)
 
+    def test_a_button_reaches_an_agent_whose_question_waits(self):
+        msg = self.accept(self.item(buttons=[dict(label='Ship', action='tell', terminal='t1', value='Ship it.')]))[0]
+        self.stopped_question()
+        self.rows[0]['terminals'][0]['state'] = 'Needs you'
+        self.assertFalse(manager.message_action(self.bridge, msg['id'], msg['revision'], 'tell', 0))
+        self.rows[0]['terminals'][0]['takesPrompt'] = True
+        self.assertTrue(manager.message_action(self.bridge, msg['id'], msg['revision'], 'tell', 0))
+        self.assertEqual(self.typed(), [b'\x1b[200~Ship it.\x1b[201~', b'\r'])
+
     def test_tell_rechecks_runtime_even_if_snapshot_says_idle(self):
         msg = self.accept(self.item(buttons=[dict(label='Ship', action='tell', terminal='t1', value='Ship it.')]))[0]
         self.set_activity('t1', 'Working')

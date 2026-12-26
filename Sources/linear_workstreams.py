@@ -220,6 +220,25 @@ def answered_meanwhile(bridge, db, terminal, session):
         activity_writes.linear_reply(db, terminal, ask, bridge=bridge)
 
 
+def forget_stopped_question(db, session):
+    """The conversation goes on. A dialog that Lead leaves to the owner may repeat the question, and is no idle prompt."""
+    if db.execute("SELECT 1 FROM linear_stopped_questions WHERE session=?", (session,)).fetchone():  # Most hooks write nothing.
+        db.execute("DELETE FROM linear_stopped_questions WHERE session=?", (session,))
+
+
+# For a query on `activity a`: the agent ended its turn with the question the terminal shows, so its prompt is idle
+# although it "Needs you". Every other "Needs you" may be a dialog, where a message's Enter would pick an answer. A
+# subagent that still runs may open one too: it counts as working while Lead reviews its request, and again after another
+# of its tools ends, and the terminal's own row hears of the dialog only seconds later.
+STOPPED_QUESTION = f"""(a.state='{State.NEEDS_YOU}' AND EXISTS (SELECT 1 FROM linear_stopped_questions s
+    JOIN manager_asks m ON m.id=s.ask WHERE m.terminal=a.id AND s.session=a.session AND s.detail=a.detail)
+    AND NOT EXISTS (SELECT 1 FROM agents g WHERE g.stream=a.id AND g.session=a.session AND g.state!='{State.FINISHED}'))"""
+
+
+def stopped_question(db, terminal):
+    return db.execute("SELECT 1 FROM activity a WHERE a.id=? AND " + STOPPED_QUESTION, (terminal,)).fetchone() is not None
+
+
 def poll_reply(bridge, db, api, stream, ask):
     row = db.execute("""SELECT q.comment FROM linear_questions q JOIN manager_asks a ON a.id=q.ask
                         WHERE q.ask=? AND a.stream=? AND a.status='open' AND q.reply IS NULL
@@ -267,7 +286,8 @@ def deliver(bridge, db, stream, ask):
     if state == State.NEEDS_YOU:
         activity_writes.linear_reply(db, terminal, ask, bridge=bridge)
         state, = db.execute("SELECT state FROM activity WHERE id=?", (terminal,)).fetchone()
-    if state not in bridge.manager.TELLABLE or manager_store.paused(db, "scout") or terminal == manager_store.setting(db, "focus"):
+    if state not in bridge.manager.TELLABLE and not stopped_question(db, terminal) \
+            or manager_store.paused(db, "scout") or terminal == manager_store.setting(db, "focus"):
         return
     if not db.execute("UPDATE linear_questions SET pending=0 WHERE ask=? AND pending=1", (ask,)).rowcount:
         return

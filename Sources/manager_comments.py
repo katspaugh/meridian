@@ -742,7 +742,7 @@ def follow_up(bridge, rows, transaction, brain, untrusted, act_one, exclude=None
         # An idle agent in the same stream can accept feedback even when its sibling is working.
         terminal = min(terminals, key=lambda t: (
             not t.get('live', t.get('state') != State.OFFLINE),
-            t.get('state') not in (State.REVIEW, State.READY), t.get('id') in (exclude, focused), t['id']))
+            t.get('state') not in (State.REVIEW, State.READY) and not t.get('takesPrompt'), t.get('id') in (exclude, focused), t['id']))
         action = 'restart' if not terminal.get('live', terminal.get('state') != State.OFFLINE) else 'tell'
         deliveries.setdefault((row['id'], terminal['id'], action), []).append((key, message))
     for (stream, terminal, action), batch in deliveries.items():
