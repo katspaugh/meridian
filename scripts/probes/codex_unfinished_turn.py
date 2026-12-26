@@ -42,10 +42,13 @@ with tempfile.TemporaryDirectory() as home:
     try:
         call(1, "initialize", clientInfo=dict(name="probe", version="1"))
         server.stdin.write('{"method":"initialized"}\n')
-        call(2, "thread/resume", threadId=THREAD)
-        print("thread:", call(3, "thread/read", threadId=THREAD)["thread"]["status"]["type"])
-        turns = call(4, "thread/turns/list", threadId=THREAD, limit=1, itemsView="full")["data"]
-        print("last turn:", turns[0]["status"])
+        for number, when in ((10, "before a resume"), (20, "after it")):
+            if number == 20:
+                call(2, "thread/resume", threadId=THREAD)
+            loaded = call(number, "thread/loaded/list")["data"]  # codex_session.observe looks at no others.
+            thread = call(number + 1, "thread/read", threadId=THREAD)["thread"]["status"]["type"]
+            turn = call(number + 2, "thread/turns/list", threadId=THREAD, limit=1, itemsView="full")["data"][0]["status"]
+            print(f"{when}: thread {thread}, observed {THREAD in loaded}, last turn {turn}")
     finally:
         server.kill()
         server.wait()
