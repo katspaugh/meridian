@@ -19,6 +19,9 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     private var onLines: (@MainActor ([FeedLine]) -> Void)?
     var onExit: (@MainActor () -> Void)?
     var stopped = false
+    /// What the process does when the app asks for rows.
+    var onAsk: (@MainActor () -> Void)?
+    func ask() { onAsk?() }
     func start(onLines: @escaping @MainActor ([FeedLine]) -> Void, onExit: @escaping @MainActor () -> Void) throws {
         self.onLines = onLines
         self.onExit = onExit
@@ -45,9 +48,13 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     var managerFails = false
     /// Whether the states manager-state returns call the bot due.
     var managerDue = false
+    /// Whether each process was started without `meridian feed`.
+    var alone = [Bool]()
+    var listFails = false
     lazy var store = Store(run: { [unowned self] args, _ in
         calls.append(args[0])
         if args[0] == "start" { return Data(#"{"id":"mx-new","stream":\#(row("mx-new"))}"#.utf8) }
+        if args[0] == "list", listFails { throw SetupError.toolsMissing }
         if holdList { await withCheckedContinuation { heldList = $0 } }
         return Data("[\(listed.map { row($0) }.joined(separator: ","))]".utf8)
     }, clock: { [unowned self] in now })
@@ -60,6 +67,7 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     }, clock: { [unowned self] in now })
     lazy var feed = SnapshotFeed(store: store, manager: manager, clock: { [unowned self] in Date(timeIntervalSince1970: now) },
                                  makeProcess: { [unowned self] in
+        alone.append($0)
         let process = FakeProcess()
         processes.append(process)
         return process
@@ -81,10 +89,12 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     #expect(h.store.rows.map(\.id) == ["mx-a", "mx-b"])
     #expect(h.manager.state?.bots.map(\.id) == ["reviewer"])
     #expect(h.feed.isLive && h.calls.isEmpty)
-    // An error from watch shows like a failed list, and the next snapshot clears it.
+    // An error from watch shows like a failed list, once no rows have come for ten seconds, and the next snapshot clears it.
     h.process.send(#"{"type":"error","source":"streams","message":"Dolt is busy"}"# + "\n")
     h.process.send(#"{"type":"error","source":"manager","message":"bad bot"}"# + "\n")
-    #expect(h.store.loadError == "Dolt is busy" && h.manager.loadError == "bad bot")
+    #expect(h.store.loadError.isEmpty && h.manager.loadError == "bad bot")
+    h.tick(after: 10)
+    #expect(h.store.loadError == "Dolt is busy" && h.store.rows.map(\.id) == ["mx-a", "mx-b"])
     h.process.send(snapshot(["mx-a"], built: h.now + 1))
     #expect(h.store.loadError.isEmpty && h.manager.loadError == nil)
     // A snapshot without a Manager state leaves the last one.
@@ -191,6 +201,97 @@ private func snapshot(_ ids: [String], built: Double, manager: String? = manager
     h.heldList?.resume()
     await late.value
     #expect(h.store.rows.map(\.id) == ["mx-b"])
+}
+
+@MainActor @Test func theLastRowsStayWhileTheFeedComesBackAndAnErrorWaitsTenSeconds() async {
+    let h = Harness()
+    h.listFails = true
+    // Nothing to show meanwhile: the owner sees the error at once.
+    await h.feed.refreshStreams()
+    #expect(!h.store.loadError.isEmpty)
+    h.tick()
+    h.process.send(snapshot(["mx-a"], built: h.now))
+    #expect(h.store.loadError.isEmpty)
+    h.process.exit()
+    for _ in 0..<3 {
+        await h.feed.refreshStreams()
+        #expect(h.store.loadError.isEmpty && h.store.rows.map(\.id) == ["mx-a"])
+        h.tick(after: 3)
+    }
+    h.tick(after: 0.9)
+    #expect(h.store.loadError.isEmpty)
+    h.tick(after: 0.1)
+    #expect(!h.store.loadError.isEmpty && h.store.rows.map(\.id) == ["mx-a"])
+    h.process.send(snapshot(["mx-b"], built: h.now))
+    #expect(h.store.loadError.isEmpty && h.store.rows.map(\.id) == ["mx-b"])
+}
+
+@MainActor @Test func aFeedThatNeverGivesRowsIsReplacedByWatchAlone() {
+    let h = Harness()
+    h.tick()
+    h.process.exit()
+    h.tick(after: 1)
+    #expect(h.alone == [false, true])
+    // It gives rows; when it ends, the feed is tried again.
+    h.process.send(snapshot(["mx-a"], built: h.now))
+    h.process.exit()
+    h.tick(after: 1)
+    #expect(h.alone == [false, true, false])
+    h.process.send(snapshot(["mx-a"], built: h.now))
+    h.process.exit()
+    h.tick(after: 1)
+    #expect(h.alone == [false, true, false, false])
+}
+
+@MainActor @Test func whileTheFeedRunsAnActionShowsItsRowsAndNoList() async {
+    let h = Harness()
+    h.listed = ["mx-listed"]
+    h.tick()
+    h.process.send(snapshot(["mx-a"], built: h.now))
+    h.now += 1
+    h.process.onAsk = { [unowned h] in h.process.send(snapshot(["mx-asked"], built: h.now)) }
+    #expect(await h.store.perform(["open", "mx-a"]) != nil)
+    #expect(h.calls == ["open"] && h.store.rows.map(\.id) == ["mx-asked"])
+    // It ends instead of answering: then `list` does.
+    h.now += 1
+    h.process.onAsk = { [unowned h] in h.process.exit() }
+    #expect(await h.store.perform(["open", "mx-a"]) != nil)
+    #expect(h.calls == ["open", "open", "list"] && h.store.rows.map(\.id) == ["mx-listed"])
+    // It comes up during a `list`, which may have read an older state than it shows.
+    h.now += 1
+    h.holdList = true
+    let refresh = Task { await h.store.refresh() }
+    while h.heldList == nil { await Task.yield() }
+    h.tick(after: 1)
+    h.process.onAsk = { [unowned h] in h.process.send(snapshot(["mx-asked"], built: h.now)) }
+    h.process.send(snapshot(["mx-fed"], built: h.now - 1.5))
+    h.heldList?.resume()
+    await refresh.value
+    #expect(h.store.rows.map(\.id) == ["mx-asked"])
+}
+
+@Test func onlyANewlineEndsALine() {
+    // `meridian feed` writes these as they are, and `watch` escapes them.
+    let title = "Größe\u{2028}one\u{2029}two\u{85}three 😀"
+    let text = #"{"type":"snapshot","version":1,"built":1,"order":["a"],"streams":[\#(row("a", title: title))],"manager":null}"# + "\n"
+    let lines = FeedReader().read(Data(text.utf8))
+    guard lines.count == 1, case let .snapshot(rows, _, _) = lines[0] else { Issue.record("not one snapshot"); return }
+    #expect(rows.map(\.title) == [title])
+}
+
+@MainActor @Test func aStateThatComesWhileANewerListIsShownIsNotLost() async {
+    let h = Harness()
+    h.tick()
+    let line = { (rows: String, built: Double) in
+        #"{"type":"snapshot","version":1,"built":\#(built),"order":["a"],"streams":[\#(rows)],"manager":null}"# + "\n"
+    }
+    h.process.send(line(row("a"), h.now - 2))
+    #expect(h.store.apply(h.store.rows, built: h.now))
+    // The feed's own line is as old as watch's last build. It does not send the row again, but watch builds it too.
+    h.process.send(line(row("a", title: "New"), h.now - 2))
+    #expect(h.store.rows.map(\.title) == ["Stream"])
+    h.process.send(line("", h.now + 1))
+    #expect(h.store.rows.map(\.title) == ["New"])
 }
 
 @MainActor @Test func snapshotBuiltBeforeAJustCreatedStreamKeepsItsRow() async {

@@ -1,7 +1,7 @@
 use std::process::exit;
 use std::{env, path::Path};
 
-const USAGE: &str = "Use meridian hook KEY SESSION [question], call GROUP COMMAND, serve [--shadow], status or shadow-status.";
+const USAGE: &str = "Use meridian hook KEY SESSION [question], call GROUP COMMAND, feed SCRIPT, serve [--shadow], status or shadow-status.";
 
 fn main() {
     let mut args = env::args_os().skip(1);
@@ -13,6 +13,7 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match (command.to_str(), args.as_slice()) {
         (Some("call"), [group, name]) => at_home(|home| meridian_cli::call::run(home, group, name)),
+        (Some("feed"), [script]) => meridian_cli::feed::main(script),
         (Some("serve"), ["--shadow"]) => at_home(meridian_core::server::shadow),
         (Some("serve"), []) => at_home(meridian_core::server::owner),
         (Some("status"), []) => show(meridian_core::status::line),
