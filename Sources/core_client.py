@@ -1,5 +1,6 @@
 """Calls of the commands that moved from Python to `meridian`, the Rust binary beside bd in the app, and requests to the
 core, `meridian serve`, that runs while the app does (core/crates/core/src/server.rs)."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -90,12 +91,18 @@ def spool(root, request, core_owns):
         os.replace(partial, done)
     finally:
         partial.unlink(missing_ok=True)
-    if core_owns():
-        return True
-    # The core gave the tables away meanwhile, and looks here once more after that (`owner::spool`). Only one of the
-    # two gets the file.
+    # The core may give the tables away meanwhile, and looks here once more after that (`owner::spool`). An owner that
+    # cannot be read says nothing: the file stays, and the core applies it. Taken back by its name, as the core takes it:
+    # on macOS a file can be removed under the old name while the core renames it, and then both have the command.
     try:
-        done.unlink()
-    except FileNotFoundError:
+        if core_owns():
+            return True
+    except Exception:
         return True
+    try:
+        os.replace(done, partial)
+    except OSError:
+        return True
+    with contextlib.suppress(OSError):
+        partial.unlink()
     return False

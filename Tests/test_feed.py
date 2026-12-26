@@ -205,8 +205,13 @@ class StandInTests(Feeds):
         self.assertEqual((row["state"], row["reference"]), ("Needs you", "new"))
         self.snapshot(time.time(), "Working", "Goes on.", reference="new")  # The bridge could read them later.
         self.assertEqual(self.rows(self.heard())["mx-1"]["state"], "Working")
-        self.write("ALTER TABLE activity RENAME COLUMN away TO state")
-        self.write("UPDATE activity SET state='Ready',detail='' WHERE id='mx-1'")
+        # In one transaction: between the two, the feed would rightly send the row as it still was.
+        db = sqlite3.connect(self.root / "activity.sqlite")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("ALTER TABLE activity RENAME COLUMN away TO state")
+            db.execute("UPDATE activity SET state='Ready',detail='' WHERE id='mx-1'")
+        db.close()
         self.assertEqual(self.rows(self.heard())["mx-1"]["state"], "Ready")
 
     def test_a_text_with_other_line_ends_stays_one_line(self):
