@@ -211,7 +211,7 @@ class ResumeTests(test_substreams.PullCase):
             substreams.merge(streams, self.epic, self.child)
         live()
         state = self.gh()
-        state["checks"] = {"12": 1}  # CI turned red.
+        state["checks"] = {"12": ["fail"]}  # CI turned red.
         self.state.write_text(json.dumps(state))
         effects.resume(streams)
         self.assertEqual(self.gh()["pulls"][0]["state"], "OPEN")

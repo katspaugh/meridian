@@ -1015,17 +1015,22 @@ def notify_ready(bridge, stream, parent, meta, pull):
 
 
 def checks_green(root, number, branch):
-    """True when every check passed, False when one failed or is pending, None when none reported.
+    """True when every check passed or was skipped, None when none reported, else False.
 
     All checks, not only required ones: a sub-workstream's base branch is rarely protected. No checks
-    counts as green only when no GitHub Actions workflow can run for the branch, so none will ever come."""
-    proc = gh(root, "pr", "checks", number, check=False)
-    if not proc.returncode:
-        return True
-    if "no checks reported" in (proc.stdout + proc.stderr).lower():
+    counts as green only when no GitHub Actions workflow can run for the branch, so none will ever come. gh's exit code
+    says nothing about a cancelled check, so each one is read, and an answer that cannot be read is not green."""
+    proc = gh(root, "pr", "checks", number, "--json", "name,bucket", check=False)
+    if proc.returncode:
+        if "no checks reported" not in (proc.stdout + proc.stderr).lower():
+            return False
         files = (Path(root) / ".github/workflows").glob("*.y*ml")
         return None if any(may_check(file.read_text(errors="replace"), branch) for file in files) else True
-    return False
+    try:
+        buckets = [check["bucket"] for check in json.loads(proc.stdout)]
+    except (ValueError, TypeError, KeyError):
+        return False
+    return bool(buckets) and all(bucket in ("pass", "skipping") for bucket in buckets)
 
 
 # Workflow events that never report on a pull request's commit.

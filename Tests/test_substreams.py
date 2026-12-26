@@ -552,12 +552,16 @@ elif args[:2] == ["pr", "merge"]:
 elif args[:2] == ["pr", "close"]:
     find(args[2])["state"] = "CLOSED"
 elif args[:2] == ["pr", "checks"]:
-    code = state.get("checks", {}).get(str(args[2]), 0)
+    # The bucket of each check. Like gh: with --json the exit code says nothing, and without it nothing about "cancel".
+    buckets = state.get("checks", {}).get(str(args[2]), ["pass"])
+    code = 1 if "fail" in buckets else 8 if "pending" in buckets else 0
     if str(args[2]) in state.get("no_checks", []):
         print("no checks reported on the 'x' branch", file=sys.stderr); code = 1
     elif "--required" in args:
         # Like gh: an unprotected base branch has no required checks, whatever the PR's checks say.
         print("no required checks reported on the 'x' branch", file=sys.stderr); code = 1
+    elif "--json" in args:
+        code = 0; print(state.get("unreadable") or json.dumps([dict(name="check %d" % n, bucket=b) for n, b in enumerate(buckets)]))
     elif code:
         print("some checks were not successful", file=sys.stderr)
 else:
@@ -955,7 +959,7 @@ class PullTests(PullCase):
             substreams.merge(streams, self.epic, self.child)
         self.set_pull(number, baseRefName=self.epic_branch)
         state = self.gh()
-        state["checks"] = {str(number): 1}
+        state["checks"] = {str(number): ["pass", "fail"]}
         self.state.write_text(json.dumps(state))
         with self.assertRaisesRegex(ValueError, "CI"):
             substreams.merge(streams, self.epic, self.child)
@@ -1326,7 +1330,7 @@ class ReviewFixTests(PullCase):
         self.open_pull()
         self.pass_review()
         state = self.gh()
-        state["checks"] = {"12": 8}
+        state["checks"] = {"12": ["pass", "pending"]}
         self.state.write_text(json.dumps(state))
         with self.assertRaisesRegex(ValueError, "CI on PR #12 is not green yet"):
             substreams.merge(streams, self.epic, self.child)
@@ -1578,11 +1582,39 @@ class ReviewFourTests(PullCase):
                 with self.subTest(text):
                     self.assertIs(substreams.may_check(text, "meridian/x"), expected)
 
+    def test_only_checks_that_passed_or_were_skipped_are_green(self):
+        def green(**answer):
+            self.state.write_text(json.dumps(answer))
+            return substreams.checks_green(self.child_meta["worktreeRoot"], "12", "b")
+        for buckets, wanted in ((["pass"], True), (["pass", "skipping"], True), (["pass", "cancel"], False),
+                                (["cancel"], False), (["pass", "fail"], False), (["pass", "pending"], False),
+                                (["pass", "new in gh"], False), (["pass", None], False), ([], False)):
+            with self.subTest(buckets=buckets):
+                self.assertIs(green(checks={"12": buckets}), wanted)
+        for text in ("Not JSON", "null", "{}", '{"bucket": "pass"}', '["pass"]', '[{"name": "test"}]'):
+            with self.subTest(text=text):
+                self.assertIs(green(unreadable=text), False)
+
+    def test_a_cancelled_check_holds_the_merge_and_leaves_the_notice_for_later(self):
+        self.open_pull()
+        self.pass_review()
+        checks = lambda *buckets: self.state.write_text(json.dumps(dict(self.gh(), checks={"12": buckets})))
+        checks("pass", "cancel")
+        self.poll()
+        self.assertNotIn("ready", self.kinds())
+        with self.assertRaisesRegex(ValueError, "is not green yet"):
+            substreams.merge(streams, self.epic, self.child)
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in self.gh()["calls"]))
+        checks("pass", "pass")
+        self.poll()
+        self.poll()
+        self.assertEqual(self.kinds().count("ready"), 1)
+
     def test_ready_notice_once_reviewed_pr_turns_green(self):
         self.open_pull()
         self.pass_review()
         state = self.gh()
-        state["checks"] = {"12": 8}
+        state["checks"] = {"12": ["pass", "pending"]}
         self.state.write_text(json.dumps(state))
         self.poll()
         self.assertNotIn("ready", self.kinds())
