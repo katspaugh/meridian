@@ -10,6 +10,7 @@ Usage: claude_interrupts.py [--claude PATH] CASE...     (Haiku; each case is a s
   queued-esc         Esc in a running command, with a prompt queued
   queued-no, queued-refuse   No, and Esc, in a permission prompt, with a prompt queued before it
   queued-slow        queued-no, with a hook that takes 4 seconds for the Interrupt: does Claude wait for it before it goes on?
+  queued-two         queued-no with two prompts queued     queued-again   the queued prompt asks for a permission too: No again
   taken-no, taken-refuse     the same when Claude has taken that prompt into the running turn
   taken-idle         taken-no, and then a wait for the notification that Claude is idle, which takes more than a minute
   agent-no, agent-esc, front-no, front-esc   the prompt of a subagent, in the background and in the foreground
@@ -259,6 +260,23 @@ def play(it, case):
         it.held("When you are done, also say the word Taken.", 1.5)
         it.key("esc") if case == "taken-refuse" else it.no()
         it.has("Stop", 15) if case != "taken-idle" else it.has("Notification", 80, notification_type="idle_prompt")
+    elif case in ("queued-two", "queued-again"):
+        it.ask("Use no tools yet: first write 150 words about a lighthouse. Then run with the Bash tool: touch a.txt   Then answer Done.")
+        it.need("UserPromptSubmit")
+        time.sleep(1)
+        if case == "queued-two":
+            it.ask("Run with the Bash tool, in the foreground: sleep 4   Then answer with exactly: One.")
+            it.held("Then answer with exactly: Two.", 1.5)
+        else:
+            it.held(RUN.format("touch b.txt"), 1.5)
+        it.no()
+        if case == "queued-two":
+            time.sleep(15)
+        else:
+            it.need("PermissionRequest", 30, tool_input=lambda data: "b.txt" in str(data))
+            time.sleep(1.5)
+            it.no()
+            time.sleep(8)
     elif case in ("queued-no", "queued-refuse", "queued-slow"):
         if case == "queued-slow":
             (it.temp / "slow").touch()
