@@ -17,8 +17,9 @@ in between; those rows are written first, as that process did, and counted by wh
 Meridian recorded itself are such writes too, and so are the events of other agents, which owner_replay sends.
 
 Two hooks that ran at the same time each logged what both had written, which no order of the lines gives. Such a
-difference is explained only when another hook of the terminal ran at that time and `replay` explains the line, by
-running the reducer for both. To hide nothing, the rows that the core made are also written as a log of single events,
+difference is explained only when another hook of the terminal ran at that time, `replay` explains the line, by running
+the reducer for both, and each value that differs is the one that the core writes for that other line, which is named.
+The rows that `replay` calls unrecorded are listed apart: no line says who wrote them. To hide nothing, the rows that the core made are also written as a log of single events,
 and `replay` must find them equal to the reducer's.
 
 Every event is sent as one of this moment, in the order of the log: the core takes an event that is older than what it
@@ -65,6 +66,15 @@ def differing(one, other):
     return found
 
 
+def value(rows, field):
+    """What the rows have for a field as `differing` names it."""
+    for name, columns in FIELDS.items():
+        if field == name:
+            return rows.get(name) is not None
+        if field in columns:
+            return rows[name][columns.index(field)] if rows.get(name) else None
+
+
 def write(db, line, rows):
     """Give the terminal these rows, as a process of the previous version does: directly."""
     key, agent = line["terminal"], line["event"].get("agent_id")
@@ -96,8 +106,8 @@ def judged(replay, files):
 
 
 def together(files):
-    """The lines during which another hook of the same terminal ran."""
-    spans, found = collections.defaultdict(list), set()
+    """The lines during which other hooks of the same terminal ran, and those."""
+    spans, found = collections.defaultdict(list), collections.defaultdict(set)
     for file in files:
         for number, text in enumerate(open(file), 1):
             line = json.loads(text)
@@ -108,14 +118,15 @@ def together(files):
             for start, _, other in lines[index + 1:]:
                 if start > end:
                     break
-                found |= {place, other}
+                found[place].add(other)
+                found[other].add(place)
     return found
 
 
 def main(meridian, replay, *files):
     meridian, replay = str(Path(meridian).resolve()), str(Path(replay).resolve())
     files = [str(Path(file).resolve()) for file in files]
-    counts, left, started = collections.Counter(), [], time.monotonic()
+    counts, left, nobodys, others_made, started = collections.Counter(), [], [], [], time.monotonic()
     unlike, unrecorded, _ = judged(replay, files)
     beside = together(files)
     with tempfile.TemporaryDirectory(prefix="owner-day-") as home:
@@ -128,7 +139,7 @@ def main(meridian, replay, *files):
         import event_log
         import manager
         import streams
-        home, silent, seen, last, sent = Path(home), [], set(), {}, []
+        home, silent, seen, last, sent, wrote = Path(home), [], set(), {}, [], {}
         with contextlib.closing(streams.database()):
             pass  # Version 3, as Python makes it.
         core = subprocess.Popen([meridian, "serve"], stdin=subprocess.PIPE)
@@ -163,14 +174,18 @@ def main(meridian, replay, *files):
                             continue
                         found = event_log.rows(db, *about)
                         if differing(found, line["before"]):
-                            counts["found rows that another process wrote"] += 1
+                            if place in unrecorded:
+                                nobodys.append((place, differing(found, line["before"])))
+                            else:
+                                counts["found rows that are not those of the line before it"] += 1
                             others = [field for field in differing(found, line["before"]) if field not in FIELDS["agent"] + ("agent",)]
-                            why = ("`replay` calls it unrecorded" if place in unrecorded else
+                            why = (None if place in unrecorded else
                                    "the terminal's rows from before the log" if key not in last else
                                    "the subagent's row from before the log" if not others and about not in seen else
                                    "Python's rows after an explained difference" if not differing(last[key], dict(line["before"], agent=None)) else
                                    "another hook ran at the same time" if place in beside else "UNKNOWN")
-                            counts["... " + why] += 1
+                            if why:
+                                counts["... " + why] += 1
                             if why == "UNKNOWN":
                                 left.append(place)
                                 print(f"{place[0]}:{number} {key} found rows that no line explains")
@@ -180,6 +195,7 @@ def main(meridian, replay, *files):
                         last[key] = dict(line["after"], agent=None)
                         if line["provider"] != "claude":
                             counts["not a Claude hook, written as it was"] += 1
+                            wrote[place] = line["after"]
                             write(db, line, line["after"])
                             continue
                         now = time.time()
@@ -193,7 +209,7 @@ def main(meridian, replay, *files):
                         if "done" in answer:
                             counts["settled by the core alone"] += 1
                         else:
-                            assert answer == {"python": True}, answer
+                            assert answer == {"python": True, "kept": True}, answer
                             counts["answered by Python, written by the core"] += 1
                             taken = line.get("decision") or {}
                             held = manager.Outcome(taken.get("output"), taken.get("state"), taken.get("detail"))
@@ -204,15 +220,14 @@ def main(meridian, replay, *files):
                             sent[-1][1].update({field: entry.line[field] for field in ("decision", "handoff") if field in entry.line})
                         db.commit()
                         rows = event_log.rows(db, *about)
-                        sent[-1][1]["after"] = rows
+                        sent[-1][1]["after"] = wrote[place] = rows
                         fields = differing(rows, line["after"])
                         # Alone at its time, so that `replay` explains nothing by another event.
                         made.write(json.dumps(dict(line, time=counts["lines"], seconds=0, after=rows)) + "\n")
                         if not fields:
                             counts["the same rows as Python's"] += 1
                         elif place in beside and place not in unlike:
-                            counts["other rows, explained by a hook at the same time"] += 1
-                            print(f"{place[0]}:{number} {key} {event['hook_event_name']}: {', '.join(fields)} (explained)")
+                            others_made.append((place, key, event["hook_event_name"], fields, line["after"]))
                         else:
                             left.append(place)
                             print(f"{place[0]}:{number} {key} {event['hook_event_name']}: {', '.join(fields)} NOT EXPLAINED")
@@ -235,13 +250,26 @@ def main(meridian, replay, *files):
                 print(f"{place[0]}:{place[1]} {expected['terminal']}: the core's line differs in {', '.join(fields) or 'its time'}")
         alone, _, _ = judged(replay, [str(single)])
         spooled = list((home / "spool").glob("*")) if (home / "spool").exists() else []
+    for place, key, name, fields, after in others_made:
+        makers = {field: sorted(other for other in beside[place] if other in wrote
+                                and same(value(wrote[other], field), value(after, field))) for field in fields}
+        if all(makers.values()):
+            counts["other rows, each value the one of a hook at the same time"] += 1
+        else:
+            left.append(place)
+        said = "; ".join(f"{field} is that of line {found[0][1]}" if found else f"{field} NOT EXPLAINED" for field, found in makers.items())
+        print(f"{place[0]}:{place[1]} {key} {name}: {said}")
+    for place, fields in nobodys:
+        print(f"{place[0]}:{place[1]} found {', '.join(fields)} that no line shows being written")
+    print(f"{len(nobodys)} unrecorded changes, as `replay` calls them: no line shows who wrote them, and nothing here explains them. "
+          "Their rows were written first, so the lines after them are compared all the same.")
     for what, count in sorted(counts.items(), key=lambda item: item[0].startswith("...")):
         print(f"{count:7} {what}")
     print(f"owner at the end: {owner}; {turns[0]} ids applied, {turns[1]} events told, {turns[2]} whole; "
           f"{len(silent)} commands without an answer, {len(spooled)} left in the spool")
     print(f"{len(logged)} lines in the core's event log for {len(sent)} events sent, {unlogged} missing, too many or different")
     print(f"{len(alone)} lines whose rows are not the reducer's")
-    print(f"{len(left)} unexplained differences, {time.monotonic() - started:.0f} s")
+    print(f"{len(left)} differences between the core's rows and Python's that no hook at the same time accounts for, {time.monotonic() - started:.0f} s")
     return bool(left or alone or unlogged or silent or spooled or owner != "core")
 
 

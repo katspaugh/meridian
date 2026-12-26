@@ -5,8 +5,8 @@ Usage: killed_hook.py [OLD]    (OLD: a commit, or a folder with that version's S
 
 Claude kills a hook that it cancels. For seven events the hook is killed at each place where it has just written
 something, and while it builds the agent's context: the old version after each of its commits, this one after each request
-that the core has answered, which "0" says for the moment before Python's first. This one runs as the built `meridian
-hook` with a core. Then a tool call follows, and the probe says what the event has left in the log and in the
+that the core has answered, which "0" says for the moment before Python handles the event. This one runs with a core, as
+the built `meridian hook` and as `streams.py hook`, which sessions from before the core have. Then a tool call follows, and the probe says what the event has left in the log and in the
 terminal's rows, and whether the call finds rows that no line of the log shows: `replay` calls that unrecorded.
 
 Everything happens in temporary homes. Exits with 1 when this checkout leaves an event without exactly one line, or a
@@ -81,8 +81,9 @@ with open(os.environ["HOME"] + "/ended", "w"):
 
 
 class Home:
-    def __init__(self, folder, sources, program=None):
-        self.folder, self.sources, self.program = Path(tempfile.mkdtemp(dir=folder)), sources, program
+    def __init__(self, folder, sources, program=None, old_command=True):
+        """program: the core's. old_command: the hook runs as `streams.py hook`, and not as the program."""
+        self.folder, self.sources, self.program = Path(tempfile.mkdtemp(dir=folder)), sources, None if old_command else program
         self.state = self.folder / "state"
         self.env = dict(PATH=os.environ["PATH"], HOME=str(self.folder), MERIDIAN_HOME=str(self.state), SOURCES=str(sources),
                         WATCH="requests" if program else "commits", PYTHONDONTWRITEBYTECODE="1")
@@ -118,9 +119,9 @@ class Home:
         return [json.loads(line) for path in sorted((self.state / "events").glob("*.jsonl")) for line in path.read_text().splitlines()]
 
 
-def killed(folder, sources, program, name, kill):
+def killed(folder, sources, program, old_command, name, kill):
     """What a hook that is killed there leaves, or None when it does not come to that place."""
-    home = Home(folder, sources, program)
+    home = Home(folder, sources, program, old_command)
     before = home.rows()
     ended = home.hook(name, kill, **EVENTS[name])
     after = home.rows()
@@ -128,7 +129,7 @@ def killed(folder, sources, program, name, kill):
         time.sleep(1.2)
     home.hook("PreToolUse", tool_name="Read", tool_input=dict(file_path="b.md"))
     lines = home.end()
-    if ended or program and name in ("SubagentStop", "Notification"):
+    if ended or not old_command and name in ("SubagentStop", "Notification"):
         return None  # Of these the hook ends with the core's answer, and there is no Python to kill.
     mine = [line for line in lines if line["event"].get("hook_event_name") == name]
     shown = mine[-1]["after"] if mine else dict(activity=["sid", *before[0]], tool=before[1] and ["sid", *before[1]])
@@ -157,11 +158,13 @@ def main(old="5ecbd5b"):
             archive = subprocess.run(["git", "archive", old, "Sources"], cwd=ROOT, check=True, capture_output=True).stdout
             tarfile.open(fileobj=io.BytesIO(archive)).extractall(folder / "old")
             old = folder / "old/Sources"
-        versions = {"before the core": (old, None), "this checkout": (ROOT / "Sources", str(folder / "driver/Helpers/meridian"))}
+        program = str(folder / "driver/Helpers/meridian")
+        versions = {"before the core": (old, None, True), "meridian hook": (ROOT / "Sources", program, False),
+                    "streams.py hook": (ROOT / "Sources", program, True)}
         places = [str(number) for number in range(9)] + ["context"]
         with concurrent.futures.ThreadPoolExecutor(6) as pool:
             runs = {(version, name, kill): pool.submit(killed, folder, *how, name, kill) for version, how in versions.items()
-                    for name in EVENTS for kill in places if version == "this checkout" or kill != "0"}
+                    for name in EVENTS for kill in places if how[1] or kill != "0"}
             for name in EVENTS:
                 print(name)
                 for version in versions:
@@ -170,7 +173,7 @@ def main(old="5ecbd5b"):
                         if run is None or (found := run.result()) is None:
                             continue
                         lines, unrecorded, text = found
-                        wrong += version == "this checkout" and (lines != 1 or bool(unrecorded))
+                        wrong += versions[version][1] is not None and (lines != 1 or bool(unrecorded))
                         where = "in the context" if kill == "context" else f"after write {kill}"
                         print(f"  {version:15} killed {where:14}: {text}")
     print(f"{wrong} wrong with this checkout")
