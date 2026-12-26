@@ -485,7 +485,7 @@ fn about_queue(home: &Path, line: &mut Line) {
     let found = home::queued(home, &line.terminal)
         .and_then(|value| note(&value))
         .zip(word("transcript_path"))
-        .and_then(|((since, _), path)| queue::read(Path::new(path), since, line.time));
+        .and_then(|((since, ..), path)| queue::read(Path::new(path), since, line.time));
     if let Some(found) = found {
         line.event["queue"] = found;
     }

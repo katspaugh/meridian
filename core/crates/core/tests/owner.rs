@@ -327,7 +327,7 @@ fn a_refused_permission_with_a_prompt_queued_leaves_claude_at_work() {
 
 /// The event as a hook sends it at a time after `START`, as `line` has it: the times in what it says about the queue too.
 fn since_start(mut event: Value) -> Value {
-    for name in ["since", "left"] {
+    for name in ["since", "last", "left"] {
         if let Some(at) = event["queue"].get(name).and_then(Value::as_f64) {
             event["queue"][name] = json!(START + at);
         }
@@ -338,7 +338,7 @@ fn since_start(mut event: Value) -> Value {
 /// An Interrupt that says what became of the queued prompts ends the turn only when its numbers fit the note.
 #[test]
 fn an_interrupt_ends_the_turn_when_every_queued_prompt_was_taken() {
-    let taken = json!({"since": 3.0, "entered": 1, "waiting": 0, "left": null});
+    let taken = json!({"since": 3.0, "entered": 1, "last": 3.2, "waiting": 0, "left": null});
     let with = |name: &str, value: Value| {
         let mut queue = taken.clone();
         queue[name] = value;
@@ -354,6 +354,8 @@ fn an_interrupt_ends_the_turn_when_every_queued_prompt_was_taken() {
         (Some("two"), Some(taken.clone()), "Working"),
         (None, with("since", json!(2.0)), "Working"),
         (None, with("entered", json!(0)), "Working"),
+        (None, with("last", json!(2.9)), "Working"), // Before the newest prompt came: it is another one.
+        (None, with("last", json!(null)), "Working"),
         (None, with("waiting", json!(1)), "Working"),
         (None, with("waiting", json!("0")), "Working"),
         (None, with("left", json!(4.5)), "Working"), // After the tool began, which was at 4.
@@ -370,9 +372,12 @@ fn an_interrupt_ends_the_turn_when_every_queued_prompt_was_taken() {
         event(&mut core, "3", &prompt(3.0));
         event(&mut core, "4", &call(4.0));
         let sql = "SELECT value FROM manager_settings WHERE key='claude_queued:t-1'";
-        assert_eq!(all(&db, sql), [json!([format!("{:?} 1", START + 3.0)])]);
+        assert_eq!(
+            all(&db, sql),
+            [json!([format!("{0:?} 1 {0:?}", START + 3.0)])]
+        );
         if let Some(note) = note {
-            let two = format!("{:?} 2", START + 3.0);
+            let two = format!("{0:?} 2 {0:?}", START + 3.0);
             let note = if note == "two" { &two } else { note };
             db.execute(
                 "UPDATE manager_settings SET value=?1 WHERE key='claude_queued:t-1'",
@@ -402,7 +407,7 @@ fn an_interrupt_ends_the_turn_when_every_queued_prompt_was_taken() {
 fn the_hook_of_a_second_refusal_ends_first() {
     for (queue, state_after) in [
         (
-            Some(json!({"since": 2.0, "entered": 1, "waiting": 0, "left": 5.0})),
+            Some(json!({"since": 2.0, "entered": 1, "last": 2.2, "waiting": 0, "left": 5.0})),
             "Ready",
         ),
         (None, "Working"),

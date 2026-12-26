@@ -732,21 +732,25 @@ fn remember(write: &Write, id: &str, whole: i64, result: Option<&Value>) -> Resu
     Ok(())
 }
 
-/// The time of the first prompt that is noted as queued, and how many are: `claude_queue.note`. None for an older version's
-/// note, which has no number.
-pub fn note(value: &str) -> Option<(f64, i64)> {
-    let (since, count) = value.split_once(' ')?;
-    let (since, count) = (since.parse::<f64>().ok()?, count.parse().ok()?);
-    (since.is_finite() && count > 0).then_some((since, count))
+/// The time of the first prompt that is noted as queued, how many are, and the time of the newest: `claude_queue.note`.
+/// None for an older version's note.
+pub fn note(value: &str) -> Option<(f64, i64, f64)> {
+    let (since, more) = value.split_once(' ')?;
+    let (count, newest) = more.split_once(' ')?;
+    let (since, newest) = (since.parse::<f64>().ok()?, newest.parse::<f64>().ok()?);
+    let count = count.parse().ok()?;
+    ((since + newest).is_finite() && count > 0).then_some((since, count, newest))
 }
 
 /// The note with a prompt more: `claude_queue.noted`.
 fn noted(value: Option<String>, at: f64) -> String {
     let Some(value) = value else {
-        return format!("{at:?} 1");
+        return format!("{at:?} 1 {at:?}");
     };
     match note(&value) {
-        Some((since, count)) => format!("{:?} {}", since.min(at), count + 1),
+        Some((since, count, newest)) => {
+            format!("{:?} {} {:?}", since.min(at), count + 1, newest.max(at))
+        }
         None => value,
     }
 }
@@ -754,11 +758,13 @@ fn noted(value: Option<String>, at: f64) -> String {
 /// Whether nothing waits after the Interrupt at `at`: `claude_queue.taken`, whose text says what each part is.
 fn taken(value: &str, queue: &Value, tool: Option<f64>, at: f64) -> bool {
     let number = |name: &str| queue.get(name).and_then(Value::as_i64);
-    note(value).is_some_and(|(since, count)| {
+    let time = |name: &str| queue.get(name).and_then(Value::as_f64);
+    note(value).is_some_and(|(since, count, newest)| {
         // serde_json may read the last digit of a time as another one.
         let same = |of: f64| (of - since).abs() < 1e-6;
-        queue.get("since").and_then(Value::as_f64).is_some_and(same)
+        time("since").is_some_and(same)
             && number("entered").is_some_and(|entered| entered >= count)
+            && time("last").is_some_and(|last| last >= newest)
             && number("waiting") == Some(0)
             && match queue.get("left") {
                 Some(Value::Null) => true,

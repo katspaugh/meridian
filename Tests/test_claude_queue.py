@@ -44,21 +44,24 @@ class ReadTests(unittest.TestCase):
 
 class TakenTests(unittest.TestCase):
     def test_the_note_counts_the_prompts_since_the_first(self):
-        self.assertEqual(claude_queue.noted(None, 11.5), "11.5 1")
-        self.assertEqual(claude_queue.noted("11.5 1", 13.0), "11.5 2")
-        self.assertEqual(claude_queue.noted("11.5 2", 11.25), "11.25 3")  # Its hook was slower.
-        for old in ("1", "", "9e9", "a b", "11.5 0", "11.5 1 1", "nan 1"):
+        self.assertEqual(claude_queue.noted(None, 11.5), "11.5 1 11.5")
+        self.assertEqual(claude_queue.noted("11.5 1 11.5", 13.0), "11.5 2 13.0")
+        self.assertEqual(claude_queue.noted("11.5 2 13.0", 11.25), "11.25 3 13.0")  # Its hook was slower.
+        for old in ("1", "", "9e9", "a b", "11.5 1", "11.5 0 11.5", "11.5 1 11.5 1", "nan 1 11.5", "11.5 1 nan"):
             self.assertIsNone(claude_queue.note(old), old)
             self.assertEqual(claude_queue.noted(old, 13.0), old)  # Nobody knows how many it stands for.
 
     def test_it_is_taken_only_when_nothing_speaks_against_it(self):
-        def taken(note="11.0 1", tool=None, **more):
-            return claude_queue.taken(note, dict(dict(since=11.0, entered=1, waiting=0, left=None), **more), tool, 20.0)
+        def taken(note="11.0 1 11.0", tool=None, **more):
+            return claude_queue.taken(note, dict(dict(since=11.0, entered=1, last=11.2, waiting=0, left=None), **more), tool, 20.0)
         self.assertTrue(taken())
         self.assertTrue(taken(entered=2))
         self.assertFalse(taken(note="1"))
         self.assertFalse(taken(note=None))
-        self.assertFalse(taken(note="11.0 2"))  # One has not entered the queue yet.
+        self.assertFalse(taken(note="11.0 2 12.0"))  # One has not entered the queue yet.
+        # Nor here: the second to enter was a command of the owner's own, for which no event comes.
+        self.assertFalse(taken(note="11.0 2 14.0", entered=2, last=13.0))
+        self.assertTrue(taken(note="11.0 2 12.0", entered=2, last=13.0))
         self.assertFalse(taken(since=10.0))  # The summary is about another note.
         self.assertFalse(taken(waiting=1))
         self.assertFalse(taken(waiting=-1))
@@ -67,9 +70,10 @@ class TakenTests(unittest.TestCase):
         self.assertFalse(taken(left=19.0, tool=18.0))
         self.assertTrue(taken(left=17.0, tool=18.0))
         self.assertFalse(taken(left=19.9, tool=21.0))  # That tool is of the turn after the Interrupt.
-        for summary in (None, {}, "0", dict(since=11.0), dict(since=11.0, entered="1", waiting=0, left=None),
-                        dict(since=11.0, entered=1, waiting=0), dict(since=11.0, entered=1, waiting=0, left="1")):
-            self.assertFalse(claude_queue.taken("11.0 1", summary, 18.0, 20.0), summary)
+        for summary in (None, {}, "0", dict(since=11.0), dict(since=11.0, entered="1", last=11.2, waiting=0, left=None),
+                        dict(since=11.0, entered=1, last=11.2, waiting=0), dict(since=11.0, entered=1, last=11.2, waiting=0, left="1"),
+                        dict(since=11.0, entered=1, waiting=0, left=None), dict(since=11.0, entered=1, last=None, waiting=0, left=None)):
+            self.assertFalse(claude_queue.taken("11.0 1 11.0", summary, 18.0, 20.0), summary)
 
 
 if __name__ == "__main__":

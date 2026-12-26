@@ -258,6 +258,9 @@ def turns():
         two = sorted([*taken, *more], key=lambda one: one[1])
         yield (10, prompt), (11, calls), (12, prompt), (12.5, prompt), (13, done), (14, calls), (15, asks), (16, end, queue(*two)), (17, calls), (18, named("Stop"))
         yield (10, prompt), (11, calls), (12, prompt), (12.5, prompt), (13, done), (14, calls), (16, stop, queue(*two)), (17, calls), (18, named("Stop"))
+    # The second one that entered was a command of the owner's own, taken back. The second prompt has not entered yet.
+    other = queue(*taken, ("enqueue", 14.2), ("popAll", 14.6))
+    yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (15, prompt), (16, stop, other), (17, calls), (18, named("Stop"))
     # Doubt: it ends in half a line, an operation is unknown, or the line of the prompt is not there yet.
     for text in (queue(*taken, '{"type":"queue-op'), queue(*taken, ("moved", 15)), queue()):
         yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (16, stop, text), (17, calls), (18, named("Stop"))

@@ -38,7 +38,7 @@ fn within(path: &Path, since: f64, until: f64, time: Duration, limit: u64) -> Op
     }
     let mark = memchr::memmem::Finder::new(b"\"queue-operation\"");
     let (mut file, mut line) = (BufReader::with_capacity(1 << 16, file), Vec::new());
-    let (mut entered, mut waiting, mut left) = (0, 0, None);
+    let (mut entered, mut last, mut waiting, mut left) = (0, None, 0, None);
     loop {
         line.clear();
         if file.read_until(b'\n', &mut line).ok()? == 0 {
@@ -65,7 +65,10 @@ fn within(path: &Path, since: f64, until: f64, time: Duration, limit: u64) -> Op
         match operation {
             "enqueue" => {
                 waiting += 1;
-                entered += i64::from(at >= since && !notice(entry.get("content")));
+                if at >= since && !notice(entry.get("content")) {
+                    entered += 1;
+                    last = Some(at);
+                }
             }
             "remove" | "dequeue" | "popAll" => waiting -= 1,
             _ => return None,
@@ -75,7 +78,9 @@ fn within(path: &Path, since: f64, until: f64, time: Duration, limit: u64) -> Op
         }
         left = (operation == "dequeue").then_some(at);
     }
-    Some(json!({"since": since, "entered": entered, "waiting": waiting, "left": left}))
+    Some(
+        json!({"since": since, "entered": entered, "last": last, "waiting": waiting, "left": left}),
+    )
 }
 
 #[cfg(test)]

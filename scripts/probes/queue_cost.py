@@ -70,7 +70,7 @@ def main(app):
                             db.execute("UPDATE activity SET state='Working',detail='Busy'")
                             db.execute("DELETE FROM manager_settings WHERE key LIKE 'claude_%'")
                             if noted:
-                                db.execute("INSERT INTO manager_settings VALUES (?,?)", ("claude_queued:" + KEY, f"{since!r} 1"))
+                                db.execute("INSERT INTO manager_settings VALUES (?,?)", ("claude_queued:" + KEY, f"{since!r} 1 {since!r}"))
                         event = dict(session_id="s", hook_event_name="Interrupt", reason="stop", transcript_path=str(path))
                         began = time.monotonic()
                         subprocess.run([*command, "hook", KEY, "s"], input=json.dumps(event).encode(), env=env, check=True, capture_output=True)
