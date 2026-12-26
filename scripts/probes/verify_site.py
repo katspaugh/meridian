@@ -1431,13 +1431,9 @@ def main():
         header_after_y = wait_scroll_to_top(header_before_y)
         assert header_after_y == 0, f"Header brand #top click did not return to top (before={header_before_y}, after={header_after_y})"
 
-        # The smooth scroll of the header click may still end after scrollY is 0, and then undoes a jump made too early.
-        for _ in range(20):
-            client.eval_js("document.querySelector('footer').scrollIntoView({block: 'end', behavior: 'instant'})")
-            time.sleep(0.15)
-            footer_before_y = client.eval_js("window.scrollY")
-            if footer_before_y > 1000:
-                break
+        client.eval_js("document.querySelector('footer').scrollIntoView({block: 'end', behavior: 'instant'})")
+        time.sleep(0.15)
+        footer_before_y = client.eval_js("window.scrollY")
         assert footer_before_y > 1000, f"Expected deep scroll before footer brand click, got {footer_before_y}"
         client.click_selector(".footer .brand", scroll=False)
         footer_after_y = wait_scroll_to_top(footer_before_y)

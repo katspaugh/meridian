@@ -1240,6 +1240,7 @@
           <details class="faq-item">
             <summary>Can I build Meridian from source?</summary>
             <p>Yes. With Swift 6.2 or newer and Rust from <code>rustup.rs</code>, clone <code>github.com/katspaugh/meridian</code> and run <code>./build.sh</code>. The build compiles the Rust helpers, downloads the other pinned ones, such as Beads, and outputs <code>build/Meridian.app</code>. If you only install Meridian, you need neither Swift nor Rust.</p>
+            <p>A build of <code>main</code> also runs Meridian’s new Rust core, which records what each agent is doing. It is not in release 0.1.0, where Python still does that.</p>
           </details>
         </div>
       </div>
