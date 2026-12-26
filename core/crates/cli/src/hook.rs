@@ -54,7 +54,8 @@ const ANSWER_LIMIT: u64 = 16 * 1024 * 1024;
 const JUDGED: &[u8] = b"{\"judged\":true}\n";
 /// The interpreter the app runs the bridge with.
 const PYTHON: &str = "/usr/bin/python3";
-/// What the reducer reads: `event_log.CLAUDE`. Of `tool_input` only `told_input`.
+/// What the reducer reads: `event_log.CLAUDE`, without `queue` and `notice`, which `about_queue` and `line_of` add. Of
+/// `tool_input` only `told_input`.
 const FIELDS: &[&str] = &[
     "hook_event_name",
     "session_id",

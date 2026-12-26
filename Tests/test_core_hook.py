@@ -646,7 +646,9 @@ class ProgramTests(ProgramCase):
             self.assertEqual(self.run_program(event).returncode, 0)
         sent = [message["hook"]["event"] for _, message in core.messages]
         for event, found in zip(events, sent):
-            self.assertEqual(found, streams.event_log.told(event, streams.event_log.CLAUDE))
+            # `queue` and `notice` are Meridian's own, so one from outside is dropped.
+            names = [name for name in streams.event_log.CLAUDE if name not in ("queue", "notice")]
+            self.assertEqual(found, streams.event_log.told(event, names))
         self.assertEqual((len(sent), len(sent[0]["last_assistant_message"])), (len(events), 100_000))
 
     def test_no_command_or_content_leaves_the_hook(self):

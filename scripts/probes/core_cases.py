@@ -255,7 +255,7 @@ def turns():
     yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, stop, queue(*taken)), (20, prompt), (21, asks), (22, no)
     # Two prompts: both are taken, one waits, or the second has not entered the queue yet.
     for more in ([("remove", 13.1), ("enqueue", 12.6)], [("enqueue", 14.6)], []):
-        two = [*taken, *more]
+        two = sorted([*taken, *more], key=lambda one: one[1])
         yield (10, prompt), (11, calls), (12, prompt), (12.5, prompt), (13, done), (14, calls), (15, asks), (16, end, queue(*two)), (17, calls), (18, named("Stop"))
         yield (10, prompt), (11, calls), (12, prompt), (12.5, prompt), (13, done), (14, calls), (16, stop, queue(*two)), (17, calls), (18, named("Stop"))
     # Doubt: it ends in half a line, an operation is unknown, or the line of the prompt is not there yet.
