@@ -1,0 +1,556 @@
+//! The core as the one writer of the ten tables in `activity.sqlite` that say what every terminal is doing.
+//!
+//! Who writes them is a row of the database, `activity_owner`, which each writer reads in the transaction of its write.
+//! The file `activity-owner` in the data folder, `core` or `python`, only asks for a switch; the core makes it when it
+//! starts. The core keeps no rows: observers that the previous version started write until their terminal ends, so it
+//! reads them again in every transaction.
+//!
+//! An event is applied once by its id, and an event of a turn that is over changes no state.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use meridian_proto::{Activity, Agent, Line, Provider, Reason, Rows, State};
+use meridian_state::{compare, reduce};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::Result;
+use crate::command::{Command, Write};
+
+/// The schema this core adds its tables to, and the number it then has. Only Python's migrations lead to the first.
+const PYTHON_SCHEMA: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
+/// Tables are only added, so the previous version reads and writes all of its own as before.
+const SCHEMA: &str = "
+CREATE TABLE activity_owner (one INTEGER PRIMARY KEY CHECK (one=1), owner TEXT NOT NULL CHECK (owner IN ('python','core')),
+    since REAL NOT NULL);
+-- The events and commands that were applied. whole: by the core alone, so that none of Python's commands for it may
+-- follow. Else it is an event that Python handles, and result is null; or a command, with its answer.
+CREATE TABLE core_applied (id TEXT PRIMARY KEY, time REAL NOT NULL, whole INTEGER NOT NULL, result TEXT) WITHOUT ROWID;
+CREATE INDEX core_applied_time ON core_applied (time);
+-- When each terminal's turn began, and when the event did that last wrote its state.
+CREATE TABLE core_turns (terminal TEXT PRIMARY KEY, began REAL NOT NULL, shown REAL NOT NULL) WITHOUT ROWID;
+";
+/// As long as the bridge waits for a lock.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long an id is kept once no event waits in the spool. A hook is over long before.
+const KEEP: f64 = 24.0 * 3600.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Who {
+    Python,
+    Core,
+}
+
+impl Who {
+    fn word(self) -> &'static str {
+        match self {
+            Who::Python => "python",
+            Who::Core => "core",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Request {
+    /// The same id gets the same answer and is applied once.
+    pub id: Option<String>,
+    /// The id of the hook whose event Python handles with this command.
+    pub event: Option<String>,
+    /// When that event began, in Unix seconds.
+    pub time: Option<f64>,
+    #[serde(flatten)]
+    pub command: Command,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    /// Stored, with what the caller goes on with.
+    Done(Value),
+    /// Python owns the tables.
+    NotOwner,
+}
+
+pub struct Owner {
+    db: Connection,
+    spool: PathBuf,
+    seen: i64,
+    /// Called between the steps of a write. A test ends the process there.
+    pub step: fn(),
+}
+
+/// The owner that the file in the data folder asks for.
+pub fn asked(home: &Path) -> Result<Option<Who>> {
+    match fs::read_to_string(home.join("activity-owner")) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(text) => match text.trim() {
+            "core" => Ok(Some(Who::Core)),
+            "python" => Ok(Some(Who::Python)),
+            _ => Err("The file activity-owner says neither core nor python.".into()),
+        },
+    }
+}
+
+fn connect(home: &Path) -> Result<Connection> {
+    // Never created here: only Python knows the tables of the first versions.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags(home.join("activity.sqlite"), flags)?;
+    db.busy_timeout(LOCK_WAIT)?;
+    db.set_prepared_statement_cache_capacity(64);
+    let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if journal == "wal" {
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+    }
+    Ok(db)
+}
+
+fn version(db: &Connection) -> Result<i64> {
+    Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
+fn owner(db: &Connection) -> Result<Who> {
+    if version(db)? != SCHEMA_VERSION {
+        return Ok(Who::Python);
+    }
+    let word: String = db
+        .prepare_cached("SELECT owner FROM activity_owner")?
+        .query_row([], |row| row.get(0))?;
+    Ok(if word == "core" {
+        Who::Core
+    } else {
+        Who::Python
+    })
+}
+
+/// Make `who` the owner, in one transaction. The core's tables are added when it takes over for the first time.
+pub fn switch(home: &Path, who: Who, now: f64) -> Result<()> {
+    let mut db = connect(home)?;
+    switch_in(&mut db, who, now, || ())
+}
+
+fn switch_in(db: &mut Connection, who: Who, now: f64, step: fn()) -> Result<()> {
+    let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match version(&change)? {
+        PYTHON_SCHEMA if who == Who::Python => return Ok(()),
+        PYTHON_SCHEMA => {
+            change.execute_batch(SCHEMA)?;
+            step();
+            change.execute("INSERT INTO activity_owner VALUES (1,'python',?1)", [now])?;
+            change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            step();
+        }
+        SCHEMA_VERSION => {}
+        other => {
+            let why = format!("activity.sqlite has version {other}, not {PYTHON_SCHEMA}.");
+            return Err(why.into());
+        }
+    }
+    change.execute(
+        "UPDATE activity_owner SET owner=?1, since=?2 WHERE owner!=?1",
+        params![who.word(), now],
+    )?;
+    step();
+    change.commit()?;
+    step();
+    Ok(())
+}
+
+impl Owner {
+    /// Make the switch that is asked for. An error unless the core then owns the tables.
+    pub fn open(home: &Path, now: f64) -> Result<Owner> {
+        Owner::open_with(home, now, || ())
+    }
+
+    pub fn open_with(home: &Path, now: f64, step: fn()) -> Result<Owner> {
+        let mut db = connect(home)?;
+        let asked = asked(home)?;
+        if asked == Some(Who::Core) {
+            switch_in(&mut db, Who::Core, now, step)?;
+        }
+        let mut core = Owner {
+            db,
+            spool: home.join("spool"),
+            seen: 0,
+            step,
+        };
+        if owner(&core.db)? == Who::Core {
+            core.drain(now)?;
+            if asked == Some(Who::Python) {
+                switch_in(&mut core.db, Who::Python, now, step)?;
+            }
+        }
+        if owner(&core.db)? != Who::Core {
+            return Err("Python writes the activity tables. The file activity-owner in the data folder asks for a switch.".into());
+        }
+        core.written_elsewhere()?;
+        Ok(core)
+    }
+
+    /// Whether another process has written to the database since the last call.
+    pub fn written_elsewhere(&mut self) -> Result<bool> {
+        let now = self
+            .db
+            .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        Ok(std::mem::replace(&mut self.seen, now) != now)
+    }
+
+    /// Run one of Python's commands.
+    pub fn request(&mut self, request: &Request, now: f64) -> Result<Answer> {
+        let step = self.step;
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        step();
+        if owner(&change)? != Who::Core {
+            return Ok(Answer::NotOwner);
+        }
+        if let Some(id) = &request.id
+            && let Some((_, result)) = applied(&change, id)?
+        {
+            return Ok(Answer::Done(serde_json::from_str(
+                &result.unwrap_or("null".into()),
+            )?));
+        }
+        let write = Write {
+            change: &change,
+            step,
+            now,
+            event: request.time,
+        };
+        let result = request.command.run(&write)?;
+        if let Some(event) = &request.event {
+            if applied(&change, event)?.is_some_and(|(whole, _)| whole) {
+                // The core had the event after all and only answered late. The caller still needs the answer.
+                return Ok(Answer::Done(result)); // Dropped, so rolled back.
+            }
+            remember(&write, event, false, None)?;
+        }
+        if let Some(id) = &request.id {
+            remember(&write, id, false, Some(&result))?;
+        }
+        change.commit()?;
+        step();
+        Ok(Answer::Done(result))
+    }
+
+    /// Apply a hook's event whole, unless it was applied before, by the core or by Python. `spooled`: it waited in the
+    /// spool, so that events after it may have come first.
+    pub fn event(&mut self, id: &str, line: &Line, spooled: bool, now: f64) -> Result<Answer> {
+        let step = self.step;
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        step();
+        if owner(&change)? != Who::Core {
+            return Ok(Answer::NotOwner);
+        }
+        if applied(&change, id)?.is_none() {
+            let write = Write {
+                change: &change,
+                step,
+                now,
+                event: Some(line.time),
+            };
+            follow(&write, line, spooled)?;
+            remember(&write, id, true, None)?;
+            change.commit()?;
+            step();
+        }
+        Ok(Answer::Done(Value::Null))
+    }
+
+    /// Apply what hooks left in the spool, oldest first. A file goes only after its event is stored.
+    pub fn drain(&mut self, now: f64) -> Result<()> {
+        let entries = match fs::read_dir(&self.spool) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return self.forget(now),
+            entries => entries?,
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|end| end == "json") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        for path in &files {
+            let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+            let applied = match parse::<Hook>(&text) {
+                Ok(Hook { id, hook }) => self.event(&id, &hook, true, now),
+                Err(error) => Err(error.into()),
+            };
+            match applied {
+                Ok(Answer::NotOwner) => return Ok(()),
+                Ok(Answer::Done(_)) => fs::remove_file(path)?,
+                Err(error) if of_sqlite(&*error) => return Err(error), // Such as a full disk. Tried again.
+                // Kept for a look, and out of the way of the others.
+                Err(error) => {
+                    let aside = path.with_extension("unreadable");
+                    fs::rename(path, &aside)?;
+                    eprintln!("Not applied, and kept as {}: {error}", aside.display());
+                }
+            }
+            (self.step)();
+        }
+        self.forget(now)
+    }
+
+    /// Drop the ids that nothing can repeat any more.
+    fn forget(&mut self, now: f64) -> Result<()> {
+        let old = [now - KEEP];
+        // Looked at first without the write lock, which others wait for.
+        if self
+            .db
+            .prepare_cached("SELECT 1 FROM core_applied WHERE time<?1 LIMIT 1")?
+            .exists(old)?
+        {
+            self.db
+                .execute("DELETE FROM core_applied WHERE time<?1", old)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of a terminal, and of one of its subagents.
+    pub fn rows(&self, terminal: &str, subagent: compare::Subagent) -> Result<Rows> {
+        rows(&self.db, terminal, subagent.as_ref())
+    }
+}
+
+/// Whether the database failed, and not what was to be written: that would fail each time and hold up what follows.
+fn of_sqlite(error: &(dyn std::error::Error + 'static)) -> bool {
+    use rusqlite::ErrorCode::{ConstraintViolation, TooBig, TypeMismatch};
+    let error = error.downcast_ref::<rusqlite::Error>();
+    error
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| !matches!(code, ConstraintViolation | TooBig | TypeMismatch))
+}
+
+/// What `meridian hook` sends, and leaves in the spool.
+#[derive(Deserialize)]
+pub struct Hook {
+    pub id: String,
+    pub hook: Line,
+}
+
+/// JSON from Python or an agent, with half a surrogate pair read as U+FFFD.
+pub fn parse<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<T> {
+    serde_json::from_str(text).or_else(|error| {
+        serde_json::from_str(&meridian_proto::event::whole_characters(text)).map_err(|_| error)
+    })
+}
+
+/// Whether the core settles this event alone: nobody has to be asked any more. Python answers every other one and sends
+/// its commands.
+pub fn settles(line: &Line) -> bool {
+    line.provider == Provider::Claude
+        && (matches!(
+            line.event.get("hook_event_name").and_then(Value::as_str),
+            Some("Notification" | "StopFailure" | "SubagentStart" | "SubagentStop")
+        ) || line
+            .decision
+            .as_ref()
+            .is_some_and(|gate| gate.output.is_some()))
+}
+
+fn applied(change: &Transaction, id: &str) -> Result<Option<(bool, Option<String>)>> {
+    Ok(change
+        .prepare_cached("SELECT whole,result FROM core_applied WHERE id=?1")?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?)
+}
+
+fn remember(write: &Write, id: &str, whole: bool, result: Option<&Value>) -> Result<()> {
+    write.run(
+        "INSERT OR IGNORE INTO core_applied VALUES (?1,?2,?3,?4)",
+        params![id, write.now, whole, result.map(Value::to_string)],
+    )?;
+    Ok(())
+}
+
+/// When the terminal's turn began and its state was last written.
+pub(crate) struct Turns<'a>(pub &'a Write<'a>);
+
+impl Turns<'_> {
+    pub fn began(&self, key: &str, time: f64) -> Result<()> {
+        self.0.run(
+            "INSERT INTO core_turns VALUES (?1,?2,?2) ON CONFLICT (terminal)
+             DO UPDATE SET began=max(began,?2), shown=max(shown,?2)",
+            params![key, time],
+        )?;
+        Ok(())
+    }
+
+    pub fn shown(&self, key: &str, time: f64) -> Result<()> {
+        self.0.run(
+            "INSERT INTO core_turns VALUES (?1,0,?2) ON CONFLICT (terminal) DO UPDATE SET shown=max(shown,?2)",
+            params![key, time],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a newer turn, or another owner's time, has begun since this event did.
+    pub fn late(&self, key: &str, time: Option<f64>) -> Result<bool> {
+        self.after(key, time, false)
+    }
+
+    fn after(&self, key: &str, time: Option<f64>, shown: bool) -> Result<bool> {
+        let Some(time) = time else {
+            return Ok(false);
+        };
+        // What began before the switch came through Python, whose turns are not known here.
+        let sql = "SELECT 1 FROM core_turns WHERE terminal=?1 AND (began>?2 OR ?3 AND shown>?2)
+                   UNION ALL SELECT 1 FROM activity_owner WHERE ?3 AND since>?2";
+        Ok(self
+            .0
+            .change
+            .prepare_cached(sql)?
+            .exists(params![key, time, shown])?)
+    }
+}
+
+/// Write what the reducer makes of the event.
+fn follow(write: &Write, line: &Line, spooled: bool) -> Result<()> {
+    let key = line.terminal.as_str();
+    let about = compare::subagent(line);
+    let before = rows(write.change, key, about.as_ref())?;
+    let mut after = reduce(&before, line);
+    let turns = Turns(write);
+    let late = line.provider != Provider::Meridian && turns.after(key, Some(line.time), spooled)?;
+    if late {
+        // A subagent has its own row, which no turn of the terminal replaces.
+        after = Rows {
+            agent: after.agent,
+            ..before.clone()
+        };
+    }
+    let name = ["hook_event_name", "hookEventName"]
+        .iter()
+        .find_map(|field| line.event.get(field)?.as_str())
+        .unwrap_or_default();
+    match &after.activity {
+        _ if after.activity == before.activity => {}
+        None => {
+            write.run("DELETE FROM activity WHERE id=?1", [key])?;
+        }
+        Some(row) => {
+            write.run(
+                "INSERT INTO activity VALUES (?1,?2,?3,?4,?5) ON CONFLICT (id) DO UPDATE SET session=excluded.session,
+                 state=excluded.state,detail=excluded.detail,transcript=excluded.transcript",
+                params![key, row.session, row.state.word(), row.detail, row.transcript],
+            )?;
+        }
+    }
+    // The database's trigger may have dropped the reason with the state.
+    if after.reason != before.reason || after.activity != before.activity && after.reason.is_some()
+    {
+        let (detail, why) = after.reason.clone().unzip();
+        write.remember(key, detail.as_deref().unwrap_or_default(), why)?;
+    }
+    if let Some((detail, Reason::Error)) = &after.reason
+        && !late
+        && (after.reason != before.reason || name == "StopFailure")
+    {
+        write.error(key, detail)?;
+    }
+    match &after.tool {
+        None if before.tool.is_some() => {
+            write.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
+        }
+        Some((session, phrase))
+            if after.tool != before.tool || !late && name == "PreToolUse" && about.is_none() =>
+        {
+            write.run(
+                "INSERT OR REPLACE INTO manager_tools VALUES (?1,?2,?3,?4)",
+                params![key, session, phrase, write.now],
+            )?;
+        }
+        _ => {}
+    }
+    if let (Some((Some(session), agent)), Some(row)) = (&about, &after.agent)
+        && after.agent != before.agent
+    {
+        write.run(
+            "INSERT OR REPLACE INTO agents VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                key,
+                session,
+                agent,
+                row.role,
+                row.state.word(),
+                row.path,
+                row.result
+            ],
+        )?;
+    }
+    let current = (after.activity.as_ref()).is_some_and(|row| row.session == line.session);
+    if !late && current && about.is_none() && line.provider != Provider::Meridian {
+        let starts = name == "UserPromptSubmit"
+            || name == "PreInvocation" && line.event.get("invocationNum") == Some(&0.into());
+        if starts {
+            turns.began(key, line.time)?;
+        } else if name != "PreToolUse" || after.activity != before.activity {
+            turns.shown(key, line.time)?;
+        }
+    }
+    Ok(())
+}
+
+fn rows(db: &Connection, key: &str, about: Option<&(Option<String>, String)>) -> Result<Rows> {
+    fn word<T>(word: Option<String>, known: fn(&str) -> Option<T>) -> rusqlite::Result<T> {
+        let found = word.as_deref().and_then(known);
+        found.ok_or_else(|| {
+            let error = format!("unknown word {word:?}");
+            rusqlite::Error::ToSqlConversionFailure(error.into())
+        })
+    }
+    let activity = db
+        .prepare_cached("SELECT session,state,detail,transcript FROM activity WHERE id=?1")?
+        .query_row([key], |row| {
+            Ok(Activity {
+                session: row.get(0)?,
+                state: word(row.get(1)?, State::from_word)?,
+                detail: row.get(2)?,
+                transcript: row.get(3)?,
+            })
+        })
+        .optional()?;
+    let reason = db
+        .prepare_cached("SELECT detail,reason FROM activity_reasons WHERE id=?1")?
+        .query_row([key], |row| {
+            Ok((row.get(0)?, word(row.get(1)?, Reason::from_word)?))
+        })
+        .optional()?;
+    let tool = db
+        .prepare_cached("SELECT session,phrase FROM manager_tools WHERE terminal=?1")?
+        .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let agent = match about {
+        Some((Some(session), agent)) => db
+            .prepare_cached(
+                "SELECT role,state,path,result FROM agents WHERE stream=?1 AND session=?2 AND agent=?3",
+            )?
+            .query_row([key, session, agent], |row| {
+                Ok(Agent {
+                    role: row.get(0)?,
+                    state: word(row.get(1)?, State::from_word)?,
+                    path: row.get(2)?,
+                    result: row.get(3)?,
+                })
+            })
+            .optional()?,
+        _ => None,
+    };
+    Ok(Rows {
+        activity,
+        reason,
+        tool,
+        agent,
+    })
+}

@@ -1,4 +1,4 @@
-//! Made-up event logs for the shadow, and what it says about them.
+//! Made-up event logs for the shadow and what it says about them, and the bridge's database for the owner.
 #![allow(dead_code)] // Each test file uses a part.
 
 use std::fs::{self, OpenOptions};
@@ -6,8 +6,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use meridian_core::owner::Owner;
 use meridian_core::shadow::Shadow;
 use meridian_core::status;
+use rusqlite::Connection;
+use rusqlite::types::ValueRef;
 use serde_json::{Value, json};
 
 /// 2026-01-02 00:00 UTC.
@@ -15,6 +18,9 @@ pub const START: f64 = 1_767_312_000.0;
 pub const DAY: &str = "2026-01-02";
 pub const READY: (&str, &str) = ("Ready", "Claude is ready for a prompt.");
 pub const WORKING: (&str, &str) = ("Working", "Claude is working on your request.");
+
+/// What `scripts/probes/core_commands.py` found that Python's commands do.
+pub const CASES: &str = include_str!("../commands.jsonl");
 
 pub struct Home(pub PathBuf);
 
@@ -38,6 +44,31 @@ impl Home {
 
     pub fn open(&self) -> Shadow {
         Shadow::open(&self.0, 1).unwrap()
+    }
+
+    /// Python's database at version 3, as `core_commands.py` found it, and the wish that the core owns it.
+    pub fn bridge(&self) -> Connection {
+        let db = Connection::open(self.0.join("activity.sqlite")).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        db.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        let first = CASES.lines().next().unwrap();
+        let schema: Value = serde_json::from_str(first).unwrap();
+        for sql in schema["schema"].as_array().unwrap() {
+            db.execute(sql.as_str().unwrap(), []).unwrap();
+        }
+        db.pragma_update(None, "user_version", 3).unwrap();
+        self.ask("core");
+        db
+    }
+
+    /// Ask for an owner, as a file in the data folder does.
+    pub fn ask(&self, owner: &str) {
+        fs::write(self.0.join("activity-owner"), format!("{owner}\n")).unwrap();
+    }
+
+    pub fn owner(&self) -> Owner {
+        Owner::open(&self.0, START).unwrap()
     }
 
     /// Read all there is, as if at `now`.
@@ -130,4 +161,23 @@ pub fn tool(at: f64, file: &str, before: Option<&str>, after: &str) -> Value {
 pub fn change(at: f64, before: Value, after: Value) -> Value {
     json!({"version": 2, "time": START + at, "seconds": 1.0, "provider": "meridian", "source": "open-terminal",
            "terminal": "t-1", "event": {}, "before": before, "after": after})
+}
+
+/// Every row of a query.
+pub fn all(db: &Connection, query: &str) -> Vec<Value> {
+    let mut query = db.prepare(query).unwrap();
+    let columns = query.column_count();
+    let rows = query.query_map([], |row| {
+        (0..columns)
+            .map(|column| {
+                Ok(match row.get_ref(column)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(number) => json!(number),
+                    ValueRef::Real(number) => json!(number),
+                    text => json!(text.as_str()?),
+                })
+            })
+            .collect::<rusqlite::Result<Value>>()
+    });
+    rows.unwrap().map(Result::unwrap).collect()
 }
