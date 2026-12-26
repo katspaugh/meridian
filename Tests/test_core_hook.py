@@ -10,6 +10,7 @@ import collections
 import concurrent.futures
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -415,6 +416,8 @@ data = sys.stdin.buffer.read()
 with open(os.environ["HOME"] + "/ran", "a") as log:
     log.write(json.dumps([os.getpid(), sys.argv[1:], data.decode("latin-1")]) + "\\n")
 print(json.dumps({"stub": sys.argv[1:]}))
+if "MERIDIAN_JUDGED" in os.environ:
+    print('{"judged":true}')
 sys.exit(0 if b"PreToolUse" in data else 3)
 """
 WAIT = 1  # How long a hook waits for the core.
@@ -469,9 +472,9 @@ class ProgramCase(unittest.TestCase):
         return subprocess.run([str(program or self.program), "hook", key, "sid", *mode], input=data, env=self.env,
                               capture_output=True, timeout=60)
 
-    def run_python(self, event, key="t-1", *mode):
+    def run_python(self, event, key="t-1", *mode, bridge=ROOT / "Sources/streams.py"):
         data = event if isinstance(event, bytes) else json.dumps(event).encode()
-        return subprocess.run(["/usr/bin/python3", str(ROOT / "Sources/streams.py"), "hook", key, "sid", *mode],
+        return subprocess.run(["/usr/bin/python3", str(bridge), "hook", key, "sid", *mode],
                               input=data, env=self.env, capture_output=True, timeout=60)
 
     def stub_runs(self):
@@ -828,49 +831,49 @@ streams.main(*sys.argv[1:])
         db.execute("CREATE TRIGGER count_writes AFTER UPDATE ON activity BEGIN INSERT INTO written VALUES (new.state); END")
         event = dict(session_id="sid", hook_event_name="UserPromptSubmit", prompt="Go on.")
         read = lambda query: db.execute(query).fetchall()
-        for running in (True, False):
-            for number in (signal.SIGKILL, signal.SIGTERM):
-                with self.subTest(core=running, signal=number.name):
-                    db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t-1'")
-                    db.execute("DELETE FROM written")
-                    db.execute("DELETE FROM core_applied")
-                    shutil.rmtree(self.home / "events", ignore_errors=True)
-                    (self.user / "building").unlink(missing_ok=True)
+        for command, running, number in itertools.product(([str(program)], ["/usr/bin/python3", str(slow / "streams.py")]),
+                                                          (True, False), (signal.SIGKILL, signal.SIGTERM)):
+            with self.subTest(command=Path(command[0]).name, core=running, signal=number.name):
+                db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t-1'")
+                db.execute("DELETE FROM written")
+                db.execute("DELETE FROM core_applied")
+                shutil.rmtree(self.home / "events", ignore_errors=True)
+                (self.user / "building").unlink(missing_ok=True)
 
-                    def serve():
-                        core = subprocess.Popen([str(self.program), "serve"], env=self.env, stdin=subprocess.PIPE)
-                        self.addCleanup(lambda: core.poll() is None and core.communicate(timeout=30))
-                        self.until(lambda: self.status() == "Running\n")
-                        return core
-                    core = serve() if running else None
-                    hook = subprocess.Popen([str(program), "hook", "t-1", "sid"], env=self.env, stdin=subprocess.PIPE,
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    hook.stdin.write(json.dumps(event).encode())
-                    hook.stdin.close()
-                    self.until((self.user / "building").exists)
-                    self.assertTrue((self.user / "building").exists())
-                    hook.send_signal(number)
-                    self.assertNotEqual(hook.wait(30), 0)
-                    hook.stdout.close()
-                    hook.stderr.close()
-                    told = "SELECT count(*) FROM core_applied WHERE whole=2"
-                    shown = "SELECT state,detail FROM activity WHERE id='t-1'"
-                    self.assertEqual(read(shown), [("Working", "Claude is working on your request.")])
-                    self.assertEqual((read(told), read("SELECT state FROM written")), ([(1,)], [("Working",)]))
-                    self.run_program(dict(self.NOTIFICATION, notification_type="permission_prompt"))
-                    if core:
-                        core.communicate(timeout=30)
-                    serve().communicate(timeout=30)  # The next core finds nothing to do again.
-                    self.assertEqual(read(shown), [("Needs you", "Permission requested.")])
-                    self.assertEqual((read(told), read("SELECT state FROM written")), ([(1,)], [("Working",), ("Needs you",)]))
-                    # Both events are in the log, once, with the rows around them. A hook that is stopped says so itself.
-                    killed, notified = [json.loads(line) for file in (self.home / "events").iterdir() for line in file.read_text().splitlines()]
-                    self.assertEqual(killed["event"], dict(session_id="sid", hook_event_name="UserPromptSubmit"))
-                    self.assertEqual([killed[side]["activity"][1:3] for side in ("before", "after")],
-                                     [["Ready", "Ready."], ["Working", "Claude is working on your request."]])
-                    self.assertEqual(killed["failed"], "Killed" if number == signal.SIGKILL else "RuntimeError")
-                    self.assertEqual((notified["event"]["hook_event_name"], "failed" in notified), ("Notification", False))
-                    self.assertEqual(self.spooled(), [])
+                def serve():
+                    core = subprocess.Popen([str(self.program), "serve"], env=self.env, stdin=subprocess.PIPE)
+                    self.addCleanup(lambda: core.poll() is None and core.communicate(timeout=30))
+                    self.until(lambda: self.status() == "Running\n")
+                    return core
+                core = serve() if running else None
+                hook = subprocess.Popen([*command, "hook", "t-1", "sid"], env=self.env, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                hook.stdin.write(json.dumps(event).encode())
+                hook.stdin.close()
+                self.until((self.user / "building").exists)
+                self.assertTrue((self.user / "building").exists())
+                hook.send_signal(number)
+                self.assertNotEqual(hook.wait(30), 0)
+                hook.stdout.close()
+                hook.stderr.close()
+                told = "SELECT count(*) FROM core_applied WHERE whole=2"
+                shown = "SELECT state,detail FROM activity WHERE id='t-1'"
+                self.assertEqual(read(shown), [("Working", "Claude is working on your request.")])
+                self.assertEqual((read(told), read("SELECT state FROM written")), ([(1,)], [("Working",)]))
+                self.run_program(dict(self.NOTIFICATION, notification_type="permission_prompt"))
+                if core:
+                    core.communicate(timeout=30)
+                serve().communicate(timeout=30)  # The next core finds nothing to do again.
+                self.assertEqual(read(shown), [("Needs you", "Permission requested.")])
+                self.assertEqual((read(told), read("SELECT state FROM written")), ([(1,)], [("Working",), ("Needs you",)]))
+                # Both events are in the log, once, with the rows around them. A hook that is stopped says so itself.
+                killed, notified = [json.loads(line) for file in (self.home / "events").iterdir() for line in file.read_text().splitlines()]
+                self.assertEqual(killed["event"], dict(session_id="sid", hook_event_name="UserPromptSubmit"))
+                self.assertEqual([killed[side]["activity"][1:3] for side in ("before", "after")],
+                                 [["Ready", "Ready."], ["Working", "Claude is working on your request."]])
+                self.assertEqual(killed["failed"], "Killed" if number == signal.SIGKILL else "RuntimeError")
+                self.assertEqual((notified["event"]["hook_event_name"], "failed" in notified), ("Notification", False))
+                self.assertEqual(self.spooled(), [])
 
     def test_without_a_core_python_answers_every_other_event(self):
         names = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse",
@@ -974,14 +977,18 @@ streams.main(*sys.argv[1:])
 
     def test_a_python_that_fails_leaves_a_tool_call_to_the_owner(self):
         self.core(lambda message: HELLO + b'{"python":true}\n')
+        judged = """print('{"judged":true}')\n"""
         allow = 'print(\'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}\', flush=True)\n'
         for name, code, expected in (("fails", allow + "raise SystemExit(1)", "ask"), ("is killed", allow + "os.kill(os.getpid(), 9)", "ask"),
                                      ("cannot be read", allow + "print('{')", "ask"), ("no import", "import nothing", "ask"),
-                                     ("answers", allow, "allow"), ("has nothing to say", "", None)):
+                                     ("answers", allow + judged, "allow"), ("has nothing to say", judged, None),
+                                     # Nobody has said that the call was judged, so its silence is no consent.
+                                     ("says nothing", "", "ask"), ("ends before its end", allow, "ask"),
+                                     ("goes on after its end", judged + allow, "ask"), ("is empty", None, "ask")):
             with self.subTest(python=name):
                 folder = self.root / name
                 folder.mkdir()
-                (folder / "streams.py").write_text("import os, sys\nsys.stdin.read()\n" + code)
+                (folder / "streams.py").write_text("" if code is None else "import os, sys\nsys.stdin.read()\n" + code)
                 program = self.bundle(name + " app", folder)
                 self.assertEqual(self.permission(self.run_program(bash("make"), program=program)), expected)
 
@@ -1017,6 +1024,7 @@ streams.main(*sys.argv[1:])
 
     def test_a_guard_that_fails_leaves_the_call_to_the_owner(self):
         """With the real bridge. Without its tables nobody can say whether this merge is a sub-workstream's."""
+        self.assertNotIn(b"judged", self.run_python(bash("gh pr merge 5")).stdout)  # Only `meridian hook` asks for it.
         self.assertEqual(self.permission(self.run_program(bash("gh pr merge 5"))), None)
         with contextlib.closing(sqlite3.connect(self.home / "activity.sqlite")) as db, db:
             db.execute("DROP TABLE substream_links")

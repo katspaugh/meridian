@@ -3,10 +3,12 @@
 mod common;
 
 use common::*;
-use meridian_core::owner::{Answer, Owner, Request, Who, switch};
+use meridian_core::owner::{Answer, Owner, Request, Who, current, switch};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -341,7 +343,10 @@ fn the_spool_is_read_at_the_start_and_later_in_the_order_of_time() {
     switch(&home.0, Who::Python, START).unwrap();
     spool(&home, "8", &failure(20.0, "Waits."));
     core.drain(START).unwrap();
-    assert_eq!(spooled(&home), ["1.partial", "1.unreadable", "8.json"]);
+    assert_eq!(
+        spooled(&home),
+        ["1.partial", "1.unreadable", "8.taken.json"]
+    );
 }
 
 #[test]
@@ -477,32 +482,92 @@ fn an_antigravity_turn_that_waited_whole_ends() {
     assert!(spooled(&home).is_empty());
 }
 
+/// The home of the test that runs `write_beside_the_switch`.
+static BESIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Once Python owns the tables, a hook that saw the core own them just before leaves its event.
+fn write_beside_the_switch() {
+    let mut home = BESIDE.lock().unwrap();
+    let Some(path) = home.as_ref() else { return };
+    if current(path).unwrap() == Who::Python {
+        let message = json!({"id": "1", "hook": failure(5.0, "Just in time.")});
+        fs::write(path.join("spool/1.json"), message.to_string()).unwrap();
+        *home = None;
+    }
+}
+
 #[test]
 fn what_is_left_in_the_spool_during_a_switch_is_found() {
     let home = Home::new();
     let db = opened(&home);
     home.owner();
+    fs::create_dir_all(home.0.join("spool")).unwrap();
     home.ask("python");
-    // A hook has seen that the core owns the tables, and now writes its file.
-    let (_, lock) = meridian_core::owner::spool(&home.0).unwrap();
-    lock.lock_shared().unwrap();
-    thread::scope(|scope| {
-        let switch = scope.spawn(|| Owner::open(&home.0, START).is_err());
-        thread::sleep(Duration::from_millis(200));
-        spool(&home, "1", &failure(5.0, "Just in time."));
-        assert_eq!(
-            all(&db, "SELECT owner FROM activity_owner"),
-            [json!(["core"])]
-        );
-        drop(lock);
-        assert!(switch.join().unwrap());
-    });
-    assert_eq!(
-        all(&db, "SELECT owner FROM activity_owner"),
-        [json!(["python"])]
-    );
+    *BESIDE.lock().unwrap() = Some(home.0.clone());
+    assert!(Owner::open_with(&home.0, START, write_beside_the_switch).is_err());
+    let owner = "SELECT owner FROM activity_owner";
+    assert_eq!(all(&db, owner), [json!(["python"])]);
     assert_eq!(state(&db), json!(["Needs you", "Just in time."]));
     assert!(spooled(&home).is_empty());
+    // One that was killed there is found by the next start. Python has gone on since, so its state is late.
+    spool(&home, "2", &failure(6.0, "Too late."));
+    assert!(Owner::open(&home.0, START + 60.0).is_err());
+    assert_eq!(all(&db, owner), [json!(["python"])]);
+    assert_eq!(state(&db), json!(["Needs you", "Just in time."]));
+    assert!(spooled(&home).is_empty());
+    let known = all(&db, "SELECT id FROM core_applied ORDER BY id");
+    assert_eq!(known, [json!(["1"]), json!(["2"])]);
+}
+
+#[test]
+fn the_way_back_needs_no_event_that_can_be_applied() {
+    let home = Home::new();
+    let db = opened(&home);
+    home.owner();
+    // The event that fails is no fault of the event: the core cannot write what every one of its kind needs.
+    db.execute_batch("ALTER TABLE agent_errors RENAME TO gone")
+        .unwrap();
+    spool(&home, "1", &failure(1.0, "One."));
+    spool(&home, "2", &prompt(2.0));
+    assert!(Owner::open(&home.0, START).is_err()); // It is kept, and tried again.
+    assert_eq!(spooled(&home), ["1.taken.json", "2.json"]);
+    home.ask("python");
+    assert!(Owner::open(&home.0, START).is_err());
+    let owner = "SELECT owner FROM activity_owner";
+    assert_eq!(all(&db, owner), [json!(["python"])]);
+    assert_eq!(state(&db), json!([WORKING.0, WORKING.1]));
+    assert_eq!(spooled(&home), ["1.unreadable"]);
+}
+
+#[test]
+fn a_core_from_before_the_log_gets_the_log() {
+    // Version 4 as the core first had it.
+    let first = |owner: Who| {
+        let home = Home::new();
+        let db = opened(&home);
+        switch(&home.0, Who::Core, START).unwrap();
+        switch(&home.0, owner, START).unwrap();
+        db.execute_batch("DROP TABLE core_log").unwrap();
+        (home, db)
+    };
+    let logged = "SELECT id FROM core_log";
+    for owner in [Who::Core, Who::Python] {
+        let (home, db) = first(owner);
+        event(&mut home.owner(), "1", &prompt(1.0));
+        assert_eq!(all(&db, logged), [json!(["1"])]);
+        let (home, db) = first(owner);
+        home.ask("python");
+        assert!(Owner::open(&home.0, START).is_err());
+        assert_eq!(
+            all(&db, "SELECT owner FROM activity_owner"),
+            [json!(["python"])]
+        );
+        assert!(all(&db, logged).is_empty());
+    }
+    let (home, db) = first(Who::Core);
+    let mut core = Owner::stand_in(&home.0, START).unwrap().unwrap();
+    event(&mut core, "1", &prompt(1.0));
+    assert_eq!(all(&db, logged), [json!(["1"])]);
 }
 
 #[test]

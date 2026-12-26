@@ -301,8 +301,7 @@ def run(key, db, directory, beads, guide, capture_handoff=None, *, read_only=Fal
                             previous = observe(client,db,key,previous,cache,capture_handoff,turn_started,bridge=bridge)
                             time.sleep(1)
                 except (OSError, ValueError, EOFError, struct.error) as error:
-                    # Only a line for the owner: an error here would end the agent.
-                    with contextlib.suppress(OSError, ValueError):
+                    with activity_writes.surviving("showing that Codex does not answer"):
                         activity_writes.codex_waiting(db, key, "Waiting for Codex session: " + str(error), bridge=bridge)
                     time.sleep(.5)
         finally:

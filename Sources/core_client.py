@@ -1,6 +1,5 @@
 """Calls of the commands that moved from Python to `meridian`, the Rust binary beside bd in the app, and requests to the
 core, `meridian serve`, that runs while the app does (core/crates/core/src/server.rs)."""
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -78,31 +77,25 @@ def _exchange(path, request, end):
 def spool(root, request, core_owns):
     """Leave the request, under its id, for the core to apply before anything newer. False, and nothing is kept, when
     the core does not own the tables any more: nobody would read it."""
+    if not core_owns():
+        return False
     folder = Path(root) / "spool"
     folder.mkdir(mode=0o700, exist_ok=True)
-    lock = os.open(folder, os.O_RDONLY)
+    if len(os.listdir(folder)) >= SPOOL_LIMIT:
+        raise OSError("The spool is full.")
+    partial, done = (folder / (request["id"] + end) for end in (".partial", ".json"))
     try:
-        # A switch to Python has this lock alone, so what is kept here is found by it.
-        end = time.monotonic() + 1
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= end:
-                    break  # Kept all the same.
-                time.sleep(0.005)
-        if not core_owns():
-            return False
-        if len(os.listdir(folder)) >= SPOOL_LIMIT:
-            raise OSError("The spool is full.")
-        partial = folder / (request["id"] + ".partial")
-        try:
-            with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
-                json.dump(request, file)
-            os.replace(partial, folder / (request["id"] + ".json"))
-        finally:
-            partial.unlink(missing_ok=True)
-        return True
+        with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            json.dump(request, file)
+        os.replace(partial, done)
     finally:
-        os.close(lock)
+        partial.unlink(missing_ok=True)
+    if core_owns():
+        return True
+    # The core gave the tables away meanwhile, and looks here once more after that (`owner::spool`). Only one of the
+    # two gets the file.
+    try:
+        done.unlink()
+    except FileNotFoundError:
+        return True
+    return False

@@ -126,7 +126,7 @@ fn a_file_that_cannot_be_written_delays_nothing_and_gets_its_lines_later() {
 }
 
 #[test]
-fn a_line_that_was_written_halfway_is_written_again_on_a_line_of_its_own() {
+fn a_line_that_was_written_halfway_is_taken_back_and_written_again() {
     let home = Home::new();
     let db = home.bridge();
     let mut core = home.owner();
@@ -140,7 +140,7 @@ fn a_line_that_was_written_halfway_is_written_again_on_a_line_of_its_own() {
     drop(core);
     home.owner().write_log(START).unwrap();
     let written = fs::read_to_string(home.file(DAY)).unwrap();
-    let expected = format!("{}\n{half}\n{}\n", text(&waiting[0]), text(&waiting[1]));
+    let expected = format!("{}\n{}\n", text(&waiting[0]), text(&waiting[1]));
     assert_eq!(written, expected);
 }
 

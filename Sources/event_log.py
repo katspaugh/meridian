@@ -86,16 +86,19 @@ def rows(db, key, session=None, agent=None):
 
 class Entry:
     """One event being handled. Use as a context manager around its handling; `decided` notes a decision on the way."""
-    def __init__(self, bridge, provider, key, session, event, fields):
+    def __init__(self, bridge, provider, key, session, event, fields, held=None):
+        """held: the decision of the owner's gates, which came before the event."""
         self.bridge, self.key, self.session = bridge, key, session
         self.on = bool(key) and os.environ.get("MERIDIAN_EVENT_LOG") != "0"  # No key: an agent Meridian did not start.
         self.agent, self.core, self.name = None, False, None
         if self.on:
             try:
-                self.name = _writes().log_name(key)
-                self.agent = event.get("agent_id")
-                self.line = dict(version=VERSION, time=time.time(), provider=provider, terminal=key, session=session,
-                                 event=shorten(told(event, fields)))
+                self.name, began = _writes().log_start(key)
+                self.agent, self.whole = event.get("agent_id"), told(event, fields)
+                self.line = dict(version=VERSION, time=began, provider=provider, terminal=key, session=session,
+                                 event=shorten(self.whole))
+                if held is not None:
+                    self.line["decision"] = dict(state=held.state, detail=held.detail, output=shorten(held.output, OUTPUT_LIMIT))
             except Exception:
                 self.on = False
 
@@ -117,7 +120,7 @@ class Entry:
 
     def given(self, **how):
         try:
-            return _writes().log_began(self.bridge.ROOT, self.name, self.line, **how)
+            return _writes().log_began(self.bridge.ROOT, self.name, self.line, self.whole, **how)
         except Exception:
             return False  # Such as a database that is not there yet.
 
@@ -136,40 +139,47 @@ class Entry:
             if kind is not None:
                 self.line["failed"] = kind.__name__
             self.line["seconds"] = round(time.time() - self.line["time"], 3)
-        if self.core and self.on:
             try:
                 if _writes().log_ended(self.bridge.ROOT, self.name, self.line):
                     return False
             except Exception:
-                return False  # The core still writes the event.
+                if self.core:
+                    return False  # The core still writes the event.
         self.read("after")
         if self.on:
             try:
                 with self.bridge.database() as db:
-                    taken = _taken(db, self.name)
-                if taken is not None and "before" in {**taken, **self.line}:
-                    write(self.bridge.ROOT, {**taken, **self.line, "before": {**self.line, **taken}["before"]})
+                    kept = _finished(db, self.name, self.line)
+                if not kept and "before" in self.line:
+                    write(self.bridge.ROOT, self.line)
             except Exception:
                 pass
         return False
 
 
-def _taken(db, name):
-    """Python writes the line itself. Take the event out of the core's store, where it is if the core had it before it
-    gave the tables back. Returns what the core knew, {} for nothing, and None when it has written the line."""
+def _finished(db, name, line):
+    """Whether the core had the event before it gave the tables back, and so has its line in its store. It is made whole
+    there, and the next core that starts writes it to the file, also one that finds that the tables are Python's: the app
+    starts one every minute. Written here it could be there twice, or not at all, when this process is killed."""
     try:
         if not db.execute("SELECT 1 FROM core_log WHERE id=?", (name,)).fetchone():
-            return {}
+            return False
     except sqlite3.OperationalError as error:
         if "no such table: core_log" not in str(error):
             raise
-        return {}
+        return False
     with db:
         db.execute("BEGIN IMMEDIATE")
-        line, = db.execute("SELECT CASE WHEN done IS NULL THEN line END FROM core_log WHERE id=?", (name,)).fetchone() or [None]
-        if line is not None:
-            db.execute("DELETE FROM core_log WHERE id=?", (name,))
-    return line and json.loads(line)
+        known = db.execute("SELECT line FROM core_log WHERE id=? AND done IS NULL AND line IS NOT NULL", (name,)).fetchone()
+        if known:  # Else a core took this process for lost, and has written the line.
+            known = json.loads(known[0])
+            db.execute("UPDATE core_log SET done=?,line=? WHERE id=?",
+                       (time.time(), _text({**known, **line, "before": {**line, **known}["before"]}), name))
+    return True
+
+
+def _text(line):
+    return json.dumps(line, ensure_ascii=True, separators=(",", ":"))
 
 
 def _writes():
@@ -252,7 +262,7 @@ def write(root, line):
         if not path.exists():
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             expire(directory, now)
-        data = (json.dumps(line, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+        data = (_text(line) + "\n").encode()
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
             # One write to a file opened for appending: lines of processes that end together never mix.

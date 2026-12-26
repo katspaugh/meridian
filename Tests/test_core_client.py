@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -8,10 +9,11 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 import activity_writes
+import agy_session
 import core_binary
 import core_client
 import streams
@@ -120,6 +122,48 @@ class CommandTests(unittest.TestCase):
         while not self.closed() and time.monotonic() < end:
             time.sleep(0.01)
         self.assertEqual((self.closed(), self.ids()), (1, 1))
+
+    def test_what_is_left_beside_a_switch_is_kept_or_given_back(self):
+        """The tables become Python's between the look at the owner and the file."""
+        folder = self.root / "spool"
+        request = dict(id="1-2-3", command="close_terminal", args=dict(key="t"))
+        owned = iter((True, False))
+        self.assertFalse(core_client.spool(self.root, request, lambda: next(owned)))
+        self.assertEqual(list(folder.iterdir()), [])
+
+        def switch():
+            """The core has found the file and given it another name, which is then its own."""
+            if (folder / "1-2-3.json").exists():
+                (folder / "1-2-3.json").rename(folder / "1-2-3.taken.json")
+                return False
+            return True
+        self.assertTrue(core_client.spool(self.root, request, switch))
+        self.assertEqual([path.name for path in folder.iterdir()], ["1-2-3.taken.json"])
+
+    def test_nobody_waits_for_a_lock_of_the_spool(self):
+        (self.root / "spool").mkdir(exist_ok=True)
+        lock = os.open(self.root / "spool", os.O_RDONLY)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        started = time.monotonic()
+        self.assertTrue(core_client.spool(self.root, dict(id="1-2-3"), lambda: True))
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_what_the_core_cannot_take_ends_no_agent_and_leaves_a_trace(self):
+        """Antigravity runs under Meridian, which looks at it twice a second."""
+        agent = Mock(pid=7, returncode=0, **{"poll.side_effect": [None, None, None, 0, 0, 0]})
+        failing = Mock(side_effect=[OSError("The spool is full."), ValueError("private"), (0, None)])
+        with patch.object(agy_session.subprocess, "Popen", return_value=agent), \
+                patch.object(agy_session.signal, "signal"), patch.object(agy_session.time, "sleep"), \
+                patch.object(activity_writes, "agy_started"), \
+                patch.object(activity_writes, "agy_pid", side_effect=OSError("The spool is full.")), \
+                patch.object(agy_session, "watch", failing), patch.object(activity_writes.trace, "record") as record:
+            agy_session.run("t", self.db, "/usr/bin/python3", "streams.py", bridge=streams)
+        agent.terminate.assert_not_called()
+        self.assertEqual(failing.call_count, 3)
+        said = [call.args[0] for call in record.call_args_list if "failed" in call.args[0]]
+        self.assertEqual(said, ["noting Antigravity's process failed type=OSError", "looking at Antigravity failed type=OSError",
+                                "looking at Antigravity failed type=ValueError"])
 
 
 if __name__ == "__main__":

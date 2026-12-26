@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -40,9 +40,9 @@ const LOST: f64 = 900.0;
 /// line: null once it is in the file, and then the id stays, so that nothing writes it again. done: when the line was
 /// whole; null while Python handles the event. A recorded change has no id.
 pub(crate) const SCHEMA: &str = "
-CREATE TABLE core_log (number INTEGER PRIMARY KEY, id TEXT UNIQUE, time REAL NOT NULL, done REAL, line TEXT);
-CREATE INDEX core_log_time ON core_log (time);
-CREATE INDEX core_log_waits ON core_log (done) WHERE line IS NOT NULL;
+CREATE TABLE IF NOT EXISTS core_log (number INTEGER PRIMARY KEY, id TEXT UNIQUE, time REAL NOT NULL, done REAL, line TEXT);
+CREATE INDEX IF NOT EXISTS core_log_time ON core_log (time);
+CREATE INDEX IF NOT EXISTS core_log_waits ON core_log (done) WHERE line IS NOT NULL;
 ";
 
 /// Whether this process may log anything.
@@ -323,6 +323,20 @@ fn days(folder: &Path, oldest: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         .partition(|path| path.file_stem() >= Some(OsStr::new(oldest))))
 }
 
+fn nofollow() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.custom_flags(libc::O_NOFOLLOW);
+    options
+}
+
+/// Take a line without its end out of the file again, unless something has been written after it.
+fn take_back(file: &File, end: usize, start: usize) -> Result<()> {
+    if file.metadata()?.len() == end as u64 {
+        file.set_len(start as u64)?;
+    }
+    Ok(())
+}
+
 /// Move every whole line to the file of the day. `doubtful`: some may be there already.
 pub(crate) fn move_to_file(
     db: &mut Connection,
@@ -353,13 +367,17 @@ pub(crate) fn move_to_file(
         }
     }
     let mut there = HashSet::new();
-    let mut torn = false;
     if doubtful {
         let wanted: HashSet<&[u8]> = waiting.iter().map(|(.., line)| line.as_bytes()).collect();
         for path in days(folder, &day(db, first)?)?.0 {
             let text = fs::read(&path)?;
-            torn |= path == file && text.last().is_some_and(|&end| end != b'\n');
-            // Without its end a line is not whole.
+            let whole = text
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .map_or(0, |at| at + 1);
+            if whole < text.len() {
+                take_back(&nofollow().write(true).open(&path)?, text.len(), whole)?;
+            }
             let lines = text
                 .split_inclusive(|&byte| byte == b'\n')
                 .filter_map(|line| line.strip_suffix(b"\n"));
@@ -370,23 +388,23 @@ pub(crate) fn move_to_file(
             );
         }
     }
-    let mut out = OpenOptions::new()
+    let mut out = nofollow()
         .append(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
         .open(&file)?;
     for (.., line) in waiting
         .iter()
         .filter(|(.., line)| !there.contains(line.as_bytes()))
     {
-        let start = if std::mem::take(&mut torn) { "\n" } else { "" };
-        let text = format!("{start}{line}\n");
+        let (text, before) = (format!("{line}\n"), out.metadata()?.len());
         // One write to a file opened for appending: lines of two processes never mix.
-        if out.metadata()?.len() + text.len() as u64 <= DAY_LIMIT
-            && out.write(text.as_bytes())? < text.len()
-        {
-            return Err("A line of the event log is not whole.".into());
+        if before + text.len() as u64 <= DAY_LIMIT {
+            let written = out.write(text.as_bytes())?;
+            if written < text.len() {
+                take_back(&out, before as usize + written, before as usize)?;
+                return Err("A line of the event log could not be written whole.".into());
+            }
         }
         step();
     }

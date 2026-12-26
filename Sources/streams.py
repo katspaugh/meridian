@@ -1074,8 +1074,12 @@ def interrupted(signum, frame):
 
 
 def hook(key, sid, mode=""):
+    asked = os.environ.pop("MERIDIAN_JUDGED", None)  # Not for the programs that this one starts.
     with activity_writes.handling(key):
         _judged(key, sid, mode)
+    if asked:
+        # The last line, for `meridian hook`: without it nobody has judged the call, and it waits for the owner.
+        print('{"judged":true}', flush=True)
 
 
 def _judged(key, sid, mode):
@@ -1098,7 +1102,7 @@ def _judged(key, sid, mode):
         if held is not None and held.output is not None:
             print(json.dumps(held.output))
         return
-    with event_log.Entry(sys.modules[__name__], "claude", key, sid, event, event_log.CLAUDE):
+    with event_log.Entry(sys.modules[__name__], "claude", key, sid, event, event_log.CLAUDE, held):
         _hook(key, sid, event, held)
     if event.get("hook_event_name") == "Stop":
         # Outside the event, which did not cause it.

@@ -5,6 +5,7 @@
 mod common;
 
 use common::*;
+use meridian_core::owner::Owner;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -229,7 +230,8 @@ fn the_owner_stores_events_and_commands() {
     assert_eq!(ask(hook("1", "Notification")), json!({"done": null}));
     assert_eq!(state(), json!(["Needs you", "1"]));
     // What a finished turn means is Python's to decide, and it says so with a command.
-    assert_eq!(ask(hook("2", "Stop")), json!({"python": true}));
+    let kept = json!({"python": true, "kept": true});
+    assert_eq!(ask(hook("2", "Stop")), kept);
     assert_eq!(state(), json!(["Needs you", "1"]));
     let close = json!({"id": "3", "event": "2", "time": 1.0, "command": "close_terminal", "args": {"key": "t-1"}});
     assert_eq!(ask(close.clone()), json!({"done": true}));
@@ -366,7 +368,7 @@ fn a_state_that_nobody_has_to_decide_is_stored_with_its_event_before_python_star
             continuing.clone(),
         ),
     ] {
-        assert_eq!(send(id, event), json!({"python": true}));
+        assert_eq!(send(id, event), json!({"python": true, "kept": true}));
         assert_eq!(state(), expected, "event {id}");
         let applied = format!("SELECT count(*) FROM core_applied WHERE id='{id}'");
         assert_eq!(all(&db, &applied), [json!([1])], "event {id}");
@@ -384,7 +386,7 @@ fn a_state_that_nobody_has_to_decide_is_stored_with_its_event_before_python_star
     ] {
         assert_eq!(
             send(id, json!({"hook_event_name": name, "tool_name": tool})),
-            json!({"python": true})
+            json!({"python": true, "kept": true})
         );
         assert_eq!(state(), continuing);
     }
@@ -408,6 +410,80 @@ fn a_state_that_nobody_has_to_decide_is_stored_with_its_event_before_python_star
     write["args"]["decided"] = json!(false);
     assert_eq!(ask(write.clone()), json!({"done": null}));
     assert_eq!(state(), json!(["Working", "Decided."]));
+}
+
+#[test]
+fn an_event_that_could_not_be_stored_is_not_called_stored() {
+    let home = Home::new();
+    let db = home.bridge();
+    let _core = start(&home, "serve", Stdio::null());
+    db.execute_batch("ALTER TABLE core_log RENAME TO gone")
+        .unwrap();
+    for name in ["UserPromptSubmit", "Stop", "Notification"] {
+        let mut line = prompt(0.0);
+        (line["time"], line["event"]) = (json!(START * 2.0), json!({"hook_event_name": name}));
+        let answer = Client::ask(&home, &json!({"id": name, "hook": line})).hear();
+        assert!(answer["error"].is_string(), "{name}: {answer}");
+    }
+    assert!(all(&db, "SELECT * FROM core_applied").is_empty());
+}
+
+#[test]
+fn what_hooks_leave_during_switches_is_applied_once_or_given_back() {
+    let home = Home::new();
+    let db = home.bridge();
+    db.execute_batch(
+        "INSERT INTO activity VALUES ('t-1','s','Working','Busy.',NULL);
+         CREATE TABLE seen (agent TEXT);
+         CREATE TRIGGER see AFTER INSERT ON agents BEGIN INSERT INTO seen VALUES (NEW.agent); END;",
+    )
+    .unwrap();
+    let (path, ended) = (&home.0, &std::sync::atomic::AtomicBool::new(false));
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+    drop(Owner::open(path, now()).unwrap());
+    let kept: Vec<(String, bool)> = std::thread::scope(|scope| {
+        let hook = |number: usize| {
+            move || {
+                let mut done = Vec::new();
+                while !ended.load(relaxed) {
+                    let agent = format!("a-{number}-{}", done.len());
+                    let mut line = prompt(0.0);
+                    line["time"] = json!(now());
+                    line["event"] = json!({"hook_event_name": "SubagentStart", "agent_id": agent, "agent_type": "Explore"});
+                    let id = format!("{:.6}-{number}", now());
+                    let message = json!({"id": id, "hook": line}).to_string();
+                    let saved = meridian_cli::spool::save(path, &id, message.as_bytes()).is_ok();
+                    done.push((agent, saved));
+                }
+                done
+            }
+        };
+        let hooks: Vec<_> = (0..4).map(|number| scope.spawn(hook(number))).collect();
+        for _ in 0..100 {
+            home.ask("python");
+            assert!(Owner::open(path, now()).is_err());
+            home.ask("core");
+            drop(Owner::open(path, now()).unwrap());
+        }
+        ended.store(true, relaxed);
+        hooks
+            .into_iter()
+            .flat_map(|hook| hook.join().unwrap())
+            .collect()
+    });
+    drop(Owner::open(path, now()).unwrap());
+    let mut expected: Vec<Value> = (kept.iter().filter(|(_, saved)| *saved))
+        .map(|(agent, _)| json!([agent]))
+        .collect();
+    let refused = kept.len() - expected.len();
+    assert!(expected.len() > 100 && refused > 100, "{refused}");
+    expected.sort_by_key(Value::to_string);
+    let mut seen = all(&db, "SELECT agent FROM seen");
+    seen.sort_by_key(Value::to_string);
+    assert!(seen == expected, "{} and {}", seen.len(), expected.len());
+    assert_eq!(fs::read_dir(path.join("spool")).unwrap().count(), 0);
+    println!("{} kept, {refused} given back", seen.len());
 }
 
 /// `meridian call core request`, with its exit status.
@@ -457,6 +533,14 @@ fn one_request_is_answered_while_no_core_runs() {
         .unwrap()
         .permissions();
     assert_eq!(mode.mode() & 0o777, 0o600);
+
+    // What is wrong with a request is an answer, as on the socket: nobody shall send it again.
+    let unknown = json!({"command": "forget", "args": {}});
+    let (answered, text) = once(&home, &unknown);
+    assert!(
+        answered && text.contains("unknown variant `forget`"),
+        "{text}"
+    );
 
     let _core = start(&home, "serve", Stdio::null());
     let refused = (false, "a core already runs for this home".to_owned());

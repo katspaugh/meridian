@@ -9,9 +9,10 @@
 //! spool because nobody answered in time is applied before anything that came after it.
 
 use std::cell::Cell;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 const KEEP: f64 = 24.0 * 3600.0;
 /// How long a hook waits for the core, in seconds. What is older when it is read may come after what followed it.
 const PROMPT: f64 = 1.0;
+/// The end of a file's name in the spool that only the core may remove any more.
+const TAKEN: &str = ".taken.json";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Who {
@@ -139,9 +142,11 @@ pub fn current(home: &Path) -> Result<Who> {
     owner(&db)
 }
 
-/// The spool's folder, which is also its lock: shared for who leaves a file there, once it has seen that the core owns
-/// the tables, and alone for the switch to Python, after which nobody reads the files.
-pub fn spool(home: &Path) -> Result<(PathBuf, File)> {
+/// The spool's folder. Nobody reads it while Python owns the tables, and no lock keeps the owner from changing while a file
+/// is left there, because the one who waits for it would be an agent. Instead each of the two looks after it has written:
+/// who leaves a file looks again who the owner is, and takes it back when that is Python; who gives the tables to Python
+/// looks into the spool again (`Owner::give_back`). At least one of them sees the other, and only one gets the file.
+pub fn spool(home: &Path) -> Result<PathBuf> {
     let folder = home.join("spool");
     match fs::create_dir(&folder) {
         // Whatever the umask is: `serve` has one for files.
@@ -149,8 +154,7 @@ pub fn spool(home: &Path) -> Result<(PathBuf, File)> {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    let lock = File::open(&folder)?;
-    Ok((folder, lock))
+    Ok(folder)
 }
 
 fn owner(db: &Connection) -> Result<Who> {
@@ -215,12 +219,7 @@ impl Owner {
         }
         let mut core = Owner::of(home, db, step)?;
         if asked == Who::Python {
-            if owner(&core.db)? == Who::Core {
-                let (_, lock) = spool(home)?;
-                lock.lock()?;
-                core.drain(now)?;
-                switch_in(&mut core.db, Who::Python, now, step)?;
-            }
+            core.give_back(now)?;
             // Python takes the events that it still handles out of there itself. No core runs from now on, but the app
             // tries to start one again and again: that writes the lines of those that were killed.
             if version(&core.db)? == SCHEMA_VERSION {
@@ -245,7 +244,11 @@ impl Owner {
     }
 
     fn of(home: &Path, db: Connection, step: fn()) -> Result<Owner> {
-        let sure = version(&db)? < SCHEMA_VERSION || !log::waits(&db)?;
+        let ours = version(&db)? == SCHEMA_VERSION;
+        if ours {
+            db.execute_batch(log::SCHEMA)?; // The first core with this version had no log.
+        }
+        let sure = !ours || !log::waits(&db)?;
         Ok(Owner {
             db,
             spool: home.join("spool"),
@@ -409,10 +412,40 @@ impl Owner {
         Ok(Answer::Done(Value::Null))
     }
 
-    /// Apply what was left in the spool, oldest first. A file goes only after its event is stored.
-    pub fn drain(&mut self, now: f64) -> Result<()> {
-        // Looked at first: a hook leaves its last word in the spool before it ends.
-        let dead = log::dead(&self.db, now)?;
+    /// Give the tables to Python once the spool is empty.
+    fn give_back(&mut self, now: f64) -> Result<()> {
+        if version(&self.db)? < SCHEMA_VERSION {
+            return Ok(());
+        }
+        // What came while the core owned the tables is not late because of a switch that it met.
+        let mut since = now;
+        if owner(&self.db)? == Who::Core {
+            since =
+                (self.db).query_row("SELECT since FROM activity_owner", [], |row| row.get(0))?;
+            self.empty(now, true)?;
+            switch_in(&mut self.db, Who::Python, now, self.step)?;
+        }
+        while self.claim()? {
+            self.db
+                .execute("UPDATE activity_owner SET owner='core', since=?1", [since])?;
+            (self.step)();
+            self.empty(now, true)?;
+            switch_in(&mut self.db, Who::Python, now, self.step)?;
+        }
+        Ok(())
+    }
+
+    /// Whether anything is in the spool, which is then the core's.
+    fn claim(&self) -> Result<bool> {
+        let mut any = false;
+        for path in self.files()? {
+            any |= claimed(&path)?.is_some();
+        }
+        Ok(any)
+    }
+
+    /// The spool's files, oldest first.
+    fn files(&self) -> Result<Vec<PathBuf>> {
         let mut files = Vec::new();
         match fs::read_dir(&self.spool) {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -426,20 +459,41 @@ impl Owner {
             }
         }
         files.sort();
-        for path in &files {
+        Ok(files)
+    }
+
+    /// Apply what was left in the spool, oldest first. A file goes only after its event is stored.
+    pub fn drain(&mut self, now: f64) -> Result<()> {
+        self.empty(now, false)
+    }
+
+    /// `leaving`: the tables go to Python next, and an event that cannot be applied may not keep them here.
+    fn empty(&mut self, now: f64, leaving: bool) -> Result<()> {
+        // Looked at first: a hook leaves its last word in the spool before it ends.
+        let dead = log::dead(&self.db, now)?;
+        for path in self.files()? {
+            let Some(path) = &claimed(&path)? else {
+                continue; // Taken back.
+            };
             let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
-            let applied = match parse::<Spooled>(&text) {
+            let apply = || match parse::<Spooled>(&text) {
                 Ok(Spooled::Hook(hook)) => self.hook(&hook, true, now),
                 Ok(Spooled::Command(request)) => self.command(&request, true, now),
                 Err(error) => Err(error.into()),
             };
+            // What was written until a panic is rolled back.
+            let applied = catch_unwind(AssertUnwindSafe(apply))
+                .unwrap_or_else(|_| Err("The core failed on it.".into()));
             match applied {
                 Ok(Answer::NotOwner) => return Ok(()),
                 Ok(Answer::Done(_)) => fs::remove_file(path)?,
-                Err(error) if of_sqlite(&*error) => return Err(error), // Such as a full disk. Tried again.
+                // Tried again, unless only this event may be in the way.
+                Err(error) if of_sqlite(&*error) && !(leaving && works(&*error)) => {
+                    return Err(error);
+                }
                 // Kept for a look, and out of the way of the others.
                 Err(error) => {
-                    let aside = path.with_extension("unreadable");
+                    let aside = path.with_extension("").with_extension("unreadable");
                     fs::rename(path, &aside)?;
                     eprintln!("Not applied, and kept as {}: {error}", aside.display());
                 }
@@ -515,6 +569,41 @@ fn of_sqlite(error: &(dyn std::error::Error + 'static)) -> bool {
     error
         .and_then(rusqlite::Error::sqlite_error_code)
         .is_some_and(|code| !matches!(code, ConstraintViolation | TooBig | TypeMismatch))
+}
+
+/// Whether the database itself still works, so that others can be written.
+fn works(error: &(dyn std::error::Error + 'static)) -> bool {
+    use rusqlite::ErrorCode::*;
+    let error = error.downcast_ref::<rusqlite::Error>();
+    !error
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| {
+            matches!(
+                code,
+                DatabaseBusy
+                    | DatabaseLocked
+                    | DiskFull
+                    | ReadOnly
+                    | SystemIoFailure
+                    | CannotOpen
+                    | DatabaseCorrupt
+                    | NotADatabase
+                    | OutOfMemory
+                    | PermissionDenied
+            )
+        })
+}
+
+/// The file under a name that only the core uses, so that who left it cannot take it back any more. `None` when it has.
+fn claimed(path: &Path) -> Result<Option<PathBuf>> {
+    if path.to_string_lossy().ends_with(TAKEN) {
+        return Ok(Some(path.to_owned()));
+    }
+    let taken = path.with_extension(&TAKEN[1..]);
+    match fs::rename(path, &taken) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        done => Ok(done.map(|()| Some(taken))?),
+    }
 }
 
 /// What `meridian hook` sends, and leaves in the spool.

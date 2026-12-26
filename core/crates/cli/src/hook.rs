@@ -50,6 +50,8 @@ const LOOK: Duration = Duration::from_millis(10);
 /// owner only when this process ends; Python finishes on its own if it needs longer.
 const HELD_WAIT: Duration = Duration::from_secs(1);
 const ANSWER_LIMIT: u64 = 16 * 1024 * 1024;
+/// The last line of a bridge that has come to its end, when it is asked for it. Claude does not see it.
+const JUDGED: &[u8] = b"{\"judged\":true}\n";
 /// The interpreter the app runs the bridge with.
 const PYTHON: &str = "/usr/bin/python3";
 /// What the reducer reads: `event_log.CLAUDE`. Of `tool_input` only `told_input`.
@@ -242,14 +244,16 @@ impl Call {
         1
     }
 
-    /// Python's answer to a tool call, or to what may be one. When it fails, whatever the reason, the call waits for the
-    /// owner: Claude would let it pass after an error.
+    /// Python's answer to a tool call, or to what may be one. When it fails, whatever the reason, or ends without saying
+    /// that it has judged the call (`JUDGED`), the call waits for the owner: Claude would let it pass after an error or
+    /// without an answer.
     fn decide(&self, known: Option<&Known>) -> i32 {
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
             // SAFETY: the handler only uses atomics and kill, which a handler may.
             unsafe { libc::signal(signal, pass_on as *const () as libc::sighandler_t) };
         }
         let answer = self.bridge(known).and_then(|mut bridge| {
+            bridge.env("MERIDIAN_JUDGED", "1");
             let child = bridge.stdout(Stdio::piped()).spawn()?;
             CHILD.store(child.id() as i32, Ordering::SeqCst);
             match STOPPED.load(Ordering::SeqCst) {
@@ -259,11 +263,15 @@ impl Call {
             child.wait_with_output()
         });
         CHILD.store(0, Ordering::SeqCst);
+        if let Ok(Output { status, stdout, .. }) = &answer
+            && status.success()
+            && let Some(said) = stdout.strip_suffix(JUDGED)
+            && whole(said)
+        {
+            let _ = io::stdout().lock().write_all(said);
+            return 0;
+        }
         match answer {
-            Ok(Output { status, stdout, .. }) if status.success() && whole(&stdout) => {
-                let _ = io::stdout().lock().write_all(&stdout);
-                0
-            }
             // Claude has given the call up.
             Ok(Output { status, .. }) if STOPPED.load(Ordering::SeqCst) != 0 => {
                 status.code().unwrap_or(128 + status.signal().unwrap_or(0))

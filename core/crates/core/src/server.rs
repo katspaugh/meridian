@@ -16,9 +16,10 @@
 //! ```text
 //! client: {"id":…, "hook":<Line>}
 //! core:   {"done":null}                  the event is stored
-//!         {"python":true}                Python answers it, and sends its commands; the state that the event gives by
-//!                                        itself is stored with it (`owner::tells`)
-//!                                        In either case the event is kept for the log
+//!         {"python":true, "kept":true}   the event is stored, with the state that it gives by itself (`owner::tells`);
+//!                                        Python answers it, and sends its commands
+//!         {"python":true}                Python owns the tables, and nothing is stored
+//!         {"error":…}                    nothing is stored
 //! client: {"id":…, "hook":<Line>, "python":true}   an event that Python handles anyway, only for the log
 //!         {…, "refused":true}           one whose call the owner's gate refused, the same
 //! core:   {"done":null}                  it is kept
@@ -84,11 +85,7 @@ pub fn owner(home: &Path) -> Result<()> {
         let Some(request) = greet(&stream)? else {
             return Ok(());
         };
-        let answer = answer(&shared, &request);
-        say(
-            &stream,
-            answer.unwrap_or_else(|error| json!({"error": error.to_string()})),
-        )
+        say(&stream, answered(&shared, &request))
     };
     // The app quits. What is still being written waits in the database for the next core or hook.
     let end = move || {
@@ -122,9 +119,9 @@ pub fn once(home: &Path, request: &str) -> Result<Option<Value>> {
         return Ok(Some(json!({"python": true})));
     };
     let core = Mutex::new(core);
-    let answer = answer(&core, request);
+    let answer = answered(&core, request);
     write_log(&core);
-    Ok(Some(answer?))
+    Ok(Some(answer))
 }
 
 /// Whether a core answers on the socket within a second.
@@ -138,6 +135,10 @@ pub fn answers(home: &Path) -> bool {
     hello().is_ok_and(|answer| answer == json!({"hello": 1}))
 }
 
+fn answered(core: &Mutex<Owner>, request: &str) -> Value {
+    answer(core, request).unwrap_or_else(|error| json!({"error": error.to_string()}))
+}
+
 fn answer(core: &Mutex<Owner>, request: &str) -> Result<Value> {
     let fields: Value = owner::parse(request)?;
     let hook = match fields.get("hook") {
@@ -145,17 +146,8 @@ fn answer(core: &Mutex<Owner>, request: &str) -> Result<Value> {
         None => None,
     };
     let mut core = held(core);
-    if let Some(hook) = &hook
-        && !(hook.python || hook.refused || owner::settles(&hook.hook))
-    {
-        let kept = core
-            .drain(now()?)
-            .and_then(|()| core.hook(hook, false, now()?));
-        if let Err(error) = kept {
-            eprintln!("Python writes the event: {error}");
-        }
-        return Ok(json!({"python": true}));
-    }
+    let goes_on = (hook.as_ref())
+        .is_some_and(|hook| !(hook.python || hook.refused || owner::settles(&hook.hook)));
     // What waits there came first.
     if let Err(error) = core.drain(now()?) {
         eprintln!("The spool waits: {error}");
@@ -165,6 +157,7 @@ fn answer(core: &Mutex<Owner>, request: &str) -> Result<Value> {
         None => core.request(&serde_json::from_value::<Request>(fields)?, now()?)?,
     };
     Ok(match answer {
+        Answer::Done(_) if goes_on => json!({"python": true, "kept": true}),
         Answer::Done(result) => json!({"done": result}),
         Answer::NotOwner => json!({"python": true}),
     })

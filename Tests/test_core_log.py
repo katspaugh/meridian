@@ -55,6 +55,7 @@ SESSION = [
     ("t-1", named("Stop", last_assistant_message=LONG)),
     ("t-1", named("StopFailure", error_details="Overloaded.")),
 ]
+AGENTS = "SELECT role,state,path,result FROM agents"
 LINES = len(SESSION) - 1  # An event of another conversation has none, unless a gate refused it.
 
 
@@ -102,11 +103,11 @@ def plain(line):
 
 class LogTests(LogCase):
     def expected(self):
-        """The lines Python writes for the session while it owns the tables."""
+        """The lines Python writes for the session while it owns the tables, and the subagents it then has."""
         world = self.world("python")
         for key, event in SESSION:
             world.run_python(event, key)
-        return [plain(line) for line in world.lines()]
+        return [plain(line) for line in world.lines()], world.rows(AGENTS)
 
     def test_every_event_has_the_line_that_python_writes(self):
         def with_core(world, run):
@@ -136,12 +137,14 @@ class LogTests(LogCase):
         with concurrent.futures.ThreadPoolExecutor(6) as pool:
             expected = pool.submit(self.expected)
             runs = {name: pool.submit(way, self.world(name), run) for name, (way, run) in ways.items()}
-            expected = expected.result()
+            expected, agents = expected.result()
+            self.assertEqual(agents, [("Explore", "Finished", "/a.jsonl", LONG)])
             self.assertEqual(len(expected), LINES)
             for name, run in runs.items():
                 found, world = run.result()
                 with self.subTest(name):
                     self.assertEqual([plain(line) for line in found], expected)
+                    self.assertEqual(world.rows(AGENTS), agents)  # The whole reply, which the log cuts.
                     if ways[name][0] is pythons:
                         self.assertEqual(world.rows("SELECT name FROM sqlite_master WHERE name LIKE 'core%'"), [])
                     else:
@@ -386,6 +389,9 @@ streams.main(*sys.argv[1:])
 """)
         program = self.bundle("dying-app", dying)
         self.each_killed(lambda world, _, event: self.assertNotEqual(world.run_program(event, program=program).returncode, 0))
+        # As a session from before the core runs it.
+        self.each_killed(lambda world, _, event: self.assertNotEqual(
+            world.run_python(event, bridge=dying / "streams.py").returncode, 0))
 
     # What the log is.
 
@@ -426,22 +432,25 @@ streams.main(*sys.argv[1:])
 
     # The switch, while a hook runs.
 
-    def halted(self, event):
-        """The real bridge as a hook of its own, which waits inside `agent_context` until the file `go` is there."""
+    def halted(self, event, place="agent_context", program=True):
+        """The real bridge as a hook of its own, which waits in the function `place` until the file `go` is there.
+        `program`: behind `meridian hook`, and not as a session from before the core runs it."""
         slow = self.root / "slow"
         slow.mkdir()
         (slow / "streams.py").write_text(f"""import os, sys, time
 sys.path.insert(0, {str(hook.ROOT / "Sources")!r})
 import streams
-def context(*_):
+whole = streams.{place}
+def halt(*given):
     open(os.environ["HOME"] + "/building", "w").close()
     while not os.path.exists(os.environ["HOME"] + "/go"):
         time.sleep(0.01)
-    return ""
-streams.agent_context = context
+    return "" if {place!r} == "agent_context" else whole(*given)
+streams.{place} = halt
 streams.main(*sys.argv[1:])
 """)
-        process = subprocess.Popen([str(self.bundle("slow-app", slow)), "hook", "t-1", "sid"], env=self.env,
+        command = [str(self.bundle("slow-app", slow))] if program else ["/usr/bin/python3", str(slow / "streams.py")]
+        process = subprocess.Popen([*command, "hook", "t-1", "sid"], env=self.env,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(process.stdout.close)
         self.addCleanup(process.stderr.close)
@@ -460,7 +469,7 @@ streams.main(*sys.argv[1:])
                                            capture_output=True, timeout=30).returncode, 0)
 
     def test_a_hook_that_begins_with_the_core_and_ends_with_python_has_one_line(self):
-        expected, = [line for line in self.expected() if line["event"]["hook_event_name"] == "UserPromptSubmit"]
+        expected, = [line for line in self.expected()[0] if line["event"]["hook_event_name"] == "UserPromptSubmit"]
         for killed in (False, True):
             with self.subTest(killed=killed):
                 world = self.world("switch")
@@ -474,6 +483,8 @@ streams.main(*sys.argv[1:])
                     process.kill()
                 (world.user / "go").touch()
                 self.assertEqual(process.wait(30), -signal.SIGKILL if killed else 0)
+                # The line stays in the one place that knows whether it was written. A core that starts moves it.
+                self.assertEqual((world.lines(), world.waiting()), ([], 1))
                 world.refuse()  # The app tries again and again.
                 world.refuse()
                 line, = world.lines()
@@ -491,6 +502,37 @@ streams.main(*sys.argv[1:])
         self.assertEqual((line["before"]["activity"][1], line["after"]["activity"][1]), ("Working", "Working"))
         self.assertEqual(line["after"]["activity"][2], "Claude is working on your request.")
         self.assertNotIn("failed", line)
+        # The core wrote it, so that nobody else can have.
+        self.assertEqual(self.rows("SELECT line FROM core_log WHERE id IS NOT NULL"), [(None,)])
+
+    def test_python_does_not_repeat_what_the_core_has_applied(self):
+        """The tables are given back while a hook runs, and by the time it goes on the terminal shows a newer event."""
+        prompt, notice = named("UserPromptSubmit", prompt="Go"), self.NOTIFICATION
+        working, asking = ("Working", "Claude is working on your request."), ("Needs you", "Permission?")
+        subagent = named("SubagentStart", agent_id="a", agent_type="Explore"), named("SubagentStop", agent_id="a")
+        for name, first, place, program, shown, second, newer in (
+                ("its state", prompt, "checkpoints.boundary", True, working, notice, asking),
+                ("its state, from before the core", prompt, "checkpoints.boundary", False, working, notice, asking),
+                ("all of it, from before the core", notice, "_hook", False, asking, prompt, working),
+                ("a subagent, from before the core", subagent[0], "_hook", False, ("Working", "Busy"), subagent[1], ("Working", "Busy"))):
+            with self.subTest(name):
+                world = self.world("repeated")
+                core = world.serve()
+                process = world.halted(first, place, program)
+                state = "SELECT state,detail FROM activity WHERE id='t-1'"
+                self.assertEqual(world.rows(state), [shown])
+                world.ask("python")
+                core.communicate(timeout=30)
+                world.refuse()
+                self.assertEqual(world.run_program(second).returncode, 0)
+                before = world.rows(state), world.rows(AGENTS)
+                self.assertEqual(before[0], [newer])
+                (world.user / "go").touch()
+                self.assertEqual((process.wait(30), process.stderr.read()), (0, b""))
+                self.assertEqual((world.rows(state), world.rows(AGENTS)), before)
+                world.refuse()
+                self.assertEqual(sorted(line["event"]["hook_event_name"] for line in world.lines()),
+                                 sorted(event["hook_event_name"] for event in (first, second)))
 
 
 if __name__ == "__main__":

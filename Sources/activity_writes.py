@@ -42,6 +42,7 @@ import workstream_log as trace
 
 HOOK_WAIT, WAIT, REFRESH_WAIT = 1.0, 10.0, 1.0
 _hook = None  # The agent's event that this process handles.
+_running = None  # The command that runs, and its arguments.
 _count = 0
 
 
@@ -69,12 +70,39 @@ def writing(db):
         if core_owns(db):
             raise CoreOwns
         yield
+        if _repeats(db):
+            db.rollback()  # The caller needs only the command's answer.
+
+
+def _repeats(db):
+    """Whether the command writes again what the core has written with the hook's event, before it gave the tables back:
+    that could replace what another event has shown since. As the core judges it (`Owner::command`). None of these
+    commands has a `bridge`."""
+    name, values = _running
+    if _hook is None or values.get("key") != _hook.key:
+        return False
+    try:
+        whole, = db.execute("SELECT whole FROM core_applied WHERE id=?", (_hook.name,)).fetchone() or (None,)
+    except sqlite3.OperationalError as error:
+        if "no such table: core_applied" not in str(error):
+            raise
+        return False
+    return whole == 1 or whole == 2 and (name == "claude_tool" or name == "claude_state" and not values["decided"])
 
 
 class Event:
     """The hook's event: its terminal, id and time, and how many seconds it may still wait for the core."""
     def __init__(self, key, name, began, left, sent=True):
         self.key, self.name, self.began, self.left, self.sent = key, name, began, left, sent
+
+
+@contextlib.contextmanager
+def surviving(what):
+    """Around a write without which the agent goes on: what the core or its spool cannot take is no reason to end it."""
+    try:
+        yield
+    except (OSError, ValueError) as error:
+        trace.record(f"{what} failed type={type(error).__name__}")
 
 
 @contextlib.contextmanager
@@ -99,16 +127,18 @@ def command(function):
 
     @functools.wraps(function)
     def run(db, *args, **options):
+        global _running
+        given = parameters.bind(db, *args, **options)
+        given.apply_defaults()
+        values = {name: value for name, value in given.arguments.items() if name not in ("db", "bridge")}
+        gone = values.pop("gone", None)
         db.commit()
         for _ in range(10):
+            _running = function.__name__, values
             try:
                 return function(db, *args, **options)
             except CoreOwns:
                 pass
-            given = parameters.bind(db, *args, **options)
-            given.apply_defaults()
-            values = {name: value for name, value in given.arguments.items() if name not in ("db", "bridge")}
-            gone = values.pop("gone", None)
             with gone(values["rows"]) if gone else contextlib.nullcontext() as found:
                 done, answer = _send(db, function.__name__, dict(values, rows=found) if gone else values)
             if done:
@@ -186,34 +216,44 @@ def _existing(root):
     return contextlib.closing(sqlite3.connect((Path(root) / "activity.sqlite").as_uri() + "?mode=rw", uri=True, timeout=1))
 
 
-def log_name(key):
-    """The id of the event that is being handled. The core reads the process from it."""
+def log_start(key):
+    """The id of the event that is being handled, from which the core reads the process, and when it began."""
     if _hook is not None and _hook.key == key:
-        return _hook.name
-    return f"{time.time():.6f}-{os.getpid()}"
+        return _hook.name, _hook.began
+    now = time.time()
+    return f"{now:.6f}-{os.getpid()}", now
 
 
-def log_began(root, name, line, refused=False):
-    """Whether the core has the event, or will have it, and so writes its line. A refused one has nothing to follow."""
+def log_began(root, name, line, event, refused=False):
+    """Whether the core has the event, or will have it, and so writes its line. A refused one has nothing to follow.
+    `event`: what the line has of it, with every text whole. The core stores what the event says by itself together with
+    it, as it does for `meridian hook`, so that a hook that is killed now has left both."""
     with _existing(root) as db:
         if not core_owns(db):
             return False
         if _hook is not None and _hook.name == name and _hook.sent:
             return True  # By `meridian hook`.
-        request = dict(id=name, hook=line, **{"refused" if refused else "python": True})
+        request = dict(id=name, hook=dict(line, event=event), **{"refused": True} if refused else {})
         answer = _ask(db, request, _hook.left if _hook is not None else WAIT)
         if answer is not None and "error" not in answer:
-            return "done" in answer
+            return "done" in answer or "kept" in answer
         try:
-            return core_client.spool(root, request, lambda: core_owns(db))
+            # For the log alone: Python goes on with the event, and its commands follow.
+            return core_client.spool(root, request if refused else dict(request, python=True), lambda: core_owns(db))
         except OSError:
             return True  # The core may have it all the same, and a second line would be wrong for good.
 
 
 def log_ended(root, name, line):
-    """Whether the core has what Python made of the event, or will have it."""
+    """Whether the core has what Python made of the event, or will have it. Also of one that began while Python owned the
+    tables: whoever owns them at its end writes the line."""
     with _existing(root) as db:
-        return _send(db, "log_event", dict(id=name, line=line))[0]
+        if not core_owns(db):
+            return False
+        try:
+            return _send(db, "log_event", dict(id=name, line=line))[0]
+        except OSError:
+            return True  # As above.
 
 
 # MARK: A terminal's state and its reason, for the commands below
