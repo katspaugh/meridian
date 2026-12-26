@@ -284,6 +284,47 @@ fn a_refused_permission_ends_the_turn() {
     assert_eq!(state(&db), needs);
 }
 
+/// Claude goes on with a prompt that was queued when the owner refused the permission, and sends nothing about it before
+/// the turn ends. The refused prompt is over all the same.
+#[test]
+fn a_refused_permission_with_a_prompt_queued_leaves_claude_at_work() {
+    let home = Home::new();
+    let db = opened(&home);
+    let mut core = home.owner();
+    let of = |at: f64, event: Value| line(at, event, json!(null), json!(null));
+    let no = |at| {
+        of(
+            at,
+            json!({"hook_event_name": "Interrupt", "reason": "permission_denied"}),
+        )
+    };
+    let asks = json!({"hook_event_name": "Notification", "message": "Permission?",
+                      "notification_type": "permission_prompt"});
+    let working = json!(["Working", "Claude is working on your request."]);
+    let tools = "SELECT phrase FROM manager_tools";
+    let reasons = "SELECT reason FROM activity_reasons";
+
+    event(&mut core, "1", &prompt(1.0));
+    event(&mut core, "2", &prompt(2.0));
+    let called = json!({"hook_event_name": "PreToolUse", "tool_name": "Read"});
+    event(&mut core, "3", &of(3.0, called));
+    event(&mut core, "4", &of(4.0, asks.clone()));
+    assert_eq!(state(&db), json!(["Needs you", "Permission?"]));
+    event(&mut core, "5", &no(5.0));
+    assert_eq!(state(&db), working);
+    assert_eq!((all(&db, tools).len(), all(&db, reasons).len()), (0, 0));
+    event(&mut core, "6", &of(4.9, asks.clone()));
+    assert_eq!(state(&db), working);
+
+    // The next turn has none queued.
+    let stop = json!({"hook_event_name": "StopFailure", "error_details": "Overloaded."});
+    event(&mut core, "7", &of(7.0, stop));
+    event(&mut core, "8", &prompt(8.0));
+    event(&mut core, "9", &of(9.0, asks));
+    event(&mut core, "10", &no(10.0));
+    assert_eq!(state(&db), json!(["Ready", "Turn interrupted."]));
+}
+
 /// `turns.jsonl` holds what `scripts/probes/core_cases.py` got from Python for hooks that came in another order than they
 /// began.
 #[test]

@@ -7,8 +7,10 @@ use serde_json::Value;
 /// How Meridian's own lines began while it reviewed a request, in rows written without a reason.
 const REVIEWING: [&str; 2] = ["Meridian is ", "The manager is "];
 
-/// Whether the owner ended Claude's turn: `activity_writes.interrupted`. The line of an Interrupt after which Claude may
-/// go on says that it was skipped.
+pub const WORKING: &str = "Claude is working on your request.";
+
+/// Whether the owner ended Claude's turn: `activity_writes.interrupted`. When Claude may go on, the line of an Esc says
+/// that it was skipped, and that of a refusal has the decision that Claude is at work.
 pub fn interrupted(event: &Value) -> bool {
     stopped(event)
         || text(event, "hook_event_name") == Some("Interrupt")
@@ -26,6 +28,16 @@ pub fn in_turn(rows: &Rows) -> bool {
     rows.activity.as_ref().is_some_and(|row| {
         row.state == State::Working || row.state == State::NeedsYou && rows.tool.is_some()
     })
+}
+
+/// Whether the turn has ended before the refusal's hook got here: `activity_writes.answered`.
+pub fn answered(rows: &Rows) -> bool {
+    let asks = rows.activity.as_ref().is_some_and(|row| {
+        let shown = row.detail.as_deref().unwrap_or_default();
+        row.state == State::NeedsYou
+            && matches!(&rows.reason, Some((detail, Reason::Permission)) if detail == shown)
+    });
+    !asks && !in_turn(rows)
 }
 
 /// Whether Claude has only compacted its context, by itself, in a turn that goes on. After /compact none does.
@@ -118,7 +130,7 @@ pub fn follow(rows: &mut Rows, line: &Line) {
 fn says(event: &Value, name: &str, tool: &str) -> Option<(State, String)> {
     let (state, detail) = match name {
         "SessionStart" => (State::Ready, "Claude is ready for a prompt."),
-        "UserPromptSubmit" => (State::Working, "Claude is working on your request."),
+        "UserPromptSubmit" => (State::Working, WORKING),
         "PermissionRequest" => {
             return Some((State::NeedsYou, format!("Permission requested for {tool}.")));
         }
