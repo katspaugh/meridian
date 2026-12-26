@@ -64,6 +64,7 @@ if name == {slow!r} and {word!r} in str(event.get("prompt", "")) and not event.g
     open(f"{{temp}}/sent/{{time.time()}}-{{os.getpid()}}", "w").write(json.dumps(dict(hook_event_name=name + " ends", at=time.time())))
 """
 MARK = "Marker"
+DISTANCES = []
 PROMPT = f"When you are done, also say the word {MARK}."
 THEN = "Then, in a message of its own, run with the Bash tool: touch a.txt   Then answer with exactly: Done."
 ONE = "Run with the Bash tool, in the foreground: sleep 5   " + THEN
@@ -122,6 +123,20 @@ def by_transcript(events, stop):
         return None
     tool = max((event["at"] for event in events if event["hook_event_name"] == "PreToolUse" and event["at"] < stop["at"] and not event.get("agent_id")), default=None)
     return claude_queue.taken(value, claude_queue.read(stop["copy"], claude_queue.note(value)[0], stop["at"]), tool, stop["at"])
+
+
+def distances(it, events, before):
+    """How long after a prompt's hook had begun the prompt entered the queue, for those that came while a turn ran. The rule takes
+    for granted that it is never less than nothing: `last` must not be older than the newest prompt of the note."""
+    texts = {event["at"]: event["prompt"] for event in events if event["hook_event_name"] == "UserPromptSubmit"}
+    hooks, entered = collections.defaultdict(list), collections.defaultdict(list)
+    for at in noted(events, before):
+        hooks[texts[at]].append(at)
+    for path in (it.temp / "user/.claude/projects").glob("*/*.jsonl"):
+        for entry in map(json.loads, path.read_text().splitlines()):
+            if entry.get("type") == "queue-operation" and entry["operation"] == "enqueue":
+                entered[entry.get("content")].append(datetime.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp())
+    return [at - hook for text in hooks for hook, at in zip(sorted(hooks[text]), sorted(entered[text]))]
 
 
 def transcript(it):
@@ -252,6 +267,8 @@ def run(claude, case):
             if found is None:
                 return "no event says that a prompt came" if stops else "no Interrupt"
             return ("taken" if found else "waits") + ("" if found == (truth == "taken") else " WRONG READY" if found else " (stays Working)")
+        if stops:
+            DISTANCES.extend(distances(it, events, stops[0]))
         summary = (truth, f"by PostToolBatch: {verdict(by_batch)}", f"by the transcript: {verdict(by_transcript)}")
         rows = [(event["at"], event["hook_event_name"], " ".join(
             [str(event.get("tool_name", "")), *(f"agent" for _ in [0] if event.get("agent_id")), str(event.get("reason", "")), f"prompt {ids.index(event['prompt_id']) + 1}" if event.get("prompt_id") else "",
@@ -285,6 +302,9 @@ if __name__ == "__main__":
     for (case, summary), number in counts.items():
         print(f"{number} x {case:12} {summary}")
     wrong = [summary for _, summary in counts if "by the transcript: " in summary and ("WRONG" in summary.split("; ")[2] or "stays" in summary.split("; ")[2])]
+    print(f"{len(DISTANCES)} prompts entered the queue {min(DISTANCES, default=0) * 1000:.1f} to {max(DISTANCES, default=0) * 1000:.1f} ms after their hooks had begun")
+    if DISTANCES and min(DISTANCES) < 0:
+        wrong.append("a prompt entered before its hook began")
     missing = {case for case, _ in counts} - {case for case, summary in counts if summary != "not the case"}
     print(f"FAIL: {len(wrong)} wrong by the transcript; never the case: {', '.join(sorted(missing)) or 'none'}" if wrong or missing else "PASS")
     sys.exit(1 if wrong or missing else 0)

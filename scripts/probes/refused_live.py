@@ -307,6 +307,10 @@ def main(build, owner, command, cases):
         if cases == "quick":
             want.append(("stop", "Working", "Working", True))
         said(found == want, f"the event log has the line of each Interrupt: {found}")
+        # Of the note's first prompt, by the times that Meridian itself has noted. Nothing else enters the queue in these cases.
+        queues = [line["event"]["queue"] for line in told if (line["event"].get("queue") or {}).get("entered") == 1]
+        apart = [(queue["last"] - queue["since"]) * 1000 for queue in queues]
+        said(apart and min(apart) >= 0, f"the queued prompts entered Claude's queue {', '.join(f'{one:.1f}' for one in apart)} ms after the time of their notes")
         if cases == "taken":
             told = [line["event"].get("queue") for line in told]
             said([queue and (queue["waiting"], queue["left"]) for queue in told] == [(0, None), (0, None), None, (0, None)], f"and what the hooks read in the transcript: {told}")
