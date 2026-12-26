@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 import core_binary
 import linear_workstreams as linear
 import manager_store
+import subagents
 import workstream_links
 
 
@@ -29,6 +30,7 @@ class Workspace:
         self.ROOT = root  # Without a Beads store.
         self.db = sqlite3.connect(root / "activity.sqlite")
         linear.initialize(self.db)
+        subagents.initialize(self.db)
         manager_store.initialize(self.db)
         workstream_links.initialize(self.db)
         self.db.execute("CREATE TABLE workstream_terminals (id TEXT PRIMARY KEY,stream TEXT)")

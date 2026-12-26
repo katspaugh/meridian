@@ -1179,6 +1179,16 @@ class RowTests(EventCase):
             self.run_hook(key, hook_event_name="Stop", last_assistant_message="Which host?")
             self.assertEqual((terminal()["state"], terminal()["detail"], terminal().get("takesPrompt")),
                              ("Needs you", "Which host?", True))
+            # A subagent in the background opens a dialog. The terminal's own row hears of it only seconds later.
+            run = dict(agent_id="a1", tool_name="Bash", tool_input={})
+            self.assertTrue(streams.manager._tellable(streams, key, None))
+            with patch.object(streams.manager, "review", return_value=streams.manager.NOTHING):
+                self.run_hook(key, hook_event_name="PermissionRequest", **run)
+                self.assertEqual((terminal()["state"], terminal()["detail"]), ("Needs you", "Which host?"))
+                self.assertNotIn("takesPrompt", terminal())
+                self.assertIsNone(streams.manager._tellable(streams, key, None))
+                self.run_hook(key, hook_event_name="PostToolUse", **run)
+                self.assertIs(terminal().get("takesPrompt"), True)
             # The same words from a tool's dialog are no idle prompt.
             self.run_hook(key, hook_event_name="UserPromptSubmit", prompt="Go on.")
             self.run_hook(key, hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input={})

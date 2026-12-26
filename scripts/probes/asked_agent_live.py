@@ -7,8 +7,9 @@ checkout's core, which owns the terminals' states (build it first: cargo build -
 agent ends its turn, and Lead (a stand-in that always asks) puts a question to the owner. A message sent with
 manager-tell, with manager-message, the call behind a card's button, and with github-handoff, the call behind "Address
 with agent", must reach the agent, and Lead's question must stay open. Then the agent
-opens a real AskUserQuestion dialog: neither call may type into it, and it must stay open.
-RESOURCES is another folder of Python sources to try, such as an older commit's Sources. About a minute and a few cents
+opens a real AskUserQuestion dialog: neither call may type into it, and it must stay open. Last, a subagent in the
+background asks for a permission after the agent's own turn has ended: that dialog must stay open too.
+RESOURCES is another folder of Python sources to try, such as an older commit's Sources. About two minutes and a few cents
 of Haiku. Needs meridian-host or dtach, and bd: PATH, or else the installed app's Helpers. The owner's Meridian data is
 never opened, and nothing is sent to GitHub.
 """
@@ -61,6 +62,8 @@ def main(sources):
     home, work, tools, resources = root / "home", root / "work", root / "bin", root / "Resources"
     for folder in (home, work, tools):
         folder.mkdir()
+    (work / ".claude").mkdir()  # Whatever the owner's own settings allow, this command opens a dialog.
+    (work / ".claude/settings.json").write_text(json.dumps(dict(permissions=dict(ask=["Bash(touch:*)"]))))
     shutil.copytree(sources, resources, ignore=shutil.ignore_patterns("*.swift", "__pycache__"))
     shutil.copytree(REPOSITORY / "Assets" / "agent-view", resources / "agent-view")
     core = root / "Helpers" / "meridian"  # Beside Resources, as in the app.
@@ -199,6 +202,23 @@ def main(sources):
             check(f"{name} is refused at the dialog", sent.returncode != 0, last(sent))
         time.sleep(3)
         check("the dialog is still open", dialog() == "open", f"{dialog()}, {shown()}")
+
+        press(b"\x1b")
+        time.sleep(2)
+        outside = root / "outside.txt"
+        press(b"Call the Agent tool once, with run_in_background true and this prompt: Run the Bash command "
+              b"'sleep 12; touch " + str(outside).encode() + b"' once, then stop. Then end your turn at once with the word FOXTROT.")
+        press(b"\r")
+
+        def subagents():
+            with streams.database() as db:
+                return [state for state, in db.execute("SELECT state FROM agents WHERE stream=?", (key,))]
+        opened = wait(lambda: "Needs you" in subagents() and said("FOXTROT") and shown()[0] == "Needs you", 60)
+        check("a background subagent's dialog is open", opened, f"{subagents()}, {shown()}")
+        sent = bridge("manager-tell", key, "Reply with only the word GOLF.")
+        check("manager-tell is refused at the subagent's dialog", sent.returncode != 0, f"{last(sent)}, {shown()}")
+        time.sleep(3)
+        check("the subagent's dialog is still open", "Needs you" in subagents() and not outside.exists(), f"{subagents()}, {shown()}")
     finally:
         for socket in list(streams.TERMINALS.glob("*")):  # Only the scratch folder's own sessions.
             processes = streams.session_processes(socket)
