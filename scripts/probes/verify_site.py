@@ -873,7 +873,7 @@ def main():
         assert len(desktop_layout["paypalHrefs"]) == 2 and all(h == readme_paypal for h in desktop_layout["paypalHrefs"]), \
             f"PayPal hrefs {desktop_layout['paypalHrefs']} != README {readme_paypal}"
         assert not desktop_layout["ctaCmdTruncated"], "Footer install command is truncated at 1440px"
-        assert not desktop_layout["pillOverlapsLeft"] and not desktop_layout["pillOverlapsRight"], f"dtach pill overlaps cards: {desktop_layout}"
+        assert not desktop_layout["pillOverlapsLeft"] and not desktop_layout["pillOverlapsRight"], f"host pill overlaps cards: {desktop_layout}"
 
         if args.screenshots:
             args.screenshots.mkdir(parents=True, exist_ok=True)
@@ -956,11 +956,11 @@ def main():
             (
                 "implement",
                 "Implement",
-                "Coding agents run inside embedded Ghostty terminals backed by dtach sockets and shared Beads subtasks. Large tasks can fan out into up to four parallel sub-workstreams.",
+                "Coding agents run inside embedded Ghostty terminals held by a Rust session host, with shared Beads subtasks. Large tasks can fan out into up to four parallel sub-workstreams.",
                 [
                     ["Handoffs (example 30d)", "18"],
                     ["Claude / Codex (example)", "11 · 7"],
-                    ["Quit resilience", "dtach"],
+                    ["Quit resilience", "Session host"],
                     ["Task persistence", "Beads"],
                 ],
                 "Agents read Always-on standing rules at session start and with each prompt; agents with hooks receive file/command rules right after a matching tool call and get handoff rules returned once so review starts from the next handoff (Codex and both reviewers read every rule upfront with its scope noted).",
@@ -1431,9 +1431,13 @@ def main():
         header_after_y = wait_scroll_to_top(header_before_y)
         assert header_after_y == 0, f"Header brand #top click did not return to top (before={header_before_y}, after={header_after_y})"
 
-        client.eval_js("document.querySelector('footer').scrollIntoView({block: 'end', behavior: 'instant'})")
-        time.sleep(0.15)
-        footer_before_y = client.eval_js("window.scrollY")
+        # The smooth scroll of the header click may still end after scrollY is 0, and then undoes a jump made too early.
+        for _ in range(20):
+            client.eval_js("document.querySelector('footer').scrollIntoView({block: 'end', behavior: 'instant'})")
+            time.sleep(0.15)
+            footer_before_y = client.eval_js("window.scrollY")
+            if footer_before_y > 1000:
+                break
         assert footer_before_y > 1000, f"Expected deep scroll before footer brand click, got {footer_before_y}"
         client.click_selector(".footer .brand", scroll=False)
         footer_after_y = wait_scroll_to_top(footer_before_y)
@@ -1655,7 +1659,7 @@ def main():
         print(f"  Repo doc/install links verified on disk ({len(repo_links)}): {', '.join(repo_links)}")
         print(f"  Reduced motion at load: {len(rm_load['opacities'])}/5 terminal lines opacity=1, scrollBehavior={rm_load['scrollBehavior']}, visibleDots={rm_load['visibleDots']}, pausedSvgs={rm_load['pausedCount']}/{rm_load['totalSvgs']}")
         print(f"  Normal motion: frame-to-frame SVG dot movement verified across 6 sections ({svg_motion_counts}, corner_dots={len(corner_dots)}); canvas {canvas_frame1['nonZero']} active pixels animated")
-        print(f"  Desktop 1440px: scrollWidth={desktop_layout['scrollWidth']}px/{desktop_layout['clientWidth']}px, dtach pill overlap={desktop_layout['pillOverlapsLeft'] or desktop_layout['pillOverlapsRight']}, CTA cmd truncated={desktop_layout['ctaCmdTruncated']}, sticky anchor scrollY={after_y:.0f}px top={anchor_top:.1f}px")
+        print(f"  Desktop 1440px: scrollWidth={desktop_layout['scrollWidth']}px/{desktop_layout['clientWidth']}px, host pill overlap={desktop_layout['pillOverlapsLeft'] or desktop_layout['pillOverlapsRight']}, CTA cmd truncated={desktop_layout['ctaCmdTruncated']}, sticky anchor scrollY={after_y:.0f}px top={anchor_top:.1f}px")
         print(f"  Back-to-top #top links: header brand {header_before_y:.0f}px -> {header_after_y:.0f}px, footer brand {footer_before_y:.0f}px -> {footer_after_y:.0f}px")
         print(f"  Tablet widths verified ({', '.join(f'{w}px' for w in tablet_widths)}): nav overflow=0, doc overflow=0")
         print(f"  Docs-anchored (git show HEAD:docs/ @ {doc_ref_rev}) APFS ({', '.join(doc_apfs_folders)}) + eligibility verified across {len(verified_apfs_sections)} sections ({', '.join(verified_apfs_sections)}; {apfs_negative_rejected}/{len(verified_apfs_sections) * 8} negative inversions rejected)")
