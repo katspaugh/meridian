@@ -327,7 +327,15 @@ class CommandTests(unittest.TestCase):
         def agy(name, **fields):
             event = dict(conversationId="s", hookEventName=name, **fields)
             return lambda: writes.agy_event(db, "a", "launch", 1, event, "a tool", None, True)
+
+        def tool(name, **fields):
+            return lambda: writes.claude_tool(db, "t", "s", dict(hook_event_name=name, **fields), None)
+        turn = "turn"  # It began, or the owner ended it.
         for noted, key, what in (
+                (turn, "t", tool("UserPromptSubmit")),
+                (turn, "t", tool("Interrupt", reason="permission_denied")),
+                (False, "t", tool("Interrupt", reason="stop", agent_id="a")),
+                (False, "t", tool("Stop")),
                 (True, "t", claude("PostToolUse")),  # The same words as before.
                 (False, "t", claude("PostToolUse", session="another")),
                 (False, "t", claude("SessionStart", source="compact", state="Ready")),
@@ -339,8 +347,10 @@ class CommandTests(unittest.TestCase):
                 (True, "o", lambda: writes.opencode_state(db, "o", "s", "launch", "Working", "Busy.", False)),
                 (True, "a", agy("PostToolUse")),
                 (False, "a", agy("PreInvocation", invocationNum=1)),
-                (True, "a", agy("PreInvocation", invocationNum=0)),
-                (True, "o", lambda: writes.open_terminal(db, "o", "Ready.", "s", bridge=streams)),
+                (turn, "a", agy("PreInvocation", invocationNum=0)),
+                (turn, "o", lambda: writes.open_terminal(db, "o", "Ready.", "s", bridge=streams)),
+                (turn, "o", lambda: writes.open_terminal(db, "o", "Ready.", "s", keep=True, bridge=streams)),
+                (turn, "c", lambda: writes.to_shell(db, "c", bridge=streams)),
                 # The core notes none for these. What Python wrote is newer than what waited all the same.
                 (True, "gone", lambda: writes.vanished(db, [("gone", "s", None)], contextlib.nullcontext, bridge=streams)),
                 (True, "r", lambda: writes.open_reviewer(db, "r", "t", "codex", "Codex", bridge=streams)),
@@ -350,8 +360,9 @@ class CommandTests(unittest.TestCase):
                 before = time.time()
                 what()
                 rows = db.execute("SELECT * FROM core_turns").fetchall()
-                self.assertEqual([row[:2] for row in rows], [(key, 0)] if noted else [])
-                for _, _, shown in rows:
+                self.assertEqual([row[0] for row in rows], [key] if noted else [])
+                for _, began, shown in rows:
+                    self.assertAlmostEqual(began, before if noted == turn else 0, delta=5)
                     self.assertAlmostEqual(shown, before, delta=5)
                     self.assertGreaterEqual(shown, before - 0.001)  # SQLite's clock has milliseconds.
                 with db:

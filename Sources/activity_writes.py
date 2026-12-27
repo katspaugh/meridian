@@ -10,9 +10,9 @@ taken them over. `writing` reads it in the transaction of each write. While the 
 and is sent to the core, which has the same commands (core/crates/core/src/command.rs) and gives the same answer.
 
 A command is a transaction of its own, because another process cannot share the caller's: what the caller has written on
-the connection is committed first, and a command never writes another table, but for the time of a terminal's state, which
-it notes for the core (`_note_states`). Where a step also writes other tables, its caller says which of the two goes
-first, and why that is right when the process is killed in between.
+the connection is committed first, and a command never writes another table, but for the times of a terminal's state and
+turn, which it notes for the core (`_note_states`, `_began`). Where a step also writes other tables, its caller says which
+of the two goes first, and why that is right when the process is killed in between.
 
 When the core does not answer, nothing is written past it:
 - An agent's hook waits for one second in all, whatever number of commands it has (`handling`), and any other caller ten
@@ -77,18 +77,31 @@ def writing(db):
             db.rollback()  # The caller needs only the command's answer.
 
 
+def _core_was_here(db):
+    """Whether a core has owned the tables, and so added its own."""
+    return db.execute("SELECT 1 FROM main.sqlite_master WHERE name='core_turns'").fetchone() is not None
+
+
 def _note_states(db):
     """From now on each write of a terminal's state on this connection notes its time for the core, as `Turns::shown` does
     there, also when the words stay the same. An event that a killed core has left in the spool then replaces no newer
-    state (`Turns::late`). When the turn began stays the core's to say. A trigger, because a command with a `bridge` has
+    state (`Turns::late`). When the turn began is noted by `_began`. A trigger, because a command with a `bridge` has
     committed before `writing` goes on; only this connection has it, so the database's schema stays as it is."""
-    if not db.execute("SELECT 1 FROM main.sqlite_master WHERE name='core_turns'").fetchone():
-        return  # No core has owned the tables yet.
+    if not _core_was_here(db):
+        return
     for name, write in (("core_shown", "UPDATE OF state,detail"), ("core_opened", "INSERT")):
         # No ON CONFLICT: that of the statement around it would hold here, too.
         db.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {write} ON main.activity BEGIN
             INSERT INTO core_turns SELECT NEW.id,0,0 WHERE NOT EXISTS (SELECT 1 FROM core_turns WHERE terminal=NEW.id);
             UPDATE core_turns SET shown=max(shown,(julianday('now')-2440587.5)*86400) WHERE terminal=NEW.id; END""")
+
+
+def _began(db, key, at):
+    """Note for the core when a turn began, or the owner ended it: `Turns::began`, with the same commands. The next core then
+    knows that what began before is late, also a hook of its own time that writes only now."""
+    if _core_was_here(db):
+        db.execute("""INSERT INTO core_turns VALUES (?,?,?) ON CONFLICT (terminal)
+                      DO UPDATE SET began=max(began,excluded.began), shown=max(shown,excluded.shown)""", (key, at, at))
 
 
 def _repeats(db):
@@ -333,6 +346,7 @@ def open_terminal(db, key, detail, session=None, transcript=None, *, keep=False,
             db.execute("INSERT OR IGNORE INTO activity VALUES (?,?,?,?,?)", row)
         else:
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,?)", row)
+        _began(db, key, time.time())
 
 
 @command
@@ -357,6 +371,7 @@ def to_shell(db, key, *, bridge):
         db.execute("UPDATE workstream_terminals SET provider='shell',title='Terminal' WHERE id=?", (key,))
         # Invalidates late agent hooks without deleting saved transcripts or links.
         db.execute(f"UPDATE activity SET session=NULL,state='{State.READY}',detail='Shell is ready.' WHERE id=?", (key,))
+        _began(db, key, time.time())
     return True
 
 
@@ -493,6 +508,8 @@ def claude_tool(db, key, session, event, phrase):
                 db.execute("DELETE FROM manager_settings WHERE key=?", ("claude_queued:" + key,))
             if not late and not _compacted(db, key, event):
                 db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
+                if name == "UserPromptSubmit" or interrupted(event):
+                    _began(db, key, log_start(key)[1])
     return True
 
 
@@ -711,6 +728,7 @@ def agy_event(db, key, launch, pid, event, tool, held, trusted):
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
             _agy_show(db, key, State.WORKING, "Antigravity is working on your request.", trusted)
             db.execute("UPDATE agy_terminals SET turns=turns+1,started=? WHERE id=?", (time.time(), key))
+            _began(db, key, log_start(key)[1])
     return turns
 
 
