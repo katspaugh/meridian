@@ -36,6 +36,7 @@ import sqlite3
 import time
 
 import activity_schema
+import claude_queue
 import core_client
 import event_log
 from generated_states import Reason, State
@@ -428,6 +429,7 @@ def stopped(event):
 def queued(db, key, event):
     """Whether Claude may go on after this Interrupt, with a prompt that came while the turn ran. The event of such a
     prompt comes when it is queued, and none comes when Claude takes it: into the running turn, or after the Interrupt.
+    When the transcript shows the first, `manager_store.forget_taken` has dropped the note.
     After Esc or Ctrl+C the rows then stay as they are. A refusal has ended the permission prompt that they show, so
     `streams._hook` says that Claude is at work."""
     return interrupted(event) and db.execute(
@@ -483,7 +485,10 @@ def claude_tool(db, key, session, event, phrase):
         with writing(db):
             late = _late(db, key, event)
             if name == "UserPromptSubmit" and in_turn(db, key):  # A late one too: it or the newer one was queued.
-                db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,'1')", ("claude_queued:" + key,))
+                if not event.get("notice"):
+                    value, = db.execute("SELECT value FROM manager_settings WHERE key=?", ("claude_queued:" + key,)).fetchone() or (None,)
+                    db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)",
+                               ("claude_queued:" + key, claude_queue.noted(value, log_start(key)[1])))
             elif name == "UserPromptSubmit" and not late:
                 db.execute("DELETE FROM manager_settings WHERE key=?", ("claude_queued:" + key,))
             if not late and not _compacted(db, key, event):

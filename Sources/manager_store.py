@@ -6,6 +6,7 @@ import sqlite3
 import time
 from typing import Optional
 
+import claude_queue
 import peer_message
 
 APPROVAL_TTL = 600
@@ -73,6 +74,16 @@ def took_queued(db, key, at):
     db.execute("""DELETE FROM manager_settings WHERE key=? AND NOT EXISTS (
                   SELECT 1 FROM manager_settings WHERE key=? AND CAST(value AS REAL)>?)""",
                ("claude_queued:" + key, "claude_prompted:" + key, at))
+
+
+def forget_taken(db, key, queue, at):
+    """Drop the note of queued prompts when an Interrupt at this time says that Claude had taken them (`claude_queue`)."""
+    name = "claude_queued:" + key
+    value = setting(db, name)
+    # A subagent's tool says nothing about the turn: it may begin just when the Interrupt lets a prompt go.
+    tool, = db.execute("SELECT started FROM manager_tools WHERE terminal=? AND phrase NOT LIKE 'subagent: %'", (key,)).fetchone() or (None,)
+    if claude_queue.taken(value, queue, tool, at):
+        db.execute("DELETE FROM manager_settings WHERE key=? AND value=?", (name, value))
 
 
 def mark_question(db, stream):

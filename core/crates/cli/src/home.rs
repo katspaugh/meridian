@@ -10,6 +10,8 @@ use crate::gates::Unknown;
 
 /// As long as the bridge waits for a lock.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// As long as a hook waits for one before it does without the note.
+const NOTE_WAIT: Duration = Duration::from_millis(100);
 
 /// The folder `meridian_paths.data_root` finds. None when it must first be created, or moved from the app's previous
 /// name: Python does that.
@@ -56,6 +58,15 @@ pub fn question(home: &Path, terminal: &str) -> Result<bool, Unknown> {
             Unknown::Failed
         }
     })
+}
+
+/// The note of the prompts that came while the terminal's turn ran.
+pub fn queued(home: &Path, terminal: &str) -> Option<String> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags(home.join("activity.sqlite"), flags).ok()?;
+    db.busy_timeout(NOTE_WAIT).ok()?;
+    let sql = "SELECT value FROM manager_settings WHERE key='claude_queued:'||?1";
+    db.query_row(sql, [terminal], |row| row.get(0)).ok()
 }
 
 fn read_question(path: &Path, terminal: &str) -> rusqlite::Result<bool> {

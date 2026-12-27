@@ -202,8 +202,14 @@ class Bench:
         return dict(line, time=0)
 
 
+def queue(*operations):
+    """A transcript with these lines about Claude's queue: (operation, second), or a text as it is."""
+    return "".join(one if isinstance(one, str) else dump(dict(type="queue-operation", operation=one[0], content="Also this.",
+                   timestamp=f"1970-01-01T00:00:{one[1]:06.3f}Z")) + "\n" for one in operations)
+
+
 def turns():
-    """Hooks that came in another order than they began: (second, event)."""
+    """Hooks that came in another order than they began, or that find a transcript: (second, event, the transcript)."""
     def named(name, **more):
         return dict(more, hook_event_name=name, session_id=SESSION)
     prompt, no = named("UserPromptSubmit"), named("Interrupt", reason="permission_denied")
@@ -238,9 +244,47 @@ def turns():
     yield (10, prompt), (11, prompt), (12, calls), (13, asks), (15, calls), (16, asks), (14, no), (17, no)
     # The hook of the first turn's Stop was killed, so the next prompt looks queued.
     yield (10, prompt), (11, calls), (20, prompt), (21, asks), (22, no)
-    # Known to be wrong: Claude had taken the prompt into the turn and stops after the refusal, but nothing says so. The next
-    # prompt looks queued too, until a turn ends.
+    # Claude had taken the prompt into the turn and stops after the refusal, but the transcript cannot be read. The terminal
+    # says Working, and the next prompt looks queued too, until a turn ends.
     yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (15, asks), (16, no), (20, prompt), (21, calls), (22, asks), (23, no), (24, named("Stop")), (30, prompt), (31, asks), (32, no)
+    # The transcript shows it, so the refusal ends the turn, and the next turn is its own. So it is with Esc, also while Claude thinks.
+    known, taken = dict(transcript_path="queue.jsonl"), (("enqueue", 12.2), ("remove", 13.1))
+    end, stop = dict(no, **known), dict(esc, **known)
+    yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (15, asks), (16, end, queue(*taken)), (20, prompt), (21, calls), (22, asks), (23, no)
+    yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (16, stop, queue(*taken)), (20, prompt), (21, calls), (22, esc)
+    yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, stop, queue(*taken)), (20, prompt), (21, asks), (22, no)
+    # Two prompts: both are taken, one waits, or the second has not entered the queue yet.
+    for more in ([("remove", 13.1), ("enqueue", 12.6)], [("enqueue", 14.6)], []):
+        two = sorted([*taken, *more], key=lambda one: one[1])
+        yield (10, prompt), (11, calls), (12, prompt), (12.5, prompt), (13, done), (14, calls), (15, asks), (16, end, queue(*two)), (17, calls), (18, named("Stop"))
+        yield (10, prompt), (11, calls), (12, prompt), (12.5, prompt), (13, done), (14, calls), (16, stop, queue(*two)), (17, calls), (18, named("Stop"))
+    # The second one that entered was a command of the owner's own, taken back. The second prompt has not entered yet.
+    other = queue(*taken, ("enqueue", 14.2), ("popAll", 14.6))
+    yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (15, prompt), (16, stop, other), (17, calls), (18, named("Stop"))
+    # Doubt: it ends in half a line, an operation is unknown, or the line of the prompt is not there yet.
+    for text in (queue(*taken, '{"type":"queue-op'), queue(*taken, ("moved", 15)), queue()):
+        yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (16, stop, text), (17, calls), (18, named("Stop"))
+    # The owner took the prompt back.
+    yield (10, prompt), (11, calls), (12, prompt), (13, done), (14, calls), (15, asks), (16, end, queue(("enqueue", 12.2), ("popAll", 12.8))), (20, prompt)
+    # It began a turn: this one, whose newest tool came after it, or the next one, which the Interrupt has let begin. When the turn
+    # has had no tool since, or only a subagent's, nothing tells the two apart.
+    own = dict(calls, agent_id=AGENT)
+    for events, at in (([(12, prompt), (14, calls)], 12.3), ([(12, prompt), (14, calls)], 15.9), ([(12, prompt)], 12.3), ([(12, prompt), (15.95, own)], 15.9)):
+        yield (10, prompt), (11, calls), *events, (16, stop, queue(("enqueue", 12.2), ("dequeue", at))), (17, prompt), (18, named("Stop"))
+    # Known to be wrong: !ls came and was taken back while the hooks of both prompts ran, and only one of the two has entered since.
+    # Nothing tells the line of such a command from a prompt's, also when there is only one prompt.
+    for events, lines in (([(12, prompt), (12.5, prompt)], [("enqueue", 12.6), ("popAll", 12.7), ("enqueue", 14.2), ("remove", 14.4)]),
+                          ([(12, prompt)], [("enqueue", 12.6), ("popAll", 12.7)])):
+        yield (10, prompt), (11, calls), *events, (13, done), (14.5, calls), (16, stop, queue(*lines)), (17, calls), (18, named("Stop"))
+    # The first of two began the turn that goes on, and the owner took the second back.
+    back = queue(("enqueue", 12.2), ("enqueue", 12.6), ("dequeue", 15.9), ("popAll", 15.95))
+    yield (10, prompt), (11, calls), (12, prompt), (12.5, prompt), (13, done), (14, calls), (16, stop, back), (17, calls), (18, named("Stop"))
+    # The queued prompt went on after a first refusal, whose hook ends after the second one's.
+    yield (10, prompt), (11, prompt), (12, calls), (13, asks), (15, calls), (16, asks), (17, end, queue(("enqueue", 11.2), ("dequeue", 14.0))), (14.1, no), (20, prompt), (21, asks), (22, no)
+    # The end of a background task comes as a prompt when Claude takes it, so it does not wait.
+    told = dict(prompt, prompt="<task-notification>")
+    yield (10, prompt), (11, calls), (12, told), (13, calls), (14, asks), (15, no), (20, prompt)
+    yield (10, prompt), (11, calls), (12, prompt), (13, told), (14, calls), (15, asks), (16, end, queue(*taken)), (20, prompt)
     # Claude does not wait for the refusal's hook, which comes after the end of the queued prompt.
     yield (10, prompt), (11, prompt), (12, calls), (13, asks), (15, named("Stop")), (14, no), (20, prompt), (21, asks), (22, no)
     # Claude compacts its context in a turn, at its start and while a prompt waits, and by /compact after one.
@@ -254,9 +298,13 @@ def lines_of_turns():
         bench = Bench(home)
         for events in turns():
             rows, steps = dict(activity=[SESSION, State.READY, "Claude is ready for a prompt.", None], reason=None, tool=None), []
-            for at, event in events:
+            for at, event, *text in events:
+                if text:
+                    (bench.home / "queue.jsonl").write_text(text[0])  # Goes with the temporary home, like all else.
                 line = bench.run(dict(provider="claude", event=event, at=at), rows)
                 rows = None
+                if line["after"].get("agent", True) is None:
+                    del line["after"]["agent"]
                 steps.append(dict(at=at, event=line["event"], after=line["after"]))
             lines.append(dump(steps) + "\n")
     return "".join(lines)

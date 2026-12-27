@@ -196,7 +196,7 @@ class CommandTests(unittest.TestCase):
         with self.db:
             self.db.execute("UPDATE activity_owner SET owner='python'")
 
-    def left_by_a_killed_core(self, now=("Working", "Claude is continuing.")):
+    def left_by_a_killed_core(self, now=("Working", "Claude is continuing."), event=None):
         """An agent's event came just before the core gave the tables back, and that core was killed before it looked into
         the spool again. The terminal shows `now`."""
         self.stop()
@@ -204,7 +204,7 @@ class CommandTests(unittest.TestCase):
             self.db.execute("UPDATE activity SET state=?,detail=? WHERE id='t'", now)
         made = time.time()
         self.start("python")
-        event = dict(hook_event_name="StopFailure", error_details="It waited.")
+        event = event or dict(hook_event_name="StopFailure", error_details="It waited.")
         line = dict(version=2, time=made, seconds=0.1, provider="claude", terminal="t", session="s", event=event)
         (self.root / "spool").mkdir(mode=0o700, exist_ok=True)
         (self.root / "spool/1-2.json").write_text(json.dumps(dict(id="1-2", hook=line)))
@@ -260,6 +260,39 @@ class CommandTests(unittest.TestCase):
                     self.left_by_a_killed_core()
                     what()
                     self.assertEqual(self.shown_after(owner), ("Needs you", "It waited."))
+
+    def test_an_interrupt_that_waited_says_whether_a_queued_prompt_was_taken(self):
+        """Its numbers are of the time when it was made, so a prompt that Python has noted since is not taken for one of them."""
+        name, since = "claude_queued:t", time.time() - 20
+        ready, working = ("Ready", "Turn interrupted."), ("Working", "Claude is working on your request.")
+        for reason, waiting, prompts, shown, note in (("permission_denied", 0, 0, ready, None), ("permission_denied", 1, 0, working, None),
+                                                      ("stop", 0, 0, ready, None), ("stop", 0, 1, working, 2)):
+            for owner in ("python", "core"):
+                with self.subTest(owner=owner, reason=reason, waiting=waiting, prompts=prompts):
+                    self.left_by_a_killed_core(event=dict(hook_event_name="Interrupt", session_id="s", reason=reason,
+                                                          queue=dict(since=since, entered=1, last=since + 1, waiting=waiting, left=None)))
+                    with self.db:
+                        self.db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)", (name, f"{since!r} 1 {since!r}"))
+                    for _ in range(prompts):
+                        self.hook("UserPromptSubmit", prompt="Next.")
+                    self.assertEqual(self.shown_after(owner), shown)
+                    found = self.db.execute("SELECT value FROM manager_settings WHERE key=?", (name,)).fetchone()
+                    self.assertEqual(found and found[0].split()[:2], note and [repr(since), str(note)])
+
+    def test_a_refusal_that_waited_drops_the_note_of_a_later_turn(self):
+        """Known to be wrong: a prompt waits in the turn after the refusal, so Esc must leave the terminal Working. The core looks for
+        that turn in `core_turns.began`, which Python does not write (`Turns::took_queued`); Python itself has `claude_prompted:`."""
+        for owner in ("python", "core"):
+            with self.subTest(owner=owner):
+                self.left_by_a_killed_core(event=dict(hook_event_name="Interrupt", session_id="s", reason="permission_denied"))
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO manager_settings VALUES ('claude_queued:t','1')")
+                for text in ("Next.", "Queued."):
+                    self.hook("UserPromptSubmit", prompt=text)
+                self.shown_after(owner)
+                self.start("python")
+                self.hook("Interrupt", reason="stop")
+                self.assertEqual(self.db.execute("SELECT state FROM activity WHERE id='t'").fetchone(), ("Ready",))
 
     def test_python_notes_the_time_of_a_state_it_writes_as_the_core_does(self):
         self.stop()

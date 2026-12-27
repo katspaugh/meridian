@@ -33,14 +33,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
-use meridian_core::owner::settles;
+use meridian_core::owner::{note, settles};
 use meridian_core::{log, server};
 use meridian_proto::{Decision, Line, Provider};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::gates::{self, Unknown, Verdict};
-use crate::{home, spool};
+use crate::{home, queue, spool};
 
 /// How long a hook waits for the core, all of its requests together. After the first silence it waits no more.
 const ANSWER_WAIT: Duration = Duration::from_secs(1);
@@ -54,7 +54,8 @@ const ANSWER_LIMIT: u64 = 16 * 1024 * 1024;
 const JUDGED: &[u8] = b"{\"judged\":true}\n";
 /// The interpreter the app runs the bridge with.
 const PYTHON: &str = "/usr/bin/python3";
-/// What the reducer reads: `event_log.CLAUDE`. Of `tool_input` only `told_input`.
+/// What the reducer reads: `event_log.CLAUDE`, without `queue` and `notice`, which `about_queue` and `line_of` add. Of
+/// `tool_input` only `told_input`.
 const FIELDS: &[&str] = &[
     "hook_event_name",
     "session_id",
@@ -199,8 +200,10 @@ impl Call {
                 self.python(Some(&name), None)
             };
         };
-        let (id, started) = (id(), Instant::now());
-        let line = line_of(key, session, event, decision);
+        let id = id();
+        let mut line = line_of(key, session, event, decision);
+        about_queue(&home, &mut line);
+        let started = Instant::now();
         let settled = settles(&line);
         let mut known = Known {
             message: message(&id, &line, false, refused),
@@ -430,9 +433,11 @@ fn line_of(
     mut event: Map<String, Value>,
     decision: Option<Decision>,
 ) -> Line {
+    let notice = queue::notice(event.get("prompt"));
     event.retain(|name, _| FIELDS.contains(&name.as_str()));
     let name = event.get("hook_event_name").and_then(Value::as_str);
     let source = event.get("source").and_then(Value::as_str);
+    let notice = notice && name == Some("UserPromptSubmit");
     let interrupt = name == Some("Interrupt");
     let start = name == Some("SessionStart") && source.is_some_and(|word| SOURCES.contains(&word));
     if !interrupt {
@@ -443,6 +448,9 @@ fn line_of(
     }
     if let Some(input) = event.get_mut("tool_input") {
         *input = told_input(input);
+    }
+    if notice {
+        event.insert("notice".into(), true.into());
     }
     Line {
         version: log::VERSION,
@@ -463,6 +471,24 @@ fn line_of(
         before: None,
         after: None,
         failed: None,
+    }
+}
+
+/// Put on an Interrupt what the transcript says about the prompts that are noted as queued: `streams.about_queue`.
+fn about_queue(home: &Path, line: &mut Line) {
+    let word = |name: &str| line.event.get(name).and_then(Value::as_str);
+    if word("hook_event_name") != Some("Interrupt")
+        || word("session_id") != line.session.as_deref()
+        || word("agent_id").is_some_and(|agent| !agent.is_empty())
+    {
+        return;
+    }
+    let found = home::queued(home, &line.terminal)
+        .and_then(|value| note(&value))
+        .zip(word("transcript_path"))
+        .and_then(|((since, ..), path)| queue::read(Path::new(path), since, line.time));
+    if let Some(found) = found {
+        line.event["queue"] = found;
     }
 }
 
@@ -538,4 +564,40 @@ fn line(lines: &mut impl BufRead) -> io::Result<Value> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(serde_json::from_slice(&line)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    #[test]
+    fn only_an_interrupt_of_the_terminals_session_reads_the_transcript() {
+        let home = env::temp_dir().join(format!("meridian-about-queue-{}", process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let db = Connection::open(home.join("activity.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE manager_settings (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO manager_settings VALUES ('claude_queued:t-1','1.0 1 1.0');",
+        )
+        .unwrap();
+        let path = home.join("transcript.jsonl");
+        fs::write(&path, "").unwrap();
+        for (session, name, agent, read) in [
+            ("s", "Interrupt", "", true),
+            ("another", "Interrupt", "", false),
+            ("s", "Interrupt", "a1", false),
+            ("s", "Stop", "", false),
+        ] {
+            let event = json!({"hook_event_name": name, "session_id": session, "agent_id": agent, "transcript_path": path});
+            let Value::Object(event) = event else {
+                unreachable!()
+            };
+            let mut line = line_of("t-1", "s", event, None);
+            about_queue(&home, &mut line);
+            assert_eq!(line.event.get("queue").is_some(), read, "{}", line.event);
+        }
+        fs::remove_dir_all(&home).unwrap();
+    }
 }
