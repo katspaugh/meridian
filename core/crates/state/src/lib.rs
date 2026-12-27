@@ -9,7 +9,7 @@ mod claude;
 pub mod compare;
 mod opencode;
 
-pub use claude::{WORKING, answered, compacted, in_turn, interrupted, stopped};
+pub use claude::{WORKING, answered, compacted, goes_on, in_turn, interrupted, stopped};
 
 use meridian_proto::{Line, Provider, Reason, Rows, Skipped, State};
 use serde_json::Value;

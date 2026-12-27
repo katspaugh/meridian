@@ -72,6 +72,7 @@ def worlds():
     yield world(State.NEEDS_YOU, "Meridian is asking for you.", reason=Reason.QUESTION)
     yield world(State.WORKING, "Overloaded.", reason=Reason.PERMISSION)
     yield world(State.NEEDS_YOU, "Overloaded.", reason=Reason.PERMISSION)
+    yield world(State.READY, "Turn interrupted.")
     yield world(State.READY, None, session=None)
     yield world(session="old")
     yield world(manager_settings=[["claude_queued:" + KEY, "1"]])

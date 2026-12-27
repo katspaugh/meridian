@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use meridian_proto::{Line, Reason, State};
-use meridian_state::{compacted, interrupted};
+use meridian_state::{WORKING, compacted, goes_on, interrupted};
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -768,6 +768,13 @@ fn claude_tool(
                     "INSERT OR REPLACE INTO manager_tools VALUES (?1,?2,?3,?4)",
                     params![key, session, phrase, w.now],
                 )?;
+                if goes_on(&before, event) {
+                    w.run(
+                        "UPDATE activity SET state=?2,detail=?3 WHERE id=?1",
+                        [key, State::Working.word(), WORKING],
+                    )?;
+                    w.turns().shown(key, w.now)?;
+                }
             }
             name @ ("Stop" | "StopFailure" | "SessionStart" | "UserPromptSubmit")
                 if subagent(event).is_none() =>

@@ -408,6 +408,7 @@ def linear_reply(db, key, ask, *, bridge):
 
 # MARK: Claude
 
+INTERRUPTED, WORKING = "Turn interrupted.", "Claude is working on your request."
 # How Meridian's own lines began while it reviewed a request, in rows written without a reason.
 REVIEWING_PREFIXES = ("Meridian is ", "The manager is ")
 # The reason a Claude hook's own "Needs you" has. A manager's outcome has none, and is judged by its text as before.
@@ -473,7 +474,9 @@ def _late(db, key, event):
 
 @command
 def claude_tool(db, key, session, event, phrase):
-    """Note the tool a hook is about, or that none runs any more. Returns whether the hook is the terminal's."""
+    """Note the tool a hook is about, or that none runs any more. Returns whether the hook is the terminal's.
+    One that begins after an Interrupt shows that Claude goes on, with a prompt whose own hook the Interrupt overtook, so that
+    it was late. A subagent in the background goes on by itself."""
     if not db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, session)).fetchone():
         return False
     name = event.get("hook_event_name")
@@ -481,6 +484,9 @@ def claude_tool(db, key, session, event, phrase):
         with writing(db):
             if not _late(db, key, event):
                 db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, log_start(key)[1]))
+                if not event.get("agent_id"):
+                    db.execute(f"UPDATE activity SET state='{State.WORKING}',detail=? WHERE id=? AND state='{State.READY}' AND detail=?",
+                               (WORKING, key, INTERRUPTED))
     elif (name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") or interrupted(event)) and not event.get("agent_id"):
         with writing(db):
             late = _late(db, key, event)
