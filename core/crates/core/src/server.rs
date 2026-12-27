@@ -40,7 +40,7 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, process, thread};
 
@@ -70,7 +70,8 @@ pub fn shadow(home: &Path) -> Result<()> {
     let _lock = only_one(home, Duration::ZERO)?.ok_or(RUNS)?;
     let mut shadow = Shadow::open(home, meridian_state::VERSION)?;
     let (send, followers) = channel();
-    listen(home, move |stream| talk(&stream, &send), || ())?;
+    end_with_the_app(|| ())?;
+    listen(home, move |stream| talk(&stream, &send))?;
     follow(&mut shadow, &followers)
 }
 
@@ -78,22 +79,27 @@ pub fn shadow(home: &Path) -> Result<()> {
 pub fn owner(home: &Path) -> Result<()> {
     private_files();
     let _lock = only_one(home, SUCCESSION)?.ok_or(RUNS)?;
-    let core = Arc::new(Mutex::new(Owner::open(home, now()?)?));
+    let opened = Arc::new(OnceLock::<Arc<Mutex<Owner>>>::new());
+    let ending = Arc::clone(&opened);
+    // The app quits. What is still being written waits in the database for the next core or hook.
+    end_with_the_app(move || {
+        if let Some(core) = ending.get()
+            && let (Ok(mut core), Ok(now)) = (core.try_lock(), now())
+        {
+            let _ = core.write_log(now);
+        }
+    })?;
+    let core = Arc::new(Mutex::new(open(home)?));
+    let _ = opened.set(Arc::clone(&core));
     write_log(&core);
-    let (shared, ending) = (Arc::clone(&core), Arc::clone(&core));
+    let shared = Arc::clone(&core);
     let serve = move |stream: UnixStream| {
         let Some(request) = greet(&stream)? else {
             return Ok(());
         };
         say(&stream, answered(&shared, &request))
     };
-    // The app quits. What is still being written waits in the database for the next core or hook.
-    let end = move || {
-        if let (Ok(mut core), Ok(now)) = (ending.try_lock(), now()) {
-            let _ = core.write_log(now);
-        }
-    };
-    listen(home, serve, end)?;
+    listen(home, serve)?;
     loop {
         thread::sleep(POLL);
         // What fails now is tried again: no file goes before its event is stored.
@@ -101,6 +107,19 @@ pub fn owner(home: &Path) -> Result<()> {
             eprintln!("The spool waits: {error}");
         }
         write_log(&core);
+    }
+}
+
+/// The owner, once the database is not locked any more. The app would start another core only after a minute, and until
+/// then no state would change. Each try begins anew, as a core does after one that was killed. Hooks leave their events in
+/// the spool meanwhile.
+fn open(home: &Path) -> Result<Owner> {
+    loop {
+        match Owner::open(home, now()?) {
+            Err(error) if owner::locked(&*error) => eprintln!("The start waits: {error}"),
+            done => return done,
+        }
+        thread::sleep(POLL);
     }
 }
 
@@ -198,19 +217,8 @@ fn only_one(home: &Path, wait: Duration) -> Result<Option<File>> {
     Ok(Some(lock))
 }
 
-/// Answer on the socket from now on, each client in a thread of its own. When stdin is a pipe, its end is the end of the
-/// app that started this, and of this process: `end` is called before.
-fn listen(
-    home: &Path,
-    talk: impl Fn(UnixStream) -> io::Result<()> + Clone + Send + 'static,
-    end: impl FnOnce() + Send + 'static,
-) -> Result<()> {
-    let socket = home.join("core.sock");
-    match fs::remove_file(&socket) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
-    }
-    let listener = UnixListener::bind(&socket)?;
+/// When stdin is a pipe, its end is the end of the app that started this, and of this process: `end` is called before.
+fn end_with_the_app(end: impl FnOnce() + Send + 'static) -> Result<()> {
     let stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     if stdin.metadata()?.file_type().is_fifo() {
         thread::Builder::new().spawn(move || {
@@ -219,6 +227,20 @@ fn listen(
             process::exit(0);
         })?;
     }
+    Ok(())
+}
+
+/// Answer on the socket from now on, each client in a thread of its own.
+fn listen(
+    home: &Path,
+    talk: impl Fn(UnixStream) -> io::Result<()> + Clone + Send + 'static,
+) -> Result<()> {
+    let socket = home.join("core.sock");
+    match fs::remove_file(&socket) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&socket)?;
     thread::Builder::new().spawn(move || accept(&listener, &talk))?;
     Ok(())
 }

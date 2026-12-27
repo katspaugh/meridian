@@ -612,6 +612,15 @@ fn of_sqlite(error: &(dyn std::error::Error + 'static)) -> bool {
         .is_some_and(|code| !matches!(code, ConstraintViolation | TooBig | TypeMismatch))
 }
 
+/// Whether another process kept the database locked for longer than `LOCK_WAIT`.
+pub fn locked(error: &(dyn std::error::Error + 'static)) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let error = error.downcast_ref::<rusqlite::Error>();
+    error
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| matches!(code, DatabaseBusy | DatabaseLocked))
+}
+
 /// Whether the database itself still works, so that others can be written.
 fn works(error: &(dyn std::error::Error + 'static)) -> bool {
     use rusqlite::ErrorCode::*;
