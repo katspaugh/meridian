@@ -199,6 +199,8 @@ class CommandTests(unittest.TestCase):
     def left_by_a_killed_core(self, now=("Working", "Claude is continuing."), event=None):
         """An agent's event came just before the core gave the tables back, and that core was killed before it looked into
         the spool again. The terminal shows `now`."""
+        if not activity_writes.core_owns(self.db):
+            self.start("core")  # The event must come while a core owns the tables, however slow the last case was.
         self.stop()
         with self.db:
             self.db.execute("UPDATE activity SET state=?,detail=? WHERE id='t'", now)
