@@ -1265,6 +1265,10 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                   (15, "PreToolUse"), (16, "PermissionRequest"), (17, "Interrupt"))
         self.assertEqual(self.refusals(*events), ("Working", "Claude is working on your request.", 0))
         self.assertEqual(self.refusals(*events, (14, "Interrupt")), ("Ready", "Turn interrupted.", 0))
+        # The next tool of the turn that the second one ended still says nothing.
+        with patch.object(self, "run_hook", lambda key, sid, hook=self.run_hook, **event: hook(key, sid, prompt_id="p2" if int(
+                os.environ["MERIDIAN_HOOK"].split(".")[0].split("-")[0]) > 14 else "p1", **event)):
+            self.assertEqual(self.refusals(*events, (14, "Interrupt"), (17.1, "PreToolUse")), ("Ready", "Turn interrupted.", 0))
 
     def queue_lines(self, *operations):
         """A made-up transcript with these lines about the queue: (operation, second), or a text as it is."""
@@ -1273,7 +1277,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             type="queue-operation", operation=one[0], timestamp=f"1970-01-01T00:00:{one[1]:06.3f}Z", content="Also this.")) + "\n" for one in operations))
         return str(path)
 
-    def after_interrupt(self, *operations, reason, notes=(11,), tool=13, subagent=None, interrupt=20):
+    def after_interrupt(self, *operations, reason, notes=(11,), tool=13, subagent=None, interrupt=20, **more):
         key = self.register(f"term-{next(self.numbers)}", provider="claude", state="Ready", sid="sid")
         ask, path = dict(tool_name="Bash", tool_input={"command": "ls"}), self.queue_lines(*operations)
         events = [(10, "UserPromptSubmit", dict(prompt="Go")), (10.5, "PreToolUse", ask),
@@ -1284,7 +1288,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             events.append((subagent, "PreToolUse", dict(ask, agent_id="a1")))
         if reason == "permission_denied":
             events.append((tool + 1, "PermissionRequest", ask))
-        for began, name, event in (*events, (interrupt, "Interrupt", dict(reason=reason, transcript_path=path))):
+        for began, name, event in (*events, (interrupt, "Interrupt", dict(more, reason=reason, transcript_path=path))):
             with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
                 self.run_hook(key, "sid", hook_event_name=name, **event)
         self.key = key
@@ -1317,17 +1321,37 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         # Without a tool in the turn since the prompt came, nothing says that the turn began before this Interrupt.
         self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("dequeue", 11.3), reason="stop", tool=None), "Working")
 
-    def test_a_prompt_whose_hook_the_interrupt_overtakes_shows_no_work(self):
-        """Known to be wrong: Claude goes on with the prompt, but its event is older than the Interrupt, so it is late. Without a note
-        of an earlier prompt it was so before."""
+    def test_a_tool_that_begins_after_an_interrupt_shows_that_claude_goes_on(self):
+        """With a prompt whose hook the Interrupt overtook: it is late, so it says nothing itself."""
         for notes in ((11,), ()):
-            self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("remove", 12.6), reason="stop", notes=notes), "Ready")
+            self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("remove", 12.6), reason="stop", notes=notes, prompt_id="p1"), "Ready")
             found = []
             for began, name in ((19.9, "UserPromptSubmit"), (21, "PreToolUse"), (22, "PostToolUse")):
                 with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
-                    self.run_hook(self.key, "sid", hook_event_name=name, prompt="Next.", tool_name="Bash", tool_input={"command": "ls"})
+                    self.run_hook(self.key, "sid", hook_event_name=name, prompt="Next.", prompt_id="p2", tool_name="Bash", tool_input={"command": "ls"})
                 found.append(self.activity(self.key)[0])
-            self.assertEqual(found, ["Ready", "Ready", "Working"], notes)
+            self.assertEqual(found, ["Ready", "Working", "Working"], notes)
+
+    def test_a_tool_of_a_subagent_or_of_the_turn_before_leaves_an_interrupted_terminal_ready(self):
+        """A subagent in the background goes on after Esc, and the hook of a tool can be slower than the Interrupt's."""
+        for began, more in ((21, dict(agent_id="a1", prompt_id="p2")), (19.9, dict(prompt_id="p2"))):
+            self.assertEqual(self.after_interrupt(reason="stop", notes=(), prompt_id="p1"), "Ready")
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(self.key, "sid", hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "ls"}, **more)
+            self.assertEqual(self.activity(self.key), ("Ready", "Turn interrupted."), more)
+
+    def test_a_tool_of_the_interrupted_prompt_ends_nothing_however_late_its_hook_begins(self):
+        """Claude starts the tool's hook before the Interrupt's, but it can look at its clock after it. No Stop follows, so
+        the terminal would say Working until the next prompt. An older Claude Code names no prompt, which tells nothing."""
+        for tool, prompt in (("Bash", "p1"), ("AskUserQuestion", "p1"), ("Bash", None)):
+            with self.subTest(tool=tool, prompt=prompt):
+                more = dict(prompt_id=prompt) if prompt else {}
+                self.assertEqual(self.after_interrupt(reason="stop", notes=(), **more), "Ready")
+                with patch.dict(os.environ, MERIDIAN_HOOK="20.004-1 20.004 1"):
+                    self.run_hook(self.key, "sid", hook_event_name="PreToolUse", tool_name=tool, tool_input={"command": "ls"}, **more)
+                self.assertEqual(self.activity(self.key), ("Ready", "Turn interrupted."))
+                if prompt:
+                    self.assertEqual(self.rows_of("SELECT phrase FROM manager_tools WHERE terminal=?", self.key), [])
 
     def test_a_note_from_before_the_update_keeps_the_row_working(self):
         key = self.register(provider="claude", state="Working", sid="sid")
@@ -1338,6 +1362,39 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.run_hook(key, "sid", hook_event_name="Interrupt", reason="stop", transcript_path=path)
         read.assert_not_called()
         self.assertEqual(self.activity(key)[0], "Working")
+
+    def test_an_interrupt_whose_hook_ends_after_the_next_ones_does_not_take_its_place(self):
+        """The first Esc let the prompt p2 go, and the second ended that one."""
+        key = self.register(provider="claude", state="Ready", sid="sid")
+        esc = dict(hook_event_name="Interrupt", reason="stop")
+        for began, event in ((10, dict(hook_event_name="UserPromptSubmit", prompt="Go", prompt_id="p1")), (15, dict(esc, prompt_id="p2")),
+                             (13, dict(esc, prompt_id="p1")),
+                             (15.004, dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "ls"}, prompt_id="p2"))):
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(key, "sid", **event)
+        self.assertEqual(self.activity(key), ("Ready", "Turn interrupted."))
+
+    def test_an_interrupt_notes_its_prompt_when_another_hook_runs_between_its_two_writes(self):
+        """The refusal's slow hook takes the queued prompt's note away, for which the first write of the Esc was skipped."""
+        key, ask = self.register(provider="claude", state="Ready", sid="sid"), dict(tool_name="Bash", tool_input={"command": "ls"})
+
+        def at(began, name, **event):
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(key, "sid", hook_event_name=name, **event)
+        at(10, "UserPromptSubmit", prompt="Go", prompt_id="p1")
+        at(12, "UserPromptSubmit", prompt="Also this", prompt_id="p2")
+        at(13, "PermissionRequest", prompt_id="p1", **ask)
+        real, between = streams.substreams.hook_outcome, [True]
+
+        def outcome(*args):
+            if between and between.pop():
+                at(14.9, "Interrupt", reason="permission_denied", prompt_id="p1")
+            return real(*args)
+        with patch.object(streams.substreams, "hook_outcome", outcome):
+            at(15.5, "Interrupt", reason="stop", prompt_id="p2")
+        self.assertEqual((between, self.activity(key)), ([], ("Ready", "Turn interrupted.")))
+        at(15.504, "PreToolUse", prompt_id="p2", **ask)
+        self.assertEqual(self.activity(key), ("Ready", "Turn interrupted."))
 
     def test_only_an_interrupt_with_a_prompt_noted_reads_the_transcript(self):
         key = self.register(provider="claude", state="Ready", sid="sid")

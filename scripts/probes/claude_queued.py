@@ -29,6 +29,8 @@ that only when the prompt still waited. That is what "taken" and "waited" mean h
   idle-notice   the same as during, after a command in the background has ended while Claude was idle
   flight        two while the tool runs, whose hooks take 3 seconds each and overlap
   gap           the same, but the batch ends, and Esc comes, when only the first of the two has entered the queue
+  overtaken     while the tool runs, and Esc comes while the prompt's own hook runs, which takes 3 seconds. Claude's next tool must begin
+                after the Interrupt: Meridian then says Working again
   slash, shell  a command of the user's own (/hello) and a shell line (!ls) instead of a prompt, while the tool runs
 
 For each run: the events and the transcript's lines about the queue (their kinds only), in seconds since the prompt was sent.
@@ -67,11 +69,12 @@ MARK = "Marker"
 DISTANCES = []
 PROMPT = f"When you are done, also say the word {MARK}."
 THEN = "Then, in a message of its own, run with the Bash tool: touch a.txt   Then answer with exactly: Done."
+RUNS = f"Run with the Bash tool: echo {MARK}   Then answer with exactly: {MARK}"
 ONE = "Run with the Bash tool, in the foreground: sleep 5   " + THEN
 TWO = "In one message make two parallel calls of the Bash tool, both in the foreground: {} and {}   " + THEN
 CASES = {
     "before": "First write 200 words about a lighthouse. Then, in the same message, run with the Bash tool, in the foreground: sleep 2   " + THEN,
-    "early": ONE, "during": ONE, "idle-notice": ONE, "after": ONE, "hook": ONE, "slow-prompt": ONE, "hook-esc": ONE, "think-esc": ONE, "slash": ONE, "shell": ONE, "two": ONE, "back": ONE, "both": ONE, "mixed": ONE, "back-both": ONE, "back-mixed": ONE, "flight": ONE,
+    "early": ONE, "during": ONE, "idle-notice": ONE, "after": ONE, "hook": ONE, "slow-prompt": ONE, "hook-esc": ONE, "think-esc": ONE, "slash": ONE, "shell": ONE, "two": ONE, "back": ONE, "both": ONE, "mixed": ONE, "back-both": ONE, "back-mixed": ONE, "flight": ONE, "overtaken": ONE,
     "notice": "Run with the Bash tool and run_in_background true: sleep 3   Then at once run with the Bash tool, in the foreground: sleep 7   " + THEN,
     "parallel": TWO.format("sleep 5", "sleep 6"), "between": TWO.format("sleep 3", "sleep 8"),
     "back-notice": "Run with the Bash tool and run_in_background true: sleep 1   Then at once run with the Bash tool, in the foreground: sleep 7   " + THEN,
@@ -83,7 +86,7 @@ CASES = {
     "agent": "Use the Agent tool once, subagent_type general-purpose, run_in_background false, with this prompt: 'Run with the Bash tool, in the "
              "foreground, one command in each message: first sleep 6, then touch a.txt. Then answer Done.'  Afterwards answer with exactly: Done.",
 }
-SLOW = {"hook": ("PostToolBatch", "", 4), "hook-esc": ("PostToolBatch", "", 4), "slow-prompt": ("UserPromptSubmit", MARK, 8), "flight": ("UserPromptSubmit", MARK, 3), "gap": ("UserPromptSubmit", MARK, 3)}
+SLOW = {"hook": ("PostToolBatch", "", 4), "hook-esc": ("PostToolBatch", "", 4), "slow-prompt": ("UserPromptSubmit", MARK, 8), "flight": ("UserPromptSubmit", MARK, 3), "gap": ("UserPromptSubmit", MARK, 3), "overtaken": ("UserPromptSubmit", MARK, 3)}
 
 
 class NotTheCase(Exception):
@@ -170,7 +173,7 @@ def play(it, case):
     it.ask(CASES[case])
     if not it.has("UserPromptSubmit", 3, prompt=lambda text: text and not text.startswith(("<", "Run with the Bash tool and run_in_background true: sleep 3   Do not"))):
         it.key("enter")  # Claude took the first one for a part of the text.
-    text = {"slash": "/hello", "shell": "!ls"}.get(case, PROMPT)
+    text = {"slash": "/hello", "shell": "!ls", "overtaken": RUNS}.get(case, PROMPT)
 
     def send():
         it.key("enter")
@@ -211,6 +214,10 @@ def play(it, case):
         if case == "think-esc" and asks():
             raise NotTheCase("Claude had already gone on")
         it.key("esc")
+    elif case == "overtaken":
+        it.need("UserPromptSubmit", 10, prompt=RUNS)
+        time.sleep(1)
+        it.key("esc")
     else:
         end = time.monotonic() + 40
         while not asks() and time.monotonic() < end:
@@ -226,6 +233,8 @@ def play(it, case):
         raise NotTheCase("the prompt came after the tool had begun")
     if case == "gap" and len([event for event in it.events() if event["hook_event_name"] == "UserPromptSubmit ends"]) != 1:
         raise NotTheCase("not just one of the two had entered the queue")
+    if case == "overtaken" and any(event["hook_event_name"] == "UserPromptSubmit ends" for event in it.events()):
+        raise NotTheCase("the prompt's hook had ended before Esc")
     it.has("Stop", 8)  # The answer to a prompt that waited came within 2 s.
     time.sleep(0.5)
     return pressed
@@ -270,11 +279,16 @@ def run(claude, case):
         if stops:
             DISTANCES.extend(distances(it, events, stops[0]))
         summary = (truth, f"by PostToolBatch: {verdict(by_batch)}", f"by the transcript: {verdict(by_transcript)}")
+        if case == "overtaken":  # `activity_writes._of_interrupted` tells the tools of the two prompts apart by this.
+            tools = [event for event in events if event["hook_event_name"] == "PreToolUse"]
+            named = [{event.get("prompt_id") for event in tools if (event["at"] < stops[0]["at"]) == before} for before in (True, False)]
+            told = named[0] == {stops[0].get("prompt_id")} and None not in named[0] | named[1] and named[1] and not named[0] & named[1]
+            summary += ("the Interrupt names the prompt of the tool before it, and the tool after it another" if told else "WRONG prompt ids",)
         rows = [(event["at"], event["hook_event_name"], " ".join(
             [str(event.get("tool_name", "")), *(f"agent" for _ in [0] if event.get("agent_id")), str(event.get("reason", "")), f"prompt {ids.index(event['prompt_id']) + 1}" if event.get("prompt_id") else "",
              str(event.get("tool_input", {}).get("command", ""))[:20], MARK if MARK in str(event.get("last_assistant_message")) else "",
              "notice" if claude_queue.notice(event.get("prompt")) else ""])) for event in events]
-        rows += [(at, "  transcript", said) for at, said in lines] + [(pressed, "** pressed", "Esc" if case.endswith("esc") or case == "gap" else "No")]
+        rows += [(at, "  transcript", said) for at, said in lines] + [(pressed, "** pressed", "Esc" if case.endswith("esc") or case in ("gap", "overtaken") else "No")]
         out = [f"  {at - first:7.3f} {name:18} {' '.join(more.split())}" for at, name, more in sorted(rows)]
         for one in batches[:1] + stops[:1]:
             out.append(f"  the fields of {one['hook_event_name']}: {', '.join(sorted(one))}")
@@ -306,6 +320,7 @@ if __name__ == "__main__":
     print(f"{len(DISTANCES)} prompts entered the queue {min(DISTANCES, default=0) * 1000:.1f} to {max(DISTANCES, default=0) * 1000:.1f} ms after their hooks had begun")
     if DISTANCES and min(DISTANCES) < 0:
         wrong.append("a prompt entered before its hook began")
+    wrong += [summary for _, summary in counts if "WRONG prompt ids" in summary]
     missing = {case for case, _ in counts} - {case for case, summary in counts if summary != "not the case"}
     print(f"FAIL: {len(wrong)} wrong by the transcript; never the case: {', '.join(sorted(missing)) or 'none'}" if wrong or missing else "PASS")
     sys.exit(1 if wrong or missing else 0)

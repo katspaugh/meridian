@@ -8,6 +8,7 @@ use serde_json::Value;
 const REVIEWING: [&str; 2] = ["Meridian is ", "The manager is "];
 
 pub const WORKING: &str = "Claude is working on your request.";
+const INTERRUPTED: &str = "Turn interrupted.";
 
 /// Whether the owner ended Claude's turn: `activity_writes.interrupted`. When Claude may go on, the line of an Esc says
 /// that it was skipped, and that of a refusal has the decision that Claude is at work.
@@ -28,6 +29,22 @@ pub fn in_turn(rows: &Rows) -> bool {
     rows.activity.as_ref().is_some_and(|row| {
         row.state == State::Working || row.state == State::NeedsYou && rows.tool.is_some()
     })
+}
+
+/// Whether the rows say that an Interrupt has ended Claude's turn.
+pub fn ended(rows: &Rows) -> bool {
+    (rows.activity.as_ref())
+        .is_some_and(|row| row.state == State::Ready && row.detail.as_deref() == Some(INTERRUPTED))
+}
+
+/// Whether a tool that begins shows that Claude goes on after an Interrupt, with a prompt whose own hook the Interrupt
+/// overtook, so that it was late: `activity_writes.claude_tool`. A subagent in the background goes on by itself. The line of
+/// a tool of the prompt that the Interrupt ended says that it was skipped.
+pub fn goes_on(rows: &Rows, event: &Value) -> bool {
+    text(event, "hook_event_name") == Some("PreToolUse")
+        && filled(event, "agent_id").is_none()
+        && filled(event, "prompt_id").is_some()
+        && ended(rows)
 }
 
 /// Whether the turn has ended before the refusal's hook got here: `activity_writes.answered`.
@@ -67,7 +84,10 @@ pub fn follow(rows: &mut Rows, line: &Line) {
                 rows.tool = line
                     .session
                     .clone()
-                    .map(|session| (session, tool_phrase(event)))
+                    .map(|session| (session, tool_phrase(event)));
+                if goes_on(rows, event) {
+                    show(rows, State::Working, WORKING);
+                }
             }
             "Stop" | "StopFailure" | "SessionStart" | "UserPromptSubmit" if !subagent => {
                 rows.tool = None
@@ -153,7 +173,7 @@ fn says(event: &Value, name: &str, tool: &str) -> Option<(State, String)> {
             State::NeedsYou,
             filled(event, "error_details").unwrap_or("Claude stopped with an error."),
         ),
-        "Interrupt" => (State::Ready, "Turn interrupted."),
+        "Interrupt" => (State::Ready, INTERRUPTED),
         _ => return None,
     };
     Some((state, detail.to_owned()))
