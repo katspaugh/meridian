@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use meridian_proto::{Line, Reason, State};
-use meridian_state::{WORKING, compacted, goes_on, interrupted};
+use meridian_state::{WORKING, compacted, ended, goes_on, interrupted};
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -855,6 +855,9 @@ fn claude_state(
     w.remember(key, written, why)?;
     if name == "StopFailure" {
         w.error(key, written)?;
+    }
+    if interrupted(event) && subagent(event).is_none() && ended(&rows(w.change, key, None)?) {
+        w.turns().interrupted(key, event)?;
     }
     if name == "UserPromptSubmit" || interrupted(event) {
         w.turns().began(key, w.event.unwrap_or(w.now))?;

@@ -171,7 +171,8 @@ class WriterTests(unittest.TestCase):
                  and f"{item.module}.{item.function}" not in MIGRATION]
         self.assertEqual(found, [], "make it a command of activity_writes:\n" + "\n".join(found))
         written = {item.table for item in self.code.statements if item.module == "activity_writes"
-                   and (item.function, item.table) != ("claude_tool", "manager_settings")}  # The note that a prompt was queued.
+                   # The notes that a prompt was queued, and whose turn an Interrupt ended.
+                   and (item.function, item.table) not in (("claude_tool", "manager_settings"), ("claude_state", "manager_settings"))}
         # And nothing else but the core's notes of when a state was written and a turn began. "set" is from DO UPDATE SET, "of" from a trigger.
         self.assertEqual(written - {"set", "of"}, {*MOVING, "core_turns"})
         self.assertEqual({item.function for item in self.code.statements if item.table == "core_turns"}, {"_note_states", "_began"})

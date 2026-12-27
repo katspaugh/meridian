@@ -279,6 +279,11 @@ def run(claude, case):
         if stops:
             DISTANCES.extend(distances(it, events, stops[0]))
         summary = (truth, f"by PostToolBatch: {verdict(by_batch)}", f"by the transcript: {verdict(by_transcript)}")
+        if case == "overtaken":  # `activity_writes._of_interrupted` tells the tools of the two prompts apart by this.
+            tools = [event for event in events if event["hook_event_name"] == "PreToolUse"]
+            named = [{event.get("prompt_id") for event in tools if (event["at"] < stops[0]["at"]) == before} for before in (True, False)]
+            told = named[0] == {stops[0].get("prompt_id")} and None not in named[0] | named[1] and named[1] and not named[0] & named[1]
+            summary += ("the Interrupt names the prompt of the tool before it, and the tool after it another" if told else "WRONG prompt ids",)
         rows = [(event["at"], event["hook_event_name"], " ".join(
             [str(event.get("tool_name", "")), *(f"agent" for _ in [0] if event.get("agent_id")), str(event.get("reason", "")), f"prompt {ids.index(event['prompt_id']) + 1}" if event.get("prompt_id") else "",
              str(event.get("tool_input", {}).get("command", ""))[:20], MARK if MARK in str(event.get("last_assistant_message")) else "",
@@ -315,6 +320,7 @@ if __name__ == "__main__":
     print(f"{len(DISTANCES)} prompts entered the queue {min(DISTANCES, default=0) * 1000:.1f} to {max(DISTANCES, default=0) * 1000:.1f} ms after their hooks had begun")
     if DISTANCES and min(DISTANCES) < 0:
         wrong.append("a prompt entered before its hook began")
+    wrong += [summary for _, summary in counts if "WRONG prompt ids" in summary]
     missing = {case for case, _ in counts} - {case for case, summary in counts if summary != "not the case"}
     print(f"FAIL: {len(wrong)} wrong by the transcript; never the case: {', '.join(sorted(missing)) or 'none'}" if wrong or missing else "PASS")
     sys.exit(1 if wrong or missing else 0)

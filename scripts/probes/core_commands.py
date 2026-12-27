@@ -73,6 +73,8 @@ def worlds():
     yield world(State.WORKING, "Overloaded.", reason=Reason.PERMISSION)
     yield world(State.NEEDS_YOU, "Overloaded.", reason=Reason.PERMISSION)
     yield world(State.READY, "Turn interrupted.")
+    yield world(State.READY, "Turn interrupted.", manager_settings=[["claude_interrupted:" + KEY, "p1"]])
+    yield world(manager_settings=[["claude_interrupted:" + KEY, "p1"]])
     yield world(State.READY, None, session=None)
     yield world(session="old")
     yield world(manager_settings=[["claude_queued:" + KEY, "1"]])
@@ -167,6 +169,13 @@ def claude_calls():
     yield "subagent", (KEY, SESSION, dict(hook_event_name="SubagentStop"))
     yield "subagent", (KEY, SESSION, dict(hook_event_name="SubagentStop", agent_id="a1", agent_type="Plan",
                                           agent_transcript_path="now-a1.jsonl", last_assistant_message=LONG))
+    for prompt in ("p1", "p2"):
+        tool, esc = dict(hook_event_name="PreToolUse", prompt_id=prompt), dict(hook_event_name="Interrupt", reason="stop", prompt_id=prompt)
+        for one in (tool, dict(tool, agent_id="a1")):
+            yield "claude_tool", (KEY, SESSION, one, "Reading notes.md")
+        yield "claude_state", (KEY, SESSION, tool, State.NEEDS_YOU, "Overloaded.", False)
+        yield "claude_state", (KEY, SESSION, esc, State.READY, "Turn interrupted.", False)
+    yield "claude_state", (KEY, SESSION, dict(hook_event_name="Interrupt", reason="permission_denied"), State.READY, "Turn interrupted.", False)
     start = dict(hook_event_name="SessionStart", source="compact")
     yield "claude_tool", (KEY, SESSION, start, None)
     yield "claude_state", (KEY, SESSION, start, State.READY, "Claude is ready for a prompt.", False)

@@ -34,6 +34,7 @@ CLAUDE = ("hook_event_name", "session_id", "agent_id", "agent_type", "tool_name"
           "notification_type", "error_details", "last_assistant_message", "transcript_path", "agent_transcript_path",
           "reason",  # Only an Interrupt's: another event's can quote a command.
           "source",  # Only a SessionStart's, and only one of SOURCES.
+          "prompt_id",  # Claude's own random id of the prompt whose turn the event is of.
           "queue", "notice")  # Meridian's own (`streams.about_queue`): numbers and times, and no text.
 SOURCES = ("startup", "resume", "clear", "compact")
 AGY = ("hookEventName", "conversationId", "rootConversationId", "invocationNum", "transcriptPath", "toolCall",

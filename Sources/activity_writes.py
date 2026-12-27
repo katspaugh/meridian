@@ -474,6 +474,15 @@ def _compacted(db, key, event):
     return event.get("hook_event_name") == "SessionStart" and event.get("source") == "compact" and in_turn(db, key)
 
 
+def _of_interrupted(db, key, event):
+    """Whether a tool begins for the prompt whose turn an Interrupt has ended, as the terminal still shows. Claude starts its
+    hook first, but that can look at the clock after the Interrupt's."""
+    return event.get("hook_event_name") == "PreToolUse" and not event.get("agent_id") and db.execute(
+        f"""SELECT 1 FROM activity a JOIN manager_settings s ON s.key='claude_interrupted:'||a.id
+            WHERE a.id=? AND a.state='{State.READY}' AND a.detail=? AND s.value=?""",
+        (key, INTERRUPTED, str(event.get("prompt_id") or ""))).fetchone() is not None
+
+
 def _late(db, key, event):
     """Whether the turn that the event is of was over before it could write: an Interrupt has ended it, or the next prompt
     came before the Interrupt's own hook got here. `streams._hook` notes both times. The core has its own (`Turns::late`),
@@ -481,7 +490,8 @@ def _late(db, key, event):
     prompt = event.get("hook_event_name") == "UserPromptSubmit"  # One can come after the next one, too.
     rows = db.execute("SELECT value FROM manager_settings WHERE key IN (?,?)", (
         ("claude_prompted:" if prompt or interrupted(event) else "claude_refused:") + key, "claude_refused:" + key if prompt else None)).fetchall()
-    late = _hook is not None and _hook.key == key and any(_hook.began < float(value) for value, in rows) or stopped(event) and queued(db, key, event)
+    late = (_hook is not None and _hook.key == key and any(_hook.began < float(value) for value, in rows)
+            or stopped(event) and queued(db, key, event) or _of_interrupted(db, key, event))
     if late:
         event_log.noted(skipped="turn")
     return late
@@ -490,8 +500,8 @@ def _late(db, key, event):
 @command
 def claude_tool(db, key, session, event, phrase):
     """Note the tool a hook is about, or that none runs any more. Returns whether the hook is the terminal's.
-    One that begins after an Interrupt shows that Claude goes on, with a prompt whose own hook the Interrupt overtook, so that
-    it was late. A subagent in the background goes on by itself."""
+    One that begins after an Interrupt, for another prompt, shows that Claude goes on, with a prompt whose own hook the
+    Interrupt overtook, so that it was late. A subagent in the background goes on by itself."""
     if not db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, session)).fetchone():
         return False
     name = event.get("hook_event_name")
@@ -499,7 +509,7 @@ def claude_tool(db, key, session, event, phrase):
         with writing(db):
             if not _late(db, key, event):
                 db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, log_start(key)[1]))
-                if not event.get("agent_id"):
+                if event.get("prompt_id") and not event.get("agent_id"):
                     db.execute(f"UPDATE activity SET state='{State.WORKING}',detail=? WHERE id=? AND state='{State.READY}' AND detail=?",
                                (WORKING, key, INTERRUPTED))
     elif (name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") or interrupted(event)) and not event.get("agent_id"):
@@ -544,6 +554,10 @@ def claude_state(db, key, session, event, state, detail, decided):
         remember_reason(db, key, written, why)
         if name == "StopFailure":
             record_error(db, key, written)
+        if interrupted(event) and written == INTERRUPTED and not event.get("agent_id"):
+            # Whoever owns the tables when the next tool begins finds it here (`_of_interrupted`).
+            db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)",
+                       ("claude_interrupted:" + key, str(event.get("prompt_id") or "")))
 
 
 @command

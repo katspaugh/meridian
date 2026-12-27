@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use meridian_proto::{Activity, Agent, Decision, Line, Provider, Reason, Rows, Skipped, State};
 use meridian_state::{
-    WORKING, answered, compacted, compare, in_turn, interrupted, reduce, stopped,
+    WORKING, answered, compacted, compare, ended, in_turn, interrupted, reduce, stopped,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -896,9 +896,32 @@ impl Turns<'_> {
     }
 
     /// Whether the event is not of the turn that the terminal shows: it is late, or an Esc or Ctrl+C after which Claude
-    /// may go on.
+    /// may go on, or a tool of the prompt whose turn an Interrupt has ended.
     pub fn over(&self, key: &str, event: &Value) -> Result<bool> {
-        Ok(self.late(key)? || stopped(event) && self.queued(key, event)?)
+        Ok(self.late(key)?
+            || stopped(event) && self.queued(key, event)?
+            || self.of_interrupted(key, event)?)
+    }
+
+    /// `activity_writes._of_interrupted`.
+    fn of_interrupted(&self, key: &str, event: &Value) -> Result<bool> {
+        let word = |name: &str| event.get(name).and_then(Value::as_str).unwrap_or_default();
+        if word("hook_event_name") != "PreToolUse" || !word("agent_id").is_empty() {
+            return Ok(false);
+        }
+        let sql = "SELECT 1 FROM manager_settings WHERE key='claude_interrupted:'||?1 AND value=?2";
+        let mut noted = self.0.change.prepare_cached(sql)?;
+        Ok(noted.exists([key, word("prompt_id")])? && ended(&rows(self.0.change, key, None)?))
+    }
+
+    /// Keep whose turn the Interrupt has ended, for whoever owns the tables when the next tool begins.
+    pub fn interrupted(&self, key: &str, event: &Value) -> Result<()> {
+        let prompt = event.get("prompt_id").and_then(Value::as_str);
+        self.0.run(
+            "INSERT OR REPLACE INTO manager_settings VALUES ('claude_interrupted:'||?1,?2)",
+            [key, prompt.unwrap_or_default()],
+        )?;
+        Ok(())
     }
 }
 
@@ -1007,6 +1030,9 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
         // What began before an Interrupt is late too, such as the notification of a prompt that was refused.
         if starts || interrupted(&line.event) {
             turns.began(key, line.time)?;
+            if interrupted(&line.event) && ended(&after) {
+                turns.interrupted(key, &line.event)?;
+            }
         } else if compacted(&before, &line.event) {
             // Nothing was written.
         } else if !matches!(name, "PreToolUse" | "Interrupt") || after.activity != before.activity {

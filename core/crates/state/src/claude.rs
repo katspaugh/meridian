@@ -31,14 +31,20 @@ pub fn in_turn(rows: &Rows) -> bool {
     })
 }
 
+/// Whether the rows say that an Interrupt has ended Claude's turn.
+pub fn ended(rows: &Rows) -> bool {
+    (rows.activity.as_ref())
+        .is_some_and(|row| row.state == State::Ready && row.detail.as_deref() == Some(INTERRUPTED))
+}
+
 /// Whether a tool that begins shows that Claude goes on after an Interrupt, with a prompt whose own hook the Interrupt
-/// overtook, so that it was late: `activity_writes.claude_tool`. A subagent in the background goes on by itself.
+/// overtook, so that it was late: `activity_writes.claude_tool`. A subagent in the background goes on by itself. The line of
+/// a tool of the prompt that the Interrupt ended says that it was skipped.
 pub fn goes_on(rows: &Rows, event: &Value) -> bool {
     text(event, "hook_event_name") == Some("PreToolUse")
         && filled(event, "agent_id").is_none()
-        && rows.activity.as_ref().is_some_and(|row| {
-            row.state == State::Ready && row.detail.as_deref() == Some(INTERRUPTED)
-        })
+        && filled(event, "prompt_id").is_some()
+        && ended(rows)
 }
 
 /// Whether the turn has ended before the refusal's hook got here: `activity_writes.answered`.
