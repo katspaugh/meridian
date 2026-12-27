@@ -1130,7 +1130,7 @@ def _judged(key, sid, mode):
             linear.answered_meanwhile(sys.modules[__name__], db, key, sid)
 
 
-WORKING = "Claude is working on your request."
+WORKING = activity_writes.WORKING
 
 
 def _hook(key, sid, event, held):
@@ -1195,7 +1195,7 @@ def _hook(key, sid, event, held):
             "PostToolUseFailure": (State.WORKING, "Claude is continuing after a tool error."),
             "Stop": (State.REVIEW, event.get("last_assistant_message") or "Claude finished its turn."),
             "StopFailure": (State.NEEDS_YOU, event.get("error_details") or "Claude stopped with an error."),
-            "Interrupt": (State.READY, "Turn interrupted."),  # As for the other agents: there is no reply to read.
+            "Interrupt": (State.READY, activity_writes.INTERRUPTED),  # As for the other agents: there is no reply to read.
         }[name]
         if name == "Stop" and valid and state == State.REVIEW:
             state, detail = capture_handoff(key, sid, str(detail))

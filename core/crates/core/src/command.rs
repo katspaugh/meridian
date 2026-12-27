@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use meridian_proto::{Line, Reason, State};
-use meridian_state::{compacted, interrupted};
+use meridian_state::{WORKING, compacted, ended, goes_on, interrupted};
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -768,6 +768,13 @@ fn claude_tool(
                     "INSERT OR REPLACE INTO manager_tools VALUES (?1,?2,?3,?4)",
                     params![key, session, phrase, w.now],
                 )?;
+                if goes_on(&before, event) {
+                    w.run(
+                        "UPDATE activity SET state=?2,detail=?3 WHERE id=?1",
+                        [key, State::Working.word(), WORKING],
+                    )?;
+                    w.turns().shown(key, w.now)?;
+                }
             }
             name @ ("Stop" | "StopFailure" | "SessionStart" | "UserPromptSubmit")
                 if subagent(event).is_none() =>
@@ -780,6 +787,7 @@ fn claude_tool(
             _ if interrupted(event) && subagent(event).is_none() => {
                 w.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
                 w.turns().began(key, w.event.unwrap_or(w.now))?;
+                (w.turns()).interrupted(key, event, w.event.unwrap_or(w.now))?;
             }
             _ => {}
         }
@@ -848,6 +856,10 @@ fn claude_state(
     w.remember(key, written, why)?;
     if name == "StopFailure" {
         w.error(key, written)?;
+    }
+    // Another hook may have run since `claude_tool`, for which this one was late.
+    if interrupted(event) && subagent(event).is_none() && ended(&rows(w.change, key, None)?) {
+        (w.turns()).interrupted(key, event, w.event.unwrap_or(w.now))?;
     }
     if name == "UserPromptSubmit" || interrupted(event) {
         w.turns().began(key, w.event.unwrap_or(w.now))?;

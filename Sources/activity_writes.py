@@ -423,6 +423,7 @@ def linear_reply(db, key, ask, *, bridge):
 
 # MARK: Claude
 
+INTERRUPTED, WORKING = "Turn interrupted.", "Claude is working on your request."
 # How Meridian's own lines began while it reviewed a request, in rows written without a reason.
 REVIEWING_PREFIXES = ("Meridian is ", "The manager is ")
 # The reason a Claude hook's own "Needs you" has. A manager's outcome has none, and is judged by its text as before.
@@ -473,6 +474,23 @@ def _compacted(db, key, event):
     return event.get("hook_event_name") == "SessionStart" and event.get("source") == "compact" and in_turn(db, key)
 
 
+def _of_interrupted(db, key, event):
+    """Whether a tool begins for the prompt whose turn an Interrupt has ended, as the terminal still shows. Claude starts its
+    hook first, but that can look at the clock after the Interrupt's. The note has the time and the prompt of the newest
+    Interrupt, and whoever owned the tables then has written it."""
+    return event.get("hook_event_name") == "PreToolUse" and not event.get("agent_id") and db.execute(
+        f"""SELECT 1 FROM activity a JOIN manager_settings s ON s.key='claude_interrupted:'||a.id
+            WHERE a.id=? AND a.state='{State.READY}' AND a.detail=? AND substr(s.value,instr(s.value,' ')+1)=?""",
+        (key, INTERRUPTED, str(event.get("prompt_id") or ""))).fetchone() is not None
+
+
+def _note_interrupted(db, key, event):
+    """For `_of_interrupted`. The hook of an older one can end last."""
+    db.execute("""INSERT INTO manager_settings VALUES (?,?) ON CONFLICT (key) DO UPDATE SET value=excluded.value
+                  WHERE CAST(excluded.value AS REAL)>=CAST(value AS REAL)""",
+               ("claude_interrupted:" + key, f"{log_start(key)[1]!r} {event.get('prompt_id') or ''}"))
+
+
 def _late(db, key, event):
     """Whether the turn that the event is of was over before it could write: an Interrupt has ended it, or the next prompt
     came before the Interrupt's own hook got here. `streams._hook` notes both times. The core has its own (`Turns::late`),
@@ -480,7 +498,8 @@ def _late(db, key, event):
     prompt = event.get("hook_event_name") == "UserPromptSubmit"  # One can come after the next one, too.
     rows = db.execute("SELECT value FROM manager_settings WHERE key IN (?,?)", (
         ("claude_prompted:" if prompt or interrupted(event) else "claude_refused:") + key, "claude_refused:" + key if prompt else None)).fetchall()
-    late = _hook is not None and _hook.key == key and any(_hook.began < float(value) for value, in rows) or stopped(event) and queued(db, key, event)
+    late = (_hook is not None and _hook.key == key and any(_hook.began < float(value) for value, in rows)
+            or stopped(event) and queued(db, key, event) or _of_interrupted(db, key, event))
     if late:
         event_log.noted(skipped="turn")
     return late
@@ -488,7 +507,9 @@ def _late(db, key, event):
 
 @command
 def claude_tool(db, key, session, event, phrase):
-    """Note the tool a hook is about, or that none runs any more. Returns whether the hook is the terminal's."""
+    """Note the tool a hook is about, or that none runs any more. Returns whether the hook is the terminal's.
+    One that begins after an Interrupt, for another prompt, shows that Claude goes on, with a prompt whose own hook the
+    Interrupt overtook, so that it was late. A subagent in the background goes on by itself."""
     if not db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, session)).fetchone():
         return False
     name = event.get("hook_event_name")
@@ -496,6 +517,9 @@ def claude_tool(db, key, session, event, phrase):
         with writing(db):
             if not _late(db, key, event):
                 db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, log_start(key)[1]))
+                if event.get("prompt_id") and not event.get("agent_id"):
+                    db.execute(f"UPDATE activity SET state='{State.WORKING}',detail=? WHERE id=? AND state='{State.READY}' AND detail=?",
+                               (WORKING, key, INTERRUPTED))
     elif (name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") or interrupted(event)) and not event.get("agent_id"):
         with writing(db):
             late = _late(db, key, event)
@@ -510,6 +534,8 @@ def claude_tool(db, key, session, event, phrase):
                 db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
                 if name == "UserPromptSubmit" or interrupted(event):
                     _began(db, key, log_start(key)[1])
+                if interrupted(event):
+                    _note_interrupted(db, key, event)
     return True
 
 
@@ -538,6 +564,8 @@ def claude_state(db, key, session, event, state, detail, decided):
         remember_reason(db, key, written, why)
         if name == "StopFailure":
             record_error(db, key, written)
+        if interrupted(event) and written == INTERRUPTED and not event.get("agent_id"):
+            _note_interrupted(db, key, event)  # Another hook may have run since `claude_tool`, for which this one was late.
 
 
 @command

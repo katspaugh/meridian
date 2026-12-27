@@ -224,6 +224,17 @@ def turns():
     esc, compacted, done = named("Interrupt", reason="stop"), named("SessionStart", source="compact"), named("PostToolUse", tool_name="Read")
     # Esc ends the turn, and what began before it comes late. The next turn is its own, also when Esc comes after its prompt.
     yield (10, prompt), (11, calls), (13, esc), (12, done), (12.5, calls), (20, prompt), (19, esc), (21, calls), (22, esc)
+    # Esc overtakes the hook of a new prompt, with which Claude goes on: only its first tool shows that, and no subagent's.
+    of = lambda event, number: dict(event, prompt_id=f"p{number}")
+    yield ((10, prompt), (11, calls), (13, of(esc, 1)), (12.9, prompt), (13.5, of(dict(calls, agent_id=AGENT), 2)), (14, of(calls, 2)), (15, done),
+           (16, named("Stop")))
+    yield (10, prompt), (13, of(no, 1)), (12.9, prompt), (14, of(dict(calls, tool_name="AskUserQuestion"), 2)), (15, esc)
+    # A tool of the interrupted prompt does not, though its hook looked at the clock after Esc's, nor one that names no prompt.
+    for tool in (of(calls, 1), of(dict(calls, tool_name="AskUserQuestion"), 1), calls):
+        yield (10, prompt), (13, of(esc, 1)), (13.1, tool), (20, prompt), (21, of(calls, 2)), (22, of(no, 2)), (22.1, of(calls, 1)), (22.2, of(calls, 2))
+    # The hook of the Esc before ends last, and says nothing about whose turn the newer one ended.
+    yield (10, prompt), (15, of(esc, 2)), (13, of(esc, 1)), (15.1, of(calls, 2)), (16, of(calls, 3))
+    yield (10, prompt), (11, calls), (15, of(no, 2)), (13, of(no, 1)), (15.1, of(calls, 2)), (16, of(calls, 3))
     # A prompt that came while the turn ran may go on after Esc, so nothing changes, until a turn that began with none.
     yield (10, prompt), (11, calls), (12, prompt), (13, esc), (14, done), (15, esc), (16, named("Stop")), (20, prompt), (21, esc)
     # Claude had taken the prompt into the turn, so Esc did end it: the next prompt looks queued too, until a turn ends.
@@ -272,7 +283,7 @@ def turns():
     for events, at in (([(12, prompt), (14, calls)], 12.3), ([(12, prompt), (14, calls)], 15.9), ([(12, prompt)], 12.3), ([(12, prompt), (15.95, own)], 15.9)):
         yield (10, prompt), (11, calls), *events, (16, stop, queue(("enqueue", 12.2), ("dequeue", at))), (17, prompt), (18, named("Stop"))
     # Known to be wrong: !ls came and was taken back while the hooks of both prompts ran, and only one of the two has entered since.
-    # Nothing tells the line of such a command from a prompt's, also when there is only one prompt.
+    # Nothing tells the line of such a command from a prompt's, also when there is only one prompt. Ready lasts until the next tool.
     for events, lines in (([(12, prompt), (12.5, prompt)], [("enqueue", 12.6), ("popAll", 12.7), ("enqueue", 14.2), ("remove", 14.4)]),
                           ([(12, prompt)], [("enqueue", 12.6), ("popAll", 12.7)])):
         yield (10, prompt), (11, calls), *events, (13, done), (14.5, calls), (16, stop, queue(*lines)), (17, calls), (18, named("Stop"))
@@ -327,6 +338,7 @@ def claude_cases():
         dict(hook_event_name="PermissionDenied", tool_name="Bash", tool_input=dict(command="make")),
         dict(hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input=dict(questions=[])),
         dict(hook_event_name="PreToolUse", tool_name="Read", tool_input=dict(file_path="/x/ Ünï  notes.md/.")),
+        dict(hook_event_name="PreToolUse", tool_name="Read", tool_input=dict(file_path="/x/a.md"), prompt_id="p1"),
         dict(hook_event_name="PreToolUse", tool_name="ExitPlanMode", tool_input=dict(plan="Do it.")),
         dict(hook_event_name="Notification", notification_type="permission_prompt", message="Claude needs your permission."),
         dict(hook_event_name="Notification", notification_type="elicitation_dialog", message=""),
