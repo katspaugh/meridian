@@ -71,6 +71,7 @@ const FIELDS: &[&str] = &[
     "agent_transcript_path",
     "reason",
     "source",
+    "prompt_id",
 ];
 
 /// The words that a SessionStart's `source` may be: `event_log.SOURCES`. Any other is left out.

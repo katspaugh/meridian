@@ -295,6 +295,28 @@ class CommandTests(unittest.TestCase):
                 self.hook("Interrupt", reason="stop")
                 self.assertEqual(self.state(), "Working")
 
+    def test_a_tool_of_the_interrupted_prompt_ends_nothing_after_a_switch(self):
+        """Both owners keep whose prompt the Interrupt ended where the other finds it."""
+        ready, working = ("Ready", "Turn interrupted."), ("Working", "Claude is working on your request.")
+        for first, then in (("python", "core"), ("core", "python")):
+            for prompt, shown in (("p1", ready), ("p2", working)):
+                with self.subTest(first=first, prompt=prompt):
+                    if activity_writes.core_owns(self.db) != (first == "core"):
+                        self.stop()
+                        self.start(first)
+                    with self.db:
+                        self.db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t'")
+                    self.hook("UserPromptSubmit", prompt="Go.", prompt_id="p1")
+                    self.hook("Interrupt", reason="stop", prompt_id="p1")
+                    self.assertEqual(self.shown(), ready)
+                    self.stop()
+                    self.start(then)
+                    self.hook("PreToolUse", tool_name="Read", tool_input={"file_path": "a"}, prompt_id=prompt)
+                    self.assertEqual(self.shown(), shown)
+
+    def shown(self):
+        return self.db.execute("SELECT state,detail FROM activity WHERE id='t'").fetchone()
+
     def test_the_end_of_a_turn_does_not_end_the_one_that_began_in_pythons_time(self):
         """The hook of the Stop began before the core gave the tables back, and it writes when the next core has them."""
         for after in (dict(name="UserPromptSubmit", prompt="Next."), dict(name="Interrupt", reason="stop")):
