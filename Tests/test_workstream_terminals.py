@@ -1273,7 +1273,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             type="queue-operation", operation=one[0], timestamp=f"1970-01-01T00:00:{one[1]:06.3f}Z", content="Also this.")) + "\n" for one in operations))
         return str(path)
 
-    def after_interrupt(self, *operations, reason, notes=(11,), tool=13, subagent=None, interrupt=20):
+    def after_interrupt(self, *operations, reason, notes=(11,), tool=13, subagent=None, interrupt=20, **more):
         key = self.register(f"term-{next(self.numbers)}", provider="claude", state="Ready", sid="sid")
         ask, path = dict(tool_name="Bash", tool_input={"command": "ls"}), self.queue_lines(*operations)
         events = [(10, "UserPromptSubmit", dict(prompt="Go")), (10.5, "PreToolUse", ask),
@@ -1284,7 +1284,7 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             events.append((subagent, "PreToolUse", dict(ask, agent_id="a1")))
         if reason == "permission_denied":
             events.append((tool + 1, "PermissionRequest", ask))
-        for began, name, event in (*events, (interrupt, "Interrupt", dict(reason=reason, transcript_path=path))):
+        for began, name, event in (*events, (interrupt, "Interrupt", dict(more, reason=reason, transcript_path=path))):
             with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
                 self.run_hook(key, "sid", hook_event_name=name, **event)
         self.key = key
@@ -1320,21 +1320,34 @@ class WorkstreamTerminalsTests(unittest.TestCase):
     def test_a_tool_that_begins_after_an_interrupt_shows_that_claude_goes_on(self):
         """With a prompt whose hook the Interrupt overtook: it is late, so it says nothing itself."""
         for notes in ((11,), ()):
-            self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("remove", 12.6), reason="stop", notes=notes), "Ready")
+            self.assertEqual(self.after_interrupt(("enqueue", 11.2), ("remove", 12.6), reason="stop", notes=notes, prompt_id="p1"), "Ready")
             found = []
             for began, name in ((19.9, "UserPromptSubmit"), (21, "PreToolUse"), (22, "PostToolUse")):
                 with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
-                    self.run_hook(self.key, "sid", hook_event_name=name, prompt="Next.", tool_name="Bash", tool_input={"command": "ls"})
+                    self.run_hook(self.key, "sid", hook_event_name=name, prompt="Next.", prompt_id="p2", tool_name="Bash", tool_input={"command": "ls"})
                 found.append(self.activity(self.key)[0])
             self.assertEqual(found, ["Ready", "Working", "Working"], notes)
 
     def test_a_tool_of_a_subagent_or_of_the_turn_before_leaves_an_interrupted_terminal_ready(self):
         """A subagent in the background goes on after Esc, and the hook of a tool can be slower than the Interrupt's."""
-        for began, more in ((21, dict(agent_id="a1")), (19.9, {})):
-            self.assertEqual(self.after_interrupt(reason="stop", notes=()), "Ready")
+        for began, more in ((21, dict(agent_id="a1", prompt_id="p2")), (19.9, dict(prompt_id="p2"))):
+            self.assertEqual(self.after_interrupt(reason="stop", notes=(), prompt_id="p1"), "Ready")
             with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
                 self.run_hook(self.key, "sid", hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "ls"}, **more)
             self.assertEqual(self.activity(self.key), ("Ready", "Turn interrupted."), more)
+
+    def test_a_tool_of_the_interrupted_prompt_ends_nothing_however_late_its_hook_begins(self):
+        """Claude starts the tool's hook before the Interrupt's, but it can look at its clock after it. No Stop follows, so
+        the terminal would say Working until the next prompt. An older Claude Code names no prompt, which tells nothing."""
+        for tool, prompt in (("Bash", "p1"), ("AskUserQuestion", "p1"), ("Bash", None)):
+            with self.subTest(tool=tool, prompt=prompt):
+                more = dict(prompt_id=prompt) if prompt else {}
+                self.assertEqual(self.after_interrupt(reason="stop", notes=(), **more), "Ready")
+                with patch.dict(os.environ, MERIDIAN_HOOK="20.004-1 20.004 1"):
+                    self.run_hook(self.key, "sid", hook_event_name="PreToolUse", tool_name=tool, tool_input={"command": "ls"}, **more)
+                self.assertEqual(self.activity(self.key), ("Ready", "Turn interrupted."))
+                if prompt:
+                    self.assertEqual(self.rows_of("SELECT phrase FROM manager_tools WHERE terminal=?", self.key), [])
 
     def test_a_note_from_before_the_update_keeps_the_row_working(self):
         key = self.register(provider="claude", state="Working", sid="sid")
