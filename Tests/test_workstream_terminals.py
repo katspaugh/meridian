@@ -1374,6 +1374,28 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                 self.run_hook(key, "sid", **event)
         self.assertEqual(self.activity(key), ("Ready", "Turn interrupted."))
 
+    def test_an_interrupt_notes_its_prompt_when_another_hook_runs_between_its_two_writes(self):
+        """The refusal's slow hook takes the queued prompt's note away, for which the first write of the Esc was skipped."""
+        key, ask = self.register(provider="claude", state="Ready", sid="sid"), dict(tool_name="Bash", tool_input={"command": "ls"})
+
+        def at(began, name, **event):
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(key, "sid", hook_event_name=name, **event)
+        at(10, "UserPromptSubmit", prompt="Go", prompt_id="p1")
+        at(12, "UserPromptSubmit", prompt="Also this", prompt_id="p2")
+        at(13, "PermissionRequest", prompt_id="p1", **ask)
+        real, between = streams.substreams.hook_outcome, [True]
+
+        def outcome(*args):
+            if between and between.pop():
+                at(14.9, "Interrupt", reason="permission_denied", prompt_id="p1")
+            return real(*args)
+        with patch.object(streams.substreams, "hook_outcome", outcome):
+            at(15.5, "Interrupt", reason="stop", prompt_id="p2")
+        self.assertEqual((between, self.activity(key)), ([], ("Ready", "Turn interrupted.")))
+        at(15.504, "PreToolUse", prompt_id="p2", **ask)
+        self.assertEqual(self.activity(key), ("Ready", "Turn interrupted."))
+
     def test_only_an_interrupt_with_a_prompt_noted_reads_the_transcript(self):
         key = self.register(provider="claude", state="Ready", sid="sid")
         stop = dict(hook_event_name="Interrupt", reason="stop", transcript_path=self.queue_lines())

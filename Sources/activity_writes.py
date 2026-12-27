@@ -484,6 +484,13 @@ def _of_interrupted(db, key, event):
         (key, INTERRUPTED, str(event.get("prompt_id") or ""))).fetchone() is not None
 
 
+def _note_interrupted(db, key, event):
+    """For `_of_interrupted`. The hook of an older one can end last."""
+    db.execute("""INSERT INTO manager_settings VALUES (?,?) ON CONFLICT (key) DO UPDATE SET value=excluded.value
+                  WHERE CAST(excluded.value AS REAL)>=CAST(value AS REAL)""",
+               ("claude_interrupted:" + key, f"{log_start(key)[1]!r} {event.get('prompt_id') or ''}"))
+
+
 def _late(db, key, event):
     """Whether the turn that the event is of was over before it could write: an Interrupt has ended it, or the next prompt
     came before the Interrupt's own hook got here. `streams._hook` notes both times. The core has its own (`Turns::late`),
@@ -527,10 +534,8 @@ def claude_tool(db, key, session, event, phrase):
                 db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
                 if name == "UserPromptSubmit" or interrupted(event):
                     _began(db, key, log_start(key)[1])
-                if interrupted(event):  # The hook of an older one can end last.
-                    db.execute("""INSERT INTO manager_settings VALUES (?,?) ON CONFLICT (key) DO UPDATE SET value=excluded.value
-                                  WHERE CAST(excluded.value AS REAL)>=CAST(value AS REAL)""",
-                               ("claude_interrupted:" + key, f"{log_start(key)[1]!r} {event.get('prompt_id') or ''}"))
+                if interrupted(event):
+                    _note_interrupted(db, key, event)
     return True
 
 
@@ -559,6 +564,8 @@ def claude_state(db, key, session, event, state, detail, decided):
         remember_reason(db, key, written, why)
         if name == "StopFailure":
             record_error(db, key, written)
+        if interrupted(event) and written == INTERRUPTED and not event.get("agent_id"):
+            _note_interrupted(db, key, event)  # Another hook may have run since `claude_tool`, for which this one was late.
 
 
 @command
