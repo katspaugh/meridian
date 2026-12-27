@@ -441,10 +441,9 @@ fn the_hook_of_a_second_refusal_ends_first() {
     }
 }
 
-/// Known to be wrong: Claude goes on with a prompt whose hook began before the Interrupt's and was slower, but its event is late.
-/// Without a note of an earlier prompt it was so before (`test_a_prompt_whose_hook_the_interrupt_overtakes_shows_no_work`).
+/// With a prompt whose hook began before the Interrupt's and was slower: it is late, so it says nothing itself.
 #[test]
-fn a_prompt_whose_hook_the_interrupt_overtakes_shows_no_work() {
+fn a_tool_that_begins_after_an_interrupt_shows_that_claude_goes_on() {
     for noted in [true, false] {
         let home = Home::new();
         let db = opened(&home);
@@ -472,7 +471,25 @@ fn a_prompt_whose_hook_the_interrupt_overtakes_shows_no_work() {
             found.push(state(&db)[0].clone());
         }
         let shown = &found[found.len() - 4..];
-        assert_eq!(shown, ["Ready", "Ready", "Ready", "Working"], "{noted}");
+        assert_eq!(shown, ["Ready", "Ready", "Working", "Working"], "{noted}");
+    }
+}
+
+/// A subagent in the background goes on after Esc, and the hook of a tool can be slower than the Interrupt's.
+#[test]
+fn a_tool_of_a_subagent_or_of_the_turn_before_leaves_an_interrupted_terminal_ready() {
+    let called = json!({"hook_event_name": "PreToolUse", "tool_name": "Read"});
+    let mut subagents = called.clone();
+    subagents["agent_id"] = json!("a1");
+    for (at, tool) in [(7.0, subagents), (5.9, called)] {
+        let home = Home::new();
+        let db = opened(&home);
+        let mut core = home.owner();
+        let stop = json!({"hook_event_name": "Interrupt", "reason": "stop"});
+        event(&mut core, "1", &prompt(1.0));
+        event(&mut core, "2", &line(6.0, stop, json!(null), json!(null)));
+        event(&mut core, "3", &line(at, tool, json!(null), json!(null)));
+        assert_eq!(state(&db), json!(["Ready", "Turn interrupted."]));
     }
 }
 
