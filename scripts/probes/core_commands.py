@@ -73,8 +73,8 @@ def worlds():
     yield world(State.WORKING, "Overloaded.", reason=Reason.PERMISSION)
     yield world(State.NEEDS_YOU, "Overloaded.", reason=Reason.PERMISSION)
     yield world(State.READY, "Turn interrupted.")
-    yield world(State.READY, "Turn interrupted.", manager_settings=[["claude_interrupted:" + KEY, "p1"]])
-    yield world(manager_settings=[["claude_interrupted:" + KEY, "p1"]])
+    yield world(State.READY, "Turn interrupted.", manager_settings=[["claude_interrupted:" + KEY, "9e9 p1"]])  # Later than any.
+    yield world(manager_settings=[["claude_interrupted:" + KEY, "9e9 p1"]])
     yield world(State.READY, None, session=None)
     yield world(session="old")
     yield world(manager_settings=[["claude_queued:" + KEY, "1"]])
@@ -174,6 +174,7 @@ def claude_calls():
         for one in (tool, dict(tool, agent_id="a1")):
             yield "claude_tool", (KEY, SESSION, one, "Reading notes.md")
         yield "claude_state", (KEY, SESSION, tool, State.NEEDS_YOU, "Overloaded.", False)
+        yield "claude_tool", (KEY, SESSION, esc, None)
         yield "claude_state", (KEY, SESSION, esc, State.READY, "Turn interrupted.", False)
     yield "claude_state", (KEY, SESSION, dict(hook_event_name="Interrupt", reason="permission_denied"), State.READY, "Turn interrupted.", False)
     start = dict(hook_event_name="SessionStart", source="compact")

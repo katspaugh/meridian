@@ -476,10 +476,11 @@ def _compacted(db, key, event):
 
 def _of_interrupted(db, key, event):
     """Whether a tool begins for the prompt whose turn an Interrupt has ended, as the terminal still shows. Claude starts its
-    hook first, but that can look at the clock after the Interrupt's."""
+    hook first, but that can look at the clock after the Interrupt's. The note has the time and the prompt of the newest
+    Interrupt, and whoever owned the tables then has written it."""
     return event.get("hook_event_name") == "PreToolUse" and not event.get("agent_id") and db.execute(
         f"""SELECT 1 FROM activity a JOIN manager_settings s ON s.key='claude_interrupted:'||a.id
-            WHERE a.id=? AND a.state='{State.READY}' AND a.detail=? AND s.value=?""",
+            WHERE a.id=? AND a.state='{State.READY}' AND a.detail=? AND substr(s.value,instr(s.value,' ')+1)=?""",
         (key, INTERRUPTED, str(event.get("prompt_id") or ""))).fetchone() is not None
 
 
@@ -526,6 +527,10 @@ def claude_tool(db, key, session, event, phrase):
                 db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
                 if name == "UserPromptSubmit" or interrupted(event):
                     _began(db, key, log_start(key)[1])
+                if interrupted(event):  # The hook of an older one can end last.
+                    db.execute("""INSERT INTO manager_settings VALUES (?,?) ON CONFLICT (key) DO UPDATE SET value=excluded.value
+                                  WHERE CAST(excluded.value AS REAL)>=CAST(value AS REAL)""",
+                               ("claude_interrupted:" + key, f"{log_start(key)[1]!r} {event.get('prompt_id') or ''}"))
     return True
 
 
@@ -554,10 +559,6 @@ def claude_state(db, key, session, event, state, detail, decided):
         remember_reason(db, key, written, why)
         if name == "StopFailure":
             record_error(db, key, written)
-        if interrupted(event) and written == INTERRUPTED and not event.get("agent_id"):
-            # Whoever owns the tables when the next tool begins finds it here (`_of_interrupted`).
-            db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)",
-                       ("claude_interrupted:" + key, str(event.get("prompt_id") or "")))
 
 
 @command

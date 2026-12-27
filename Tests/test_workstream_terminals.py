@@ -1265,6 +1265,10 @@ class WorkstreamTerminalsTests(unittest.TestCase):
                   (15, "PreToolUse"), (16, "PermissionRequest"), (17, "Interrupt"))
         self.assertEqual(self.refusals(*events), ("Working", "Claude is working on your request.", 0))
         self.assertEqual(self.refusals(*events, (14, "Interrupt")), ("Ready", "Turn interrupted.", 0))
+        # The next tool of the turn that the second one ended still says nothing.
+        with patch.object(self, "run_hook", lambda key, sid, hook=self.run_hook, **event: hook(key, sid, prompt_id="p2" if int(
+                os.environ["MERIDIAN_HOOK"].split(".")[0].split("-")[0]) > 14 else "p1", **event)):
+            self.assertEqual(self.refusals(*events, (14, "Interrupt"), (17.1, "PreToolUse")), ("Ready", "Turn interrupted.", 0))
 
     def queue_lines(self, *operations):
         """A made-up transcript with these lines about the queue: (operation, second), or a text as it is."""
@@ -1358,6 +1362,17 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.run_hook(key, "sid", hook_event_name="Interrupt", reason="stop", transcript_path=path)
         read.assert_not_called()
         self.assertEqual(self.activity(key)[0], "Working")
+
+    def test_an_interrupt_whose_hook_ends_after_the_next_ones_does_not_take_its_place(self):
+        """The first Esc let the prompt p2 go, and the second ended that one."""
+        key = self.register(provider="claude", state="Ready", sid="sid")
+        esc = dict(hook_event_name="Interrupt", reason="stop")
+        for began, event in ((10, dict(hook_event_name="UserPromptSubmit", prompt="Go", prompt_id="p1")), (15, dict(esc, prompt_id="p2")),
+                             (13, dict(esc, prompt_id="p1")),
+                             (15.004, dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "ls"}, prompt_id="p2"))):
+            with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                self.run_hook(key, "sid", **event)
+        self.assertEqual(self.activity(key), ("Ready", "Turn interrupted."))
 
     def test_only_an_interrupt_with_a_prompt_noted_reads_the_transcript(self):
         key = self.register(provider="claude", state="Ready", sid="sid")

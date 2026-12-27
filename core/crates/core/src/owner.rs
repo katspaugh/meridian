@@ -909,17 +909,20 @@ impl Turns<'_> {
         if word("hook_event_name") != "PreToolUse" || !word("agent_id").is_empty() {
             return Ok(false);
         }
-        let sql = "SELECT 1 FROM manager_settings WHERE key='claude_interrupted:'||?1 AND value=?2";
+        let sql = "SELECT 1 FROM manager_settings WHERE key='claude_interrupted:'||?1
+                   AND substr(value,instr(value,' ')+1)=?2";
         let mut noted = self.0.change.prepare_cached(sql)?;
         Ok(noted.exists([key, word("prompt_id")])? && ended(&rows(self.0.change, key, None)?))
     }
 
-    /// Keep whose turn the Interrupt has ended, for whoever owns the tables when the next tool begins.
-    pub fn interrupted(&self, key: &str, event: &Value) -> Result<()> {
+    /// Keep when the newest Interrupt came and for which prompt, for whoever owns the tables when the next tool begins.
+    pub fn interrupted(&self, key: &str, event: &Value, time: f64) -> Result<()> {
         let prompt = event.get("prompt_id").and_then(Value::as_str);
         self.0.run(
-            "INSERT OR REPLACE INTO manager_settings VALUES ('claude_interrupted:'||?1,?2)",
-            [key, prompt.unwrap_or_default()],
+            "INSERT INTO manager_settings VALUES ('claude_interrupted:'||?1,?2)
+             ON CONFLICT (key) DO UPDATE SET value=excluded.value
+             WHERE CAST(excluded.value AS REAL)>=CAST(value AS REAL)",
+            [key, &format!("{time:?} {}", prompt.unwrap_or_default())],
         )?;
         Ok(())
     }
@@ -1030,8 +1033,8 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
         // What began before an Interrupt is late too, such as the notification of a prompt that was refused.
         if starts || interrupted(&line.event) {
             turns.began(key, line.time)?;
-            if interrupted(&line.event) && ended(&after) {
-                turns.interrupted(key, &line.event)?;
+            if interrupted(&line.event) {
+                turns.interrupted(key, &line.event, line.time)?;
             }
         } else if compacted(&before, &line.event) {
             // Nothing was written.
