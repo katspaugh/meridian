@@ -9,7 +9,7 @@ use meridian_core::owner::Owner;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Output, Stdio};
@@ -613,6 +613,109 @@ fn it_ends_with_the_app() {
     let home = home();
     let mut core = serve(&home, Stdio::piped());
     std::thread::sleep(Duration::from_millis(300));
+    assert!(core.0.try_wait().unwrap().is_none());
+    drop(core.0.stdin.take());
+    let end = Instant::now() + Duration::from_secs(5);
+    while core.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "it still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Longer than the core waits for a lock at once.
+const LOCKED: Duration = Duration::from_secs(12);
+
+/// Start a core that says on stderr why it ends.
+fn begin(home: &Home) -> Core {
+    let mut serve = command(home, "serve");
+    let serve = serve.stdin(Stdio::piped()).stderr(Stdio::piped());
+    Core(serve.spawn().unwrap())
+}
+
+/// The database stays locked, and the core may not end meanwhile.
+fn runs_on(core: &mut Core) {
+    let end = Instant::now() + LOCKED;
+    while Instant::now() < end {
+        if let Some(status) = core.0.try_wait().unwrap() {
+            let mut said = String::new();
+            let mut stderr = core.0.stderr.take().unwrap();
+            stderr.read_to_string(&mut said).unwrap();
+            let left = end - Instant::now();
+            panic!("the core ended {left:?} before the lock did, with {status}: {said}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The bridge's database with a terminal, once a core has owned it.
+fn owned(home: &Home) -> rusqlite::Connection {
+    let db = home.bridge();
+    let row = "INSERT INTO activity VALUES ('t-1','s','Ready','Ready.',NULL)";
+    db.execute(row, []).unwrap();
+    drop(Owner::open(&home.0, START).unwrap());
+    db
+}
+
+fn notice(id: &str) -> String {
+    let mut line = prompt(0.0);
+    line["time"] = json!(START * 2.0);
+    line["event"] = json!({"hook_event_name": "Notification", "message": id, "notification_type": "permission_prompt"});
+    json!({"id": id, "hook": line}).to_string()
+}
+
+#[test]
+fn a_core_that_starts_while_the_database_is_locked_goes_on_once_it_is_free() {
+    let home = Home::new();
+    let db = owned(&home);
+    leave(&home, "1", &notice("1"));
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut core = begin(&home);
+    runs_on(&mut core);
+    db.execute_batch("COMMIT").unwrap();
+    wait(|| line(&home) == "Running\n");
+    let state = all(&db, "SELECT state,detail FROM activity");
+    assert_eq!(state, [json!(["Needs you", "1"])]);
+    assert!(core.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn a_core_that_gives_the_tables_back_waits_for_a_locked_database() {
+    let home = Home::new();
+    let db = owned(&home);
+    leave(&home, "1", &notice("1"));
+    home.ask("python");
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut core = begin(&home);
+    runs_on(&mut core);
+    db.execute_batch("COMMIT").unwrap();
+    assert_eq!(core.0.wait().unwrap().code(), Some(1));
+    let state = all(
+        &db,
+        "SELECT owner,state,detail FROM activity_owner,activity",
+    );
+    assert_eq!(state, [json!(["python", "Needs you", "1"])]);
+}
+
+#[test]
+fn a_running_core_outlives_a_locked_database() {
+    let home = Home::new();
+    let db = owned(&home);
+    let mut core = begin(&home);
+    wait(|| line(&home) == "Running\n");
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    leave(&home, "1", &notice("1"));
+    runs_on(&mut core);
+    db.execute_batch("COMMIT").unwrap();
+    wait(|| all(&db, "SELECT detail FROM activity") == [json!(["1"])]);
+}
+
+#[test]
+fn a_core_that_waits_for_a_locked_database_ends_with_the_app() {
+    let home = Home::new();
+    let db = owned(&home);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut core = begin(&home);
+    std::thread::sleep(Duration::from_millis(500));
     assert!(core.0.try_wait().unwrap().is_none());
     drop(core.0.stdin.take());
     let end = Instant::now() + Duration::from_secs(5);
