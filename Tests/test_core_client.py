@@ -279,9 +279,8 @@ class CommandTests(unittest.TestCase):
                     found = self.db.execute("SELECT value FROM manager_settings WHERE key=?", (name,)).fetchone()
                     self.assertEqual(found and found[0].split()[:2], note and [repr(since), str(note)])
 
-    def test_a_refusal_that_waited_drops_the_note_of_a_later_turn(self):
-        """Known to be wrong: a prompt waits in the turn after the refusal, so Esc must leave the terminal Working. The core looks for
-        that turn in `core_turns.began`, which Python does not write (`Turns::took_queued`); Python itself has `claude_prompted:`."""
+    def test_a_refusal_that_waited_leaves_the_note_of_a_later_turn(self):
+        """A prompt waits in the turn after the refusal, which Python has seen, so Esc must leave the terminal Working."""
         for owner in ("python", "core"):
             with self.subTest(owner=owner):
                 self.left_by_a_killed_core(event=dict(hook_event_name="Interrupt", session_id="s", reason="permission_denied"))
@@ -292,7 +291,21 @@ class CommandTests(unittest.TestCase):
                 self.shown_after(owner)
                 self.start("python")
                 self.hook("Interrupt", reason="stop")
-                self.assertEqual(self.db.execute("SELECT state FROM activity WHERE id='t'").fetchone(), ("Ready",))
+                self.assertEqual(self.state(), "Working")
+
+    def test_the_end_of_a_turn_does_not_end_the_one_that_began_in_pythons_time(self):
+        """The hook of the Stop began before the core gave the tables back, and it writes when the next core has them."""
+        for after in (dict(name="UserPromptSubmit", prompt="Next."), dict(name="Interrupt", reason="stop")):
+            with self.subTest(after=after):
+                began = time.time()
+                self.stop()
+                self.start("python")
+                self.hook(**after)
+                shown = self.db.execute("SELECT state,detail FROM activity WHERE id='t'").fetchone()
+                self.start("core")
+                with patch.dict(os.environ, MERIDIAN_HOOK=f"{began:.6f}-1 {began:.6f} 5"), activity_writes.handling("t"):
+                    activity_writes.claude_state(self.db, "t", "s", dict(hook_event_name="Stop"), "Review", "Done.", False)
+                self.assertEqual(self.db.execute("SELECT state,detail FROM activity WHERE id='t'").fetchone(), shown)
 
     def test_python_notes_the_time_of_a_state_it_writes_as_the_core_does(self):
         self.stop()
@@ -314,7 +327,15 @@ class CommandTests(unittest.TestCase):
         def agy(name, **fields):
             event = dict(conversationId="s", hookEventName=name, **fields)
             return lambda: writes.agy_event(db, "a", "launch", 1, event, "a tool", None, True)
+
+        def tool(name, **fields):
+            return lambda: writes.claude_tool(db, "t", "s", dict(hook_event_name=name, **fields), None)
+        turn = "turn"  # It began, or the owner ended it.
         for noted, key, what in (
+                (turn, "t", tool("UserPromptSubmit")),
+                (turn, "t", tool("Interrupt", reason="permission_denied")),
+                (False, "t", tool("Interrupt", reason="stop", agent_id="a")),
+                (False, "t", tool("Stop")),
                 (True, "t", claude("PostToolUse")),  # The same words as before.
                 (False, "t", claude("PostToolUse", session="another")),
                 (False, "t", claude("SessionStart", source="compact", state="Ready")),
@@ -326,8 +347,10 @@ class CommandTests(unittest.TestCase):
                 (True, "o", lambda: writes.opencode_state(db, "o", "s", "launch", "Working", "Busy.", False)),
                 (True, "a", agy("PostToolUse")),
                 (False, "a", agy("PreInvocation", invocationNum=1)),
-                (True, "a", agy("PreInvocation", invocationNum=0)),
-                (True, "o", lambda: writes.open_terminal(db, "o", "Ready.", "s", bridge=streams)),
+                (turn, "a", agy("PreInvocation", invocationNum=0)),
+                (turn, "o", lambda: writes.open_terminal(db, "o", "Ready.", "s", bridge=streams)),
+                (turn, "o", lambda: writes.open_terminal(db, "o", "Ready.", "s", keep=True, bridge=streams)),
+                (turn, "c", lambda: writes.to_shell(db, "c", bridge=streams)),
                 # The core notes none for these. What Python wrote is newer than what waited all the same.
                 (True, "gone", lambda: writes.vanished(db, [("gone", "s", None)], contextlib.nullcontext, bridge=streams)),
                 (True, "r", lambda: writes.open_reviewer(db, "r", "t", "codex", "Codex", bridge=streams)),
@@ -337,8 +360,9 @@ class CommandTests(unittest.TestCase):
                 before = time.time()
                 what()
                 rows = db.execute("SELECT * FROM core_turns").fetchall()
-                self.assertEqual([row[:2] for row in rows], [(key, 0)] if noted else [])
-                for _, _, shown in rows:
+                self.assertEqual([row[0] for row in rows], [key] if noted else [])
+                for _, began, shown in rows:
+                    self.assertAlmostEqual(began, before if noted == turn else 0, delta=5)
                     self.assertAlmostEqual(shown, before, delta=5)
                     self.assertGreaterEqual(shown, before - 0.001)  # SQLite's clock has milliseconds.
                 with db:
