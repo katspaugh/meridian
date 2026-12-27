@@ -1249,6 +1249,17 @@ class WorkstreamTerminalsTests(unittest.TestCase):
             self.run_hook(key, "sid", hook_event_name=name, **event)
         self.assertEqual(self.activity(key), ("Working", "Claude is working on your request."))
 
+    def test_a_permission_prompt_that_opens_just_before_a_prompt_is_queued_stays_shown(self):
+        """The owner sent it before they could see Claude's. Until that is answered, no other prompt can be sent."""
+        first = (10, "UserPromptSubmit"), (11, "PreToolUse"), (12, "PermissionRequest")
+        asks = "Needs you", "Permission requested for Bash.", 1
+        self.assertEqual(self.refusals(*first, (12.07, "UserPromptSubmit")), asks)
+        self.assertEqual(self.refusals(*first[:2], (12.07, "UserPromptSubmit"), (12, "PermissionRequest"))[:2], asks[:2])
+        # It waits all the same, so Claude goes on with it after a No.
+        self.assertEqual(self.refusals(*first, (12.07, "UserPromptSubmit"), (15, "Interrupt")), ("Working", "Claude is working on your request.", 0))
+        # One that comes later shows that the owner has answered.
+        self.assertEqual(self.refusals(*first, (14, "UserPromptSubmit")), ("Working", "Claude is working on your request.", 0))
+
     def test_a_refusal_that_comes_after_the_queued_prompts_answer_leaves_it(self):
         """Claude does not wait for the hook of the Interrupt."""
         key = self.register(provider="claude", state="Ready", sid="sid")

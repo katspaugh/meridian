@@ -317,6 +317,24 @@ class CommandTests(unittest.TestCase):
     def shown(self):
         return self.db.execute("SELECT state,detail FROM activity WHERE id='t'").fetchone()
 
+    def test_a_permission_prompt_stays_shown_when_a_prompt_is_queued_just_after_it(self):
+        """The hook of the permission prompt began first and writes last: by the core's own command, and after a switch to it."""
+        for switch in (False, True):
+            with self.subTest(switch=switch):
+                if switch:
+                    self.stop()
+                    self.start("python")
+                with self.db:
+                    self.db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t'")
+                self.hook("UserPromptSubmit", prompt="Go.")
+                began = time.time()
+                self.hook("UserPromptSubmit", prompt="And this.")
+                if switch:
+                    self.start("core")
+                with patch.dict(os.environ, MERIDIAN_HOOK=f"{began:.6f}-1 {began:.6f} 5"):
+                    self.hook("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
+                self.assertEqual(self.state(), "Needs you")
+
     def test_the_end_of_a_turn_does_not_end_the_one_that_began_in_pythons_time(self):
         """The hook of the Stop began before the core gave the tables back, and it writes when the next core has them."""
         for after in (dict(name="UserPromptSubmit", prompt="Next."), dict(name="Interrupt", reason="stop")):
