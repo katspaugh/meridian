@@ -279,9 +279,8 @@ class CommandTests(unittest.TestCase):
                     found = self.db.execute("SELECT value FROM manager_settings WHERE key=?", (name,)).fetchone()
                     self.assertEqual(found and found[0].split()[:2], note and [repr(since), str(note)])
 
-    def test_a_refusal_that_waited_drops_the_note_of_a_later_turn(self):
-        """Known to be wrong: a prompt waits in the turn after the refusal, so Esc must leave the terminal Working. The core looks for
-        that turn in `core_turns.began`, which Python does not write (`Turns::took_queued`); Python itself has `claude_prompted:`."""
+    def test_a_refusal_that_waited_leaves_the_note_of_a_later_turn(self):
+        """A prompt waits in the turn after the refusal, which Python has seen, so Esc must leave the terminal Working."""
         for owner in ("python", "core"):
             with self.subTest(owner=owner):
                 self.left_by_a_killed_core(event=dict(hook_event_name="Interrupt", session_id="s", reason="permission_denied"))
@@ -292,7 +291,21 @@ class CommandTests(unittest.TestCase):
                 self.shown_after(owner)
                 self.start("python")
                 self.hook("Interrupt", reason="stop")
-                self.assertEqual(self.db.execute("SELECT state FROM activity WHERE id='t'").fetchone(), ("Ready",))
+                self.assertEqual(self.state(), "Working")
+
+    def test_the_end_of_a_turn_does_not_end_the_one_that_began_in_pythons_time(self):
+        """The hook of the Stop began before the core gave the tables back, and it writes when the next core has them."""
+        for after in (dict(name="UserPromptSubmit", prompt="Next."), dict(name="Interrupt", reason="stop")):
+            with self.subTest(after=after):
+                began = time.time()
+                self.stop()
+                self.start("python")
+                self.hook(**after)
+                shown = self.db.execute("SELECT state,detail FROM activity WHERE id='t'").fetchone()
+                self.start("core")
+                with patch.dict(os.environ, MERIDIAN_HOOK=f"{began:.6f}-1 {began:.6f} 5"), activity_writes.handling("t"):
+                    activity_writes.claude_state(self.db, "t", "s", dict(hook_event_name="Stop"), "Review", "Done.", False)
+                self.assertEqual(self.db.execute("SELECT state,detail FROM activity WHERE id='t'").fetchone(), shown)
 
     def test_python_notes_the_time_of_a_state_it_writes_as_the_core_does(self):
         self.stop()
