@@ -28,6 +28,7 @@ import workstream_log as trace
 import activity_schema
 import activity_writes
 import beads
+import claude_queue
 import effects
 import event_log
 import workstream_links as links
@@ -1082,8 +1083,27 @@ def hook(key, sid, mode=""):
         print('{"judged":true}', flush=True)
 
 
+def about_queue(key, sid, event):
+    """Put on the event what decides whether a queued prompt still waits. Claude itself has no such fields."""
+    try:
+        event.pop("queue", None)
+        event.pop("notice", None)
+        name = event.get("hook_event_name")
+        if name == "UserPromptSubmit" and claude_queue.notice(event.get("prompt")):
+            event["notice"] = True
+        elif name == "Interrupt" and not event.get("agent_id") and event.get("session_id") == sid:
+            with database() as db:
+                note = claude_queue.note(manager_store.setting(db, "claude_queued:" + key))
+            queue = claude_queue.read(event.get("transcript_path"), note[0], activity_writes.log_start(key)[1]) if note else None
+            if queue:
+                event["queue"] = queue
+    except Exception as error:  # The gates judge the event all the same.
+        trace.record(f"queue not read type={type(error).__name__}")
+
+
 def _judged(key, sid, mode):
     event = json.load(sys.stdin)
+    about_queue(key, sid, event)
     # The read-only and Linear key gates hold in every session this process starts, including one after /clear.
     try:
         held = question_gate(key, event, mode == "question")
@@ -1110,19 +1130,33 @@ def _judged(key, sid, mode):
             linear.answered_meanwhile(sys.modules[__name__], db, key, sid)
 
 
+WORKING = "Claude is working on your request."
+
+
 def _hook(key, sid, event, held):
     # A hook killed mid-review must still replace the "manager is reviewing" line; unwinding
     # through subprocess.run also kills the consult.
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, interrupted)
     with database() as db:
-        ends = activity_writes.interrupted(event) and not activity_writes.queued(db, key, event)
+        if activity_writes.interrupted(event) and not event.get("agent_id"):
+            manager_store.forget_taken(db, key, event.get("queue"), activity_writes.log_start(key)[1])
+        goes_on = activity_writes.queued(db, key, event)
+        if goes_on and not activity_writes.stopped(event) and not event.get("agent_id"):
+            manager_store.took_queued(db, key, activity_writes.log_start(key)[1])
+            if activity_writes.answered(db, key):
+                event_log.decided(None, None)
+                event_log.noted(skipped="turn")
+                return
+        ends = activity_writes.interrupted(event) and not (goes_on and activity_writes.stopped(event))
         if (ends or event.get("hook_event_name") == "UserPromptSubmit") and not event.get("agent_id") \
                 and db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, sid)).fetchone():
             # Before the state, so that whatever finds that finds this too (`activity_writes._late`).
             manager_store.set_later(db, ("claude_refused:" if ends else "claude_prompted:") + key, activity_writes.log_start(key)[1])
         valid = activity_writes.claude_tool(db, key, sid, event, manager_store.tool_phrase(event)
                                             if event.get("hook_event_name") == "PreToolUse" else None)
+    if goes_on and ends and not event.get("agent_id"):
+        held = manager.Outcome(None, State.WORKING, WORKING)
     # First, with no connection open here: a review may consult the manager for minutes.
     try:
         outcome = held if held is not None else valid and scoped_rules.claude_stop(sys.modules[__name__], key, sid, event) or None
@@ -1152,7 +1186,7 @@ def _hook(key, sid, event, held):
     elif outcome.state or waits:
         state, detail = (outcome.state, outcome.detail or "") if outcome.state else {
             "SessionStart": (State.READY, "Claude is ready for a prompt."),
-            "UserPromptSubmit": (State.WORKING, "Claude is working on your request."),
+            "UserPromptSubmit": (State.WORKING, WORKING),
             "PermissionRequest": (State.NEEDS_YOU, f"Permission requested for {tool}."),
             "PermissionDenied": (State.WORKING, manager.CONTINUING),
             "PreToolUse": (State.NEEDS_YOU, f"Claude is waiting for {tool}."),

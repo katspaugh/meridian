@@ -17,6 +17,8 @@ mod text;
 mod tracker;
 mod view;
 
+pub use text::timestamp;
+
 pub fn call(home: &Path, command: &str, input: Value) -> Option<Result<Value>> {
     let with = |run: &dyn Fn(&Connection) -> Result<Value>| database(home).and_then(|db| run(&db));
     let input = &input;

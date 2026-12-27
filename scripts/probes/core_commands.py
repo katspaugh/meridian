@@ -169,11 +169,15 @@ def claude_calls():
     start = dict(hook_event_name="SessionStart", source="compact")
     yield "claude_tool", (KEY, SESSION, start, None)
     yield "claude_state", (KEY, SESSION, start, State.READY, "Claude is ready for a prompt.", False)
+    yield "claude_tool", (KEY, SESSION, dict(hook_event_name="UserPromptSubmit", notice=True), None)
+    yield "claude_tool", (KEY, SESSION, dict(hook_event_name="UserPromptSubmit", notice=False), None)
     for reason in ("permission_denied", "stop"):
         event = dict(hook_event_name="Interrupt", reason=reason)
         for one in (event, dict(event, agent_id="a1")):
             yield "claude_tool", (KEY, SESSION, one, None)
         yield "claude_state", (KEY, SESSION, event, State.READY, "Turn interrupted.", False)
+    refusal = dict(hook_event_name="Interrupt", reason="permission_denied")
+    yield "claude_state", (KEY, SESSION, refusal, State.WORKING, "Claude is working on your request.", True)
     for kind in ("permission_prompt", "elicitation_dialog", "other"):
         event = dict(hook_event_name="Notification", notification_type=kind)
         yield "claude_state", (KEY, SESSION, event, State.NEEDS_YOU, "Claude needs you.", False)

@@ -16,8 +16,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use meridian_proto::{Activity, Agent, Line, Provider, Reason, Rows, Skipped, State};
-use meridian_state::{compacted, compare, in_turn, interrupted, reduce, stopped};
+use meridian_proto::{Activity, Agent, Decision, Line, Provider, Reason, Rows, Skipped, State};
+use meridian_state::{
+    WORKING, answered, compacted, compare, in_turn, interrupted, reduce, stopped,
+};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -49,6 +51,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 const KEEP: f64 = 24.0 * 3600.0;
 /// How long a hook waits for the core, in seconds. What is older when it is read may come after what followed it.
 const PROMPT: f64 = 1.0;
+/// Longer than it takes to commit a switch, in seconds. Until then a client still sees the core own the tables.
+const COMMIT: f64 = 0.1;
 /// The end of a file's name in the spool that only the core may remove any more.
 const TAKEN: &str = ".taken.json";
 
@@ -174,10 +178,12 @@ fn owner(db: &Connection) -> Result<Who> {
 /// Make `who` the owner, in one transaction. The core's tables are added when it takes over for the first time.
 pub fn switch(home: &Path, who: Who, now: f64) -> Result<()> {
     let mut db = connect(home)?;
-    switch_in(&mut db, who, now, || ())
+    switch_in(&mut db, who, now, Instant::now(), || ())
 }
 
-fn switch_in(db: &mut Connection, who: Who, now: f64, step: fn()) -> Result<()> {
+/// `now` was the time at `started`. With the tables, Python gets a note of when the core owned them, in
+/// `manager_settings`: the core may be killed before it has applied what came until then (`Turns::late`).
+fn switch_in(db: &mut Connection, who: Who, now: f64, started: Instant, step: fn()) -> Result<()> {
     let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match version(&change)? {
         PYTHON_SCHEMA if who == Who::Python => return Ok(()),
@@ -194,6 +200,22 @@ fn switch_in(db: &mut Connection, who: Who, now: f64, step: fn()) -> Result<()> 
             let why = format!("activity.sqlite has version {other}, not {PYTHON_SCHEMA}.");
             return Err(why.into());
         }
+    }
+    if who == Who::Python {
+        let until = now + started.elapsed().as_secs_f64() + COMMIT;
+        let noted = change.execute(
+            "INSERT OR REPLACE INTO manager_settings
+             SELECT 'core_owned:'||printf('%.6f',since),?1 FROM activity_owner WHERE owner='core'",
+            [format!("{until:.6}")],
+        )?;
+        if noted > 0 {
+            // The spool was empty since.
+            change.execute(
+                "DELETE FROM manager_settings WHERE key GLOB 'core_owned:*' AND CAST(value AS REAL)<?1",
+                [now - KEEP],
+            )?;
+        }
+        step();
     }
     change.execute(
         "UPDATE activity_owner SET owner=?1, since=?2 WHERE owner!=?1",
@@ -212,14 +234,15 @@ impl Owner {
     }
 
     pub fn open_with(home: &Path, now: f64, step: fn()) -> Result<Owner> {
+        let started = Instant::now();
         let mut db = connect(home)?;
         let asked = asked(home)?;
         if asked == Who::Core {
-            switch_in(&mut db, Who::Core, now, step)?;
+            switch_in(&mut db, Who::Core, now, started, step)?;
         }
         let mut core = Owner::of(home, db, step)?;
         if asked == Who::Python {
-            core.give_back(now)?;
+            core.give_back(now, started)?;
             // Python takes the events that it still handles out of there itself. No core runs from now on, but the app
             // tries to start one again and again: that writes the lines of those that were killed.
             if version(&core.db)? == SCHEMA_VERSION {
@@ -401,10 +424,10 @@ impl Owner {
                 log: logged,
                 hidden: Cell::default(),
             };
-            let (before, over) = follow(&write, line)?;
+            let mut shown = line.clone();
+            let (before, over) = follow(&write, &mut shown)?;
             let told = !spooled && !settles(line);
             let by = if told { By::Python } else { By::Core };
-            let mut shown = line.clone();
             if over
                 && !told
                 && line.provider == Provider::Claude
@@ -421,7 +444,7 @@ impl Owner {
     }
 
     /// Give the tables to Python once the spool is empty.
-    fn give_back(&mut self, now: f64) -> Result<()> {
+    fn give_back(&mut self, now: f64, started: Instant) -> Result<()> {
         if version(&self.db)? < SCHEMA_VERSION {
             return Ok(());
         }
@@ -431,14 +454,14 @@ impl Owner {
             since =
                 (self.db).query_row("SELECT since FROM activity_owner", [], |row| row.get(0))?;
             self.empty(now, true)?;
-            switch_in(&mut self.db, Who::Python, now, self.step)?;
+            switch_in(&mut self.db, Who::Python, now, started, self.step)?;
         }
         while self.claim()? {
             self.db
                 .execute("UPDATE activity_owner SET owner='core', since=?1", [since])?;
             (self.step)();
             self.empty(now, true)?;
-            switch_in(&mut self.db, Who::Python, now, self.step)?;
+            switch_in(&mut self.db, Who::Python, now, started, self.step)?;
         }
         Ok(())
     }
@@ -448,6 +471,7 @@ impl Owner {
         let mut any = false;
         for path in self.files()? {
             any |= claimed(&path)?.is_some();
+            (self.step)();
         }
         Ok(any)
     }
@@ -588,6 +612,15 @@ fn of_sqlite(error: &(dyn std::error::Error + 'static)) -> bool {
         .is_some_and(|code| !matches!(code, ConstraintViolation | TooBig | TypeMismatch))
 }
 
+/// Whether another process kept the database locked for longer than `LOCK_WAIT`.
+pub fn locked(error: &(dyn std::error::Error + 'static)) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let error = error.downcast_ref::<rusqlite::Error>();
+    error
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| matches!(code, DatabaseBusy | DatabaseLocked))
+}
+
 /// Whether the database itself still works, so that others can be written.
 fn works(error: &(dyn std::error::Error + 'static)) -> bool {
     use rusqlite::ErrorCode::*;
@@ -708,6 +741,51 @@ fn remember(write: &Write, id: &str, whole: i64, result: Option<&Value>) -> Resu
     Ok(())
 }
 
+/// The time of the first prompt that is noted as queued, how many are, and the time of the newest: `claude_queue.note`.
+/// None for an older version's note.
+pub fn note(value: &str) -> Option<(f64, i64, f64)> {
+    let (since, more) = value.split_once(' ')?;
+    let (count, newest) = more.split_once(' ')?;
+    let (since, newest) = (since.parse::<f64>().ok()?, newest.parse::<f64>().ok()?);
+    let count = count.parse().ok()?;
+    ((since + newest).is_finite() && count > 0).then_some((since, count, newest))
+}
+
+/// The note with a prompt more: `claude_queue.noted`.
+fn noted(value: Option<String>, at: f64) -> String {
+    let Some(value) = value else {
+        return format!("{at:?} 1 {at:?}");
+    };
+    match note(&value) {
+        Some((since, count, newest)) => {
+            format!("{:?} {} {:?}", since.min(at), count + 1, newest.max(at))
+        }
+        None => value,
+    }
+}
+
+/// Whether nothing waits after the Interrupt at `at`: `claude_queue.taken`, whose text says what each part is.
+fn taken(value: &str, queue: &Value, tool: Option<f64>, at: f64) -> bool {
+    let number = |name: &str| queue.get(name).and_then(Value::as_i64);
+    let time = |name: &str| queue.get(name).and_then(Value::as_f64);
+    note(value).is_some_and(|(since, count, newest)| {
+        // serde_json may read the last digit of a time as another one.
+        let same = |of: f64| (of - since).abs() < 1e-6;
+        time("since").is_some_and(same)
+            && number("entered").is_some_and(|entered| entered >= count)
+            && time("last").is_some_and(|last| last >= newest)
+            && number("waiting") == Some(0)
+            && match queue.get("left") {
+                Some(Value::Null) => true,
+                Some(Value::Number(left)) => left
+                    .as_f64()
+                    .zip(tool)
+                    .is_some_and(|(left, tool)| left < tool && tool <= at),
+                _ => false,
+            }
+    })
+}
+
 /// When the terminal's turn began, or was ended by the owner, and its state was last written.
 pub(crate) struct Turns<'a>(pub &'a Write<'a>);
 
@@ -730,14 +808,18 @@ impl Turns<'_> {
     }
 
     /// Whether a newer turn has begun since the event did. For one that waited, also whether a newer state was written
-    /// since it was made, or the tables were Python's then, whose turns are not known here.
+    /// since it was made, or the tables were Python's then, whose turns are not known here. What was made while an earlier
+    /// core owned them is not late because that one was killed before it had applied it (`switch_in`). Python has
+    /// noted here when it wrote a newer state since (`activity_writes._note_states`).
     pub fn late(&self, key: &str) -> Result<bool> {
         let Write { event, made, .. } = *self.0;
         let Some(began) = event.or(made) else {
             return Ok(false);
         };
         let sql = "SELECT 1 FROM core_turns WHERE terminal=?1 AND (began>?2 OR shown>?3)
-                   UNION ALL SELECT 1 FROM activity_owner WHERE since>?3";
+                   UNION ALL SELECT 1 FROM activity_owner WHERE since>?3 AND NOT EXISTS (
+                       SELECT 1 FROM manager_settings WHERE key GLOB 'core_owned:*'
+                       AND ?3 BETWEEN CAST(substr(key,12) AS REAL) AND CAST(value AS REAL))";
         Ok(self
             .0
             .change
@@ -745,12 +827,17 @@ impl Turns<'_> {
             .exists(params![key, began, made])?)
     }
 
-    /// Note whether the newest prompt came while a turn ran. Python has the same note. When a late one comes in a turn,
-    /// it or the newer one was queued.
-    pub fn prompted(&self, key: &str, before: &Rows, late: bool) -> Result<()> {
+    /// Note the prompts that came while a turn ran: since when and how many. Python has the same note. When a late one
+    /// comes in a turn, it or the newer one was queued. Claude's own message about a background task never is: its event
+    /// comes when Claude takes it.
+    pub fn prompted(&self, key: &str, event: &Value, before: &Rows, late: bool) -> Result<()> {
         if in_turn(before) {
-            let sql = "INSERT OR REPLACE INTO manager_settings VALUES ('claude_queued:'||?1,'1')";
-            self.0.run(sql, [key])?;
+            if event.get("notice") != Some(&Value::Bool(true)) {
+                let value = noted(self.note(key)?, self.0.event.unwrap_or(self.0.now));
+                let sql =
+                    "INSERT OR REPLACE INTO manager_settings VALUES ('claude_queued:'||?1,?2)";
+                self.0.run(sql, [key, &value])?;
+            }
         } else if !late {
             let sql = "DELETE FROM manager_settings WHERE key='claude_queued:'||?1";
             self.0.run(sql, [key])?;
@@ -758,25 +845,91 @@ impl Turns<'_> {
         Ok(())
     }
 
-    /// Whether the event is not of the turn that the terminal shows: it is late, or an Interrupt after which Claude may
-    /// go on with a prompt that came while the turn ran (`activity_writes.queued`).
-    pub fn over(&self, key: &str, event: &Value) -> Result<bool> {
+    fn note(&self, key: &str) -> Result<Option<String>> {
+        let sql = "SELECT value FROM manager_settings WHERE key='claude_queued:'||?1";
+        let mut found = self.0.change.prepare_cached(sql)?;
+        Ok(found.query_row([key], |row| row.get(0)).optional()?)
+    }
+
+    /// Drop the note when the Interrupt says that Claude had taken the queued prompts: `manager_store.forget_taken`.
+    fn forget_taken(&self, key: &str, line: &Line) -> Result<()> {
+        let Some(queue) = line.event.get("queue") else {
+            return Ok(());
+        };
+        let sql =
+            "SELECT started FROM manager_tools WHERE terminal=?1 AND phrase NOT LIKE 'subagent: %'";
+        let mut tool = self.0.change.prepare_cached(sql)?;
+        let tool = tool.query_row([key], |row| row.get(0)).optional()?;
+        if self
+            .note(key)?
+            .is_some_and(|note| taken(&note, queue, tool, line.time))
+        {
+            let sql = "DELETE FROM manager_settings WHERE key='claude_queued:'||?1";
+            self.0.run(sql, [key])?;
+        }
+        Ok(())
+    }
+
+    /// Whether Claude may go on after this Interrupt, with a prompt that came while the turn ran:
+    /// `activity_writes.queued`.
+    fn queued(&self, key: &str, event: &Value) -> Result<bool> {
         let sql = "SELECT 1 FROM manager_settings WHERE key='claude_queued:'||?1";
-        Ok(
-            self.late(key)?
-                || stopped(event) && self.0.change.prepare_cached(sql)?.exists([key])?,
-        )
+        Ok(interrupted(event) && self.0.change.prepare_cached(sql)?.exists([key])?)
+    }
+
+    /// The refusal has let Claude take all the prompts that were queued: `manager_store.took_queued`.
+    fn took_queued(&self, key: &str, time: f64) -> Result<()> {
+        let sql = "DELETE FROM manager_settings WHERE key='claude_queued:'||?1
+                   AND NOT EXISTS (SELECT 1 FROM core_turns WHERE terminal=?1 AND began>?2)";
+        self.0.run(sql, params![key, time])?;
+        Ok(())
+    }
+
+    /// Whether a tool has begun since the refusal, so that the rows are of the turn of the queued prompt.
+    fn went_on(&self, key: &str, time: f64) -> Result<bool> {
+        let sql = "SELECT 1 FROM manager_tools WHERE terminal=?1 AND started>?2";
+        Ok(self
+            .0
+            .change
+            .prepare_cached(sql)?
+            .exists(params![key, time])?)
+    }
+
+    /// Whether the event is not of the turn that the terminal shows: it is late, or an Esc or Ctrl+C after which Claude
+    /// may go on.
+    pub fn over(&self, key: &str, event: &Value) -> Result<bool> {
+        Ok(self.late(key)? || stopped(event) && self.queued(key, event)?)
     }
 }
 
 /// Write what the reducer makes of the event. Returns the rows it found, and whether its turn was over (`Turns::over`).
-fn follow(write: &Write, line: &Line) -> Result<(Rows, bool)> {
-    let key = line.terminal.as_str();
-    let about = compare::subagent(line);
-    let before = rows(write.change, key, about.as_ref())?;
-    let mut after = reduce(&before, line);
+/// After a refusal Claude may go on with a queued prompt. The line then gets the decision that it is at work, as
+/// `streams._hook` takes it.
+fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
     let turns = Turns(write);
-    let late = line.provider != Provider::Meridian && turns.over(key, &line.event)?;
+    let about = compare::subagent(line);
+    let before = rows(write.change, &line.terminal, about.as_ref())?;
+    if about.is_none() && line.provider == Provider::Claude && interrupted(&line.event) {
+        turns.forget_taken(&line.terminal, line)?;
+    }
+    let goes_on = about.is_none()
+        && line.provider == Provider::Claude
+        && !stopped(&line.event)
+        && turns.queued(&line.terminal, &line.event)?;
+    if goes_on {
+        turns.took_queued(&line.terminal, line.time)?;
+    }
+    let answered = goes_on && (answered(&before) || turns.went_on(&line.terminal, line.time)?);
+    if goes_on && !answered {
+        line.decision = Some(Decision {
+            state: Some(State::Working),
+            detail: Some(WORKING.to_owned()),
+            output: None,
+        });
+    }
+    let key = line.terminal.as_str();
+    let mut after = reduce(&before, line);
+    let late = answered || line.provider != Provider::Meridian && turns.over(key, &line.event)?;
     if late {
         // A subagent has its own row, which no turn of the terminal replaces.
         after = Rows {
@@ -822,7 +975,7 @@ fn follow(write: &Write, line: &Line) -> Result<(Rows, bool)> {
         {
             write.run(
                 "INSERT OR REPLACE INTO manager_tools VALUES (?1,?2,?3,?4)",
-                params![key, session, phrase, write.now],
+                params![key, session, phrase, line.time],
             )?;
         }
         _ => {}
@@ -846,7 +999,7 @@ fn follow(write: &Write, line: &Line) -> Result<(Rows, bool)> {
     let current = (after.activity.as_ref()).is_some_and(|row| row.session == line.session);
     if name == "UserPromptSubmit" && current && about.is_none() && line.provider == Provider::Claude
     {
-        turns.prompted(key, &before, late)?;
+        turns.prompted(key, &line.event, &before, late)?;
     }
     if !late && current && about.is_none() && line.provider != Provider::Meridian {
         let starts = name == "UserPromptSubmit"

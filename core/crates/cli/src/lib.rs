@@ -5,4 +5,5 @@ pub mod feed;
 pub mod gates;
 pub mod home;
 pub mod hook;
+pub mod queue;
 pub mod spool;

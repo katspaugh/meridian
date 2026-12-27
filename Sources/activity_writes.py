@@ -10,8 +10,9 @@ taken them over. `writing` reads it in the transaction of each write. While the 
 and is sent to the core, which has the same commands (core/crates/core/src/command.rs) and gives the same answer.
 
 A command is a transaction of its own, because another process cannot share the caller's: what the caller has written on
-the connection is committed first, and a command never writes another table. Where a step also writes other tables, its
-caller says which of the two goes first, and why that is right when the process is killed in between.
+the connection is committed first, and a command never writes another table, but for the times of a terminal's state and
+turn, which it notes for the core (`_note_states`, `_began`). Where a step also writes other tables, its caller says which
+of the two goes first, and why that is right when the process is killed in between.
 
 When the core does not answer, nothing is written past it:
 - An agent's hook waits for one second in all, whatever number of commands it has (`handling`), and any other caller ten
@@ -35,6 +36,7 @@ import sqlite3
 import time
 
 import activity_schema
+import claude_queue
 import core_client
 import event_log
 from generated_states import Reason, State
@@ -69,9 +71,37 @@ def writing(db):
         db.execute("BEGIN IMMEDIATE")
         if core_owns(db):
             raise CoreOwns
+        _note_states(db)
         yield
         if _repeats(db):
             db.rollback()  # The caller needs only the command's answer.
+
+
+def _core_was_here(db):
+    """Whether a core has owned the tables, and so added its own."""
+    return db.execute("SELECT 1 FROM main.sqlite_master WHERE name='core_turns'").fetchone() is not None
+
+
+def _note_states(db):
+    """From now on each write of a terminal's state on this connection notes its time for the core, as `Turns::shown` does
+    there, also when the words stay the same. An event that a killed core has left in the spool then replaces no newer
+    state (`Turns::late`). When the turn began is noted by `_began`. A trigger, because a command with a `bridge` has
+    committed before `writing` goes on; only this connection has it, so the database's schema stays as it is."""
+    if not _core_was_here(db):
+        return
+    for name, write in (("core_shown", "UPDATE OF state,detail"), ("core_opened", "INSERT")):
+        # No ON CONFLICT: that of the statement around it would hold here, too.
+        db.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {write} ON main.activity BEGIN
+            INSERT INTO core_turns SELECT NEW.id,0,0 WHERE NOT EXISTS (SELECT 1 FROM core_turns WHERE terminal=NEW.id);
+            UPDATE core_turns SET shown=max(shown,(julianday('now')-2440587.5)*86400) WHERE terminal=NEW.id; END""")
+
+
+def _began(db, key, at):
+    """Note for the core when a turn began, or the owner ended it: `Turns::began`, with the same commands. The next core then
+    knows that what began before is late, also a hook of its own time that writes only now."""
+    if _core_was_here(db):
+        db.execute("""INSERT INTO core_turns VALUES (?,?,?) ON CONFLICT (terminal)
+                      DO UPDATE SET began=max(began,excluded.began), shown=max(shown,excluded.shown)""", (key, at, at))
 
 
 def _repeats(db):
@@ -316,6 +346,7 @@ def open_terminal(db, key, detail, session=None, transcript=None, *, keep=False,
             db.execute("INSERT OR IGNORE INTO activity VALUES (?,?,?,?,?)", row)
         else:
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,?)", row)
+        _began(db, key, time.time())
 
 
 @command
@@ -340,6 +371,7 @@ def to_shell(db, key, *, bridge):
         db.execute("UPDATE workstream_terminals SET provider='shell',title='Terminal' WHERE id=?", (key,))
         # Invalidates late agent hooks without deleting saved transcripts or links.
         db.execute(f"UPDATE activity SET session=NULL,state='{State.READY}',detail='Shell is ready.' WHERE id=?", (key,))
+        _began(db, key, time.time())
     return True
 
 
@@ -400,14 +432,22 @@ NOTIFICATION_REASONS = {"permission_prompt": Reason.PERMISSION, "elicitation_dia
 
 def interrupted(event):
     """Whether the owner ended Claude's turn: with a No, or Esc, in its permission prompt, or with Esc or Ctrl+C while it
-    ran. After the latter Claude may go on all the same (`queued`)."""
+    ran. Claude may go on all the same (`queued`)."""
     return event.get("hook_event_name") == "Interrupt" and event.get("reason") in ("permission_denied", "stop")
 
 
+def stopped(event):
+    """Whether it was with Esc or Ctrl+C while the turn ran, and not in a permission prompt."""
+    return interrupted(event) and event["reason"] == "stop"
+
+
 def queued(db, key, event):
-    """Whether Claude may go on after this Esc or Ctrl+C, with a prompt that came while the turn ran. The event of such a
-    prompt comes when it is queued, and none comes when Claude takes it: into the running turn, or after the Interrupt."""
-    return event.get("hook_event_name") == "Interrupt" and event.get("reason") == "stop" and db.execute(
+    """Whether Claude may go on after this Interrupt, with a prompt that came while the turn ran. The event of such a
+    prompt comes when it is queued, and none comes when Claude takes it: into the running turn, or after the Interrupt.
+    When the transcript shows the first, `manager_store.forget_taken` has dropped the note.
+    After Esc or Ctrl+C the rows then stay as they are. A refusal has ended the permission prompt that they show, so
+    `streams._hook` says that Claude is at work."""
+    return interrupted(event) and db.execute(
         "SELECT 1 FROM manager_settings WHERE key=?", ("claude_queued:" + key,)).fetchone() is not None
 
 
@@ -415,6 +455,17 @@ def in_turn(db, key):
     """Whether Claude's turn goes on, by the terminal's rows. The end of a turn takes the running tool away."""
     return db.execute(f"""SELECT 1 FROM activity a WHERE id=? AND (state='{State.WORKING}' OR state='{State.NEEDS_YOU}'
                           AND EXISTS (SELECT 1 FROM manager_tools WHERE terminal=a.id))""", (key,)).fetchone() is not None
+
+
+def answered(db, key):
+    """Whether the rows show what came after the refusal: Claude does not wait for its hook. The turn has ended, or a tool
+    has begun since. A prompt that was queued after the call has taken its tool away, but not the reason that the
+    permission prompt has."""
+    if db.execute("SELECT 1 FROM manager_tools WHERE terminal=? AND started>?", (key, log_start(key)[1])).fetchone():
+        return True
+    state, detail = db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone() or (None, None)
+    asks = state == State.NEEDS_YOU and activity_schema.reason(db, key, detail or "") == Reason.PERMISSION
+    return not asks and not in_turn(db, key)
 
 
 def _compacted(db, key, event):
@@ -425,11 +476,11 @@ def _compacted(db, key, event):
 def _late(db, key, event):
     """Whether the turn that the event is of was over before it could write: an Interrupt has ended it, or the next prompt
     came before the Interrupt's own hook got here. `streams._hook` notes both times. The core has its own (`Turns::late`),
-    and neither knows the other's from before a change of the owner. Or whether Claude may go on after the Interrupt."""
+    and neither knows the other's from before a change of the owner. Or whether Claude may go on after Esc or Ctrl+C."""
     prompt = event.get("hook_event_name") == "UserPromptSubmit"  # One can come after the next one, too.
     rows = db.execute("SELECT value FROM manager_settings WHERE key IN (?,?)", (
         ("claude_prompted:" if prompt or interrupted(event) else "claude_refused:") + key, "claude_refused:" + key if prompt else None)).fetchall()
-    late = _hook is not None and _hook.key == key and any(_hook.began < float(value) for value, in rows) or queued(db, key, event)
+    late = _hook is not None and _hook.key == key and any(_hook.began < float(value) for value, in rows) or stopped(event) and queued(db, key, event)
     if late:
         event_log.noted(skipped="turn")
     return late
@@ -444,16 +495,21 @@ def claude_tool(db, key, session, event, phrase):
     if name == "PreToolUse":
         with writing(db):
             if not _late(db, key, event):
-                db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, time.time()))
+                db.execute("INSERT OR REPLACE INTO manager_tools VALUES (?,?,?,?)", (key, session, phrase, log_start(key)[1]))
     elif (name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") or interrupted(event)) and not event.get("agent_id"):
         with writing(db):
             late = _late(db, key, event)
             if name == "UserPromptSubmit" and in_turn(db, key):  # A late one too: it or the newer one was queued.
-                db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,'1')", ("claude_queued:" + key,))
+                if not event.get("notice"):
+                    value, = db.execute("SELECT value FROM manager_settings WHERE key=?", ("claude_queued:" + key,)).fetchone() or (None,)
+                    db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)",
+                               ("claude_queued:" + key, claude_queue.noted(value, log_start(key)[1])))
             elif name == "UserPromptSubmit" and not late:
                 db.execute("DELETE FROM manager_settings WHERE key=?", ("claude_queued:" + key,))
             if not late and not _compacted(db, key, event):
                 db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
+                if name == "UserPromptSubmit" or interrupted(event):
+                    _began(db, key, log_start(key)[1])
     return True
 
 
@@ -672,6 +728,7 @@ def agy_event(db, key, launch, pid, event, tool, held, trusted):
             db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
             _agy_show(db, key, State.WORKING, "Antigravity is working on your request.", trusted)
             db.execute("UPDATE agy_terminals SET turns=turns+1,started=? WHERE id=?", (time.time(), key))
+            _began(db, key, log_start(key)[1])
     return turns
 
 
