@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use meridian_proto::{Activity, Agent, Decision, Line, Provider, Reason, Rows, Skipped, State};
 use meridian_state::{
-    WORKING, answered, compacted, compare, ended, in_turn, interrupted, reduce, stopped,
+    WORKING, answered, asks, compacted, compare, ended, in_turn, interrupted, reduce, stopped,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -49,6 +49,9 @@ CREATE TABLE core_turns (terminal TEXT PRIMARY KEY, began REAL NOT NULL, shown R
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// How long an id is kept once no event waits in the spool. A hook is over long before.
 const KEEP: f64 = 24.0 * 3600.0;
+/// Nobody answers what Claude asks and sends a prompt within this, in seconds. It rests on a single case seen in use,
+/// 70 ms apart, and is the same as `activity_writes.JUST`, which says more.
+const JUST: f64 = 1.0;
 /// How long a hook waits for the core, in seconds. What is older when it is read may come after what followed it.
 const PROMPT: f64 = 1.0;
 /// Longer than it takes to commit a switch, in seconds. Until then a client still sees the core own the tables.
@@ -799,6 +802,43 @@ impl Turns<'_> {
         Ok(())
     }
 
+    /// Before `began`: a prompt that is queued while a turn runs leaves the permission prompts and questions of that turn
+    /// in time, so keep when the turn began: `activity_writes._turn`.
+    pub fn turn(&self, key: &str, queued: bool) -> Result<()> {
+        let sql = if queued {
+            "INSERT OR IGNORE INTO manager_settings
+             SELECT 'claude_turn:'||terminal,began FROM core_turns WHERE terminal=?1"
+        } else {
+            "DELETE FROM manager_settings WHERE key='claude_turn:'||?1"
+        };
+        self.0.run(sql, [key])?;
+        Ok(())
+    }
+
+    /// Note when Claude has asked the owner, for `just_asked`.
+    pub fn asked(&self, key: &str, time: f64) -> Result<()> {
+        self.0.run(
+            "INSERT OR REPLACE INTO manager_settings VALUES ('claude_asked:'||?1,?2)",
+            [key, &format!("{time:?}")],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the prompt was sent just before the owner could see what Claude asks: `activity_writes._just_asked`.
+    fn just_asked(&self, key: &str, event: &Value) -> Result<bool> {
+        if event.get("hook_event_name") != Some(&"UserPromptSubmit".into()) {
+            return Ok(false);
+        }
+        let sql = "SELECT CAST(value AS REAL) FROM manager_settings WHERE key='claude_asked:'||?1";
+        let mut noted = self.0.change.prepare_cached(sql)?;
+        let asked: Option<f64> = noted.query_row([key], |row| row.get(0)).optional()?;
+        let time = self.0.event.unwrap_or(self.0.now);
+        Ok(
+            asked.is_some_and(|asked| (0.0..JUST).contains(&(time - asked)))
+                && asks(&rows(self.0.change, key, None)?),
+        )
+    }
+
     pub fn shown(&self, key: &str, time: f64) -> Result<()> {
         self.0.run(
             "INSERT INTO core_turns VALUES (?1,0,?2) ON CONFLICT (terminal) DO UPDATE SET shown=max(shown,?2)",
@@ -812,11 +852,17 @@ impl Turns<'_> {
     /// core owned them is not late because that one was killed before it had applied it (`switch_in`). Python has
     /// noted here when it wrote a newer state since (`activity_writes._note_states`).
     pub fn late(&self, key: &str) -> Result<bool> {
+        self.is_late(key, false)
+    }
+
+    /// `in_turn`: whether a prompt that was queued in the turn makes no difference.
+    fn is_late(&self, key: &str, in_turn: bool) -> Result<bool> {
         let Write { event, made, .. } = *self.0;
         let Some(began) = event.or(made) else {
             return Ok(false);
         };
-        let sql = "SELECT 1 FROM core_turns WHERE terminal=?1 AND (began>?2 OR shown>?3)
+        let sql = "SELECT 1 FROM core_turns WHERE terminal=?1 AND (shown>?3 OR ?2<coalesce(
+                       (SELECT CAST(value AS REAL) FROM manager_settings WHERE ?4 AND key='claude_turn:'||?1),began))
                    UNION ALL SELECT 1 FROM activity_owner WHERE since>?3 AND NOT EXISTS (
                        SELECT 1 FROM manager_settings WHERE key GLOB 'core_owned:*'
                        AND ?3 BETWEEN CAST(substr(key,12) AS REAL) AND CAST(value AS REAL))";
@@ -824,7 +870,7 @@ impl Turns<'_> {
             .0
             .change
             .prepare_cached(sql)?
-            .exists(params![key, began, made])?)
+            .exists(params![key, began, made, in_turn])?)
     }
 
     /// Note the prompts that came while a turn ran: since when and how many. Python has the same note. When a late one
@@ -898,9 +944,16 @@ impl Turns<'_> {
     /// Whether the event is not of the turn that the terminal shows: it is late, or an Esc or Ctrl+C after which Claude
     /// may go on, or a tool of the prompt whose turn an Interrupt has ended.
     pub fn over(&self, key: &str, event: &Value) -> Result<bool> {
-        Ok(self.late(key)?
+        let name = event.get("hook_event_name").and_then(Value::as_str);
+        // Claude asks in the turn that runs, however many prompts were queued since.
+        let waits = matches!(
+            name,
+            Some("PermissionRequest" | "Notification" | "PreToolUse")
+        );
+        Ok(self.is_late(key, waits)?
             || stopped(event) && self.queued(key, event)?
-            || self.of_interrupted(key, event)?)
+            || self.of_interrupted(key, event)?
+            || self.just_asked(key, event)?)
     }
 
     /// `activity_writes._of_interrupted`.
@@ -1031,7 +1084,19 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
         let starts = name == "UserPromptSubmit"
             || name == "PreInvocation" && line.event.get("invocationNum") == Some(&0.into());
         // What began before an Interrupt is late too, such as the notification of a prompt that was refused.
+        let asked = match name {
+            "PermissionRequest" => true,
+            "PreToolUse" => (line.event.get("tool_name").and_then(Value::as_str))
+                .is_some_and(|tool| matches!(tool, "AskUserQuestion" | "ExitPlanMode")),
+            _ => false,
+        };
+        if asked && asks(&after) {
+            turns.asked(key, line.time)?;
+        }
         if starts || interrupted(&line.event) {
+            if line.provider == Provider::Claude {
+                turns.turn(key, starts && in_turn(&before))?;
+            }
             turns.began(key, line.time)?;
             if interrupted(&line.event) {
                 turns.interrupted(key, &line.event, line.time)?;

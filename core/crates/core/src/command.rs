@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use meridian_proto::{Line, Reason, State};
-use meridian_state::{WORKING, compacted, ended, goes_on, interrupted};
+use meridian_state::{WORKING, compacted, ended, goes_on, in_turn, interrupted};
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -781,11 +781,13 @@ fn claude_tool(
             {
                 w.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
                 if name == "UserPromptSubmit" {
+                    w.turns().turn(key, in_turn(&before))?;
                     w.turns().began(key, w.event.unwrap_or(w.now))?;
                 }
             }
             _ if interrupted(event) && subagent(event).is_none() => {
                 w.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
+                w.turns().turn(key, false)?;
                 w.turns().began(key, w.event.unwrap_or(w.now))?;
                 (w.turns()).interrupted(key, event, w.event.unwrap_or(w.now))?;
             }
@@ -860,6 +862,9 @@ fn claude_state(
     // Another hook may have run since `claude_tool`, for which this one was late.
     if interrupted(event) && subagent(event).is_none() && ended(&rows(w.change, key, None)?) {
         (w.turns()).interrupted(key, event, w.event.unwrap_or(w.now))?;
+    }
+    if why.is_some() && matches!(name, "PermissionRequest" | "PreToolUse") {
+        w.turns().asked(key, w.event.unwrap_or(w.now))?;
     }
     if name == "UserPromptSubmit" || interrupted(event) {
         w.turns().began(key, w.event.unwrap_or(w.now))?;

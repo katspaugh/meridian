@@ -1095,7 +1095,9 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         self.assertEqual(reason(), "permission")
         self.run_hook(key, "sid", hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input={})
         self.assertEqual(reason(), "question")
-        self.run_hook(key, "sid", hook_event_name="UserPromptSubmit", prompt="Go on")
+        later = time.time() + 5  # Within a second the question would still be open.
+        with patch.dict(os.environ, MERIDIAN_HOOK=f"{later}-1 {later} 1"):
+            self.run_hook(key, "sid", hook_event_name="UserPromptSubmit", prompt="Go on")
         self.assertIsNone(reason())
         with streams.database() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM activity_reasons WHERE id=?", (key,)).fetchone()[0], 0)

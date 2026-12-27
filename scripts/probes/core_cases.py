@@ -242,6 +242,9 @@ def turns():
         yield (10, prompt), (11, calls), (12, ask), (12.07, prompt), (15, no), (16, named("Stop"))
         yield (10, prompt), (11, calls), (12.07, prompt), (12, ask), (12.2, prompt), (14, prompt), (15, done)
         yield (10, prompt), (11, calls), (12, ask), (12.07, prompt), (18, notice), (18.5, prompt)
+        # Both owners have the same limit, `JUST`.
+        for limit in (12.99, 13):
+            yield (10, prompt), (11, calls), (12, ask), (limit, prompt), (15, no)
     # What was asked before an Interrupt, or before a turn that began since, stays late also when a prompt is queued after that.
     yield (10, prompt), (11, calls), (13, esc), (14, prompt), (15, calls), (16, prompt), (12, asks)
     # A prompt that was sent while the hook of the turn's Stop ran is no reason to end the turn that it began.

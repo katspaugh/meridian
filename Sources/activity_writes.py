@@ -104,6 +104,17 @@ def _began(db, key, at):
                       DO UPDATE SET began=max(began,excluded.began), shown=max(shown,excluded.shown)""", (key, at, at))
 
 
+def _turn(db, key, queued):
+    """Before `_began`: a prompt that is queued while a turn runs leaves the permission prompts and questions of that turn in
+    time, so keep when the turn began. The core has the same note (`Turns::turn`)."""
+    if not _core_was_here(db):
+        return
+    if queued:
+        db.execute("INSERT OR IGNORE INTO manager_settings SELECT 'claude_turn:'||terminal,began FROM core_turns WHERE terminal=?", (key,))
+    else:
+        db.execute("DELETE FROM manager_settings WHERE key=?", ("claude_turn:" + key,))
+
+
 def _repeats(db):
     """Whether the command writes again what the core has written with the hook's event, before it gave the tables back:
     that could replace what another event has shown since. As the core judges it (`Owner::command`). None of these
@@ -431,6 +442,12 @@ HOOK_REASONS = {"PermissionRequest": Reason.PERMISSION, "PreToolUse": Reason.QUE
 NOTIFICATION_REASONS = {"permission_prompt": Reason.PERMISSION, "elicitation_dialog": Reason.QUESTION}
 
 
+# Seconds, for `_just_asked`: the most between Claude's permission prompt or question and a prompt that was sent before the owner
+# could see it. It rests on a single case seen in use, 70 ms apart; `refused_live.py BUILD_APP asked` makes such cases, 19 to 115 ms
+# apart (Claude Code 2.1.358). The core has the same (`JUST` in owner.rs).
+JUST = 1.0
+
+
 def interrupted(event):
     """Whether the owner ended Claude's turn: with a No, or Esc, in its permission prompt, or with Esc or Ctrl+C while it
     ran. Claude may go on all the same (`queued`)."""
@@ -491,15 +508,27 @@ def _note_interrupted(db, key, event):
                ("claude_interrupted:" + key, f"{log_start(key)[1]!r} {event.get('prompt_id') or ''}"))
 
 
+def _just_asked(db, key, event):
+    """Whether this prompt was sent just before the owner could see the permission prompt or question that the terminal shows.
+    None can be sent until that is answered, and nobody has answered it and sent a prompt within JUST."""
+    if event.get("hook_event_name") != "UserPromptSubmit":
+        return False
+    state, detail = db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone() or (None, None)
+    asked, = db.execute("SELECT CAST(value AS REAL) FROM manager_settings WHERE key=?", ("claude_asked:" + key,)).fetchone() or (None,)
+    return (asked is not None and 0 <= log_start(key)[1] - asked < JUST and state == State.NEEDS_YOU
+            and activity_schema.reason(db, key, detail or "") in (Reason.PERMISSION, Reason.QUESTION))
+
+
 def _late(db, key, event):
     """Whether the turn that the event is of was over before it could write: an Interrupt has ended it, or the next prompt
     came before the Interrupt's own hook got here. `streams._hook` notes both times. The core has its own (`Turns::late`),
-    and neither knows the other's from before a change of the owner. Or whether Claude may go on after Esc or Ctrl+C."""
+    and neither knows the other's from before a change of the owner. Or whether Claude may go on after Esc or Ctrl+C, or the
+    prompt waits behind Claude's own (`_just_asked`)."""
     prompt = event.get("hook_event_name") == "UserPromptSubmit"  # One can come after the next one, too.
     rows = db.execute("SELECT value FROM manager_settings WHERE key IN (?,?)", (
         ("claude_prompted:" if prompt or interrupted(event) else "claude_refused:") + key, "claude_refused:" + key if prompt else None)).fetchall()
     late = (_hook is not None and _hook.key == key and any(_hook.began < float(value) for value, in rows)
-            or stopped(event) and queued(db, key, event) or _of_interrupted(db, key, event))
+            or stopped(event) and queued(db, key, event) or _of_interrupted(db, key, event) or _just_asked(db, key, event))
     if late:
         event_log.noted(skipped="turn")
     return late
@@ -522,8 +551,8 @@ def claude_tool(db, key, session, event, phrase):
                                (WORKING, key, INTERRUPTED))
     elif (name in ("Stop", "StopFailure", "SessionStart", "UserPromptSubmit") or interrupted(event)) and not event.get("agent_id"):
         with writing(db):
-            late = _late(db, key, event)
-            if name == "UserPromptSubmit" and in_turn(db, key):  # A late one too: it or the newer one was queued.
+            late, running = _late(db, key, event), in_turn(db, key)
+            if name == "UserPromptSubmit" and running:  # A late one too: it or the newer one was queued.
                 if not event.get("notice"):
                     value, = db.execute("SELECT value FROM manager_settings WHERE key=?", ("claude_queued:" + key,)).fetchone() or (None,)
                     db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)",
@@ -533,6 +562,7 @@ def claude_tool(db, key, session, event, phrase):
             if not late and not _compacted(db, key, event):
                 db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
                 if name == "UserPromptSubmit" or interrupted(event):
+                    _turn(db, key, running and name == "UserPromptSubmit")
                     _began(db, key, log_start(key)[1])
                 if interrupted(event):
                     _note_interrupted(db, key, event)
@@ -566,6 +596,8 @@ def claude_state(db, key, session, event, state, detail, decided):
             record_error(db, key, written)
         if interrupted(event) and written == INTERRUPTED and not event.get("agent_id"):
             _note_interrupted(db, key, event)  # Another hook may have run since `claude_tool`, for which this one was late.
+        if why and name in ("PermissionRequest", "PreToolUse"):  # A notification comes seconds later.
+            db.execute("INSERT OR REPLACE INTO manager_settings VALUES (?,?)", ("claude_asked:" + key, repr(log_start(key)[1])))
 
 
 @command
