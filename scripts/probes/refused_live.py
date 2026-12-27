@@ -223,8 +223,8 @@ def main(build, owner, command, cases):
                     wait(lambda: answered(began, "Quick"), 30)
                 wait(lambda: rows.now[1] in ("Review", "Ready"), 30)
                 time.sleep(1)
-                if hit:
-                    states = since(pressed)
+                if hit:  # The core may say Working sooner than `since` looks. Nothing else changes the row at that time.
+                    states = list(itertools.dropwhile(lambda state: state == "Needs you", (found[1] for at, found in rows.all if at > pressed)))
                     said(answered(pressed, "Quick") and set(states[:-1]) == {"Working"} and states[-1] == "Review", f"after the No Working until the answer to the queued prompt, then Review: {states}")
                     print("PASS" if good else "FAIL")
                     return 0 if good else 1
