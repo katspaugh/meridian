@@ -247,6 +247,13 @@ def turns():
             yield (10, prompt), (11, calls), (12, ask), (limit, prompt), (15, no)
     # What was asked before an Interrupt, or before a turn that began since, stays late also when a prompt is queued after that.
     yield (10, prompt), (11, calls), (13, esc), (14, prompt), (15, calls), (16, prompt), (12, asks)
+    # Nor does it matter that the Interrupt's own hook was slower than that of the next prompt, which so looked queued.
+    yield (10, prompt), (11, calls), (14, prompt), (13, no), (12, asks), (15, calls)
+    # The owner has allowed the call, and then Esc ends the turn while the command runs. Claude goes on with the queued prompt.
+    yield (10, prompt), (11, calls), (12, asks), (12.07, prompt), (20, esc), (21, calls), (22, asks), (19, esc), (23, no)
+    yield (10, prompt), (11, calls), (11.5, prompt), (12, asks), (20, esc), (21, calls), (25, named("Stop"))
+    # The queued prompt's hook began before that of the permission prompt, and ends last.
+    yield (10, prompt), (11, calls), (12, asks), (11.95, prompt), (15, no), (16, named("Stop"))
     # A prompt that was sent while the hook of the turn's Stop ran is no reason to end the turn that it began.
     yield (10, prompt), (11, calls), (12, done), (14, prompt), (15, calls)
     # A prompt that came while the turn ran may go on after Esc, so nothing changes, until a turn that began with none.

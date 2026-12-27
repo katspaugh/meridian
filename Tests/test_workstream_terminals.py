@@ -1262,6 +1262,44 @@ class WorkstreamTerminalsTests(unittest.TestCase):
         # One that comes later shows that the owner has answered.
         self.assertEqual(self.refusals(*first, (14, "UserPromptSubmit")), ("Working", "Claude is working on your request.", 0))
 
+    def test_esc_in_the_allowed_command_leaves_no_permission_prompt_shown(self):
+        """Allowing sends no event. Claude goes on with the queued prompt, whether that came just before the permission prompt or after."""
+        for queued in (11.5, 12.07):
+            for esc, shown in ((20, ("Working", "Claude is working on your request.")), (11.9, ("Needs you", "Permission requested for Bash."))):
+                with self.subTest(queued=queued, esc=esc):
+                    key, ask = self.register(f"term-{next(self.numbers)}", provider="claude", state="Ready", sid="sid"), dict(tool_name="Bash", tool_input={"command": "ls"})
+                    events = (10, "UserPromptSubmit", dict(prompt="Go")), (11, "PreToolUse", ask), (12, "PermissionRequest", ask), (queued, "UserPromptSubmit", dict(prompt="Also"))
+                    for began, name, event in (*sorted(events, key=lambda one: one[0]), (esc, "Interrupt", dict(reason="stop"))):
+                        with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                            self.run_hook(key, "sid", hook_event_name=name, **event)
+                    self.assertEqual(self.activity(key), shown)
+
+    def test_a_permission_prompt_stays_shown_when_the_queued_prompts_own_hook_is_slow(self):
+        """The hook writes its state after a checkpoint. Claude's prompt may open meanwhile, or say more about its question."""
+        question = dict(tool_name="AskUserQuestion", tool_input={})
+        bash = dict(tool_name="Bash", tool_input={"command": "ls"})
+        for first, then, shown in ((None, bash, "Permission requested for Bash."), (question, question, "Permission requested for AskUserQuestion.")):
+            with self.subTest(shown):
+                key, real, between = self.register(f"term-{next(self.numbers)}", provider="claude", state="Ready", sid="sid"), streams.checkpoints.boundary, []
+
+                def at(began, name, **event):
+                    with patch.dict(os.environ, MERIDIAN_HOOK=f"{began}-1 {began} 1"):
+                        self.run_hook(key, "sid", hook_event_name=name, **event)
+
+                def boundary(*args):
+                    if between:
+                        between.pop()
+                        at(12.3, "PermissionRequest", **then)
+                    return real(*args)
+                at(10, "UserPromptSubmit", prompt="Go")
+                at(11, "PreToolUse", **bash)
+                if first:
+                    at(12, "PreToolUse", **first)
+                between.append(True)
+                with patch.object(streams.checkpoints, "boundary", boundary):
+                    at(12.07, "UserPromptSubmit", prompt="Also this")
+                self.assertEqual((between, self.activity(key)), ([], ("Needs you", shown)))
+
     def test_a_refusal_that_comes_after_the_queued_prompts_answer_leaves_it(self):
         """Claude does not wait for the hook of the Interrupt."""
         key = self.register(provider="claude", state="Ready", sid="sid")

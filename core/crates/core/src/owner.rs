@@ -815,7 +815,16 @@ impl Turns<'_> {
         Ok(())
     }
 
-    /// Note when Claude has asked the owner, for `just_asked`.
+    /// What was asked before an Interrupt is late, also when that is late itself and the next prompt looks queued.
+    pub fn ended(&self, key: &str, time: f64) -> Result<()> {
+        self.0.run(
+            "UPDATE manager_settings SET value=?2 WHERE key='claude_turn:'||?1 AND CAST(value AS REAL)<?3",
+            params![key, format!("{time:?}"), time],
+        )?;
+        Ok(())
+    }
+
+    /// Note when Claude has asked the owner, for `since_asked`.
     pub fn asked(&self, key: &str, time: f64) -> Result<()> {
         self.0.run(
             "INSERT OR REPLACE INTO manager_settings VALUES ('claude_asked:'||?1,?2)",
@@ -826,17 +835,30 @@ impl Turns<'_> {
 
     /// Whether the prompt was sent just before the owner could see what Claude asks: `activity_writes._just_asked`.
     fn just_asked(&self, key: &str, event: &Value) -> Result<bool> {
-        if event.get("hook_event_name") != Some(&"UserPromptSubmit".into()) {
-            return Ok(false);
-        }
+        Ok(
+            event.get("hook_event_name") == Some(&"UserPromptSubmit".into())
+                && self.since_asked(key)?.is_some_and(|since| since < JUST),
+        )
+    }
+
+    /// Whether Esc or Ctrl+C ends a call that the owner had allowed, while a prompt is queued:
+    /// `activity_writes._stops_allowed`.
+    pub fn stops_allowed(&self, key: &str, event: &Value) -> Result<bool> {
+        Ok(stopped(event)
+            && self.queued(key, event)?
+            && self.since_asked(key)?.is_some_and(|since| since > 0.0))
+    }
+
+    /// `activity_writes._since_asked`.
+    fn since_asked(&self, key: &str) -> Result<Option<f64>> {
         let sql = "SELECT CAST(value AS REAL) FROM manager_settings WHERE key='claude_asked:'||?1";
         let mut noted = self.0.change.prepare_cached(sql)?;
         let asked: Option<f64> = noted.query_row([key], |row| row.get(0)).optional()?;
         let time = self.0.event.unwrap_or(self.0.now);
-        Ok(
-            asked.is_some_and(|asked| (0.0..JUST).contains(&(time - asked)))
-                && asks(&rows(self.0.change, key, None)?),
-        )
+        Ok(match asked {
+            Some(asked) if asks(&rows(self.0.change, key, None)?) => Some(time - asked),
+            _ => None,
+        })
     }
 
     pub fn shown(&self, key: &str, time: f64) -> Result<()> {
@@ -1015,6 +1037,15 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
             agent: after.agent,
             ..before.clone()
         };
+        if about.is_none() && line.provider == Provider::Claude && interrupted(&line.event) {
+            turns.ended(key, line.time)?;
+            if turns.stops_allowed(key, &line.event)?
+                && let Some(row) = &mut after.activity
+            {
+                (row.state, row.detail) = (State::Working, Some(WORKING.to_owned()));
+                (after.reason, after.tool) = (None, None);
+            }
+        }
     }
     let name = ["hook_event_name", "hookEventName"]
         .iter()

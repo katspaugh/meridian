@@ -357,6 +357,7 @@ def open_terminal(db, key, detail, session=None, transcript=None, *, keep=False,
             db.execute("INSERT OR IGNORE INTO activity VALUES (?,?,?,?,?)", row)
         else:
             db.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?,?)", row)
+        _turn(db, key, False)
         _began(db, key, time.time())
 
 
@@ -382,6 +383,7 @@ def to_shell(db, key, *, bridge):
         db.execute("UPDATE workstream_terminals SET provider='shell',title='Terminal' WHERE id=?", (key,))
         # Invalidates late agent hooks without deleting saved transcripts or links.
         db.execute(f"UPDATE activity SET session=NULL,state='{State.READY}',detail='Shell is ready.' WHERE id=?", (key,))
+        _turn(db, key, False)
         _began(db, key, time.time())
     return True
 
@@ -508,15 +510,27 @@ def _note_interrupted(db, key, event):
                ("claude_interrupted:" + key, f"{log_start(key)[1]!r} {event.get('prompt_id') or ''}"))
 
 
-def _just_asked(db, key, event):
-    """Whether this prompt was sent just before the owner could see the permission prompt or question that the terminal shows.
-    None can be sent until that is answered, and nobody has answered it and sent a prompt within JUST."""
-    if event.get("hook_event_name") != "UserPromptSubmit":
-        return False
+def _since_asked(db, key):
+    """The seconds from the hook of the permission prompt or question that the terminal shows to this one. None: it shows none."""
     state, detail = db.execute("SELECT state,detail FROM activity WHERE id=?", (key,)).fetchone() or (None, None)
     asked, = db.execute("SELECT CAST(value AS REAL) FROM manager_settings WHERE key=?", ("claude_asked:" + key,)).fetchone() or (None,)
-    return (asked is not None and 0 <= log_start(key)[1] - asked < JUST and state == State.NEEDS_YOU
-            and activity_schema.reason(db, key, detail or "") in (Reason.PERMISSION, Reason.QUESTION))
+    shown = state == State.NEEDS_YOU and activity_schema.reason(db, key, detail or "") in (Reason.PERMISSION, Reason.QUESTION)
+    return log_start(key)[1] - asked if shown and asked is not None else None
+
+
+def _just_asked(db, key, event):
+    """Whether this prompt was sent just before the owner could see the permission prompt or question that the terminal shows.
+    None can be sent until that is answered, and nobody has answered it and sent a prompt within JUST. One whose hook began
+    before Claude asked, and is slower, answers nothing either."""
+    since = _since_asked(db, key) if event.get("hook_event_name") == "UserPromptSubmit" else None
+    return since is not None and since < JUST
+
+
+def _stops_allowed(db, key, event):
+    """Whether Esc or Ctrl+C ends a call that the owner had allowed, while a prompt is queued. No event tells of the
+    allowing, so the terminal still shows Claude's question, and Claude goes on with that prompt."""
+    since = _since_asked(db, key) if stopped(event) and queued(db, key, event) else None
+    return since is not None and since > 0
 
 
 def _late(db, key, event):
@@ -559,6 +573,12 @@ def claude_tool(db, key, session, event, phrase):
                                ("claude_queued:" + key, claude_queue.noted(value, log_start(key)[1])))
             elif name == "UserPromptSubmit" and not late:
                 db.execute("DELETE FROM manager_settings WHERE key=?", ("claude_queued:" + key,))
+            if late and interrupted(event):  # What was asked before it is late all the same, though a prompt looks queued.
+                db.execute("UPDATE manager_settings SET value=? WHERE key=? AND CAST(value AS REAL)<?",
+                           (repr(log_start(key)[1]), "claude_turn:" + key, log_start(key)[1]))
+                if _stops_allowed(db, key, event):
+                    db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
+                    db.execute(f"UPDATE activity SET state='{State.WORKING}',detail=? WHERE id=?", (WORKING, key))
             if not late and not _compacted(db, key, event):
                 db.execute("DELETE FROM manager_tools WHERE terminal=?", (key,))
                 if name == "UserPromptSubmit" or interrupted(event):

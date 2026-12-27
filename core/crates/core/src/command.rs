@@ -412,6 +412,7 @@ impl Command {
                     "INSERT OR REPLACE INTO activity VALUES (?1,?2,'Ready',?3,?4)"
                 };
                 w.run(sql, params![key, session, detail, transcript])?;
+                w.turns().turn(key, false)?;
                 w.turns().began(key, w.now)?;
             }
             CloseTerminal { key } => {
@@ -433,6 +434,7 @@ impl Command {
                     "UPDATE activity SET session=NULL,state='Ready',detail='Shell is ready.' WHERE id=?1",
                     [key],
                 )?;
+                w.turns().turn(key, false)?;
                 w.turns().began(key, w.now)?;
                 return Ok(json!(true));
             }
@@ -760,6 +762,17 @@ fn claude_tool(
     let over = w.turns().over(key, event)?;
     if text(event, "hook_event_name") == Some("UserPromptSubmit") && subagent(event).is_none() {
         w.turns().prompted(key, event, &before, over)?;
+    }
+    if over && interrupted(event) && subagent(event).is_none() {
+        w.turns().ended(key, w.event.unwrap_or(w.now))?;
+        if w.turns().stops_allowed(key, event)? {
+            w.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
+            w.run(
+                "UPDATE activity SET state=?2,detail=?3 WHERE id=?1",
+                [key, State::Working.word(), WORKING],
+            )?;
+            w.turns().shown(key, w.now)?;
+        }
     }
     if !over && !compacted(&before, event) {
         match text(event, "hook_event_name").unwrap_or_default() {

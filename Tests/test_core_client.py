@@ -335,6 +335,18 @@ class CommandTests(unittest.TestCase):
                     self.hook("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
                 self.assertEqual(self.state(), "Needs you")
 
+    def test_what_was_asked_before_a_restart_stays_late(self):
+        """Also when a prompt was queued in that turn."""
+        with self.db:
+            self.db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t'")
+        self.hook("UserPromptSubmit", prompt="Go.")
+        began = time.time()
+        self.hook("UserPromptSubmit", prompt="And this.")
+        activity_writes.open_terminal(self.db, "t", "Opening Claude Code.", "s", bridge=streams)
+        with patch.dict(os.environ, MERIDIAN_HOOK=f"{began:.6f}-1 {began:.6f} 5"):
+            self.hook("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertEqual(self.shown(), ("Ready", "Opening Claude Code."))
+
     def test_the_end_of_a_turn_does_not_end_the_one_that_began_in_pythons_time(self):
         """The hook of the Stop began before the core gave the tables back, and it writes when the next core has them."""
         for after in (dict(name="UserPromptSubmit", prompt="Next."), dict(name="Interrupt", reason="stop")):
