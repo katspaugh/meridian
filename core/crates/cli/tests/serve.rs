@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 struct Core(Child);
@@ -615,8 +615,16 @@ fn it_ends_with_the_app() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(core.0.try_wait().unwrap().is_none());
     drop(core.0.stdin.take());
+    ended(&mut core);
+}
+
+/// How the core ends, which it does soon.
+fn ended(core: &mut Core) -> ExitStatus {
     let end = Instant::now() + Duration::from_secs(5);
-    while core.0.try_wait().unwrap().is_none() {
+    loop {
+        if let Some(status) = core.0.try_wait().unwrap() {
+            return status;
+        }
         assert!(Instant::now() < end, "it still runs");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -673,8 +681,7 @@ fn a_core_that_starts_while_the_database_is_locked_goes_on_once_it_is_free() {
     runs_on(&mut core);
     db.execute_batch("COMMIT").unwrap();
     wait(|| line(&home) == "Running\n");
-    let state = all(&db, "SELECT state,detail FROM activity");
-    assert_eq!(state, [json!(["Needs you", "1"])]);
+    wait(|| all(&db, "SELECT state,detail FROM activity") == [json!(["Needs you", "1"])]);
     assert!(core.0.try_wait().unwrap().is_none());
 }
 
@@ -688,7 +695,7 @@ fn a_core_that_gives_the_tables_back_waits_for_a_locked_database() {
     let mut core = begin(&home);
     runs_on(&mut core);
     db.execute_batch("COMMIT").unwrap();
-    assert_eq!(core.0.wait().unwrap().code(), Some(1));
+    assert_eq!(ended(&mut core).code(), Some(1));
     let state = all(
         &db,
         "SELECT owner,state,detail FROM activity_owner,activity",
@@ -718,9 +725,5 @@ fn a_core_that_waits_for_a_locked_database_ends_with_the_app() {
     std::thread::sleep(Duration::from_millis(500));
     assert!(core.0.try_wait().unwrap().is_none());
     drop(core.0.stdin.take());
-    let end = Instant::now() + Duration::from_secs(5);
-    while core.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < end, "it still runs");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    ended(&mut core);
 }
