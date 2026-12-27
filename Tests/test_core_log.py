@@ -361,7 +361,9 @@ class LogTests(LogCase):
                 self.run_program(event, key)
             finally:
                 core.send_signal(signal.SIGCONT)
-            self.until(lambda: len(self.lines()) == number)
+            # The line is in the file before the core notes that. Stopped in between, it would keep the database locked, and the
+            # next hook would fail on that (scripts/probes/core_stopped_lock.py).
+            self.until(lambda: len(self.lines()) == number and self.waiting() == 0)
         lines = self.logged(5)
         self.assertEqual([line["event"]["hook_event_name"] for line in lines],
                          ["Notification", "PreToolUse", "PreToolUse", "UserPromptSubmit", "Stop"])
