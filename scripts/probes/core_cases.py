@@ -254,6 +254,8 @@ def turns():
     yield (10, prompt), (11, calls), (11.5, prompt), (12, asks), (20, esc), (21, calls), (25, named("Stop"))
     # The queued prompt's hook began before that of the permission prompt, and ends last.
     yield (10, prompt), (11, calls), (12, asks), (11.95, prompt), (15, no), (16, named("Stop"))
+    # A prompt comes within the limit after the No to it, and its hook overtakes that of the No.
+    yield (10, prompt), (11, calls), (12, asks), (12.95, prompt), (12.6, no), (16, named("Stop"))
     # A prompt that was sent while the hook of the turn's Stop ran is no reason to end the turn that it began.
     yield (10, prompt), (11, calls), (12, done), (14, prompt), (15, calls)
     # A prompt that came while the turn ran may go on after Esc, so nothing changes, until a turn that began with none.

@@ -824,16 +824,16 @@ impl Turns<'_> {
         Ok(())
     }
 
-    /// Note when Claude has asked the owner, for `since_asked`.
-    pub fn asked(&self, key: &str, time: f64) -> Result<()> {
+    /// Note when Claude has asked the owner, and with which words the terminal shows it, for `since_asked`.
+    pub fn asked(&self, key: &str, time: f64, words: &str) -> Result<()> {
         self.0.run(
             "INSERT OR REPLACE INTO manager_settings VALUES ('claude_asked:'||?1,?2)",
-            [key, &format!("{time:?}")],
+            [key, &format!("{time:?} {words}")],
         )?;
         Ok(())
     }
 
-    /// Whether the prompt was sent just before the owner could see what Claude asks: `activity_writes._just_asked`.
+    /// Whether the prompt was sent just before the owner could see what Claude asks: `activity_writes.just_asked`.
     fn just_asked(&self, key: &str, event: &Value) -> Result<bool> {
         Ok(
             event.get("hook_event_name") == Some(&"UserPromptSubmit".into())
@@ -851,14 +851,20 @@ impl Turns<'_> {
 
     /// `activity_writes._since_asked`.
     fn since_asked(&self, key: &str) -> Result<Option<f64>> {
-        let sql = "SELECT CAST(value AS REAL) FROM manager_settings WHERE key='claude_asked:'||?1";
+        let sql =
+            "SELECT CAST(value AS REAL),substr(value,instr(value,' ')+1) FROM manager_settings
+                   WHERE key='claude_asked:'||?1";
         let mut noted = self.0.change.prepare_cached(sql)?;
-        let asked: Option<f64> = noted.query_row([key], |row| row.get(0)).optional()?;
+        let noted = noted.query_row([key], |row| Ok((row.get(0)?, row.get(1)?)));
+        let Some((asked, words)): Option<(f64, String)> = noted.optional()? else {
+            return Ok(None);
+        };
+        let shown = rows(self.0.change, key, None)?;
+        let same = shown.activity.as_ref().is_some_and(|row| {
+            row.state == State::NeedsYou && row.detail.as_deref() == Some(words.as_str())
+        });
         let time = self.0.event.unwrap_or(self.0.now);
-        Ok(match asked {
-            Some(asked) if asks(&rows(self.0.change, key, None)?) => Some(time - asked),
-            _ => None,
-        })
+        Ok((same || asks(&shown)).then_some(time - asked))
     }
 
     pub fn shown(&self, key: &str, time: f64) -> Result<()> {
@@ -900,6 +906,7 @@ impl Turns<'_> {
     /// comes when Claude takes it.
     pub fn prompted(&self, key: &str, event: &Value, before: &Rows, late: bool) -> Result<()> {
         if in_turn(before) {
+            self.turn(key, true)?;
             if event.get("notice") != Some(&Value::Bool(true)) {
                 let value = noted(self.note(key)?, self.0.event.unwrap_or(self.0.now));
                 let sql =
@@ -1031,13 +1038,21 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
     let key = line.terminal.as_str();
     let mut after = reduce(&before, line);
     let late = answered || line.provider != Provider::Meridian && turns.over(key, &line.event)?;
+    let same_session = |rows: &Rows| {
+        let shown = rows.activity.as_ref();
+        shown.is_some_and(|row| row.session == line.session)
+    };
     if late {
         // A subagent has its own row, which no turn of the terminal replaces.
         after = Rows {
             agent: after.agent,
             ..before.clone()
         };
-        if about.is_none() && line.provider == Provider::Claude && interrupted(&line.event) {
+        if about.is_none()
+            && line.provider == Provider::Claude
+            && interrupted(&line.event)
+            && same_session(&before)
+        {
             turns.ended(key, line.time)?;
             if turns.stops_allowed(key, &line.event)?
                 && let Some(row) = &mut after.activity
@@ -1106,7 +1121,7 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
             ],
         )?;
     }
-    let current = (after.activity.as_ref()).is_some_and(|row| row.session == line.session);
+    let current = same_session(&after);
     if name == "UserPromptSubmit" && current && about.is_none() && line.provider == Provider::Claude
     {
         turns.prompted(key, &line.event, &before, late)?;
@@ -1115,14 +1130,21 @@ fn follow(write: &Write, line: &mut Line) -> Result<(Rows, bool)> {
         let starts = name == "UserPromptSubmit"
             || name == "PreInvocation" && line.event.get("invocationNum") == Some(&0.into());
         // What began before an Interrupt is late too, such as the notification of a prompt that was refused.
+        let decided = line.decision.as_ref().and_then(|decision| decision.state);
         let asked = match name {
             "PermissionRequest" => true,
-            "PreToolUse" => (line.event.get("tool_name").and_then(Value::as_str))
-                .is_some_and(|tool| matches!(tool, "AskUserQuestion" | "ExitPlanMode")),
+            "PreToolUse" => {
+                decided.is_some()
+                    || (line.event.get("tool_name").and_then(Value::as_str))
+                        .is_some_and(|tool| matches!(tool, "AskUserQuestion" | "ExitPlanMode"))
+            }
             _ => false,
         };
-        if asked && asks(&after) {
-            turns.asked(key, line.time)?;
+        if let Some(row) = &after.activity
+            && asked
+            && row.state == State::NeedsYou
+        {
+            turns.asked(key, line.time, row.detail.as_deref().unwrap_or_default())?;
         }
         if starts || interrupted(&line.event) {
             if line.provider == Provider::Claude {

@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use meridian_proto::{Line, Reason, State};
+use meridian_proto::{Line, Reason, Rows, State};
 use meridian_state::{WORKING, compacted, ended, goes_on, in_turn, interrupted};
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
@@ -846,6 +846,11 @@ fn claude_state(
         Some((end, _)) if name != "Stop" => &detail[..end],
         _ => detail,
     };
+    let reviewed = matches!(
+        rows(w.change, key, None)?,
+        Rows { activity: Some(row), reason: Some((detail, Reason::Reviewing)), .. }
+            if row.detail.as_deref() == Some(detail.as_str())
+    );
     let shown = w.run(
         "UPDATE activity SET state=?3,detail=?4,transcript=coalesce(?5,transcript) WHERE id=?1 AND session=?2",
         params![
@@ -876,8 +881,12 @@ fn claude_state(
     if interrupted(event) && subagent(event).is_none() && ended(&rows(w.change, key, None)?) {
         (w.turns()).interrupted(key, event, w.event.unwrap_or(w.now))?;
     }
-    if why.is_some() && matches!(name, "PermissionRequest" | "PreToolUse") {
-        w.turns().asked(key, w.event.unwrap_or(w.now))?;
+    if state == State::NeedsYou.word() && matches!(name, "PermissionRequest" | "PreToolUse") {
+        // Claude opens a permission prompt beside the hook, but a question when the hook ends, which may have waited for
+        // the manager.
+        let waited = reviewed && name == "PreToolUse";
+        let opened = w.event.filter(|_| !waited).unwrap_or(w.now);
+        w.turns().asked(key, opened, written)?;
     }
     if name == "UserPromptSubmit" || interrupted(event) {
         w.turns().began(key, w.event.unwrap_or(w.now))?;
