@@ -47,6 +47,16 @@ pub fn goes_on(rows: &Rows, event: &Value) -> bool {
         && ended(rows)
 }
 
+/// Whether the rows show a permission prompt or a question of Claude's own.
+pub fn asks(rows: &Rows) -> bool {
+    let shown = rows
+        .activity
+        .as_ref()
+        .filter(|row| row.state == State::NeedsYou);
+    let shown = shown.map(|row| row.detail.as_deref().unwrap_or_default());
+    matches!(&rows.reason, Some((detail, Reason::Permission | Reason::Question)) if shown == Some(detail.as_str()))
+}
+
 /// Whether the turn has ended before the refusal's hook got here: `activity_writes.answered`.
 pub fn answered(rows: &Rows) -> bool {
     let asks = rows.activity.as_ref().is_some_and(|row| {

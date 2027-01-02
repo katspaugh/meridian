@@ -171,8 +171,9 @@ class WriterTests(unittest.TestCase):
                  and f"{item.module}.{item.function}" not in MIGRATION]
         self.assertEqual(found, [], "make it a command of activity_writes:\n" + "\n".join(found))
         written = {item.table for item in self.code.statements if item.module == "activity_writes"
-                   # The notes that a prompt was queued, and whose turn an Interrupt ended.
-                   and (item.function, item.table) not in {(name, "manager_settings") for name in ("claude_tool", "_note_interrupted")}}
+                   # The notes that a prompt was queued, and in which turn, whose turn an Interrupt ended, and when Claude asked.
+                   and (item.function, item.table) not in {(name, "manager_settings") for name in (
+                       "claude_tool", "_turn", "_note_interrupted", "claude_state")}}
         # And nothing else but the core's notes of when a state was written and a turn began. "set" is from DO UPDATE SET, "of" from a trigger.
         self.assertEqual(written - {"set", "of"}, {*MOVING, "core_turns"})
         self.assertEqual({item.function for item in self.code.statements if item.table == "core_turns"}, {"_note_states", "_began"})
@@ -183,7 +184,7 @@ class WriterTests(unittest.TestCase):
         commands = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)
                     and any(getattr(item, "id", "") == "command" for item in node.decorator_list)}
         parts = {item.function for item in self.code.statements if item.module == "activity_writes"} - commands
-        self.assertEqual(parts, {"remember_reason", "record_error", "_agy_show", "_note_states", "_began", "_note_interrupted"})
+        self.assertEqual(parts, {"remember_reason", "record_error", "_agy_show", "_note_states", "_began", "_note_interrupted", "_turn"})
         for part in parts:
             users = {(use.module, use.function) for use in self.code.uses["activity_writes", part]}
             around = {"writing"} if part == "_note_states" else commands | parts  # The transaction of every command.

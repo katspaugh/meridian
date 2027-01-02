@@ -4,8 +4,8 @@
 
 use std::cell::Cell;
 
-use meridian_proto::{Line, Reason, State};
-use meridian_state::{WORKING, compacted, ended, goes_on, interrupted};
+use meridian_proto::{Line, Reason, Rows, State};
+use meridian_state::{WORKING, compacted, ended, goes_on, in_turn, interrupted};
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -412,6 +412,7 @@ impl Command {
                     "INSERT OR REPLACE INTO activity VALUES (?1,?2,'Ready',?3,?4)"
                 };
                 w.run(sql, params![key, session, detail, transcript])?;
+                w.turns().turn(key, false)?;
                 w.turns().began(key, w.now)?;
             }
             CloseTerminal { key } => {
@@ -433,6 +434,7 @@ impl Command {
                     "UPDATE activity SET session=NULL,state='Ready',detail='Shell is ready.' WHERE id=?1",
                     [key],
                 )?;
+                w.turns().turn(key, false)?;
                 w.turns().began(key, w.now)?;
                 return Ok(json!(true));
             }
@@ -761,6 +763,17 @@ fn claude_tool(
     if text(event, "hook_event_name") == Some("UserPromptSubmit") && subagent(event).is_none() {
         w.turns().prompted(key, event, &before, over)?;
     }
+    if over && interrupted(event) && subagent(event).is_none() {
+        w.turns().ended(key, w.event.unwrap_or(w.now))?;
+        if w.turns().stops_allowed(key, event)? {
+            w.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
+            w.run(
+                "UPDATE activity SET state=?2,detail=?3 WHERE id=?1",
+                [key, State::Working.word(), WORKING],
+            )?;
+            w.turns().shown(key, w.now)?;
+        }
+    }
     if !over && !compacted(&before, event) {
         match text(event, "hook_event_name").unwrap_or_default() {
             "PreToolUse" => {
@@ -781,11 +794,13 @@ fn claude_tool(
             {
                 w.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
                 if name == "UserPromptSubmit" {
+                    w.turns().turn(key, in_turn(&before))?;
                     w.turns().began(key, w.event.unwrap_or(w.now))?;
                 }
             }
             _ if interrupted(event) && subagent(event).is_none() => {
                 w.run("DELETE FROM manager_tools WHERE terminal=?1", [key])?;
+                w.turns().turn(key, false)?;
                 w.turns().began(key, w.event.unwrap_or(w.now))?;
                 (w.turns()).interrupted(key, event, w.event.unwrap_or(w.now))?;
             }
@@ -831,6 +846,11 @@ fn claude_state(
         Some((end, _)) if name != "Stop" => &detail[..end],
         _ => detail,
     };
+    let reviewed = matches!(
+        rows(w.change, key, None)?,
+        Rows { activity: Some(row), reason: Some((detail, Reason::Reviewing)), .. }
+            if row.detail.as_deref() == Some(detail.as_str())
+    );
     let shown = w.run(
         "UPDATE activity SET state=?3,detail=?4,transcript=coalesce(?5,transcript) WHERE id=?1 AND session=?2",
         params![
@@ -860,6 +880,13 @@ fn claude_state(
     // Another hook may have run since `claude_tool`, for which this one was late.
     if interrupted(event) && subagent(event).is_none() && ended(&rows(w.change, key, None)?) {
         (w.turns()).interrupted(key, event, w.event.unwrap_or(w.now))?;
+    }
+    if state == State::NeedsYou.word() && matches!(name, "PermissionRequest" | "PreToolUse") {
+        // Claude opens a permission prompt beside the hook, but a question when the hook ends, which may have waited for
+        // the manager.
+        let waited = reviewed && name == "PreToolUse";
+        let opened = w.event.filter(|_| !waited).unwrap_or(w.now);
+        w.turns().asked(key, opened, written)?;
     }
     if name == "UserPromptSubmit" || interrupted(event) {
         w.turns().began(key, w.event.unwrap_or(w.now))?;

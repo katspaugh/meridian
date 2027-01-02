@@ -1149,8 +1149,9 @@ def _hook(key, sid, event, held):
                 event_log.noted(skipped="turn")
                 return
         ends = activity_writes.interrupted(event) and not (goes_on and activity_writes.stopped(event))
-        if (ends or event.get("hook_event_name") == "UserPromptSubmit") and not event.get("agent_id") \
-                and db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, sid)).fetchone():
+        # A prompt that waits behind Claude's own question does not make the No to that late.
+        if (ends or event.get("hook_event_name") == "UserPromptSubmit" and not activity_writes.just_asked(db, key, event)) \
+                and not event.get("agent_id") and db.execute("SELECT 1 FROM activity WHERE id=? AND session=?", (key, sid)).fetchone():
             # Before the state, so that whatever finds that finds this too (`activity_writes._late`).
             manager_store.set_later(db, ("claude_refused:" if ends else "claude_prompted:") + key, activity_writes.log_start(key)[1])
         valid = activity_writes.claude_tool(db, key, sid, event, manager_store.tool_phrase(event)

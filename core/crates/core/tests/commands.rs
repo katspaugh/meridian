@@ -86,7 +86,10 @@ fn check(part: usize) -> usize {
                 for (table, rows) in outcome["rows"].as_object().unwrap() {
                     expected[table] = sorted(rows.as_array().unwrap()).into();
                 }
-                let made = content(&db, &tables);
+                let mut made = content(&db, &tables);
+                // Like `core_turns`, Python writes it only once a core was here.
+                (made["manager_settings"].as_array_mut().unwrap())
+                    .retain(|row| !row[0].as_str().unwrap().starts_with("claude_turn:"));
                 for table in &tables {
                     let what = format!("{table} of world {number} after {line}");
                     assert_eq!(made[table], expected[table], "{what}");

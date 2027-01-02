@@ -67,6 +67,12 @@ class BeforeTheCoreTests(unittest.TestCase):
             self.assertEqual((db.execute(schema).fetchall(), db.execute("PRAGMA user_version").fetchone()), (before, (3,)))
 
 
+BASH = dict(tool_name="Bash", tool_input={"command": "ls"})
+QUESTION = dict(tool_name="AskUserQuestion", tool_input={"questions": [{"question": "Which?"}]})
+OWNERS = "core", "python"
+MANAGER_ASKS = dict(verdict="ask", summary="A choice.", ask=dict(summary="Manager: pick one."))
+
+
 class CommandTests(unittest.TestCase):
     """The commands of activity_writes.py while the core owns the tables: with a core that runs, with none, and with one
     that cannot even stand in."""
@@ -316,6 +322,138 @@ class CommandTests(unittest.TestCase):
 
     def shown(self):
         return self.db.execute("SELECT state,detail FROM activity WHERE id='t'").fetchone()
+
+    def test_a_permission_prompt_stays_shown_when_a_prompt_is_queued_just_after_it(self):
+        """The hook of the permission prompt began first and writes last: by the core's own command, and after a switch to it."""
+        for switch in (False, True):
+            with self.subTest(switch=switch):
+                if switch:
+                    self.stop()
+                    self.start("python")
+                with self.db:
+                    self.db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t'")
+                self.hook("UserPromptSubmit", prompt="Go.")
+                began = time.time()
+                self.hook("UserPromptSubmit", prompt="And this.")
+                if switch:
+                    self.start("core")
+                with patch.dict(os.environ, MERIDIAN_HOOK=f"{began:.6f}-1 {began:.6f} 5"):
+                    self.hook("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"})
+                self.assertEqual(self.state(), "Needs you")
+
+    @contextlib.contextmanager
+    def turn(self, owner, consult=None):
+        """A turn of Claude's that runs a tool. consult: how the manager reviews what Claude asks."""
+        if activity_writes.core_owns(self.db) != (owner == "core"):
+            self.stop()
+            self.start(owner)
+        with self.db:
+            self.db.execute("UPDATE activity SET state='Ready',detail='Ready.' WHERE id='t'")
+            self.db.execute("DELETE FROM manager_settings WHERE key GLOB 'claude_*'")
+            self.db.execute("DELETE FROM manager_consults")
+            self.db.execute("INSERT OR REPLACE INTO manager_settings VALUES ('bot_paused:manager',?)", ("0" if consult else "1",))
+        with self.subTest(owner=owner), patch.object(streams.manager.brain, "consult", lambda *_, **__: consult()), \
+                patch.object(streams, "streams", lambda **_: []):
+            self.hook("UserPromptSubmit", prompt="Go.")
+            self.hook("PreToolUse", **BASH)
+            yield
+
+    def late(self, began, name, **event):
+        """A slow hook, which began then and writes now."""
+        with patch.dict(os.environ, MERIDIAN_HOOK=f"{began:.6f}-1 {began:.6f} 5"):
+            self.hook(name, **event)
+
+    def test_a_question_stays_shown_when_a_prompt_is_sent_just_after_its_review(self):
+        """Claude opens it when the hook ends, and that waits for the manager, which may have put the question in its own words."""
+        for verdict, shown in ((None, "Claude is waiting for AskUserQuestion."), (MANAGER_ASKS, "Manager: pick one.")):
+            for owner in OWNERS:
+                with self.turn(owner, lambda: time.sleep(1.1) or verdict):
+                    self.hook("PreToolUse", **QUESTION)
+                    self.assertEqual(self.shown(), ("Needs you", shown))
+                    self.hook("UserPromptSubmit", prompt="Also this.")
+                    self.assertEqual(self.shown(), ("Needs you", shown))
+
+    def test_a_permission_prompt_that_was_open_during_its_review_is_answered_by_a_prompt(self):
+        """Claude opens it at once, beside the hook."""
+        for verdict in (None, MANAGER_ASKS):
+            for owner in OWNERS:
+                with self.turn(owner, lambda: time.sleep(1.1) or verdict):
+                    self.hook("PermissionRequest", permission_mode="auto", **BASH)
+                    self.assertEqual(self.state(), "Needs you")
+                    self.hook("UserPromptSubmit", prompt="Also this.")
+                    self.assertEqual(self.state(), "Working")
+
+    def test_a_prompt_well_after_the_managers_question_says_that_it_is_answered(self):
+        for owner in OWNERS:
+            with self.turn(owner, lambda: MANAGER_ASKS):
+                self.hook("PreToolUse", **QUESTION)
+                time.sleep(1.1)
+                self.hook("UserPromptSubmit", prompt="Also this.")
+                self.assertEqual(self.state(), "Working")
+
+    def test_esc_in_a_command_that_the_manager_left_to_the_owner(self):
+        for owner in OWNERS:
+            with self.turn(owner, lambda: MANAGER_ASKS):
+                self.hook("UserPromptSubmit", prompt="Also this.")
+                self.hook("PermissionRequest", permission_mode="auto", **BASH)
+                self.assertEqual(self.shown(), ("Needs you", "Manager: pick one."))
+                self.hook("Interrupt", reason="stop")
+                self.assertEqual(self.state(), "Working")
+
+    def test_a_question_whose_review_esc_ends_is_not_shown(self):
+        """A prompt is queued, and Claude ends the hook that waits for the manager."""
+        def killed():
+            self.hook("UserPromptSubmit", prompt="Also this.")
+            self.hook("Interrupt", reason="stop")
+            raise RuntimeError("Interrupted by signal 15.")
+        for owner in OWNERS:
+            with self.turn(owner, killed):
+                self.hook("PreToolUse", **QUESTION)
+                self.assertEqual(self.state(), "Working")
+
+    def test_what_was_asked_before_esc_or_a_restart_stays_late(self):
+        """Also when a prompt was queued in that turn, before or just after Claude asked."""
+        for just in (False, True):
+            for owner in OWNERS:
+                with self.turn(owner):
+                    if just:
+                        self.hook("PermissionRequest", **BASH)
+                    self.hook("UserPromptSubmit", prompt="Also this.")
+                    began = time.time()
+                    time.sleep(0.01)
+                    self.hook("Interrupt", reason="stop")
+                    self.late(began, "Notification", notification_type="permission_prompt", message="Claude needs your permission.")
+                    self.late(began, "PermissionRequest", **BASH)
+                    self.assertEqual(self.state(), "Working", just)
+                    self.hook("PermissionRequest", **BASH)  # But the next one is shown.
+                    self.assertEqual(self.state(), "Needs you")
+        for owner in OWNERS:
+            with self.turn(owner):
+                began = time.time()
+                self.hook("UserPromptSubmit", prompt="Also this.")
+                activity_writes.open_terminal(self.db, "t", "Opening Claude Code.", "s", bridge=streams)
+                self.late(began, "PermissionRequest", **BASH)
+                self.assertEqual(self.shown(), ("Ready", "Opening Claude Code."))
+
+    def test_a_prompt_just_after_a_no_whose_hook_it_overtakes(self):
+        for owner in OWNERS:
+            with self.turn(owner):
+                self.hook("PermissionRequest", **BASH)
+                began = time.time()
+                time.sleep(0.01)
+                self.hook("UserPromptSubmit", prompt="New.")
+                self.late(began, "Interrupt", reason="permission_denied")
+                self.assertEqual(self.state(), "Working")
+
+    def test_esc_in_another_session_changes_nothing(self):
+        for owner in OWNERS:
+            with self.turn(owner):
+                self.hook("UserPromptSubmit", prompt="Also this.")
+                self.hook("PermissionRequest", **BASH)
+                event = dict(hook_event_name="Interrupt", session_id="old", reason="stop")
+                with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), contextlib.redirect_stdout(io.StringIO()):
+                    streams.hook("t", "old")
+                self.assertEqual(self.state(), "Needs you")
 
     def test_the_end_of_a_turn_does_not_end_the_one_that_began_in_pythons_time(self):
         """The hook of the Stop began before the core gave the tables back, and it writes when the next core has them."""
